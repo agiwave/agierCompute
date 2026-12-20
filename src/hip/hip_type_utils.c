@@ -44,7 +44,14 @@ static const char* HIP_WAVE_PREFIX =
     /* 向量访存辅助：连续 4 分量块 */
     "#define k_vsum4(p, i) ((p)[(i)*4] + (p)[(i)*4+1] + (p)[(i)*4+2] + (p)[(i)*4+3])\n"
     "#define k_vdot4(p, i, a, b, c, d) ((p)[(i)*4]*(a) + (p)[(i)*4+1]*(b) + (p)[(i)*4+2]*(c) + (p)[(i)*4+3]*(d))\n"
-    "#define k_vfill4(p, i, v) do { int _vo=(i)*4; (p)[_vo]=(v); (p)[_vo+1]=(v); (p)[_vo+2]=(v); (p)[_vo+3]=(v); } while(0)\n";
+    "#define k_vfill4(p, i, v) do { int _vo=(i)*4; (p)[_vo]=(v); (p)[_vo+1]=(v); (p)[_vo+2]=(v); (p)[_vo+3]=(v); } while(0)\n"
+    /* 块级语义化归约：使用端 ACE_SHARED(T, work, BSIZE) 提供工作区，结果写入 work[0] */
+    "#define k_reduce_sum(v, w) do { (w)[LID]=(v); __syncthreads(); " \
+        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n) (w)[LID]+=(w)[LID+_h]; __syncthreads(); _n=_h; } } while(0)\n"
+    "#define k_reduce_max(v, w) do { (w)[LID]=(v); __syncthreads(); " \
+        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID]<(w)[LID+_h]) (w)[LID]=(w)[LID+_h]; __syncthreads(); _n=_h; } } while(0)\n"
+    "#define k_reduce_min(v, w) do { (w)[LID]=(v); __syncthreads(); " \
+        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID+_h]<(w)[LID]) (w)[LID]=(w)[LID+_h]; __syncthreads(); _n=_h; } } while(0)\n";
 
 char* hip_translate_code(const hip_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = hip_dtype_info(&dev->dtype_table, dtype);

@@ -6,6 +6,7 @@
  * 都能编译并产出一致结果。覆盖：
  *  - warp 原语：k_wave_size / k_shuffle / k_shuffle_down / k_ballot
  *  - 原子操作：atomic_add（int 元素，小网格 + 大网格并行路径）
+ *  - 语义化归约：k_reduce_sum / k_reduce_max / k_reduce_min（块级，五端一致）
  *
  * 大网格原子用例（n=100000）超过 CPU 后端 OpenMP 并行阈值，用于捕获
  * “非原子读改写”导致的丢失更新；所有后端都必须在并行规模下给出正确累加和。
@@ -101,6 +102,49 @@ ACE_KERNEL(port_atomic_add,
     void port_atomic_add(int n, int* acc) {
         int i = GID;
         if (i < n) atomic_add(acc, 1);
+    }
+)
+
+/* 语义化归约探针：每个 block 用共享工作区对 64 个元素做 sum/max/min 归约，
+ * 结果写入 work[0]，由 tid 0 记录到 out[BID]。
+ * 使用端不接触 shuffle/barrier，仅 ACE_SHARED + k_reduce_* 一行调用。 */
+ACE_KERNEL(port_reduce,
+    void port_reduce(int n, T* in, T* out) {
+        ACE_SHARED(T, work, 64);
+        int i = GID;
+        T v = (i < n) ? in[i] : K_ZERO;
+        k_reduce_sum(v, work);
+        if (LID == 0) out[BID] = work[0];
+    }
+)
+ACE_KERNEL(port_reduce_max,
+    void port_reduce_max(int n, T* in, T* out) {
+        ACE_SHARED(T, work, 64);
+        int i = GID;
+        T v = (i < n) ? in[i] : K_ZERO;
+        k_reduce_max(v, work);
+        if (LID == 0) out[BID] = work[0];
+    }
+)
+ACE_KERNEL(port_reduce_min,
+    void port_reduce_min(int n, T* in, T* out) {
+        ACE_SHARED(T, work, 64);
+        int i = GID;
+        T v = (i < n) ? in[i] : K_ZERO;
+        k_reduce_min(v, work);
+        if (LID == 0) out[BID] = work[0];
+    }
+)
+
+/* 非 2 的幂 block size 归约：block=100，验证树形归约不漏元素。
+ * 工作区按 100 声明；归约算法对任意 block 大小正确。 */
+ACE_KERNEL(port_reduce_odd,
+    void port_reduce_odd(int n, T* in, T* out) {
+        ACE_SHARED(T, work, 100);
+        int i = GID;
+        T v = (i < n) ? in[i] : K_ZERO;
+        k_reduce_sum(v, work);
+        if (LID == 0) out[BID] = work[0];
     }
 )
 
@@ -256,6 +300,74 @@ static int run_atomic_add_parallel(ace_device_t dev) {
     return run_atomic_add_n(dev, 100000);
 }
 
+/* 语义化归约一致性：n=256，分 4 个 block（每 block 64 线程）。
+ * 输入 in[i] = i+1，每 block 的 sum/max/min 期望值可解析计算。 */
+static int run_reduce(ace_device_t dev, ace_kernel_t kernel, int op) {
+    const int n = 256, block = 64, nblocks = n / block;
+    float in[256], out[8] = {0};
+    for (int i = 0; i < n; i++) in[i] = (float)(i + 1);
+
+    ace_buffer_t bin = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bout};
+    int sizes[] = {sizeof(int), 0, 0};
+    ace_launch_config_t cfg = ace_launch_1d((size_t)n, (size_t)block);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, kernel, ACE_DTYPE_FLOAT32,
+                                     &cfg, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
+
+    for (int b = 0; b < nblocks; b++) {
+        float expect;
+        if (op == 0) { /* sum: 等差级数 */
+            int lo = b * block + 1, hi = lo + block - 1;
+            expect = (float)((lo + hi) * block / 2);
+        } else if (op == 1) { /* max */
+            expect = (float)((b + 1) * block);
+        } else { /* min */
+            expect = (float)(b * block + 1);
+        }
+        ACE_TEST_CHECK_MSG(fabsf(out[b] - expect) <= 1e-3f,
+                           "reduce[%d] op=%d got=%g expected=%g", b, op, out[b], expect);
+    }
+    ace_buffer_free(bin);
+    ace_buffer_free(bout);
+    return ACE_TEST_PASS;
+}
+
+static int test_reduce_sum(ace_device_t dev, void* ud) { (void)ud; return run_reduce(dev, _ace_get_port_reduce(), 0); }
+static int test_reduce_max(ace_device_t dev, void* ud) { (void)ud; return run_reduce(dev, _ace_get_port_reduce_max(), 1); }
+static int test_reduce_min(ace_device_t dev, void* ud) { (void)ud; return run_reduce(dev, _ace_get_port_reduce_min(), 2); }
+
+/* 非 2 幂 block=100 单块归约：in[i]=i+1，期望 sum(1..100)=5050 */
+static int test_reduce_odd(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int n = 100;
+    float in[100], out = 0.f;
+    for (int i = 0; i < n; i++) in[i] = (float)(i + 1);
+    ace_buffer_t bin = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bout};
+    int sizes[] = {sizeof(int), 0, 0};
+    ace_launch_config_t cfg = ace_launch_1d((size_t)n, 100);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_port_reduce_odd(), ACE_DTYPE_FLOAT32,
+                                     &cfg, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, &out, sizeof(out)) == ACE_OK);
+    ACE_TEST_CHECK_MSG(fabsf(out - 5050.f) <= 1e-2f,
+                       "reduce_odd got=%g expected=5050", out);
+    ace_buffer_free(bin);
+    ace_buffer_free(bout);
+    return ACE_TEST_PASS;
+}
+
 static int run_vsum4(ace_device_t dev) {
     const int ngroups = 8, n = ngroups * 4;
     float in[32], out[32], expected[32];
@@ -383,9 +495,13 @@ static ace_test_case_t cases[] = {
     {"ballot",             test_ballot,             NULL},
     {"atomic_add",         test_atomic_add,         NULL},
     {"atomic_add_parallel", test_atomic_add_parallel, NULL},
+    {"reduce_sum",         test_reduce_sum,         NULL},
+    {"reduce_max",         test_reduce_max,         NULL},
+    {"reduce_min",         test_reduce_min,         NULL},
+    {"reduce_odd",         test_reduce_odd,         NULL},
     {"vsum4",              test_vsum4,              NULL},
-    {"vfill4",        test_vfill4,        NULL},
-    {"config_variants", test_config_variants, NULL},
+    {"vfill4",             test_vfill4,             NULL},
+    {"config_variants",    test_config_variants,    NULL},
 };
 
 int main(void) {

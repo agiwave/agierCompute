@@ -545,7 +545,31 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     template<typename X> static X k_vdot4(X* p, int i, X a, X b, X c, X d) { \
         int o = i * 4; return p[o]*a + p[o+1]*b + p[o+2]*c + p[o+3]*d; } \
     template<typename X> static void k_vfill4(X* p, int i, X v) { \
-        int o = i * 4; p[o] = v; p[o+1] = v; p[o+2] = v; p[o+3] = v; }
+        int o = i * 4; p[o] = v; p[o+1] = v; p[o+2] = v; p[o+3] = v; } \
+    /* ---- 块级语义化归约（五端统一；结果写入 work[0]，对所有线程可见） ---- \
+     * 使用端只需 ACE_SHARED(T, work, N) 声明工作区（N >= BSIZE）后调用本函数。 \
+     * 内部用共享内存 + 屏障完成树形归约，使用端不接触 shuffle/barrier 机制。 */ \
+    template<typename X> void k_reduce_sum(X v, X* work) { \
+        work[LID] = v; BARRIER(); \
+        for (int _n = BSIZE; _n > 1; ) { int _h = (_n + 1) >> 1; \
+            if (LID < _h && LID + _h < _n) work[LID] = work[LID] + work[LID + _h]; \
+            BARRIER(); _n = _h; \
+        } \
+    } \
+    template<typename X> void k_reduce_max(X v, X* work) { \
+        work[LID] = v; BARRIER(); \
+        for (int _n = BSIZE; _n > 1; ) { int _h = (_n + 1) >> 1; \
+            if (LID < _h && LID + _h < _n && work[LID] < work[LID + _h]) work[LID] = work[LID + _h]; \
+            BARRIER(); _n = _h; \
+        } \
+    } \
+    template<typename X> void k_reduce_min(X v, X* work) { \
+        work[LID] = v; BARRIER(); \
+        for (int _n = BSIZE; _n > 1; ) { int _h = (_n + 1) >> 1; \
+            if (LID < _h && LID + _h < _n && work[LID + _h] < work[LID]) work[LID] = work[LID + _h]; \
+            BARRIER(); _n = _h; \
+        } \
+    }
 
 #define ACE_SHARED(type, name, count) \
     type* name = static_cast<type*>(_ace_shared_alloc(sizeof(type) * (size_t)(count)))
