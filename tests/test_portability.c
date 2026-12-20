@@ -5,7 +5,10 @@
  * 验证同一份 ACE_KERNEL 源码在所有后端（CPU/CUDA/HIP/OpenCL/Vulkan）上
  * 都能编译并产出一致结果。覆盖：
  *  - warp 原语：k_wave_size / k_shuffle / k_shuffle_down / k_ballot
- *  - 原子操作：atomic_add（int 元素，各后端原生支持）
+ *  - 原子操作：atomic_add（int 元素，小网格 + 大网格并行路径）
+ *
+ * 大网格原子用例（n=100000）超过 CPU 后端 OpenMP 并行阈值，用于捕获
+ * “非原子读改写”导致的丢失更新；所有后端都必须在并行规模下给出正确累加和。
  *
  * 语义约定：
  *  - 无 subgroup 能力的后端（如 CPU、无 cl_khr_subgroups 的 OpenCL、
@@ -220,8 +223,7 @@ static int run_ballot(ace_device_t dev) {
     return ACE_TEST_PASS;
 }
 
-static int run_atomic_add(ace_device_t dev) {
-    const int n = 64;
+static int run_atomic_add_n(ace_device_t dev, int n) {
     int acc = 0;
     int out = -1;
 
@@ -241,6 +243,17 @@ static int run_atomic_add(ace_device_t dev) {
     ACE_TEST_CHECK_MSG(out == n, "atomic_add result=%d expected=%d", out, n);
     ace_buffer_free(bacc);
     return ACE_TEST_PASS;
+}
+
+/* 小网格：验证基本原子语义（CPU 走串行路径） */
+static int run_atomic_add(ace_device_t dev) {
+    return run_atomic_add_n(dev, 64);
+}
+
+/* 大网格：超过 CPU 后端 OpenMP 并行阈值（4096），验证并行路径下原子操作的
+ * 线程安全。若 CPU 原子退化为非原子的读改写，此用例会因丢失更新而失败。 */
+static int run_atomic_add_parallel(ace_device_t dev) {
+    return run_atomic_add_n(dev, 100000);
 }
 
 static int run_vsum4(ace_device_t dev) {
@@ -359,16 +372,18 @@ static int test_shuffle_self(ace_device_t dev, void* ud) { (void)ud; return run_
 static int test_shuffle_down(ace_device_t dev, void* ud) { (void)ud; return run_shuffle_down(dev); }
 static int test_ballot(ace_device_t dev, void* ud) { (void)ud; return run_ballot(dev); }
 static int test_atomic_add(ace_device_t dev, void* ud) { (void)ud; return run_atomic_add(dev); }
+static int test_atomic_add_parallel(ace_device_t dev, void* ud) { (void)ud; return run_atomic_add_parallel(dev); }
 static int test_vsum4(ace_device_t dev, void* ud) { (void)ud; return run_vsum4(dev); }
 static int test_vfill4(ace_device_t dev, void* ud) { (void)ud; return run_vfill4(dev); }
 
 static ace_test_case_t cases[] = {
-    {"wave_size",     test_wave_size,     NULL},
-    {"shuffle_self",  test_shuffle_self,  NULL},
-    {"shuffle_down",  test_shuffle_down,  NULL},
-    {"ballot",        test_ballot,        NULL},
-    {"atomic_add",    test_atomic_add,    NULL},
-    {"vsum4",         test_vsum4,         NULL},
+    {"wave_size",          test_wave_size,          NULL},
+    {"shuffle_self",       test_shuffle_self,       NULL},
+    {"shuffle_down",       test_shuffle_down,       NULL},
+    {"ballot",             test_ballot,             NULL},
+    {"atomic_add",         test_atomic_add,         NULL},
+    {"atomic_add_parallel", test_atomic_add_parallel, NULL},
+    {"vsum4",              test_vsum4,              NULL},
     {"vfill4",        test_vfill4,        NULL},
     {"config_variants", test_config_variants, NULL},
 };
