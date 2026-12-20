@@ -31,7 +31,7 @@ ace_error_t ocl_prepare_kernel(ocl_device_t* d, ace_kernel_def_t* kernel_def,
     if (!d || !kernel_def || !kernel_out) return ACE_ERROR_DEVICE;
 
     /* 查找缓存的内核 */
-    int kernel_id = kernel_def->id * 16 + kernel_def->dtype;
+    int kernel_id = ace_kernel_cache_key(kernel_def);
     int bucket = kernel_id % KERNEL_CACHE_SIZE;
     ocl_kernel_t* cached = d->kernel_cache.buckets[bucket];
     while (cached) {
@@ -61,7 +61,10 @@ ace_error_t ocl_prepare_kernel(ocl_device_t* d, ace_kernel_def_t* kernel_def,
             return ACE_ERROR_COMPILE;
         }
 
-        err = clBuildProgram(prog, 1, &d->device, NULL, NULL, NULL);
+        char build_opts[256];
+        ace_ocl_build_options(kernel_def, build_opts, sizeof(build_opts));
+        const char* opts_ptr = build_opts[0] ? build_opts : NULL;
+        err = clBuildProgram(prog, 1, &d->device, opts_ptr, NULL, NULL);
         if (err != CL_SUCCESS) {
             size_t log_size = 0;
             clGetProgramBuildInfo(prog, d->device, CL_PROGRAM_BUILD_LOG, 0, NULL, &log_size);

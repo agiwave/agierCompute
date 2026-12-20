@@ -40,7 +40,11 @@ static const char* OCL_WAVE_PREFIX_NATIVE =
     "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
     "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
     "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
-    "#define k_ballot(pred) K_BALLOT(pred)\n";
+    "#define k_ballot(pred) K_BALLOT(pred)\n"
+    /* 向量访存辅助：连续 4 分量块 */
+    "#define k_vsum4(p, i) ((p)[(i)*4] + (p)[(i)*4+1] + (p)[(i)*4+2] + (p)[(i)*4+3])\n"
+    "#define k_vdot4(p, i, a, b, c, d) ((p)[(i)*4]*(a) + (p)[(i)*4+1]*(b) + (p)[(i)*4+2]*(c) + (p)[(i)*4+3]*(d))\n"
+    "#define k_vfill4(p, i, v) do { int _vo=(i)*4; (p)[_vo]=(v); (p)[_vo+1]=(v); (p)[_vo+2]=(v); (p)[_vo+3]=(v); } while(0)\n";
 static const char* OCL_WAVE_PREFIX_FALLBACK =
     "#define K_WAVE_SIZE 1\n"
     "#define K_WAVE_ACTIVE_MASK() 1u\n"
@@ -55,7 +59,11 @@ static const char* OCL_WAVE_PREFIX_FALLBACK =
     "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
     "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
     "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
-    "#define k_ballot(pred) K_BALLOT(pred)\n";
+    "#define k_ballot(pred) K_BALLOT(pred)\n"
+    /* 向量访存辅助：连续 4 分量块 */
+    "#define k_vsum4(p, i) ((p)[(i)*4] + (p)[(i)*4+1] + (p)[(i)*4+2] + (p)[(i)*4+3])\n"
+    "#define k_vdot4(p, i, a, b, c, d) ((p)[(i)*4]*(a) + (p)[(i)*4+1]*(b) + (p)[(i)*4+2]*(c) + (p)[(i)*4+3]*(d))\n"
+    "#define k_vfill4(p, i, v) do { int _vo=(i)*4; (p)[_vo]=(v); (p)[_vo+1]=(v); (p)[_vo+2]=(v); (p)[_vo+3]=(v); } while(0)\n";
 
 char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = ocl_dtype_info(&dev->dtype_table, dtype);

@@ -88,7 +88,49 @@ typedef struct {
     const char* src;     /* 内核源代码 */
     int dtype;           /* 数据类型 */
     ace_cpu_launch_fn_t cpu_launch;  /* CPU 入口（无则为 NULL） */
+    /* JIT 编译配置（NULL=默认）。后端编译选项与缓存键必须包含此配置。 */
+    const void* config;  /* 实际类型 ace_compile_config_t*，避免头文件循环依赖 */
 } ace_kernel_def_t;
+
+/* 内核缓存键计算：核心 id、dtype 与编译配置共同决定唯一编译产物。
+ * 不同编译配置必须产生不同键，避免命中错误特化的缓存。
+ * 返回值可直接用于后端缓存桶哈希（% CACHE_SIZE）与条目比较。 */
+static inline int ace_kernel_cache_key(const ace_kernel_def_t* def) {
+    unsigned key = (unsigned)def->id * 1000003u + (unsigned)def->dtype * 9176u;
+    if (def->config) {
+        const ace_compile_config_t* c = (const ace_compile_config_t*)def->config;
+        key ^= (unsigned)c->tile_size * 0x9e3779b1u;
+        key ^= (unsigned)c->unroll * 0x85ebca6bu;
+        key ^= (unsigned)c->fast_math * 0xc2b2ae35u;
+        key ^= c->flags;
+    }
+    /* 保证正值（后端用 int 键，负 id 的 native kernel 不走 JIT 缓存） */
+    return (int)(key & 0x7fffffffu);
+}
+
+/* 生成 OpenCL 编译选项字符串（写入 buf，返回 buf）。
+ * 仅反映 ace_compile_config_t 中跨后端通用的字段；后端特有选项自行追加。 */
+static inline const char* ace_ocl_build_options(const ace_kernel_def_t* def,
+                                                 char* buf, size_t cap) {
+    buf[0] = '\0';
+    if (def->config) {
+        const ace_compile_config_t* c = (const ace_compile_config_t*)def->config;
+        size_t used = 0;
+        if (c->fast_math) {
+            used += (size_t)snprintf(buf + used, cap - used, "-cl-fast-relaxed-math ");
+        }
+        /* unroll/tile 用宏定义注入（内核可用 #pragma unroll ACE_UNROLL 或直接
+         * 引用 ACE_TILE）；不用厂商特定的 -cl-loop-unroll-hint（NVIDIA 平台不支持）。 */
+        if (c->unroll > 0) {
+            used += (size_t)snprintf(buf + used, cap - used, "-DACE_UNROLL=%d ", c->unroll);
+        }
+        if (c->tile_size > 0) {
+            used += (size_t)snprintf(buf + used, cap - used, "-DACE_TILE=%d ", c->tile_size);
+        }
+        (void)used;
+    }
+    return buf;
+}
 
 /* ============================================================================
  * 扩展操作表（ace_runtime.h API 使用；全部可选，NULL = NOT_SUPPORTED）

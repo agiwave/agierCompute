@@ -42,13 +42,28 @@ static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* k
     snprintf(include_opt, sizeof(include_opt), "-I/opt/rocm/include");
 #endif
 
-    const char* opts[8];
+    const char* opts[16];
     int opt_count = 0;
     opts[opt_count++] = arch_opt;
     opts[opt_count++] = "--std=c++17";
     opts[opt_count++] = "-O2";
     opts[opt_count++] = include_opt;
     opts[opt_count++] = "-D__HIP_PLATFORM_AMD__=1";
+
+    /* 每核编译配置 */
+    char hip_unroll_opt[128], hip_tile_opt[128];
+    if (kernel_def->config) {
+        const ace_compile_config_t* cc = (const ace_compile_config_t*)kernel_def->config;
+        if (cc->fast_math) opts[opt_count++] = "-ffast-math";
+        if (cc->unroll > 0) {
+            snprintf(hip_unroll_opt, sizeof(hip_unroll_opt), "-DACE_UNROLL=%d", cc->unroll);
+            opts[opt_count++] = hip_unroll_opt;
+        }
+        if (cc->tile_size > 0) {
+            snprintf(hip_tile_opt, sizeof(hip_tile_opt), "-DACE_TILE=%d", cc->tile_size);
+            opts[opt_count++] = hip_tile_opt;
+        }
+    }
 
     res = hiprtcCompileProgram(prog, opt_count, opts);
     if (res != HIPRTC_SUCCESS) {
@@ -137,7 +152,7 @@ static ace_error_t hip_launch_kernel_internal(hip_device_t* d, ace_kernel_def_t*
     if (!d || !kernel_def || !cfg) return ACE_ERROR_DEVICE;
     hipSetDevice(d->device_id);
 
-    int kernel_id = kernel_def->id * 16 + kernel_def->dtype;
+    int kernel_id = ace_kernel_cache_key(kernel_def);
     int bucket = kernel_id % KERNEL_CACHE_SIZE;
     hip_kernel_t* cached = d->kernel_cache.buckets[bucket];
     while (cached) {

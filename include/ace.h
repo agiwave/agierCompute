@@ -251,6 +251,28 @@ struct ace_launch_config_ {
 
 typedef struct ace_launch_config_ ace_launch_config_t;
 
+/* ============================================================================
+ * 每内核编译配置（JIT 特化 + 缓存键）
+ * ============================================================================ */
+
+/**
+ * 编译配置：影响 JIT 编译的内核特化参数。
+ * 不同配置生成不同编译产物，缓存键包含全部字段（见后端 kernel cache）。
+ * 默认全部为 0/false，等价于基线编译行为。
+ */
+typedef struct ace_compile_config_ {
+    int tile_size;    /* 分块大小（tile 特化；0=默认） */
+    int unroll;       /* 循环展开因子（0=编译器默认） */
+    int fast_math;    /* 1=启用 fast-math（快速倒数/FTZ 等） */
+    unsigned flags;   /* 后端扩展位（预留：Tensor Core/rocWMMA 等） */
+} ace_compile_config_t;
+
+/* 编译配置辅助：返回全默认配置 */
+static inline ace_compile_config_t ace_compile_default(void) {
+    ace_compile_config_t c = {0, 0, 0, 0u};
+    return c;
+}
+
 /* 调度配置辅助函数 */
 static inline ace_launch_config_t ace_launch_1d(size_t n, size_t block) {
     ace_launch_config_t cfg = { 
@@ -370,7 +392,14 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     template<typename X> static X k_shuffle_up(X v, int delta) { (void)delta; return v; } \
     template<typename X> static X k_shuffle_down(X v, int delta) { (void)delta; return v; } \
     template<typename X> static X k_shuffle_xor(X v, int mask) { (void)mask; return v; } \
-    static unsigned int k_ballot(bool pred) { return pred ? 1u : 0u; }
+    static unsigned int k_ballot(bool pred) { return pred ? 1u : 0u; } \
+    /* ---- 向量访存辅助（CPU 参考语义：连续 4 分量块访问） ---- */ \
+    template<typename X> static X k_vsum4(X* p, int i) { \
+        int b = i * 4; return p[b] + p[b+1] + p[b+2] + p[b+3]; } \
+    template<typename X> static X k_vdot4(X* p, int i, X a, X b, X c, X d) { \
+        int o = i * 4; return p[o]*a + p[o+1]*b + p[o+2]*c + p[o+3]*d; } \
+    template<typename X> static void k_vfill4(X* p, int i, X v) { \
+        int o = i * 4; p[o] = v; p[o+1] = v; p[o+2] = v; p[o+3] = v; }
 
 #define ACE_SHARED(type, name, count) \
     type* name = static_cast<type*>(_ace_shared_alloc(sizeof(type) * (size_t)(count)))
@@ -559,6 +588,15 @@ ACE_API ace_kernel_t ace_kernel_register(const char* name, const char* src);
 /* 注册内核（源码 + CPU 静态入口） */
 ACE_API ace_kernel_t ace_kernel_register_cpu(const char* name, const char* src,
                                              ace_cpu_launch_fn_t cpu_launch);
+
+/* 设置内核的 JIT 编译配置（影响各后端编译选项与缓存键）。
+ * config 为 NULL 时恢复默认配置。返回 ACE_OK/ACE_ERROR_INVALID。 */
+ACE_API ace_error_t ace_kernel_set_config(ace_kernel_t kernel,
+                                          const ace_compile_config_t* config);
+
+/* 查询内核当前的编译配置 */
+ACE_API ace_error_t ace_kernel_get_config(ace_kernel_t kernel,
+                                          ace_compile_config_t* out);
 
 /* 简化的内核调用 - 1D调度，自动异步 */
 ACE_API ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,

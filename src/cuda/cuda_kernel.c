@@ -54,12 +54,27 @@ static ace_error_t compile_and_cache_kernel(cuda_device_t* d, ace_kernel_def_t* 
     snprintf(include_opt, sizeof(include_opt), "--include-path=/usr/include");
 #endif
 
-    const char* opts[16];
+    const char* opts[24];
     int opt_count = 4;
     opts[0] = arch_opt;
     opts[1] = "-default-device";
     opts[2] = "--std=c++11";
     opts[3] = include_opt;
+
+    /* 每核编译配置：fast-math / 循环展开 / tile 特化宏 */
+    char unroll_opt[128], tile_opt[128];
+    if (kernel_def->config) {
+        const ace_compile_config_t* cc = (const ace_compile_config_t*)kernel_def->config;
+        if (cc->fast_math) opts[opt_count++] = "--use_fast_math";
+        if (cc->unroll > 0) {
+            snprintf(unroll_opt, sizeof(unroll_opt), "-DACE_UNROLL=%d", cc->unroll);
+            opts[opt_count++] = unroll_opt;
+        }
+        if (cc->tile_size > 0) {
+            snprintf(tile_opt, sizeof(tile_opt), "-DACE_TILE=%d", cc->tile_size);
+            opts[opt_count++] = tile_opt;
+        }
+    }
 
     /* 为 FP16/BF16 启用半精度支持 */
     if (dtype == ACE_DTYPE_FLOAT16 || dtype == ACE_DTYPE_BFLOAT16) {
@@ -147,8 +162,8 @@ ace_error_t cuda_kernel_launch_async(void* dev, ace_kernel_def_t* kernel_def,
 
     cuCtxSetCurrent(d->context);
 
-    /* 查找缓存的内核 */
-    int kernel_id = kernel_def->id * 16 + kernel_def->dtype;
+    /* 查找缓存的内核（键含编译配置，避免不同特化串缓存） */
+    int kernel_id = ace_kernel_cache_key(kernel_def);
     int bucket = kernel_id % KERNEL_CACHE_SIZE;
     cuda_kernel_t* cached = d->kernel_cache.buckets[bucket];
     while (cached) {

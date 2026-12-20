@@ -18,6 +18,9 @@
 kernel_template_t g_templates[MAX_TEMPLATES];
 int g_template_count = 0;
 
+/* 前置声明（set/get config 用到） */
+kernel_template_t* engine_get_template(ace_kernel_t kernel);
+
 ace_kernel_t ace_kernel_register(const char* name, const char* src) {
     return ace_kernel_register_cpu(name, src, NULL);
 }
@@ -38,9 +41,33 @@ ace_kernel_t ace_kernel_register_cpu(const char* name, const char* src,
     g_templates[g_template_count].name = strdup(name);
     g_templates[g_template_count].src = strdup(src);
     g_templates[g_template_count].cpu_launch = cpu_launch;
+    g_templates[g_template_count].config = ace_compile_default();
+    g_templates[g_template_count].has_config = 0;
     g_template_count++;
 
     return (ace_kernel_t)(intptr_t)g_template_count;
+}
+
+ace_error_t ace_kernel_set_config(ace_kernel_t kernel,
+                                  const ace_compile_config_t* config) {
+    kernel_template_t* tmpl = engine_get_template(kernel);
+    if (!tmpl) return ACE_ERROR_INVALID;
+    if (config) {
+        tmpl->config = *config;
+        tmpl->has_config = 1;
+    } else {
+        tmpl->config = ace_compile_default();
+        tmpl->has_config = 0;
+    }
+    return ACE_OK;
+}
+
+ace_error_t ace_kernel_get_config(ace_kernel_t kernel,
+                                  ace_compile_config_t* out) {
+    kernel_template_t* tmpl = engine_get_template(kernel);
+    if (!tmpl || !out) return ACE_ERROR_INVALID;
+    *out = tmpl->config;
+    return ACE_OK;
 }
 
 kernel_template_t* engine_get_template(ace_kernel_t kernel) {
@@ -92,6 +119,7 @@ ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,
     kernel_def.src = tmpl->src;
     kernel_def.dtype = (int)dtype;
     kernel_def.cpu_launch = tmpl->cpu_launch;
+    kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
 
     ace_launch_config_t cfg = ace_launch_1d(n, 256);
     ace_error_t err = actual_dev->backend->ops.kernel_launch(actual_dev->handle, &kernel_def, &cfg, processed_args, arg_sizes, nargs);
@@ -143,6 +171,7 @@ ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
     kernel_def.src = tmpl->src;
     kernel_def.dtype = (int)dtype;
     kernel_def.cpu_launch = tmpl->cpu_launch;
+    kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
 
     ace_launch_config_t default_cfg = ace_launch_1d(1, 1);
     return actual_dev->backend->ops.kernel_launch(actual_dev->handle, &kernel_def,

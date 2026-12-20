@@ -12,7 +12,8 @@
 
 #ifdef SHADERC_AVAILABLE
 
-static ace_error_t compile_spirv(const char* glsl_src, uint32_t** spirv_out, size_t* spirv_size_out) {
+static ace_error_t compile_spirv(const char* glsl_src, uint32_t** spirv_out,
+                                 size_t* spirv_size_out, const ace_kernel_def_t* def) {
     shaderc_compiler_t compiler = shaderc_compiler_initialize();
     if (!compiler) {
         return ACE_ERROR_COMPILE;
@@ -26,6 +27,27 @@ static ace_error_t compile_spirv(const char* glsl_src, uint32_t** spirv_out, siz
         shaderc_compile_options_set_target_env(options,
                                                shaderc_target_env_vulkan,
                                                shaderc_env_version_vulkan_1_1);
+        /* 每核编译配置：优化级别 + tile/unroll 宏（fast-math 通过宏间接体现） */
+        if (def && def->config) {
+            const ace_compile_config_t* cc = (const ace_compile_config_t*)def->config;
+            char def_buf[128];
+            if (cc->fast_math) {
+                shaderc_compile_options_set_optimization_level(options,
+                                                               shaderc_optimization_level_performance);
+            }
+            if (cc->unroll > 0) {
+                snprintf(def_buf, sizeof(def_buf), "%d", cc->unroll);
+                shaderc_compile_options_add_macro_definition(
+                    options, "ACE_UNROLL", strlen("ACE_UNROLL"),
+                    def_buf, strlen(def_buf));
+            }
+            if (cc->tile_size > 0) {
+                snprintf(def_buf, sizeof(def_buf), "%d", cc->tile_size);
+                shaderc_compile_options_add_macro_definition(
+                    options, "ACE_TILE", strlen("ACE_TILE"),
+                    def_buf, strlen(def_buf));
+            }
+        }
     }
 
     shaderc_compilation_result_t result = shaderc_compile_into_spv(
@@ -111,7 +133,7 @@ static ace_error_t create_pipeline(vk_device_internal_t* d, ace_kernel_def_t* ke
     if (d->kernel_count >= MAX_CACHED_KERNELS) return ACE_ERROR_COMPILE;
 
     vk_cached_kernel_t* k = &d->kernels[d->kernel_count];
-    k->id = kernel_def->id * 16 + kernel_def->dtype;
+    k->id = ace_kernel_cache_key(kernel_def);
     k->name = strdup(kernel_def->name);
     k->src = strdup(kernel_def->src);
 
@@ -130,7 +152,7 @@ static ace_error_t create_pipeline(vk_device_internal_t* d, ace_kernel_def_t* ke
     size_t spirv_size = 0;
 
 #ifdef SHADERC_AVAILABLE
-    ace_error_t err = compile_spirv(glsl_src, &spirv, &spirv_size);
+    ace_error_t err = compile_spirv(glsl_src, &spirv, &spirv_size, kernel_def);
     if (err != ACE_OK) {
         free(glsl_src);
         return ACE_ERROR_COMPILE;
@@ -364,7 +386,7 @@ ace_error_t vk_prepare_kernel(vk_device_internal_t* d, ace_kernel_def_t* kernel_
     if (!d || !d->dev || !kernel_def || !k_out || !push_data || !push_size_out)
         return ACE_ERROR_DEVICE;
 
-    int kernel_id = kernel_def->id * 16 + kernel_def->dtype;
+    int kernel_id = ace_kernel_cache_key(kernel_def);
     vk_cached_kernel_t* k = find_cached_kernel(d, kernel_id);
 
     if (!k) {

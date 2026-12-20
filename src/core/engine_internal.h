@@ -66,6 +66,8 @@ typedef struct {
     char* name;
     char* src;
     ace_cpu_launch_fn_t cpu_launch;
+    ace_compile_config_t config;  /* JIT 编译配置（默认全 0） */
+    int has_config;               /* 是否显式设置过配置 */
 } kernel_template_t;
 
 /* 预编译内核模板（直通路径；src 为 NULL） */

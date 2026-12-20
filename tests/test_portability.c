@@ -73,6 +73,23 @@ ACE_KERNEL(port_ballot,
     }
 )
 
+/* 向量访存探针：k_vsum4 归约连续 4 分量块。
+ * 每个输出元素 = 输入中该组 4 个连续分量之和。 */
+ACE_KERNEL(port_vsum4,
+    void port_vsum4(int n, T* in, T* out) {
+        int i = GID;
+        if (i < n) out[i] = k_vsum4(in, i);
+    }
+)
+
+/* 向量存储探针：k_vfill4 把每组 4 个连续分量填为组号。 */
+ACE_KERNEL(port_vfill4,
+    void port_vfill4(int n, T* out) {
+        int i = GID;
+        if (i < n) k_vfill4(out, i, (T)i);
+    }
+)
+
 /* 原子加探针：对单个累加器做 n 次原子加，每次加 1。
  * 使用 int 元素保证所有后端原生支持（绕开浮点原子能力差异）。
  * 注意：T 为内核 dtype（float），原子加用 int* 需类型一致——
@@ -226,15 +243,124 @@ static int run_atomic_add(ace_device_t dev) {
     return ACE_TEST_PASS;
 }
 
+static int run_vsum4(ace_device_t dev) {
+    const int ngroups = 8, n = ngroups * 4;
+    float in[32], out[32], expected[32];
+    for (int g = 0; g < ngroups; g++) {
+        float sum = 0.0f;
+        for (int j = 0; j < 4; j++) {
+            in[g*4+j] = (float)(g + j + 1);
+            sum += in[g*4+j];
+        }
+        expected[g] = sum;
+        out[g] = -1.0f;
+    }
+
+    ace_buffer_t bi = NULL, bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bi) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bi, in, (size_t)n * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    int arg_n = ngroups;
+    void* args[] = {&arg_n, bi, bo};
+    int sizes[] = {sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_vsum4(), ACE_DTYPE_FLOAT32,
+                                     (size_t)ngroups, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    for (int g = 0; g < ngroups; g++) {
+        ACE_TEST_NEAR(out[g], expected[g], 1e-4);
+    }
+    ace_buffer_free(bi);
+    ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
+static int run_vfill4(ace_device_t dev) {
+    const int ngroups = 8, n = ngroups * 4;
+    float out[32];
+    for (int i = 0; i < n; i++) out[i] = -1.0f;
+
+    ace_buffer_t bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    int arg_n = ngroups;
+    void* args[] = {&arg_n, bo};
+    int sizes[] = {sizeof(int), 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_vfill4(), ACE_DTYPE_FLOAT32,
+                                     (size_t)ngroups, args, sizes, 2) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    for (int g = 0; g < ngroups; g++) {
+        for (int j = 0; j < 4; j++) {
+            ACE_TEST_NEAR(out[g*4+j], (float)g, 1e-4);
+        }
+    }
+    ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
+/* ============================================================================
+ * 编译配置 API 测试（全局，不依赖设备）
+ * ============================================================================ */
+
+static int check_config_api(ace_device_t dev, void* ud) {
+    (void)dev; (void)ud;
+    ace_kernel_t k = _ace_get_port_wave_size();
+    ACE_TEST_CHECK(k != NULL);
+
+    ace_compile_config_t c1 = {16, 2, 1, 0xAu};
+    ACE_TEST_CHECK(ace_kernel_set_config(k, &c1) == ACE_OK);
+
+    ace_compile_config_t got;
+    ACE_TEST_CHECK(ace_kernel_get_config(k, &got) == ACE_OK);
+    ACE_TEST_CHECK(got.tile_size == 16 && got.unroll == 2 &&
+                   got.fast_math == 1 && got.flags == 0xAu);
+
+    /* 恢复默认 */
+    ACE_TEST_CHECK(ace_kernel_set_config(k, NULL) == ACE_OK);
+    ACE_TEST_CHECK(ace_kernel_get_config(k, &got) == ACE_OK);
+    ace_compile_config_t def = ace_compile_default();
+    ACE_TEST_CHECK(got.tile_size == def.tile_size && got.unroll == def.unroll &&
+                   got.fast_math == def.fast_math && got.flags == def.flags);
+    return ACE_TEST_PASS;
+}
+
 /* ============================================================================
  * 测试用例表
  * ============================================================================ */
+
+/* 不同编译配置下运行同一内核：验证缓存键隔离不串特化、结果仍正确 */
+static int test_config_variants(ace_device_t dev, void* ud) {
+    (void)ud;
+    ace_kernel_t k = _ace_get_port_wave_size();
+    ACE_TEST_CHECK(k != NULL);
+
+    /* 三种配置分别运行，每种都应产出合法 wave_size（>=1） */
+    ace_compile_config_t configs[3] = {
+        {0, 0, 0, 0},       /* 默认 */
+        {16, 4, 1, 0},      /* tile+unroll+fast_math */
+        {64, 0, 0, 0x10u},  /* 不同 tile + 扩展 flags */
+    };
+    for (int ci = 0; ci < 3; ci++) {
+        ACE_TEST_CHECK(ace_kernel_set_config(k, &configs[ci]) == ACE_OK);
+        ACE_TEST_CHECK(run_wave_size(dev) == ACE_TEST_PASS);
+    }
+    ace_kernel_set_config(k, NULL);  /* 恢复默认，避免影响后续用例 */
+    return ACE_TEST_PASS;
+}
 
 static int test_wave_size(ace_device_t dev, void* ud) { (void)ud; return run_wave_size(dev); }
 static int test_shuffle_self(ace_device_t dev, void* ud) { (void)ud; return run_shuffle_self(dev); }
 static int test_shuffle_down(ace_device_t dev, void* ud) { (void)ud; return run_shuffle_down(dev); }
 static int test_ballot(ace_device_t dev, void* ud) { (void)ud; return run_ballot(dev); }
 static int test_atomic_add(ace_device_t dev, void* ud) { (void)ud; return run_atomic_add(dev); }
+static int test_vsum4(ace_device_t dev, void* ud) { (void)ud; return run_vsum4(dev); }
+static int test_vfill4(ace_device_t dev, void* ud) { (void)ud; return run_vfill4(dev); }
 
 static ace_test_case_t cases[] = {
     {"wave_size",     test_wave_size,     NULL},
@@ -242,9 +368,18 @@ static ace_test_case_t cases[] = {
     {"shuffle_down",  test_shuffle_down,  NULL},
     {"ballot",        test_ballot,        NULL},
     {"atomic_add",    test_atomic_add,    NULL},
+    {"vsum4",         test_vsum4,         NULL},
+    {"vfill4",        test_vfill4,        NULL},
+    {"config_variants", test_config_variants, NULL},
 };
 
 int main(void) {
+    ace_test_case_t global_cases[] = {
+        {"compile_config_api", check_config_api, NULL},
+    };
+    if (ace_test_run_once("Compile Config Tests", global_cases, 1) != 0) {
+        return 1;
+    }
     return ace_test_run_devices("Portability Tests", cases,
                                 sizeof(cases) / sizeof(cases[0]));
 }

@@ -326,7 +326,11 @@ static const char* VK_WAVE_PREFIX =
     "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
     "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
     "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
-    "#define k_ballot(pred) K_BALLOT(pred)\n";
+    "#define k_ballot(pred) K_BALLOT(pred)\n"
+    /* 向量访存辅助：连续 4 分量块（GLSL buffer 数组标量访问） */
+    "#define k_vsum4(p, i) ((p)[(i)*4] + (p)[(i)*4+1] + (p)[(i)*4+2] + (p)[(i)*4+3])\n"
+    "#define k_vdot4(p, i, a, b, c, d) ((p)[(i)*4]*(a) + (p)[(i)*4+1]*(b) + (p)[(i)*4+2]*(c) + (p)[(i)*4+3]*(d))\n"
+    "#define k_vfill4(p, i, v) do { int _vo=(i)*4; (p)[_vo]=(v); (p)[_vo+1]=(v); (p)[_vo+2]=(v); (p)[_vo+3]=(v); } while(false)\n";
 
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
                            ace_dtype_t dtype, int* n_buffers, int* n_scalars) {
