@@ -56,6 +56,7 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         hip_device.c
         hip_memory.c
         hip_kernel.c
+        hip_runtime_ext.c
         hip_type_utils.c
         hip_dtype_table.c
         hip_kernel_ops_table.c

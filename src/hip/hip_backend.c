@@ -6,23 +6,41 @@
 
 #ifdef HIP_AVAILABLE
 
-static ace_backend_ops_t hip_ops = {
-    .init = hip_init,
-    .shutdown = hip_shutdown,
-    .device_count = hip_device_count,
-    .device_get = hip_device_get,
-    .device_release = hip_device_release,
-    .device_props = hip_device_props,
-    .mem_alloc = hip_mem_alloc,
-    .mem_free = hip_mem_free,
-    .mem_write = hip_mem_write,
-    .mem_read = hip_mem_read,
-    .mem_copy = hip_mem_copy,
-    .finish = hip_finish,
-    .kernel_launch = hip_kernel_launch,
-};
+static ace_backend_ops_t hip_ops;
+
+static void hip_ops_init(void) {
+    hip_ops.init = hip_init;
+    hip_ops.shutdown = hip_shutdown;
+    hip_ops.device_count = hip_device_count;
+    hip_ops.device_get = hip_device_get;
+    hip_ops.device_release = hip_device_release;
+    hip_ops.device_props = hip_device_props;
+    hip_ops.mem_alloc = hip_mem_alloc;
+    hip_ops.mem_free = hip_mem_free;
+    hip_ops.mem_write = hip_mem_write;
+    hip_ops.mem_read = hip_mem_read;
+    hip_ops.mem_copy = hip_mem_copy;
+    hip_ops.finish = hip_finish;
+    hip_ops.kernel_launch = hip_kernel_launch;
+    hip_ops.kernel_launch_async = hip_kernel_launch_async;
+    hip_ops.device_type = ACE_BACKEND_DEVICE_HIP;
+    hip_ops.backend_name = "HIP";
+    hip_register_ext_ops(&hip_ops);
+}
+
+void hip_register_ext_ops(ace_backend_ops_t* ops) {
+    ops->streams = hip_get_stream_ops();
+    ops->events = hip_get_event_ops();
+    ops->graphs = hip_get_graph_ops();
+    ops->mem_ext = hip_get_mem_ext_ops();
+    ops->native = hip_get_native_ops();
+}
 
 ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_HIP, "HIP", &hip_ops)
+
+ACE_BACKEND_API void ace_backend_init_extra(void) {
+    hip_ops_init();
+}
 
 #else
 

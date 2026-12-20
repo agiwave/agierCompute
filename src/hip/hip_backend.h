@@ -87,6 +87,20 @@ ace_error_t hip_finish(void* dev);
 
 ace_error_t hip_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
                               ace_launch_config_t* cfg, void** args, size_t* sizes, int n);
+ace_error_t hip_kernel_launch_async(void* dev, ace_kernel_def_t* kernel_def,
+                                    ace_launch_config_t* cfg, void** args,
+                                    size_t* sizes, int n, void* stream);
+
+/* ============================================================================
+ * Runtime extensions (hip_runtime_ext.c)
+ * ============================================================================ */
+
+const ace_stream_ops_t* hip_get_stream_ops(void);
+const ace_event_ops_t* hip_get_event_ops(void);
+const ace_graph_ops_t* hip_get_graph_ops(void);
+const ace_mem_ext_ops_t* hip_get_mem_ext_ops(void);
+const ace_native_ops_t* hip_get_native_ops(void);
+void hip_register_ext_ops(ace_backend_ops_t* ops);
 
 #endif /* HIP_AVAILABLE */
 

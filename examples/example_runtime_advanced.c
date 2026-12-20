@@ -260,22 +260,39 @@ static void test_p2p(int num_devices) {
     ace_buffer_free(b1);
 }
 
-int main(void) {
-    setvbuf(stdout, NULL, _IONBF, 0);
-
-    int num_devices = 0;
-    ace_device_count(ACE_DEVICE_CUDA, &num_devices);
-
-    ace_device_t dev;
-    if (ace_device_get(ACE_DEVICE_CUDA, 0, &dev) != ACE_OK) {
-        printf("No CUDA device available; skipping advanced runtime example\n");
-        return 0;
+static void run_backend(ace_device_type_t type, int num_devices) {
+    if (num_devices < 1) {
+        printf("\nNo devices for backend type %d; skipping\n", type);
+        return;
     }
 
+    ace_device_t dev;
+    if (ace_device_get(type, 0, &dev) != ACE_OK) {
+        printf("Could not get device 0 for backend type %d\n", type);
+        return;
+    }
+
+    printf("\n########## Backend type %d ##########\n", type);
     test_multi_stream(dev);
     test_graph_replay(dev);
     test_unified_memory(dev);
-    test_p2p(num_devices);
+    /* P2P is CUDA-specific in this example (HIP path returns NOT_SUPPORTED
+     * for IPC but can_access_peer/enable_peer are implemented). */
+    if (type == ACE_DEVICE_CUDA) {
+        test_p2p(num_devices);
+    }
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    int cuda_devices = 0;
+    ace_device_count(ACE_DEVICE_CUDA, &cuda_devices);
+    run_backend(ACE_DEVICE_CUDA, cuda_devices);
+
+    int hip_devices = 0;
+    ace_device_count(ACE_DEVICE_HIP, &hip_devices);
+    run_backend(ACE_DEVICE_HIP, hip_devices);
 
     printf("\nAll advanced runtime tests completed.\n");
     return 0;

@@ -1,0 +1,435 @@
+/**
+ * @file hip_runtime_ext.c
+ * @brief HIP backend runtime extensions: stream/event/graph, async & P2P
+ *        memory, and precompiled-module pass-through.
+ *
+ * Maps onto HIP Runtime API. Handles are native hipStream_t/hipEvent_t/etc.
+ */
+#include "hip_backend.h"
+
+#ifdef HIP_AVAILABLE
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ============================================================================
+ * Stream (hipStream_t)
+ * ============================================================================ */
+
+static ace_error_t hip_stream_create(void* dev, void** stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !stream) return ACE_ERROR_DEVICE;
+
+    hipSetDevice(d->device_id);
+    hipStream_t s = NULL;
+    hipError_t err = hipStreamCreateWithFlags(&s, hipStreamNonBlocking);
+    if (err != hipSuccess) {
+        printf("[HIP] hipStreamCreateWithFlags failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+    *stream = (void*)s;
+    return ACE_OK;
+}
+
+static void hip_stream_destroy(void* stream) {
+    if (stream) hipStreamDestroy((hipStream_t)stream);
+}
+
+static ace_error_t hip_stream_sync(void* stream) {
+    hipError_t err = hipStreamSynchronize((hipStream_t)stream);
+    if (err != hipSuccess) {
+        printf("[HIP] hipStreamSynchronize failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
+static const ace_stream_ops_t g_hip_stream_ops = {
+    .create = hip_stream_create,
+    .destroy = hip_stream_destroy,
+    .sync = hip_stream_sync,
+};
+
+/* ============================================================================
+ * Event (hipEvent_t)
+ * ============================================================================ */
+
+static ace_error_t hip_event_create(void* dev, int flags, void** event) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !event) return ACE_ERROR_DEVICE;
+
+    hipSetDevice(d->device_id);
+    hipEvent_t e = NULL;
+    unsigned int f = (flags & 1) ? hipEventDisableTiming : 0;
+    hipError_t err = hipEventCreateWithFlags(&e, f);
+    if (err != hipSuccess) {
+        printf("[HIP] hipEventCreateWithFlags failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+    *event = (void*)e;
+    return ACE_OK;
+}
+
+static void hip_event_destroy(void* event) {
+    if (event) hipEventDestroy((hipEvent_t)event);
+}
+
+static ace_error_t hip_event_record(void* stream, void* event) {
+    hipError_t err = hipEventRecord((hipEvent_t)event, (hipStream_t)stream);
+    if (err != hipSuccess) return ACE_ERROR_LAUNCH;
+    return ACE_OK;
+}
+
+static ace_error_t hip_event_sync(void* event) {
+    hipError_t err = hipEventSynchronize((hipEvent_t)event);
+    if (err != hipSuccess) return ACE_ERROR_LAUNCH;
+    return ACE_OK;
+}
+
+static const ace_event_ops_t g_hip_event_ops = {
+    .create = hip_event_create,
+    .destroy = hip_event_destroy,
+    .record = hip_event_record,
+    .sync = hip_event_sync,
+};
+
+/* ============================================================================
+ * Graph (stream capture -> instantiate -> launch)
+ * ============================================================================ */
+
+static ace_error_t hip_graph_begin_capture(void* stream) {
+    hipError_t err = hipStreamBeginCapture((hipStream_t)stream, hipStreamCaptureModeThreadLocal);
+    if (err != hipSuccess) {
+        printf("[HIP] hipStreamBeginCapture failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
+static ace_error_t hip_graph_end_capture(void* stream, void** graph) {
+    if (!graph) return ACE_ERROR_INVALID;
+    hipGraph_t g = NULL;
+    hipError_t err = hipStreamEndCapture((hipStream_t)stream, &g);
+    if (err != hipSuccess || !g) {
+        printf("[HIP] hipStreamEndCapture failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+    *graph = (void*)g;
+    return ACE_OK;
+}
+
+static ace_error_t hip_graph_cancel_capture(void* stream) {
+    hipStreamEndCapture((hipStream_t)stream, NULL);
+    return ACE_OK;
+}
+
+static ace_error_t hip_graph_instantiate(void* graph, void** exec) {
+    if (!graph || !exec) return ACE_ERROR_INVALID;
+    hipGraphExec_t e = NULL;
+    hipError_t err = hipGraphInstantiate(&e, (hipGraph_t)graph, NULL, NULL, 0);
+    if (err != hipSuccess || !e) {
+        printf("[HIP] hipGraphInstantiate failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+    *exec = (void*)e;
+    return ACE_OK;
+}
+
+static ace_error_t hip_graph_launch(void* stream, void* exec) {
+    hipError_t err = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)stream);
+    if (err != hipSuccess) {
+        printf("[HIP] hipGraphLaunch failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
+static void hip_graph_exec_destroy(void* exec) {
+    if (exec) hipGraphExecDestroy((hipGraphExec_t)exec);
+}
+
+static void hip_graph_graph_destroy(void* graph) {
+    if (graph) hipGraphDestroy((hipGraph_t)graph);
+}
+
+static const ace_graph_ops_t g_hip_graph_ops = {
+    .begin_capture = hip_graph_begin_capture,
+    .end_capture = hip_graph_end_capture,
+    .cancel_capture = hip_graph_cancel_capture,
+    .instantiate = hip_graph_instantiate,
+    .launch = hip_graph_launch,
+    .exec_destroy = hip_graph_exec_destroy,
+    .graph_destroy = hip_graph_graph_destroy,
+};
+
+/* ============================================================================
+ * Async / cross-device memory
+ * ============================================================================ */
+
+static ace_error_t hip_write_async(void* dev, void* dst, const void* src,
+                                   size_t size, void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+
+    /* Core passes the hip_buffer_t* object, same model as hip_mem_write. */
+    hip_buffer_t* buf = (hip_buffer_t*)dst;
+    hipError_t err = hipMemcpyAsync(buf->ptr, src, size, hipMemcpyHostToDevice,
+                                    (hipStream_t)stream);
+    if (err != hipSuccess) return ACE_ERROR_IO;
+    return ACE_OK;
+}
+
+static ace_error_t hip_read_async(void* dev, void* dst, const void* src,
+                                  size_t size, void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+
+    hip_buffer_t* buf = (hip_buffer_t*)src;
+    hipError_t err = hipMemcpyAsync(dst, buf->ptr, size, hipMemcpyDeviceToHost,
+                                    (hipStream_t)stream);
+    if (err != hipSuccess) return ACE_ERROR_IO;
+    return ACE_OK;
+}
+
+static ace_error_t hip_copy_async(void* dev, void* dst, const void* src,
+                                  size_t dst_offset, size_t src_offset,
+                                  size_t size, void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+
+    hip_buffer_t* db = (hip_buffer_t*)dst;
+    hip_buffer_t* sb = (hip_buffer_t*)src;
+    hipError_t err = hipMemcpyAsync((unsigned char*)db->ptr + dst_offset,
+                                    (const unsigned char*)sb->ptr + src_offset,
+                                    size, hipMemcpyDeviceToDevice, (hipStream_t)stream);
+    if (err != hipSuccess) return ACE_ERROR_IO;
+    return ACE_OK;
+}
+
+static ace_error_t hip_can_access_peer(void* dev, void* peer, int* supported) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_device_t* p = (hip_device_t*)peer;
+    if (!d || !p || !supported) return ACE_ERROR_DEVICE;
+    *supported = 0;
+
+    int can = 0;
+    hipDeviceCanAccessPeer(&can, d->device_id, p->device_id);
+    *supported = can ? 1 : 0;
+    return ACE_OK;
+}
+
+static ace_error_t hip_enable_peer(void* dev, void* peer) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_device_t* p = (hip_device_t*)peer;
+    if (!d || !p) return ACE_ERROR_DEVICE;
+
+    hipSetDevice(d->device_id);
+    hipError_t err = hipDeviceEnablePeerAccess(p->device_id, 0);
+    if (err == hipSuccess) return ACE_OK;
+    if (err == hipErrorPeerAccessAlreadyEnabled) return ACE_OK;
+
+    printf("[HIP] hipDeviceEnablePeerAccess failed: %s\n", hipGetErrorString(err));
+    return ACE_ERROR_NO_PEER;
+}
+
+static ace_error_t hip_export_mem_handle(void* dev, void* buf_ptr, void** handle) {
+    /* HIP IPC uses cuIpcGetMemHandle from the CUDA compat layer on AMD;
+     * for now report unsupported. */
+    (void)dev; (void)buf_ptr; (void)handle;
+    return ACE_ERROR_NOT_SUPPORTED;
+}
+
+static ace_error_t hip_import_mem_handle(void* dev, const void* handle,
+                                         void** ptr, size_t* size) {
+    (void)dev; (void)handle; (void)ptr; (void)size;
+    return ACE_ERROR_NOT_SUPPORTED;
+}
+
+static void hip_release_mapped_ptr(void* dev, void* ptr) {
+    (void)dev; (void)ptr;
+}
+
+static ace_error_t hip_alloc_managed(void* dev, size_t size, void** ptr) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+
+    hip_buffer_t* buf = (hip_buffer_t*)calloc(1, sizeof(*buf));
+    if (!buf) return ACE_ERROR_MEM;
+
+    hipError_t err = hipMallocManaged(&buf->ptr, size, hipMemAttachGlobal);
+    if (err != hipSuccess) {
+        free(buf);
+        return ACE_ERROR_MEM;
+    }
+    buf->size = size;
+    *ptr = buf;
+    return ACE_OK;
+}
+
+static ace_error_t hip_prefetch(void* dev, void* buf_ptr, void* target) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_device_t* t = (hip_device_t*)target;
+    if (!d || !buf_ptr || !t) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+
+    hip_buffer_t* buf = (hip_buffer_t*)buf_ptr;
+    hipError_t err = hipMemPrefetchAsync(buf->ptr, buf->size, t->device_id, 0);
+    if (err != hipSuccess) return ACE_ERROR_IO;
+    return ACE_OK;
+}
+
+static ace_error_t hip_device_native_handle(void* dev, void** native) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !native) return ACE_ERROR_DEVICE;
+    *native = (void*)(intptr_t)d->device_id;
+    return ACE_OK;
+}
+
+static ace_error_t hip_buffer_native_ptr(void* buf_ptr, void** native) {
+    hip_buffer_t* buf = (hip_buffer_t*)buf_ptr;
+    if (!buf || !native) return ACE_ERROR_DEVICE;
+    *native = buf->ptr;
+    return ACE_OK;
+}
+
+static const ace_mem_ext_ops_t g_hip_mem_ext_ops = {
+    .write_async = hip_write_async,
+    .read_async = hip_read_async,
+    .copy_async = hip_copy_async,
+    .can_access_peer = hip_can_access_peer,
+    .enable_peer = hip_enable_peer,
+    .export_mem_handle = hip_export_mem_handle,
+    .import_mem_handle = hip_import_mem_handle,
+    .release_mapped_ptr = hip_release_mapped_ptr,
+    .alloc_managed = hip_alloc_managed,
+    .prefetch = hip_prefetch,
+    .device_native_handle = hip_device_native_handle,
+    .buffer_native_ptr = hip_buffer_native_ptr,
+};
+
+/* ============================================================================
+ * Native module pass-through (precompiled hsaco)
+ * ============================================================================ */
+
+static ace_error_t hip_module_load(void* dev, const void* image, size_t image_size,
+                                   const char* fmt, void** module_out) {
+    (void)fmt;
+    (void)image_size;
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !image || !module_out) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+
+    hipModule_t m = NULL;
+    hipError_t err = hipModuleLoadData(&m, image);
+    if (err != hipSuccess || !m) {
+        printf("[HIP] hipModuleLoadData failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_COMPILE;
+    }
+    *module_out = (void*)m;
+    return ACE_OK;
+}
+
+static ace_error_t hip_module_load_file(void* dev, const char* path, void** module_out) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !path || !module_out) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+
+    /* HIP does not have a direct hipModuleLoad from file; read it and use
+     * hipModuleLoadData. */
+    FILE* f = fopen(path, "rb");
+    if (!f) return ACE_ERROR_IO;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void* image = malloc((size_t)sz);
+    if (!image) { fclose(f); return ACE_ERROR_MEM; }
+    size_t nread = fread(image, 1, (size_t)sz, f);
+    fclose(f);
+    if (nread != (size_t)sz) { free(image); return ACE_ERROR_IO; }
+
+    hipModule_t m = NULL;
+    hipError_t err = hipModuleLoadData(&m, image);
+    free(image);
+    if (err != hipSuccess || !m) {
+        printf("[HIP] hipModuleLoadData(%s) failed: %s\n", path, hipGetErrorString(err));
+        return ACE_ERROR_COMPILE;
+    }
+    *module_out = (void*)m;
+    return ACE_OK;
+}
+
+static void hip_module_destroy(void* module) {
+    if (module) hipModuleUnload((hipModule_t)module);
+}
+
+static ace_error_t hip_native_get_kernel(void* module, const char* name, void** func_out) {
+    if (!module || !name || !func_out) return ACE_ERROR_INVALID;
+    hipFunction_t f = NULL;
+    hipError_t err = hipModuleGetFunction(&f, (hipModule_t)module, name);
+    if (err != hipSuccess || !f) {
+        printf("[HIP] hipModuleGetFunction(%s) failed: %s\n", name, hipGetErrorString(err));
+        return ACE_ERROR_NOT_FOUND;
+    }
+    *func_out = (void*)f;
+    return ACE_OK;
+}
+
+static ace_error_t hip_native_launch(void* dev, void* func, ace_launch_config_t* cfg,
+                                     void** args, size_t* sizes, int n, void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !func || !cfg) return ACE_ERROR_DEVICE;
+    if (n > 32) return ACE_ERROR_INVALID;
+    hipSetDevice(d->device_id);
+
+    void* kernel_args[32];
+    void* ptr_values[32];
+
+    for (int i = 0; i < n; i++) {
+        if (sizes && sizes[i] <= 0) {
+            /* Core layer already unwrapped ace_buffer_t to hip_buffer_t*. */
+            hip_buffer_t* buf = (hip_buffer_t*)args[i];
+            ptr_values[i] = buf ? buf->ptr : NULL;
+            kernel_args[i] = &ptr_values[i];
+        } else {
+            kernel_args[i] = args[i];
+        }
+    }
+
+    hipError_t err = hipModuleLaunchKernel(
+        (hipFunction_t)func,
+        (unsigned int)cfg->grid[0], (unsigned int)cfg->grid[1], (unsigned int)cfg->grid[2],
+        (unsigned int)cfg->block[0], (unsigned int)cfg->block[1], (unsigned int)cfg->block[2],
+        (unsigned int)cfg->shared_mem, (hipStream_t)stream,
+        kernel_args, NULL
+    );
+    if (err != hipSuccess) {
+        printf("[HIP] hipModuleLaunchKernel (native) failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
+static const ace_native_ops_t g_hip_native_ops = {
+    .module_load = hip_module_load,
+    .module_load_file = hip_module_load_file,
+    .module_destroy = hip_module_destroy,
+    .get_kernel = hip_native_get_kernel,
+    .launch = hip_native_launch,
+};
+
+/* ============================================================================
+ * Ops table exposure
+ * ============================================================================ */
+
+const ace_stream_ops_t* hip_get_stream_ops(void) { return &g_hip_stream_ops; }
+const ace_event_ops_t* hip_get_event_ops(void) { return &g_hip_event_ops; }
+const ace_graph_ops_t* hip_get_graph_ops(void) { return &g_hip_graph_ops; }
+const ace_mem_ext_ops_t* hip_get_mem_ext_ops(void) { return &g_hip_mem_ext_ops; }
+const ace_native_ops_t* hip_get_native_ops(void) { return &g_hip_native_ops; }
+
+#endif /* HIP_AVAILABLE */

@@ -131,11 +131,10 @@ static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* k
 
 #endif /* HIPRTC_AVAILABLE */
 
-ace_error_t hip_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
-                              ace_launch_config_t* cfg, void** args, size_t* sizes, int n) {
-    hip_device_t* d = (hip_device_t*)dev;
-    if (!d) return ACE_ERROR_DEVICE;
-
+static ace_error_t hip_launch_kernel_internal(hip_device_t* d, ace_kernel_def_t* kernel_def,
+                                              ace_launch_config_t* cfg, void** args,
+                                              size_t* sizes, int n, hipStream_t stream) {
+    if (!d || !kernel_def || !cfg) return ACE_ERROR_DEVICE;
     hipSetDevice(d->device_id);
 
     int kernel_id = kernel_def->id * 16 + kernel_def->dtype;
@@ -177,7 +176,7 @@ ace_error_t hip_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
         cached->func,
         (unsigned int)cfg->grid[0], (unsigned int)cfg->grid[1], (unsigned int)cfg->grid[2],
         (unsigned int)cfg->block[0], (unsigned int)cfg->block[1], (unsigned int)cfg->block[2],
-        (unsigned int)cfg->shared_mem, 0,
+        (unsigned int)cfg->shared_mem, stream,
         kernel_args, NULL
     );
 
@@ -186,13 +185,31 @@ ace_error_t hip_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
         return ACE_ERROR_LAUNCH;
     }
 
+    return ACE_OK;
+}
+
+ace_error_t hip_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
+                              ace_launch_config_t* cfg, void** args, size_t* sizes, int n) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+
+    ace_error_t err = hip_launch_kernel_internal(d, kernel_def, cfg, args, sizes, n, 0);
+    if (err != ACE_OK) return err;
+
     err = hipDeviceSynchronize();
     if (err != hipSuccess) {
         printf("[HIP] hipDeviceSynchronize failed: %s\n", hipGetErrorString(err));
         return ACE_ERROR_LAUNCH;
     }
-
     return ACE_OK;
+}
+
+ace_error_t hip_kernel_launch_async(void* dev, ace_kernel_def_t* kernel_def,
+                                    ace_launch_config_t* cfg, void** args,
+                                    size_t* sizes, int n, void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+    return hip_launch_kernel_internal(d, kernel_def, cfg, args, sizes, n, (hipStream_t)stream);
 }
 
 #endif /* HIP_AVAILABLE */
