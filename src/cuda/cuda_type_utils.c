@@ -12,6 +12,37 @@
 #include "cuda_backend.h"
 #include "cuda_kernel_ops_table.h"
 
+/* 原子操作前缀：T 为内核 dtype 别名，ATOMIC 为对应的原子内建函数 */
+static const char* CUDA_ATOMIC_PREFIX =
+    "#define atomic_add(ptr, val) atomicAdd((ptr), (val))\n"
+    "#define atomic_max(ptr, val) atomicMax((ptr), (val))\n"
+    "#define atomic_min(ptr, val) atomicMin((ptr), (val))\n"
+    "#define atomic_cas(ptr, cmp, val) atomicCAS((ptr), (cmp), (val))\n"
+    "#define atomic_xchg(ptr, val) atomicExch((ptr), (val))\n"
+    "#define atomic_inc(ptr) atomicAdd((ptr), 1)\n"
+    "#define atomic_dec(ptr) atomicAdd((ptr), -1)\n"
+    "#define atomic_or(ptr, val) atomicOr((ptr), (val))\n"
+    "#define atomic_and(ptr, val) atomicAnd((ptr), (val))\n"
+    "#define atomic_xor(ptr, val) atomicXor((ptr), (val))\n";
+
+/* warp/subgroup 原语前缀：映射到 CUDA warp 内建（warpSize 运行时常量） */
+static const char* CUDA_WAVE_PREFIX =
+    "#define K_WAVE_SIZE warpSize\n"
+    "#define K_WAVE_ACTIVE_MASK() __activemask()\n"
+    "#define K_SHUFFLE(v, lane) __shfl_sync(0xffffffffu, (v), (lane))\n"
+    "#define K_SHUFFLE_UP(v, d) __shfl_up_sync(0xffffffffu, (v), (d))\n"
+    "#define K_SHUFFLE_DOWN(v, d) __shfl_down_sync(0xffffffffu, (v), (d))\n"
+    "#define K_SHUFFLE_XOR(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))\n"
+    "#define K_BALLOT(pred) __ballot_sync(0xffffffffu, (pred))\n"
+    /* 小写别名：与 CPU 后端 k_* 函数命名统一，DSL 内核可跨后端写同一份代码 */
+    "#define k_wave_size() K_WAVE_SIZE\n"
+    "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
+    "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
+    "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
+    "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
+    "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
+    "#define k_ballot(pred) K_BALLOT(pred)\n";
+
 char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = cuda_dtype_info(&dev->dtype_table, dtype);
     
@@ -79,6 +110,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
+        "%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -86,6 +118,8 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         type->k_neg_one,
         type->name,
         conv_macros,
+        CUDA_ATOMIC_PREFIX,
+        CUDA_WAVE_PREFIX,
         name, strchr(src, '(')
     );
 

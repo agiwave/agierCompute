@@ -18,16 +18,26 @@ static ace_error_t compile_spirv(const char* glsl_src, uint32_t** spirv_out, siz
         return ACE_ERROR_COMPILE;
     }
 
-    /* 直接使用 NULL 选项，与原始代码一致 */
+    /* 使用 compile options 显式指定 SPIR-V 1.3 / Vulkan 1.1 目标：
+     * subgroup 原语（GL_KHR_shader_subgroup_*）与 GL_EXT_shader_atomic_float
+     * 都要求 SPIR-V >= 1.3，默认目标（1.0）会编译失败。 */
+    shaderc_compile_options_t options = shaderc_compile_options_initialize();
+    if (options) {
+        shaderc_compile_options_set_target_env(options,
+                                               shaderc_target_env_vulkan,
+                                               shaderc_env_version_vulkan_1_1);
+    }
+
     shaderc_compilation_result_t result = shaderc_compile_into_spv(
         compiler,
         glsl_src, strlen(glsl_src),
         shaderc_compute_shader,
         "main",
         "main",
-        NULL
+        options
     );
 
+    if (options) shaderc_compile_options_release(options);
     shaderc_compiler_release(compiler);
 
     if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
@@ -325,57 +335,62 @@ static vk_cached_kernel_t* find_cached_kernel(vk_device_internal_t* d, int kerne
     return NULL;
 }
 
-ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
-                              ace_launch_config_t* cfg, void** args, size_t* sizes, int n) {
-    vk_device_internal_t* d = (vk_device_internal_t*)dev;
-    if (!d || !d->dev || !d->dev->queue) return ACE_ERROR_LAUNCH;
+/* ============================================================================
+ * Shared prepare/record helpers (used by the sync path below and by the
+ * async runtime-extension path in vulkan_runtime_ext.c).
+ *
+ * vk_prepare_kernel: compile (or fetch from cache) the pipeline for the
+ * given kernel definition and workgroup size, update the descriptor set to
+ * point at the current buffer arguments, and pack scalar args into push_data
+ * following the same layout the pipeline layout was built with.
+ *
+ * IMPORTANT: vkUpdateDescriptorSets is a CPU-side operation that MUST run
+ * BEFORE vkBeginCommandBuffer (some drivers - notably NVIDIA - reject or
+ * mis-order descriptor updates issued while a command buffer is being
+ * recorded against a set that the same buffer will bind). All descriptor
+ * updating therefore lives here, in the prepare phase; vk_record_dispatch
+ * only issues the vkCmdBind* recording calls.
+ *
+ * vk_record_dispatch: bind pipeline + descriptors + push constants and
+ * emit vkCmdDispatch into `cmd`. Caller owns begin/end of the command
+ * buffer. Descriptors must already have been updated by vk_prepare_kernel.
+ * ============================================================================ */
+
+ace_error_t vk_prepare_kernel(vk_device_internal_t* d, ace_kernel_def_t* kernel_def,
+                              void** args, size_t* sizes, int n,
+                              const uint32_t block[3],
+                              const vk_cached_kernel_t** k_out,
+                              uint8_t* push_data, size_t* push_size_out) {
+    if (!d || !d->dev || !kernel_def || !k_out || !push_data || !push_size_out)
+        return ACE_ERROR_DEVICE;
 
     int kernel_id = kernel_def->id * 16 + kernel_def->dtype;
     vk_cached_kernel_t* k = find_cached_kernel(d, kernel_id);
 
-    uint32_t block[3] = {
-        (uint32_t)(cfg->block[0] ? cfg->block[0] : 1),
-        (uint32_t)(cfg->block[1] ? cfg->block[1] : 1),
-        (uint32_t)(cfg->block[2] ? cfg->block[2] : 1)
-    };
-
-    int n_buffers = 0, n_scalars = 0;
-
-    /* 如果未缓存，创建 pipeline */
     if (!k) {
+        int n_buffers = 0, n_scalars = 0;
         ace_error_t err = create_pipeline(d, kernel_def, &n_buffers, &n_scalars, block);
-        if (err != ACE_OK) {
-            return err;
-        }
+        if (err != ACE_OK) return err;
         k = &d->kernels[d->kernel_count - 1];
     } else {
-        n_buffers = k->n_buffers;
-        n_scalars = k->n_scalars;
         if (k->block[0] != block[0] || k->block[1] != block[1] || k->block[2] != block[2]) {
-            ace_error_t err = create_pipeline_for_block(d, k, block);
-            if (err != ACE_OK) {
-                return err;
-            }
+            ace_error_t err = create_pipeline_for_block(d, k, (uint32_t*)block);
+            if (err != ACE_OK) return err;
         }
     }
 
-    /* 获取数据类型 */
-    ace_dtype_t dtype = (ace_dtype_t)kernel_def->dtype;
-
-    /* 使用静态数组避免 malloc 开销 */
-    VkWriteDescriptorSet writes[8];
-    VkDescriptorBufferInfo buf_infos[8];
-    uint8_t push_data[128];  /* push constants 数据缓冲区 */
-    size_t push_size = 0;
-
-    /* 更新 descriptor sets */
-    int buf_idx = 0;
-    if (n_buffers > 0 && k->desc_set != VK_NULL_HANDLE) {
+    /* Update the descriptor set to reference the current buffer arguments.
+     * CPU-side, must precede vkBeginCommandBuffer (see header comment). */
+    if (k->n_buffers > 0 && k->desc_set != VK_NULL_HANDLE) {
+        VkWriteDescriptorSet writes[8];
+        VkDescriptorBufferInfo buf_infos[8];
         memset(writes, 0, sizeof(writes));
-
-        for (int i = 0; i < n && buf_idx < n_buffers && buf_idx < 8; i++) {
+        memset(buf_infos, 0, sizeof(buf_infos));
+        int buf_idx = 0;
+        for (int i = 0; i < n && buf_idx < k->n_buffers && buf_idx < 8; i++) {
             if (sizes[i] <= 0) {
                 vk_buffer_t* buf = (vk_buffer_t*)args[i];
+                if (!buf) return ACE_ERROR_DEVICE;
                 buf_infos[buf_idx].buffer = buf->buffer;
                 buf_infos[buf_idx].offset = 0;
                 buf_infos[buf_idx].range = VK_WHOLE_SIZE;
@@ -389,33 +404,80 @@ ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
                 buf_idx++;
             }
         }
-        vkUpdateDescriptorSets(d->dev->device, buf_idx, writes, 0, NULL);
+        if (buf_idx > 0)
+            vkUpdateDescriptorSets(d->dev->device, buf_idx, writes, 0, NULL);
     }
 
-    /* Push constants - 第一个参数 n 总是 int，后续参数根据内核类型 */
-    push_size = 0;
+    /* Pack scalar args into push_data (same layout as create_pipeline's
+     * push-constant size computation: 8B align for 8B params, 4B align
+     * for 2B params padded to 4). */
+    size_t push_size = 0;
     int scalar_idx = 0;
-    for (int i = 0; i < n && scalar_idx < n_scalars; i++) {
+    for (int i = 0; i < n && scalar_idx < k->n_scalars; i++) {
         if (sizes[i] > 0) {
-            int param_size = sizes[i];
-            /* 对齐处理：与 pipeline layout 计算保持一致 */
+            int param_size = (int)sizes[i];
             if (param_size == 8) {
-                push_size = (push_size + 7) & ~7;  /* 8 字节对齐 */
+                push_size = (push_size + 7) & ~(size_t)7;
                 memcpy(&push_data[push_size], args[i], 8);
                 push_size += 8;
             } else if (param_size == 2) {
-                push_size = (push_size + 3) & ~3;  /* 4 字节对齐 */
+                push_size = (push_size + 3) & ~(size_t)3;
                 memcpy(&push_data[push_size], args[i], 2);
                 memset(&push_data[push_size + 2], 0, 2);
                 push_size += 4;
             } else {
-                /* 4 字节类型 */
                 memcpy(&push_data[push_size], args[i], 4);
                 push_size += 4;
             }
             scalar_idx++;
         }
     }
+
+    *k_out = k;
+    *push_size_out = push_size;
+    return ACE_OK;
+}
+
+ace_error_t vk_record_dispatch(vk_device_internal_t* d, VkCommandBuffer cmd,
+                               const vk_cached_kernel_t* k,
+                               void** args, size_t* sizes, int n,
+                               const uint8_t* push_data, size_t push_size) {
+    (void)args; (void)sizes; (void)n;  /* descriptors already updated in prepare */
+    if (!d || !d->dev || !cmd || !k) return ACE_ERROR_DEVICE;
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k->pipeline);
+
+    if (k->n_buffers > 0 && k->desc_set != VK_NULL_HANDLE) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k->layout,
+                                0, 1, &k->desc_set, 0, NULL);
+    }
+
+    if (push_size > 0) {
+        vkCmdPushConstants(cmd, k->layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, push_size, push_data);
+    }
+
+    return ACE_OK;
+}
+
+ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
+                              ace_launch_config_t* cfg, void** args, size_t* sizes, int n) {
+    vk_device_internal_t* d = (vk_device_internal_t*)dev;
+    if (!d || !d->dev || !d->dev->queue) return ACE_ERROR_LAUNCH;
+
+    uint32_t block[3] = {
+        (uint32_t)(cfg->block[0] ? cfg->block[0] : 1),
+        (uint32_t)(cfg->block[1] ? cfg->block[1] : 1),
+        (uint32_t)(cfg->block[2] ? cfg->block[2] : 1)
+    };
+
+    /* Compile (or fetch from cache) the pipeline and pack push constants. */
+    const vk_cached_kernel_t* k = NULL;
+    uint8_t push_data[256];
+    size_t push_size = 0;
+    ace_error_t err = vk_prepare_kernel(d, kernel_def, args, sizes, n,
+                                        block, &k, push_data, &push_size);
+    if (err != ACE_OK) return err;
 
     /* 使用环形命令缓冲池 */
     int cmd_idx = d->cmd_buffer_index;
@@ -435,16 +497,10 @@ ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
     };
     vkBeginCommandBuffer(cmd, &begin_info);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k->pipeline);
-
-    if (n_buffers > 0 && k->desc_set != VK_NULL_HANDLE) {
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k->layout,
-            0, 1, &k->desc_set, 0, NULL);
-    }
-
-    if (push_size > 0) {
-        vkCmdPushConstants(cmd, k->layout, VK_SHADER_STAGE_COMPUTE_BIT,
-            0, push_size, push_data);
+    err = vk_record_dispatch(d, cmd, k, args, sizes, n, push_data, push_size);
+    if (err != ACE_OK) {
+        vkEndCommandBuffer(cmd);
+        return err;
     }
 
     vkCmdDispatch(cmd, (uint32_t)cfg->grid[0], (uint32_t)cfg->grid[1], (uint32_t)cfg->grid[2]);

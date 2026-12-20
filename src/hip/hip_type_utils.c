@@ -11,6 +11,37 @@
 #include "hip_backend.h"
 #include "hip_kernel_ops_table.h"
 
+/* 原子操作前缀：HIP 的原子内建与 CUDA 同名（atomicAdd 等） */
+static const char* HIP_ATOMIC_PREFIX =
+    "#define atomic_add(ptr, val) atomicAdd((ptr), (val))\n"
+    "#define atomic_max(ptr, val) atomicMax((ptr), (val))\n"
+    "#define atomic_min(ptr, val) atomicMin((ptr), (val))\n"
+    "#define atomic_cas(ptr, cmp, val) atomicCAS((ptr), (cmp), (val))\n"
+    "#define atomic_xchg(ptr, val) atomicExch((ptr), (val))\n"
+    "#define atomic_inc(ptr) atomicAdd((ptr), 1)\n"
+    "#define atomic_dec(ptr) atomicAdd((ptr), -1)\n"
+    "#define atomic_or(ptr, val) atomicOr((ptr), (val))\n"
+    "#define atomic_and(ptr, val) atomicAnd((ptr), (val))\n"
+    "#define atomic_xor(ptr, val) atomicXor((ptr), (val))\n";
+
+/* warp/subgroup 原语前缀：HIP 提供 __shfl_* 与 __ballot（wave32/64 自动） */
+static const char* HIP_WAVE_PREFIX =
+    "#define K_WAVE_SIZE warpSize\n"
+    "#define K_WAVE_ACTIVE_MASK() __activemask()\n"
+    "#define K_SHUFFLE(v, lane) __shfl((v), (lane))\n"
+    "#define K_SHUFFLE_UP(v, d) __shfl_up((v), (d))\n"
+    "#define K_SHUFFLE_DOWN(v, d) __shfl_down((v), (d))\n"
+    "#define K_SHUFFLE_XOR(v, m) __shfl_xor((v), (m))\n"
+    "#define K_BALLOT(pred) __ballot((pred))\n"
+    /* 小写别名：与 CPU 后端 k_* 函数命名统一 */
+    "#define k_wave_size() K_WAVE_SIZE\n"
+    "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
+    "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
+    "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
+    "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
+    "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
+    "#define k_ballot(pred) K_BALLOT(pred)\n";
+
 char* hip_translate_code(const hip_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = hip_dtype_info(&dev->dtype_table, dtype);
 
@@ -77,6 +108,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
+        "%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -84,6 +116,8 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         type->k_neg_one,
         type->name,
         conv_macros,
+        HIP_ATOMIC_PREFIX,
+        HIP_WAVE_PREFIX,
         name, strchr(src, '(')
     );
 

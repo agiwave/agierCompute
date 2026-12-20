@@ -44,6 +44,11 @@ typedef struct {
     int has_float64;      /* shaderFloat64 支持 */
     int has_int64;        /* shaderInt64 支持 */
     int has_64bit_storage; /* storageBuffer64BitAccess 支持 */
+    /* 原子操作能力（GL_EXT_shader_atomic_float）：
+     * 决定 VK_ATOMIC_PREFIX 用原生原子还是 CAS 仿真降级路径。
+     * int/uint 原子为 GLSL 4.50 核心能力，无需检测。 */
+    int has_atomic_float;    /* shaderBufferFloat32AtomicAdd */
+    int has_atomic_float64;  /* shaderBufferFloat64AtomicAdd */
 } vk_device_features_t;
 
 /**

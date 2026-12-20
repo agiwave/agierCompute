@@ -348,7 +348,29 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     static float kpow(float x, float y) { return std::pow(x, y); } \
     static float kabs(float x) { return std::fabs(x); } \
     static float kmax(float a, float b) { return a > b ? a : b; } \
-    static float kmin(float a, float b) { return a < b ? a : b; }
+    static float kmin(float a, float b) { return a < b ? a : b; } \
+    /* ---- 原子操作（CPU 参考语义：块内单线程顺序模型，无真实并发原子） ---- */ \
+    static int atomic_add(int* p, int v) { int o = *p; *p = o + v; return o; } \
+    static long long atomic_add(long long* p, long long v) { long long o = *p; *p = o + v; return o; } \
+    static float atomic_add(float* p, float v) { float o = *p; *p = o + v; return o; } \
+    static double atomic_add(double* p, double v) { double o = *p; *p = o + v; return o; } \
+    static int atomic_max(int* p, int v) { int o = *p; if (v > o) *p = v; return o; } \
+    static int atomic_min(int* p, int v) { int o = *p; if (v < o) *p = v; return o; } \
+    static int atomic_cas(int* p, int expected, int val) { int o = *p; if (o == expected) *p = val; return o; } \
+    static int atomic_xchg(int* p, int v) { int o = *p; *p = v; return o; } \
+    static int atomic_inc(int* p) { return atomic_add(p, 1); } \
+    static int atomic_dec(int* p) { return atomic_add(p, -1); } \
+    static int atomic_or(int* p, int v) { int o = *p; *p = o | v; return o; } \
+    static int atomic_and(int* p, int v) { int o = *p; *p = o & v; return o; } \
+    static int atomic_xor(int* p, int v) { int o = *p; *p = o ^ v; return o; } \
+    /* ---- warp/subgroup 原语（CPU 语义：单线程模拟，shuffle 返回自身，ballot 仅本 lane 位） ---- */ \
+    static int k_wave_size() { return 1; } \
+    static int k_wave_active_mask() { return 1; } \
+    template<typename X> static X k_shuffle(X v, int lane) { (void)lane; return v; } \
+    template<typename X> static X k_shuffle_up(X v, int delta) { (void)delta; return v; } \
+    template<typename X> static X k_shuffle_down(X v, int delta) { (void)delta; return v; } \
+    template<typename X> static X k_shuffle_xor(X v, int mask) { (void)mask; return v; } \
+    static unsigned int k_ballot(bool pred) { return pred ? 1u : 0u; }
 
 #define ACE_SHARED(type, name, count) \
     type* name = static_cast<type*>(_ace_shared_alloc(sizeof(type) * (size_t)(count)))

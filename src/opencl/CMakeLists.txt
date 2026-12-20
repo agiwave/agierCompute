@@ -10,6 +10,7 @@ if(OpenCL_FOUND)
         opencl_device.c
         opencl_memory.c
         opencl_kernel.c
+        opencl_runtime_ext.c
         opencl_type_utils.c
         opencl_dtype_table.c
         opencl_kernel_ops_table.c

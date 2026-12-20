@@ -23,6 +23,7 @@ set_source_files_properties(
     test_dtype.c
     test_multidevice.c
     test_llm_kernels.c
+    test_portability.c
     benchmark.c
     PROPERTIES LANGUAGE CXX
 )
@@ -67,7 +68,15 @@ else()
     target_link_libraries(test_multidevice PRIVATE ace_core ace_test m)
 endif()
 
-# 7. Bandwidth benchmark (manual)
+# 7. Portability tests (warp/subgroup + atomics, compiled as C++)
+add_executable(test_portability test_portability.c)
+if(WIN32)
+    target_link_libraries(test_portability PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_portability PRIVATE ace_core ace_test m)
+endif()
+
+# 8. Bandwidth benchmark (manual)
 add_executable(benchmark benchmark.c)
 if(WIN32)
     target_link_libraries(benchmark PRIVATE ace_core)
@@ -97,6 +106,9 @@ set_tests_properties(LLM_Kernel_Test PROPERTIES LABELS "Core;LLM" TIMEOUT 300)
 add_test(NAME MultiDevice_Test COMMAND test_multidevice)
 set_tests_properties(MultiDevice_Test PROPERTIES LABELS "Core;MultiDevice" TIMEOUT 300)
 
+add_test(NAME Portability_Test COMMAND test_portability)
+set_tests_properties(Portability_Test PROPERTIES LABELS "Core;Portability" TIMEOUT 300)
+
 # =============================================================================
 # Custom targets
 # =============================================================================
@@ -109,7 +121,7 @@ add_custom_target(test-quick
 
 add_custom_target(test-all
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice
+    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice test_portability
     COMMENT "Running all tests..."
 )
 

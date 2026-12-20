@@ -19,10 +19,16 @@ static int ocl_kernel_debug_enabled(void) {
     return enabled;
 }
 
-ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
-                               ace_launch_config_t* cfg, void** args, size_t* sizes, int n) {
-    ocl_device_t* d = (ocl_device_t*)dev;
-    if (!d || !d->queue) return ACE_ERROR_LAUNCH;
+/* ============================================================================
+ * Kernel preparation: compile (or fetch from the per-device cache) the kernel
+ * and set all arguments. args[] entries with sizes[i] <= 0 are ocl_buffer_t*.
+ * Shared by the synchronous launch path below and the async launch in
+ * opencl_runtime_ext.c.
+ * ============================================================================ */
+ace_error_t ocl_prepare_kernel(ocl_device_t* d, ace_kernel_def_t* kernel_def,
+                               void** args, size_t* sizes, int n,
+                               cl_kernel* kernel_out) {
+    if (!d || !kernel_def || !kernel_out) return ACE_ERROR_DEVICE;
 
     /* 查找缓存的内核 */
     int kernel_id = kernel_def->id * 16 + kernel_def->dtype;
@@ -39,7 +45,7 @@ ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
     if (!cached) {
         ace_dtype_t dtype = (ace_dtype_t)kernel_def->dtype;
         char* translated = ocl_translate_code(d, kernel_def->name, kernel_def->src, dtype);
-        
+
         /* 可选调试输出：ACE_DEBUG_KERNEL=1 时打印生成的 OpenCL 代码 */
         if (ocl_kernel_debug_enabled()) {
             printf("[OpenCL] Generated code for %s:\n---\n%s\n---\n", kernel_def->name, translated);
@@ -57,12 +63,17 @@ ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
 
         err = clBuildProgram(prog, 1, &d->device, NULL, NULL, NULL);
         if (err != CL_SUCCESS) {
-            size_t log_size;
+            size_t log_size = 0;
             clGetProgramBuildInfo(prog, d->device, CL_PROGRAM_BUILD_LOG, 0, NULL, &log_size);
-            char* log = (char*)malloc(log_size);
-            clGetProgramBuildInfo(prog, d->device, CL_PROGRAM_BUILD_LOG, log_size, log, NULL);
+            char* log = NULL;
+            if (log_size > 0) {
+                log = (char*)malloc(log_size);
+            }
+            if (log) {
+                clGetProgramBuildInfo(prog, d->device, CL_PROGRAM_BUILD_LOG, log_size, log, NULL);
+            }
             printf("[OpenCL] Compile error for %s (%s):\n%s\n", kernel_def->name,
-                   ocl_get_type_name(d, dtype), log);
+                   ocl_get_type_name(d, dtype), log ? log : "(no log)");
             free(log);
             clReleaseProgram(prog);
             free(translated);
@@ -79,6 +90,7 @@ ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
 
         /* 创建缓存条目 */
         ocl_kernel_t* k = (ocl_kernel_t*)calloc(1, sizeof(*k));
+        if (!k) { clReleaseProgram(prog); return ACE_ERROR_MEM; }
         k->id = kernel_id;
         k->name = strdup(kernel_def->name);
         k->kernel = krn;
@@ -109,24 +121,37 @@ ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
             break;
         }
     }
+    if (err != CL_SUCCESS) return ACE_ERROR_LAUNCH;
+
+    *kernel_out = cached->kernel;
+    return ACE_OK;
+}
+
+ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
+                               ace_launch_config_t* cfg, void** args, size_t* sizes, int n) {
+    ocl_device_t* d = (ocl_device_t*)dev;
+    if (!d || !d->queue) return ACE_ERROR_LAUNCH;
+
+    cl_kernel k = NULL;
+    ace_error_t err = ocl_prepare_kernel(d, kernel_def, args, sizes, n, &k);
+    if (err != ACE_OK) return err;
 
     size_t global[3] = {
-        cfg->grid[0] * cfg->block[0],
-        cfg->grid[1] * cfg->block[1],
-        cfg->grid[2] * cfg->block[2]
+        (size_t)cfg->grid[0] * (size_t)cfg->block[0],
+        (size_t)cfg->grid[1] * (size_t)cfg->block[1],
+        (size_t)cfg->grid[2] * (size_t)cfg->block[2]
     };
-    size_t local[3] = { cfg->block[0], cfg->block[1], cfg->block[2] };
+    size_t local[3] = { (size_t)cfg->block[0], (size_t)cfg->block[1],
+                        (size_t)cfg->block[2] };
 
-    if (err == CL_SUCCESS) {
-        err = clEnqueueNDRangeKernel(d->queue, cached->kernel, 3, NULL, global, local, 0, NULL, NULL);
-    }
-    
+    cl_int cerr = clEnqueueNDRangeKernel(d->queue, k, 3, NULL, global, local, 0, NULL, NULL);
+
     /* 同步等待内核执行完成，确保与 CUDA 后端行为一致 */
-    if (err == CL_SUCCESS) {
-        err = clFinish(d->queue);
+    if (cerr == CL_SUCCESS) {
+        cerr = clFinish(d->queue);
     }
 
-    return (err == CL_SUCCESS) ? ACE_OK : ACE_ERROR_LAUNCH;
+    return (cerr == CL_SUCCESS) ? ACE_OK : ACE_ERROR_LAUNCH;
 }
 
 #endif /* OPENCL_AVAILABLE */

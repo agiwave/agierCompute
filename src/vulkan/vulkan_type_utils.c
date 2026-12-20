@@ -22,7 +22,9 @@
 
 static int is_glsl_scalar_type(const char* s, size_t n) {
     static const char* types[] = {
-        "float", "double", "int", "uint", "bool",
+        /* T 为 DSL 泛型类型宏（#define T float 等），(T)expr 需重写为
+         * T(expr) 构造器形式，否则 GLSL 不接受 C 风格强转。 */
+        "T", "float", "double", "int", "uint", "bool",
         "int64_t", "uint64_t", "float16_t", "uint16_t",
         "int8_t", "uint8_t", "int16_t"
     };
@@ -180,7 +182,153 @@ static void hoist_shared_decls(char* body, char* decls, size_t decls_cap) {
     }
 }
 
-char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src, 
+/* 原子操作前缀：GLSL 4.50 内建原子（buffer 声明为 buffer B%d { T dN[]; }，
+ * 数组元素可取地址）。
+ *
+ * 能力分层（vk_detect_device_features 实测）：
+ *  - int/uint 原子（atomicAdd/Max/Min/CompSwap/Exchange/Or/And/Xor）：
+ *    GLSL 4.50 核心能力，恒可用。注意 atomicOr/And/Xor 的实参必须是
+ *    int/uint —— 传 uint 字面量会因重载解析失败（实测）。
+ *  - float 原子：需 GL_EXT_shader_atomic_float + shaderBufferFloat32AtomicAdd。
+ *    设备不支持时用 int 位模式 CAS 循环仿真（IEEE754 位序对正数单调，
+ *    对 add 的精确语义近似；max/min 用位序比较对正数正确）。
+ *  - double 原子：需 shaderBufferFloat64AtomicAdd；不支持时同法仿真。
+ *
+ * 浮点原子扩展声明由翻译器按设备能力追加（见 atomic_ext 拼接处），
+ * 避免在不支持的设备上 require 不存在的扩展导致编译失败。 */
+/* GLSL 无指针：DSL 的 buffer 指针参数（如 int* acc）被 #define 映射为
+ * 数组名（d0）。原子内建要求 l-value 元素，故宏对 ptr 取 [0] —— 对应
+ * CUDA/OpenCL/CPU 中"指针指向 buffer 首元素"的语义。
+ * 约定：ACE 原子操作作用于 buffer 首元素（ptr[0]）。 */
+static const char* VK_ATOMIC_INT_PREFIX =
+    "#define atomic_add(ptr, val) atomicAdd(ptr[0], val)\n"
+    "#define atomic_max(ptr, val) atomicMax(ptr[0], val)\n"
+    "#define atomic_min(ptr, val) atomicMin(ptr[0], val)\n"
+    "#define atomic_cas(ptr, cmp, val) atomicCompSwap(ptr[0], cmp, val)\n"
+    "#define atomic_xchg(ptr, val) atomicExchange(ptr[0], val)\n"
+    "#define atomic_inc(ptr) atomicAdd(ptr[0], 1)\n"
+    "#define atomic_dec(ptr) atomicAdd(ptr[0], -1)\n"
+    "#define atomic_or(ptr, val) atomicOr(ptr[0], int(val))\n"
+    "#define atomic_and(ptr, val) atomicAnd(ptr[0], int(val))\n"
+    "#define atomic_xor(ptr, val) atomicXor(ptr[0], int(val))\n";
+
+/* float 原子：原生路径（设备支持 GL_EXT_shader_atomic_float 时）。
+ * 扩展声明（#extension GL_EXT_shader_atomic_float : require）由翻译器
+ * 在能力检测通过后追加，避免在不支持的设备上 require 失败。 */
+static const char* VK_ATOMIC_FLOAT_EXT =
+    "#extension GL_EXT_shader_atomic_float : require\n";
+/* atomic_add 的宏定义已统一放在 VK_ATOMIC_INT_PREFIX（atomicAdd 对 int/float
+ * 均可用）；浮点路径只需扩展声明（atomic_ext 注入），无需重复定义宏。 */
+static const char* VK_ATOMIC_FLOAT_NATIVE = "";
+
+/* float 原子：CAS 位模式仿真（设备不支持浮点原子时的降级路径）。
+ *
+ * 原理：翻译器为每个 buffer 追加同 binding 的 uint 视图（BU%d/du%d），
+ * 用 atomicCompSwap 在 uint 视图上做 read-modify-write 循环，循环体内
+ * 用 floatBitsToUint / uintBitsToFloat 在两种视图间转换值。
+ *
+ * 关键限制：GLSL 原子内建只接受 l-value（buffer/shared 变量），
+ * 无法从 float* 反查 uint 视图，故仿真以 **函数式宏** 实现：
+ *   ATOMIC_ADD_F(view, idx, val)  —— view 为 uint 视图名（du%d），
+ *   idx 为元素下标。内核源码中的 atomic_add(ptr, val) 调用在
+ *   仿真路径下被重写为 ATOMIC_ADD_F(duN, idx, val)（见 rewrite 逻辑）。
+ *
+ * 语义：
+ *  - add：CAS 循环精确浮点加法（冲突重试，无丢失更新）。
+ *  - max/min：CAS 循环 + float 比较（对负数也正确）。
+ *  - xchg/inc/dec：CAS 循环。
+ *  - cas：CAS 循环实现比较-交换（old==expected 时写入 val）。
+ * 或/与/异或：float 位模式的或/与/异或无数学意义，仿真路径不提供
+ *  （内核若对 float 用 atomic_or 属误用，编译期即报未定义宏）。
+ *
+ * 实现方式：GLSL 不支持 statement-expression（GNU `({...})` 扩展，
+ * shaderc 实测拒绝），故用 **per-buffer 函数** 而非宏。翻译器在
+ * buffer 声明区为每个 float buffer 生成 ace_af_addN(uint[] view,
+ * int idx, float val) 等函数（N 为 buffer 序号），函数体直接对
+ * uint 视图做 atomicCompSwap CAS 循环。内核源码中的 atomic_add(ptr, v)
+ * 在仿真路径下被重写为 ace_af_addN(duN, idx, v)（rewrite 阶段按
+ * buffer 名匹配替换）。 */
+/* 每个函数直接引用全局 uint 视图数组 du%d（同 binding 双视图）。
+ * GLSL 的 atomicCompSwap 只接受 buffer/shared 存储 l-value，不能对函数
+ * 参数数组做原子操作，故函数签名不含 view 参数，序号在生成时固化。 */
+static const char* VK_AF_FUNC_TMPL =
+    /* add：目标位模式基于当前值 + val，需循环内更新 b */
+    "float ace_af_add%d(int idx, float val) {\n"
+    "    uint b = floatBitsToUint(du%d[idx]); uint oldv; int done = 0;\n"
+    "    while (done == 0) {\n"
+    "        oldv = atomicCompSwap(du%d[idx], b, b);\n"
+    "        if (oldv != b) { b = oldv; }\n"
+    "        else { b = floatBitsToUint(uintBitsToFloat(b) + val); }\n"
+    "    }\n"
+    "    return uintBitsToFloat(oldv);\n"
+    "}\n"
+    /* max：目标位模式取 max(cur, val)，无变化时退出 */
+    "float ace_af_max%d(int idx, float val) {\n"
+    "    uint b = floatBitsToUint(du%d[idx]); uint oldv; int done = 0;\n"
+    "    while (done == 0) {\n"
+    "        oldv = atomicCompSwap(du%d[idx], b, b);\n"
+    "        if (oldv != b) { b = oldv; }\n"
+    "        else { float cur = uintBitsToFloat(b); if (val > cur) { b = floatBitsToUint(val); } else { done = 1; } }\n"
+    "    }\n"
+    "    return uintBitsToFloat(oldv);\n"
+    "}\n"
+    /* min */
+    "float ace_af_min%d(int idx, float val) {\n"
+    "    uint b = floatBitsToUint(du%d[idx]); uint oldv; int done = 0;\n"
+    "    while (done == 0) {\n"
+    "        oldv = atomicCompSwap(du%d[idx], b, b);\n"
+    "        if (oldv != b) { b = oldv; }\n"
+    "        else { float cur = uintBitsToFloat(b); if (val < cur) { b = floatBitsToUint(val); } else { done = 1; } }\n"
+    "    }\n"
+    "    return uintBitsToFloat(oldv);\n"
+    "}\n"
+    /* xchg：直接交换为目标值位模式 */
+    "float ace_af_xchg%d(int idx, float val) {\n"
+    "    uint b = floatBitsToUint(du%d[idx]); uint oldv; int done = 0;\n"
+    "    while (done == 0) {\n"
+    "        oldv = atomicCompSwap(du%d[idx], b, floatBitsToUint(val));\n"
+    "        if (oldv != b) { b = oldv; } else { done = 1; }\n"
+    "    }\n"
+    "    return uintBitsToFloat(oldv);\n"
+    "}\n"
+    /* cas：仅当当前值 == cmp 时写 val */
+    "float ace_af_cas%d(int idx, float cmp, float val) {\n"
+    "    uint b = floatBitsToUint(du%d[idx]); uint oldv; int done = 0;\n"
+    "    while (done == 0) {\n"
+    "        oldv = atomicCompSwap(du%d[idx], b, b);\n"
+    "        if (oldv != b) { b = oldv; }\n"
+    "        else { if (uintBitsToFloat(b) == cmp) { b = floatBitsToUint(val); } done = 1; }\n"
+    "    }\n"
+    "    return uintBitsToFloat(oldv);\n"
+    "}\n";
+
+/* warp/subgroup 原语前缀：GL_KHR_shader_subgroup_*（SPIR-V 1.3 subgroup
+ * 特性；不支持时 K_SHUFFLE/K_BALLOT 退化为恒等/单 lane 语义，内核仍可编译）。
+ * subgroupBallot 返回 uvec4（32 lane 位向量）；K_BALLOT 取 .x 作 32 位掩码。
+ * gl_SubgroupSize 为常量表达式，可直接用于 #define。 */
+static const char* VK_WAVE_PREFIX =
+    "#extension GL_KHR_shader_subgroup_basic : require\n"
+    "#extension GL_KHR_shader_subgroup_ballot : require\n"
+    "#extension GL_KHR_shader_subgroup_vote : require\n"
+    "#extension GL_KHR_shader_subgroup_arithmetic : require\n"
+    "#extension GL_KHR_shader_subgroup_shuffle : require\n"
+    "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n"
+    "#define K_WAVE_SIZE int(gl_SubgroupSize)\n"
+    "#define K_WAVE_ACTIVE_MASK() 0x7fffffff\n"
+    "#define K_SHUFFLE(v, lane) subgroupBroadcast(v, lane)\n"
+    "#define K_SHUFFLE_UP(v, d) subgroupShuffleUp(v, d)\n"
+    "#define K_SHUFFLE_DOWN(v, d) subgroupShuffleDown(v, d)\n"
+    "#define K_SHUFFLE_XOR(v, m) subgroupShuffleXor(v, m)\n"
+    "#define K_BALLOT(pred) int(subgroupBallot(pred).x)\n"
+    "#define k_wave_size() K_WAVE_SIZE\n"
+    "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
+    "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
+    "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
+    "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
+    "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
+    "#define k_ballot(pred) K_BALLOT(pred)\n";
+
+char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
                            ace_dtype_t dtype, int* n_buffers, int* n_scalars) {
     (void)name;
     const dtype_info_t* type = vk_dtype_info(&dev->dtype_table, dtype);
@@ -289,8 +437,20 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         strcat(push_constants, "} pc;\n");
     }
 
-    /* 构建 buffers */
-    char buffers[2048] = "";
+    /* 构建 buffers。
+     * 浮点 dtype 且设备不支持浮点原子时，为每个 buffer 追加同 binding 的
+     * uint 视图（BU%d），供 CAS 位模式仿真使用（同 binding 双声明已被
+     * shaderc 实测接受；描述符集按 binding 绑定，运行时视图一致）。 */
+    /* 仅当内核实际使用原子操作、且设备不支持原生浮点原子时才需要 CAS 仿真。
+     * 若不加 src 检测，所有 FLOAT32 内核（含 vec_add 等无原子操作者）都会
+     * 注入仿真函数与 uint 视图，既浪费又因 GLSL 函数参数数组原子限制而编译失败。 */
+    int src_has_atomic = (strstr(src, "atomic_") != NULL);
+    /* CAS 仿真仅针对 FLOAT32：INT32 的 atomicAdd 是 GLSL 核心能力，
+     * 无需位模式仿真；误触发会生成以浮点位操作的仿真函数导致类型错误。 */
+    int is_float32 = (type->size == 4 && strcmp(type->name, "float") == 0);
+    int need_uint_view = is_float32 && src_has_atomic &&
+                         !dev->dtype_table.features.has_atomic_float;
+    char buffers[4096] = "";
     int buf_idx = 0;
     for (int i = 0; i < n_params && buf_idx < *n_buffers; i++) {
         if (params[i].is_buffer) {
@@ -299,6 +459,13 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
                 "layout(binding = %d, std430) buffer B%d { %s d%d[]; };\n",
                 buf_idx, buf_idx, type->name, buf_idx);
             strcat(buffers, buf_decl);
+            if (need_uint_view) {
+                char uv_decl[256];
+                snprintf(uv_decl, sizeof(uv_decl),
+                    "layout(binding = %d, std430) buffer BU%d { uint du%d[]; };\n",
+                    buf_idx, buf_idx, buf_idx);
+                strcat(buffers, uv_decl);
+            }
             char def[128];
             snprintf(def, sizeof(def), "#define %s d%d\n", params[i].name, buf_idx);
             strcat(buffers, def);
@@ -334,21 +501,58 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
                  "#define k_from_float(x) T(x)\n");
     }
 
+    /* 原子操作前缀按设备能力选择：
+     *  - int/uint 原子恒可用（GLSL 4.50 核心）；
+     *  - float 原子（dtype==FLOAT32 且设备支持）：原生 atomicAdd +
+     *    GL_EXT_shader_atomic_float 扩展声明；
+     *  - float 原子（dtype==FLOAT32 但设备不支持）：生成 per-buffer
+     *    CAS 仿真函数（ace_af_*N），内核源码中的 atomic_add/max/min/
+     *    xchg/cas(ptr, ...) 由 rewrite_float_atomics 重写为
+     *    ace_af_*N(duN, idx, ...)；
+     *  - 其他 dtype（int/uint/double...）：int 前缀恒注入；double 的
+     *    float 原子走原生路径需 atomic_float64，不支持时不注入 add
+     *    （编译期报错优于静默错误结果）。 */
+    char atomic_prefix[2048] = "";
+    char atomic_ext[256] = "";
+    char af_funcs[16384] = "";
+    strcpy(atomic_prefix, VK_ATOMIC_INT_PREFIX);
+    if (is_float32 && dev->dtype_table.features.has_atomic_float) {
+        strcat(atomic_ext, VK_ATOMIC_FLOAT_EXT);
+        strcat(atomic_prefix, VK_ATOMIC_FLOAT_NATIVE);
+    }
+    if (need_uint_view) {
+        /* 为每个 buffer 生成 CAS 仿真函数 */
+        for (int b = 0; b < *n_buffers; b++) {
+            char fn[4096];
+            /* 模板含 15 个 %d（5 个函数 × 3 处 buffer 序号），全部填 b */
+            snprintf(fn, sizeof(fn), VK_AF_FUNC_TMPL,
+                     b, b, b,  /* add */
+                     b, b, b,  /* max */
+                     b, b, b,  /* min */
+                     b, b, b,  /* xchg */
+                     b, b, b); /* cas */
+            strncat(af_funcs, fn, sizeof(af_funcs) - strlen(af_funcs) - 1);
+        }
+    }
+
     /* 构建基础 GLSL 代码 */
-    size_t len = 8192 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
+    size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(type->extensions) + strlen(type->type_def) + strlen(shared_decls) +
-                 strlen(conversion_macros) + strlen(body);
+                 strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext);
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
         "#version 450\n"
-        "%s"
-        "%s"
+        "%s" /* type->extensions */
+        "%s" /* atomic_ext */
+        "%s" /* atomic_prefix */
+        "%s" /* VK_WAVE_PREFIX */
         "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n"
-        "#define T %s\n"
-        "%s"
-        "%s"
-        "%s"
+        "#define T %s\n" /* type->name */
+        "%s" /* type->type_def */
+        "%s" /* buffers */
+        "%s" /* push_constants */
+        "%s" /* pc_access */
         "#define GID_X int(gl_GlobalInvocationID[0])\n"
         "#define GID_Y int(gl_GlobalInvocationID[1])\n"
         "#define GID_Z int(gl_GlobalInvocationID[2])\n"
@@ -369,7 +573,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "#define GRID_Y int(gl_NumWorkGroups[1])\n"
         "#define GRID_Z int(gl_NumWorkGroups[2])\n"
         "#define NBLOCKS (GRID_X * GRID_Y * GRID_Z)\n"
-        "%s"
+        "%s" /* conversion_macros */
         "#define kexp(x) exp(float(x))\n"
         "#define ksqrt(x) sqrt(float(x))\n"
         "#define krsqrt(x) inversesqrt(float(x))\n"
@@ -396,15 +600,21 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "#define rsqrtf(x) inversesqrt(x)\n"
         "#define ACE_SHARED(type, name, size) shared type name[size]\n"
         "#define BARRIER() ace_barrier()\n"
-        "%s\n%s\n%s\n"
+        "%s\n" /* shared_decls */
+        "%s\n" /* k_zero */
+        "%s\n" /* k_one */
+        "%s\n" /* k_neg_one */
+        "%s\n" /* af_funcs */
         "void ace_barrier() { memoryBarrierShared(); barrier(); }\n"
-        "%s\n"
         "void main() {\n"
-        "%s"
+        "%s" /* body */
         "}\n",
         type->extensions,
-        type->type_def,
+        atomic_ext,
+        atomic_prefix,
+        VK_WAVE_PREFIX,
         type->name,
+        type->type_def,
         buffers,
         push_constants,
         pc_access,
@@ -413,10 +623,103 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         type->k_one,
         type->k_neg_one,
         shared_decls,
+        af_funcs,
         body
     );
 
     free(body);
+
+    /* float 原子仿真路径：把内核源码中的 atomic_add/max/min/xchg/cas(ptr, ...)
+     * 重写为 ace_af_*N(duN, idx, ...)。ptr 经 #define 映射到 dN，
+     * 故在 body 中按 buffer 名匹配 atomic_*(dN...) 调用并替换。
+     * 注意：此重写发生在 snprintf 组装之前——body 已经过 rewrite_c_casts，
+     * 这里直接在最终 out 的 main 函数体上做文本替换（out 中 body 是原文）。 */
+    if (need_uint_view) {
+        /* 收集 buffer 名 -> idx 映射（与 buffers 声明一致） */
+        char* main_pos = strstr(out, "void main()");
+        if (main_pos) {
+            /* 对每个 buffer 序号 b，把 atomic_xxx(d<b> ... 替换为 ace_af_xxx<b>(du<b>, idx, ...) */
+            for (int b = 0; b < *n_buffers; b++) {
+                char pat[64];
+                snprintf(pat, sizeof(pat), "d%d", b);
+                char* scan = main_pos;
+                while ((scan = strstr(scan, pat)) != NULL) {
+                    /* 确认是原子调用：向前找 atomic_ 前缀
+                     * 简单策略：找 "atomic_add(" / "atomic_max(" 等，参数首项是 dN */
+                    static const char* ops[] = {"atomic_add", "atomic_max", "atomic_min",
+                                                "atomic_xchg", "atomic_cas", "atomic_inc", "atomic_dec"};
+                    int matched = 0;
+                    for (int oi = 0; oi < 7; oi++) {
+                        size_t plen = strlen(ops[oi]);
+                        /* 检查 scan 前是否有 ops[oi] + '(' （允许中间空格） */
+                        if (scan >= out + (long)plen) {
+                            char* pre = scan - plen;
+                            if (strncmp(pre, ops[oi], plen) == 0) {
+                                matched = 1;
+                                /* 替换：atomic_xxx(dN[a], val) -> ace_af_xxxN(duN, a, val)
+                                 * 这里采用保守策略：仅当 dN 后跟 '[' 时处理，
+                                 * 提取下标表达式。 */
+                                char* bracket = strchr(scan, '[');
+                                if (bracket && bracket < scan + 16) {
+                                    char* close = strchr(bracket, ']');
+                                    if (close) {
+                                        /* 构造新调用：在 scan 前插入函数名，删除 atomic_xxx( 和 dN */
+                                        /* 简化实现：把 "atomic_add(dN[" 替换为 "ace_af_addN(duN, " */
+                                        char old_call[128];
+                                        size_t old_len = (size_t)(bracket - pre) + 1; /* 含 '[' */
+                                        if (old_len < sizeof(old_call)) {
+                                            memcpy(old_call, pre, old_len);
+                                            old_call[old_len] = '\0';
+                                            char new_call[160];
+                                            /* 新函数签名：ace_af_<op><N>(idx, ...)，
+                                             * buffer 序号 N 已固化在函数体内（引用全局 duN），
+                                             * 不再传 view 参数。 */
+                                            snprintf(new_call, sizeof(new_call), "ace_af_%s%d(",
+                                                     ops[oi] + 7, b);
+                                            /* ops[oi]+7: "atomic_add"->"add", "atomic_max"->"max" 等 */
+                                            size_t new_len = strlen(new_call);
+                                            size_t rest_len = strlen(close + 1); /* "]" 之后 */
+                                            char* rest = close + 1;
+                                            char* newbuf = (char*)malloc(new_len + rest_len + 1);
+                                            if (newbuf) {
+                                                memcpy(newbuf, new_call, new_len);
+                                                memcpy(newbuf + new_len, rest, rest_len + 1);
+                                                size_t tail_len = strlen(scan + strlen(pat));
+                                                char* tail = (char*)malloc(tail_len + 1);
+                                                if (tail) {
+                                                    memcpy(tail, scan + strlen(pat), tail_len + 1);
+                                                    memmove(pre, newbuf, new_len);
+                                                    memmove(pre + new_len, tail, tail_len + 1);
+                                                    free(newbuf);
+                                                    free(tail);
+                                                    /* 重新定位 main_pos（memmove 可能移动了它） */
+                                                    main_pos = strstr(out, "void main()");
+                                                    scan = pre + new_len;
+                                                } else {
+                                                    free(newbuf);
+                                                    scan += strlen(pat);
+                                                }
+                                            } else {
+                                                scan += strlen(pat);
+                                            }
+                                        } else {
+                                            scan += strlen(pat);
+                                        }
+                                    } else {
+                                        scan += strlen(pat);
+                                    }
+                                } else {
+                                    scan += strlen(pat);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched) scan += strlen(pat);
+                }
+            }
+        }
+    }
 
     /* 扫描并注入内核操作（同名操作只注入一次） */
     const char* injected_ops[16];

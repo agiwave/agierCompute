@@ -11,6 +11,52 @@
 #include "opencl_backend.h"
 #include "opencl_kernel_ops_table.h"
 
+/* 原子操作前缀：OpenCL 2.x/3.0 内建 atomic_*（设备扩展检测决定可用性）。
+ * 注意：atomic_add/max/min/xchg/or/and/xor 是 OpenCL 内建函数，名字与 DSL
+ * 一致，不能再定义同名宏（自引用宏会使预处理器保留原样，某些后端将其
+ * 误判为未解析外部函数）。仅 cas 需映射到内建 atomic_cmpxchg。
+ * inc/dec 用复合宏展开为 atomic_add。 */
+static const char* OCL_ATOMIC_PREFIX =
+    "#define atomic_cas(ptr, cmp, val) atomic_cmpxchg(ptr, cmp, val)\n"
+    "#define atomic_inc(ptr) atomic_add(ptr, 1)\n"
+    "#define atomic_dec(ptr) atomic_add(ptr, -1)\n";
+
+/* warp/subgroup 原语前缀：cl_khr_subgroups 设备能力（运行时由检测决定）。
+ * 支持时用 OpenCL 2.0+ 内建 sub_group_*（需 -cl-std=CL2.0+）；
+ * 不支持时退化为单 lane 语义（wave=1，shuffle 恒等），保证内核仍可编译运行。
+ * 对应 CPU 后端参考语义，退化路径下工作组内各 work-item 独立执行。 */
+static const char* OCL_WAVE_PREFIX_NATIVE =
+    "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n"
+    "#define K_WAVE_SIZE sub_group_get_size(max_size_t(1))\n"
+    "#define K_WAVE_ACTIVE_MASK() sub_group_ballot(1)\n"
+    "#define K_SHUFFLE(v, lane) sub_group_shuffle((v), (lane))\n"
+    "#define K_SHUFFLE_UP(v, d) sub_group_shuffle_up((v), (d))\n"
+    "#define K_SHUFFLE_DOWN(v, d) sub_group_shuffle_down((v), (d))\n"
+    "#define K_SHUFFLE_XOR(v, m) sub_group_shuffle_xor((v), (m))\n"
+    "#define K_BALLOT(pred) sub_group_ballot((pred))\n"
+    "#define k_wave_size() K_WAVE_SIZE\n"
+    "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
+    "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
+    "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
+    "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
+    "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
+    "#define k_ballot(pred) K_BALLOT(pred)\n";
+static const char* OCL_WAVE_PREFIX_FALLBACK =
+    "#define K_WAVE_SIZE 1\n"
+    "#define K_WAVE_ACTIVE_MASK() 1u\n"
+    "#define K_SHUFFLE(v, lane) (v)\n"
+    "#define K_SHUFFLE_UP(v, d) (v)\n"
+    "#define K_SHUFFLE_DOWN(v, d) (v)\n"
+    "#define K_SHUFFLE_XOR(v, m) (v)\n"
+    "#define K_BALLOT(pred) ((pred) ? 1u : 0u)\n"
+    "#define k_wave_size() K_WAVE_SIZE\n"
+    "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
+    "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
+    "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
+    "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
+    "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
+    "#define k_ballot(pred) K_BALLOT(pred)\n";
+
 char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = ocl_dtype_info(&dev->dtype_table, dtype);
     
@@ -78,13 +124,16 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmax(a, b) fmax((float)(a), (float)(b))\n"
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
-        "#define ACE_SHARED(type, name, count) __local type name[count]\n",
+        "#define ACE_SHARED(type, name, count) __local type name[count]\n"
+        "%s%s",
         type->extension,
         type->k_zero,
         type->k_one,
         type->k_neg_one,
         type->name,
-        conv_macros
+        conv_macros,
+        OCL_ATOMIC_PREFIX,
+        dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK
     );
 
     /* 处理参数列表，添加 __global 限定符 */

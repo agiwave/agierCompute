@@ -29,13 +29,40 @@ typedef struct {
     uint32_t queue_family;
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties mem_props;
+
+    /* ---- Runtime extension (vulkan_runtime_ext.c) ---- */
+    VkCommandPool stream_pool;            /* transient pool for streams */
+    int api_version_12;                   /* physical device supports Vulkan 1.2+ */
+    int has_bda;                          /* bufferDeviceAddress (device enabled) */
+    int has_external_memory;              /* externalMemory (VK 1.1+) / fd export enabled */
+    int has_timeline_semaphore;           /* timelineSemaphore feature available */
+    VkSemaphoreType timeline_type;        /* TIMELINE or BINARY depending on has_timeline_semaphore */
+
+    PFN_vkGetBufferDeviceAddress pfn_bda;
+    PFN_vkGetMemoryFdKHR pfn_mem_fd;      /* exported via VK_KHR_external_memory_fd */
+    PFN_vkGetFenceFdKHR pfn_fence_fd;     /* exported via VK_KHR_external_fence_fd */
+    PFN_vkGetSemaphoreFdKHR pfn_sem_fd;   /* exported via VK_KHR_external_semaphore_fd */
 } vk_device_t;
 
-typedef struct {
-    VkBuffer buffer;
-    VkDeviceMemory memory;
+/* Unified device-buffer representation.
+ *
+ * Every ace buffer object (allocated via the plain mem path OR the managed
+ * mem_ext path) is a vk_buffer_t. There is exactly ONE buffer type so the
+ * core layer can hand the same pointer back to mem_free / native_ptr /
+ * read_async without any type casting or sentinel probing.
+ *
+ * The `is_managed` flag lives INSIDE the struct (no out-of-bounds sentinel
+ * read). `staging` is only used by managed allocations (an alias VkBuffer so
+ * kernel descriptors can reference the managed VkDeviceMemory); it is
+ * VK_NULL_HANDLE for plain buffers. */
+typedef struct vk_buffer_s {
+    VkBuffer buffer;          /* primary VkBuffer (storage/descriptor target) */
+    VkDeviceMemory memory;    /* backing allocation */
     size_t size;
+    void* mapped;             /* host-visible mapping (may be NULL) */
     vk_device_t* dev;
+    VkBuffer staging;         /* managed-only alias buffer (VK_NULL_HANDLE otherwise) */
+    int is_managed;           /* 1 when allocated via mem_ext alloc_managed */
 } vk_buffer_t;
 
 /* 每设备缓存的内核 */
@@ -66,6 +93,10 @@ typedef struct {
     VkFence fences[MAX_CMD_BUFFERS];
     VkSemaphore semaphores[MAX_CMD_BUFFERS];
     vk_dtype_table_t dtype_table;  /* 设备级别的类型表 */
+
+    /* ---- Runtime extension state ---- */
+    VkQueryPool timing_pool;        /* timestamp queries (VK 1.2 core / VK_EXT) */
+    VkPipelineCache pipeline_cache; /* precompiled SPIR-V cache for native path */
 } vk_device_internal_t;
 
 /* ============================================================================
@@ -74,6 +105,13 @@ typedef struct {
 
 /* 检测设备特性 */
 void vk_detect_device_features(VkPhysicalDevice physical_device, vk_device_features_t* features);
+
+/* 检测运行时扩展能力（buffer device address / external memory / timeline
+ * semaphore / Vulkan 1.2）。必须在 vkCreateDevice 之前调用。 */
+void vk_ext_detect(vk_device_t* dev);
+
+/* 设备创建后解析扩展函数指针（loader 直接导出则用之，否则降级）。 */
+void vk_ext_resolve_fns(vk_device_t* dev);
 
 /* 设备级别的类型信息访问 */
 static inline const char* vk_get_type_name(const vk_device_internal_t* dev, ace_dtype_t dtype) {
@@ -120,6 +158,25 @@ extern int g_vk_initialized;
 #ifdef SHADERC_AVAILABLE
 extern shaderc_compiler_t g_shaderc_compiler;
 #endif
+
+/* ============================================================================
+ * Runtime extensions (vulkan_runtime_ext.c)
+ * ============================================================================ */
+
+/* Registration entry called from ace_backend_init_extra() */
+void vk_register_ext_ops(ace_backend_ops_t* ops);
+
+/* Shared kernel-launch helpers (implemented in vulkan_kernel.c) used by
+ * both the sync path and the async extension path. */
+ace_error_t vk_prepare_kernel(vk_device_internal_t* d, ace_kernel_def_t* kernel_def,
+                              void** args, size_t* sizes, int n,
+                              const uint32_t block[3],
+                              const vk_cached_kernel_t** k_out,
+                              uint8_t* push_data, size_t* push_size_out);
+ace_error_t vk_record_dispatch(vk_device_internal_t* d, VkCommandBuffer cmd,
+                               const vk_cached_kernel_t* k,
+                               void** args, size_t* sizes, int n,
+                               const uint8_t* push_data, size_t push_size);
 
 /* ============================================================================
  * Internal utilities

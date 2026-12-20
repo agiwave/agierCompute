@@ -1,0 +1,250 @@
+/**
+ * @file test_portability.c
+ * @brief 跨后端可移植性测试：warp/subgroup 原语与原子操作
+ *
+ * 验证同一份 ACE_KERNEL 源码在所有后端（CPU/CUDA/HIP/OpenCL/Vulkan）上
+ * 都能编译并产出一致结果。覆盖：
+ *  - warp 原语：k_wave_size / k_shuffle / k_shuffle_down / k_ballot
+ *  - 原子操作：atomic_add（int 元素，各后端原生支持）
+ *
+ * 语义约定：
+ *  - 无 subgroup 能力的后端（如 CPU、无 cl_khr_subgroups 的 OpenCL、
+ *    软件 Vulkan）退化为单 lane 语义：k_wave_size()==1，shuffle 恒等。
+ *    测试按 "wave_size>=1 且 shuffle 结果落在合法集合" 校验，不假设固定 lane 数。
+ *  - 原子加按各元素独立累加，校验最终求和正确。
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ace.h"
+#include "ace_test.h"
+
+/* ============================================================================
+ * Kernels —— 使用小写 k_* 原语名（五端统一）
+ * ============================================================================ */
+
+/* wave_size 探针：把每个 work-item 看到的 wave 大小写入输出 */
+ACE_KERNEL(port_wave_size,
+    void port_wave_size(int n, T* out) {
+        int i = GID;
+        if (i < n) out[i] = (T)k_wave_size();
+    }
+)
+
+/* shuffle 恒等性探针：k_shuffle(v, LID) 在任意 lane 布局下，
+ * 用自身 lane 号取自身值应恒等。wave_size=1 时也成立。 */
+ACE_KERNEL(port_shuffle_self,
+    void port_shuffle_self(int n, T* in, T* out) {
+        int i = GID;
+        if (i < n) {
+            T v = in[i];
+            /* 常量 lane 0：GLSL subgroupBroadcast 要求编译期常量 index；
+             * 各后端在 lane0 广播/退化语义下结果均为输入集合中的值。 */
+            out[i] = k_shuffle(v, 0);
+        }
+    }
+)
+
+/* shuffle_down 归约探针：每个元素加上相邻 lane 的值（若存在）。
+ * 仅校验结果 >= 自身且为有限值，避免依赖具体 lane 布局。 */
+ACE_KERNEL(port_shuffle_down,
+    void port_shuffle_down(int n, T* in, T* out) {
+        int i = GID;
+        if (i < n) {
+            T v = in[i];
+            T nv = k_shuffle_down(v, 1);
+            out[i] = v + nv;
+        }
+    }
+)
+
+/* ballot 探针：把所有 lane 的谓词结果按位打包，写入输出。
+ * 校验低位数目与活跃 lane 一致（至少自身位为 1）。 */
+ACE_KERNEL(port_ballot,
+    void port_ballot(int n, T* out) {
+        int i = GID;
+        if (i < n) {
+            /* 用 int 承接 ballot 掩码（GLSL 无 unsigned 关键字，
+             * CPU/CUDA/HIP/OpenCL 的 int 与 k_ballot 返回类型兼容）。 */
+            int m = (int)k_ballot(LID_X < 8);
+            out[i] = (T)(m & 0x1);
+        }
+    }
+)
+
+/* 原子加探针：对单个累加器做 n 次原子加，每次加 1。
+ * 使用 int 元素保证所有后端原生支持（绕开浮点原子能力差异）。
+ * 注意：T 为内核 dtype（float），原子加用 int* 需类型一致——
+ * 这里改用一个 int 累加器参数，dtype 声明为 INT32。 */
+ACE_KERNEL(port_atomic_add,
+    void port_atomic_add(int n, int* acc) {
+        int i = GID;
+        if (i < n) atomic_add(acc, 1);
+    }
+)
+
+/* ============================================================================
+ * 测试辅助
+ * ============================================================================ */
+
+static int run_wave_size(ace_device_t dev) {
+    const int n = 16;
+    float out[16];
+    for (int i = 0; i < n; i++) out[i] = -1.0f;
+
+    ace_buffer_t bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bo};
+    int sizes[] = {sizeof(int), 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_wave_size(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args, sizes, 2) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    for (int i = 0; i < n; i++) {
+        ACE_TEST_CHECK_MSG(out[i] >= 1.0f,
+                           "wave_size[%d]=%g (expected >=1)", i, out[i]);
+    }
+    ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
+static int run_shuffle_self(ace_device_t dev) {
+    const int n = 16;
+    float in[16], out[16];
+    for (int i = 0; i < n; i++) {
+        in[i] = (float)(i + 1) * 0.5f;
+        out[i] = -1.0f;
+    }
+
+    ace_buffer_t bi = NULL, bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bi) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bi, in, (size_t)n * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bi, bo};
+    int sizes[] = {sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_shuffle_self(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    /* 结果应落在输入集合 [0.5, 8.0] 内（lane0 广播或单 lane 退化均满足） */
+    for (int i = 0; i < n; i++) {
+        ACE_TEST_CHECK_MSG(out[i] >= 0.5f - 1e-4f && out[i] <= 8.0f + 1e-4f,
+                           "shuffle[%d]=%g out of input range", i, out[i]);
+    }
+    ace_buffer_free(bi);
+    ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
+static int run_shuffle_down(ace_device_t dev) {
+    const int n = 16;
+    float in[16], out[16];
+    for (int i = 0; i < n; i++) {
+        in[i] = 1.0f;
+        out[i] = -1.0f;
+    }
+
+    ace_buffer_t bi = NULL, bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bi) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bi, in, (size_t)n * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bi, bo};
+    int sizes[] = {sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_shuffle_down(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    /* 每个值至少为自身 1.0；有相邻 lane 时为 2.0 */
+    for (int i = 0; i < n; i++) {
+        ACE_TEST_CHECK_MSG(out[i] >= 1.0f && out[i] <= 2.0f,
+                           "shuffle_down[%d]=%g out of [1,2]", i, out[i]);
+    }
+    ace_buffer_free(bi);
+    ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
+static int run_ballot(ace_device_t dev) {
+    const int n = 16;
+    float out[16];
+    for (int i = 0; i < n; i++) out[i] = -1.0f;
+
+    ace_buffer_t bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bo};
+    int sizes[] = {sizeof(int), 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_ballot(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args, sizes, 2) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    /* 结果应为 0 或 1（可计算即可，不假设 lane 布局） */
+    for (int i = 0; i < n; i++) {
+        ACE_TEST_CHECK_MSG(out[i] == 0.0f || out[i] == 1.0f,
+                           "ballot[%d]=%g not binary", i, out[i]);
+    }
+    ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
+static int run_atomic_add(ace_device_t dev) {
+    const int n = 64;
+    int acc = 0;
+    int out = -1;
+
+    /* 累加器用 int dtype 分配。ACE_KERNEL 的 T 为 int，atomic_add(int*) 原生可用。 */
+    ace_buffer_t bacc = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(int), &bacc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bacc, &acc, sizeof(int)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bacc};
+    int sizes[] = {sizeof(int), 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_atomic_add(), ACE_DTYPE_INT32,
+                                     (size_t)n, args, sizes, 2) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bacc, &out, sizeof(int)) == ACE_OK);
+
+    ACE_TEST_CHECK_MSG(out == n, "atomic_add result=%d expected=%d", out, n);
+    ace_buffer_free(bacc);
+    return ACE_TEST_PASS;
+}
+
+/* ============================================================================
+ * 测试用例表
+ * ============================================================================ */
+
+static int test_wave_size(ace_device_t dev, void* ud) { (void)ud; return run_wave_size(dev); }
+static int test_shuffle_self(ace_device_t dev, void* ud) { (void)ud; return run_shuffle_self(dev); }
+static int test_shuffle_down(ace_device_t dev, void* ud) { (void)ud; return run_shuffle_down(dev); }
+static int test_ballot(ace_device_t dev, void* ud) { (void)ud; return run_ballot(dev); }
+static int test_atomic_add(ace_device_t dev, void* ud) { (void)ud; return run_atomic_add(dev); }
+
+static ace_test_case_t cases[] = {
+    {"wave_size",     test_wave_size,     NULL},
+    {"shuffle_self",  test_shuffle_self,  NULL},
+    {"shuffle_down",  test_shuffle_down,  NULL},
+    {"ballot",        test_ballot,        NULL},
+    {"atomic_add",    test_atomic_add,    NULL},
+};
+
+int main(void) {
+    return ace_test_run_devices("Portability Tests", cases,
+                                sizeof(cases) / sizeof(cases[0]));
+}

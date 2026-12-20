@@ -11,6 +11,7 @@ if(Vulkan_FOUND)
         vulkan_device_features.c
         vulkan_memory.c
         vulkan_kernel.c
+        vulkan_runtime_ext.c
         vulkan_type_utils.c
         vulkan_dtype_table.c
         vulkan_kernel_ops_table.c

@@ -11,8 +11,9 @@
 
 #ifdef OPENCL_AVAILABLE
 
-#define CL_TARGET_OPENCL_VERSION 120
+#define CL_TARGET_OPENCL_VERSION 210
 #include <CL/cl.h>
+#include <CL/cl_ext.h>
 
 /* ============================================================================
  * Internal structures
@@ -48,6 +49,16 @@ typedef struct {
     cl_mem mem;
     size_t size;
 } ocl_buffer_t;
+
+/* Managed-memory (SVM) wrapper: allocations created via the mem_ext
+ * alloc_managed op are NOT cl_mem objects. ocl_mem_free detects them by the
+ * is_svm sentinel before treating the object as an ocl_buffer_t. */
+typedef struct ocl_svm_wrap_s {
+    void* svm_ptr;      /* raw SVM pointer */
+    size_t size;
+    cl_context context; /* owning context (clSVMFree is context-scoped) */
+    int is_svm;         /* == 1 sentinel */
+} ocl_svm_wrap_t;
 
 /* Global platform */
 extern cl_platform_id g_opencl_platform;

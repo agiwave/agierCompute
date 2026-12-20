@@ -7,6 +7,7 @@
 #ifdef OPENCL_AVAILABLE
 
 #include <stdlib.h>
+#include <string.h>
 
 ace_error_t ocl_mem_alloc(void* dev, size_t size, void** ptr) {
     ocl_device_t* d = (ocl_device_t*)dev;
@@ -16,6 +17,7 @@ ace_error_t ocl_mem_alloc(void* dev, size_t size, void** ptr) {
     if (err != CL_SUCCESS) return ACE_ERROR_MEM;
 
     ocl_buffer_t* buf = (ocl_buffer_t*)calloc(1, sizeof(*buf));
+    if (!buf) { clReleaseMemObject(mem); return ACE_ERROR_MEM; }
     buf->mem = mem;
     buf->size = size;
     *ptr = buf;
@@ -24,11 +26,28 @@ ace_error_t ocl_mem_alloc(void* dev, size_t size, void** ptr) {
 
 void ocl_mem_free(void* dev, void* ptr) {
     (void)dev;
-    ocl_buffer_t* buf = (ocl_buffer_t*)ptr;
-    if (buf) {
-        clReleaseMemObject(buf->mem);
-        free(buf);
+    if (!ptr) return;
+
+    /* Managed (SVM) allocations are wrapped by opencl_runtime_ext.c in an
+     * ocl_svm_wrap_t { void* svm_ptr; size_t size; cl_context context; int is_svm; }.
+     * The core layer only ever sees that wrapper for managed memory, so
+     * detect it by the is_svm sentinel (see opencl_backend.h) before treating
+     * the object as an ocl_buffer_t. */
+    {
+        /* ocl_buffer_t begins with { cl_mem mem; size_t size; } — on every
+         * supported platform cl_mem is a real handle, never a small integer,
+         * so a 1 at the is_svm offset can only be the SVM wrapper sentinel. */
+        ocl_svm_wrap_t* w = (ocl_svm_wrap_t*)ptr;
+        if (w->is_svm == 1) {
+            clSVMFree(w->context, w->svm_ptr);
+            free(ptr);
+            return;
+        }
     }
+
+    ocl_buffer_t* buf = (ocl_buffer_t*)ptr;
+    clReleaseMemObject(buf->mem);
+    free(buf);
 }
 
 ace_error_t ocl_mem_write(void* dev, void* dst, const void* src, size_t size) {

@@ -17,6 +17,7 @@ shaderc_compiler_t g_shaderc_compiler = NULL;
 #endif
 
 ace_error_t vk_init(ace_backend_info_t* info) {
+    (void)info;
     if (g_vk_initialized) return ACE_OK;
 
     VkApplicationInfo app_info = {
@@ -106,20 +107,71 @@ ace_error_t vk_device_get(int idx, void** dev) {
     }
     free(qprops);
 
+    /* ---- Runtime-extension feature/extension detection (shared with
+     * vulkan_runtime_ext.c: enables bufferDeviceAddress, external memory fd,
+     * timeline semaphores on the VkDevice created below) ---- */
+    vk_ext_detect(d->dev);
+
     float priority = 1.0f;
     VkDeviceQueueCreateInfo qinfo = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = d->dev->queue_family,
         .queueCount = 1,
         .pQueuePriorities = &priority
     };
+
+    /* Enable optional VkDevice extensions detected above (KHR suffix names
+     * are core aliases in the 1.4 headers). */
+    const char* ext_names[8];
+    int ext_count = 0;
+    if (d->dev->has_bda)            ext_names[ext_count++] = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+    if (d->dev->has_external_memory) ext_names[ext_count++] = VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME;
+    if (d->dev->has_external_memory) ext_names[ext_count++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+    if (d->dev->has_external_memory) ext_names[ext_count++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
+    if (d->dev->has_external_memory) ext_names[ext_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+
+    /* Optional feature structs chained into VkDeviceCreateInfo. */
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES
+    };
+    VkPhysicalDeviceVulkan12Features feat12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+    };
+    VkPhysicalDeviceTimelineSemaphoreFeatures tls_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES
+    };
+    VkPhysicalDeviceFeatures2 feat2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
+    };
+    void* next = NULL;
+    if (d->dev->api_version_12) {
+        /* Request bufferDeviceAddress through the 1.2 chain. */
+        feat12.bufferDeviceAddress = d->dev->has_bda ? VK_TRUE : VK_FALSE;
+        feat12.pNext = &bda_feat;
+        next = &feat12;
+    } else if (d->dev->has_bda) {
+        next = &bda_feat;
+    }
+    if (d->dev->has_timeline_semaphore) {
+        tls_feat.timelineSemaphore = VK_TRUE;
+        tls_feat.pNext = next;
+        next = &tls_feat;
+    }
+    feat2.pNext = next;
+
     VkDeviceCreateInfo dev_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &qinfo
+        .pQueueCreateInfos = &qinfo,
+        .enabledExtensionCount = (uint32_t)ext_count,
+        .ppEnabledExtensionNames = ext_names,
+        .pNext = &feat2
     };
 
-    if (vkCreateDevice(d->dev->physical_device, &dev_info, NULL, &d->dev->device) != VK_SUCCESS) {
+    VkResult create_res = vkCreateDevice(d->dev->physical_device, &dev_info, NULL, &d->dev->device);
+    if (create_res != VK_SUCCESS) {
+        printf("[Vulkan] vkCreateDevice failed: %d (dev=%s)\n",
+               (int)create_res, d->dev->props.deviceName);
         free(d->dev);
         free(d);
         free(devices);
@@ -128,12 +180,35 @@ ace_error_t vk_device_get(int idx, void** dev) {
 
     vkGetDeviceQueue(d->dev->device, d->dev->queue_family, 0, &d->dev->queue);
 
+    /* Resolve optional runtime-extension function pointers now that the
+     * VkDevice exists (downgrades has_bda / has_external_memory if the
+     * loader does not provide them). */
+    vk_ext_resolve_fns(d->dev);
+
     VkCommandPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .queueFamilyIndex = d->dev->queue_family,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
     };
     vkCreateCommandPool(d->dev->device, &pool_info, NULL, &d->dev->cmd_pool);
+
+    /* Transient pool for stream command buffers (created eagerly so stream
+     * create never fails on allocation). */
+    VkCommandPoolCreateInfo stream_pool_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = d->dev->queue_family,
+        .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+                 VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+    };
+    vkCreateCommandPool(d->dev->device, &stream_pool_info, NULL, &d->dev->stream_pool);
+
+    /* Timing query pool (one pair per dispatch slot; reset per submit). */
+    VkQueryPoolCreateInfo qp_info = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2
+    };
+    vkCreateQueryPool(d->dev->device, &qp_info, NULL, &d->timing_pool);
 
     d->kernel_count = 0;
     d->cmd_buffer_index = 0;
@@ -190,6 +265,8 @@ void vk_device_release(void* dev) {
             free(k->name);
             free(k->src);
         }
+        if (d->timing_pool) vkDestroyQueryPool(d->dev->device, d->timing_pool, NULL);
+        if (d->dev->stream_pool) vkDestroyCommandPool(d->dev->device, d->dev->stream_pool, NULL);
         vkDestroyCommandPool(d->dev->device, d->dev->cmd_pool, NULL);
         vkDestroyDevice(d->dev->device, NULL);
         free(d->dev);
@@ -202,7 +279,7 @@ ace_error_t vk_device_props(void* dev, void* props) {
     ace_device_props_t* p = (ace_device_props_t*)props;
     if (!d || !p) return ACE_ERROR_DEVICE;
 
-    p->type = ACE_BACKEND_DEVICE_VULKAN;
+    p->type = (ace_device_type_t)ACE_BACKEND_DEVICE_VULKAN;
     strncpy(p->name, d->dev->props.deviceName, sizeof(p->name) - 1);
     strcpy(p->vendor, "Vulkan");
     p->total_memory = d->dev->mem_props.memoryHeaps[0].size;

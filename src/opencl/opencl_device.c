@@ -32,12 +32,16 @@ static void check_device_extensions(cl_device_id device, ocl_device_extensions_t
     exts->has_8bit_storage = (strstr(extensions, "cl_khr_8bit_storage") != NULL);
     exts->has_16bit_storage = (strstr(extensions, "cl_khr_16bit_storage") != NULL);
 
-    printf("[OpenCL] Device extensions: FP16=%s, FP64=%s, INT64=%s, INT8=%s, INT16=%s\n",
+    /* subgroup（warp）支持：cl_khr_subgroups 或 OpenCL 2.0+ 内建子组 */
+    exts->has_subgroups = (strstr(extensions, "cl_khr_subgroups") != NULL);
+
+    printf("[OpenCL] Device extensions: FP16=%s, FP64=%s, INT64=%s, INT8=%s, INT16=%s, SUBGROUPS=%s\n",
            exts->has_fp16 ? "YES" : "NO",
            exts->has_fp64 ? "YES" : "NO",
            exts->has_int64 ? "YES" : "NO",
            exts->has_int8 ? "YES" : "NO",
-           exts->has_int16 ? "YES" : "NO");
+           exts->has_int16 ? "YES" : "NO",
+           exts->has_subgroups ? "YES" : "NO");
 }
 
 ace_error_t ocl_init(ace_backend_info_t* info) {

@@ -38,6 +38,7 @@ typedef struct {
     int has_int16;             /* cl_khr_int16 */
     int has_8bit_storage;      /* cl_khr_8bit_storage */
     int has_16bit_storage;     /* cl_khr_16bit_storage */
+    int has_subgroups;         /* cl_khr_subgroups（warp/subgroup 原语） */
 } ocl_device_extensions_t;
 
 /**

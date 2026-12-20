@@ -7,21 +7,33 @@
 #ifdef OPENCL_AVAILABLE
 
 /* Backend ops table */
-static ace_backend_ops_t ocl_ops = {
-    .init = ocl_init,
-    .shutdown = ocl_shutdown,
-    .device_count = ocl_device_count,
-    .device_get = ocl_device_get,
-    .device_release = ocl_device_release,
-    .device_props = ocl_device_props,
-    .mem_alloc = ocl_mem_alloc,
-    .mem_free = ocl_mem_free,
-    .mem_write = ocl_mem_write,
-    .mem_read = ocl_mem_read,
-    .mem_copy = ocl_mem_copy,
-    .finish = ocl_finish,
-    .kernel_launch = ocl_kernel_launch,
-};
+static ace_backend_ops_t ocl_ops;
+
+/* Runtime-extension ops registration (implemented in opencl_runtime_ext.c) */
+void ocl_register_ext_ops(ace_backend_ops_t* ops);
+
+static void ocl_ops_init(void) {
+    ocl_ops.init = ocl_init;
+    ocl_ops.shutdown = ocl_shutdown;
+    ocl_ops.device_count = ocl_device_count;
+    ocl_ops.device_get = ocl_device_get;
+    ocl_ops.device_release = ocl_device_release;
+    ocl_ops.device_props = ocl_device_props;
+    ocl_ops.mem_alloc = ocl_mem_alloc;
+    ocl_ops.mem_free = ocl_mem_free;
+    ocl_ops.mem_write = ocl_mem_write;
+    ocl_ops.mem_read = ocl_mem_read;
+    ocl_ops.mem_copy = ocl_mem_copy;
+    ocl_ops.finish = ocl_finish;
+    ocl_ops.kernel_launch = ocl_kernel_launch;
+    ocl_ops.device_type = (ace_device_type_t)ACE_BACKEND_DEVICE_OPENCL;
+    ocl_ops.backend_name = "OpenCL";
+    ocl_register_ext_ops(&ocl_ops);
+}
+
+ACE_BACKEND_API void ace_backend_init_extra(void) {
+    ocl_ops_init();
+}
 
 ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_OPENCL, "OpenCL", &ocl_ops)
 
