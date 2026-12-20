@@ -7,6 +7,7 @@
  *  - warp 原语：k_wave_size / k_shuffle / k_shuffle_down / k_ballot
  *  - 原子操作：atomic_add（int 元素，小网格 + 大网格并行路径）
  *  - 语义化归约：k_reduce_sum / k_reduce_max / k_reduce_min（块级，五端一致）
+ *  - 语义化前缀扫描：k_prefix_scan（inclusive scan，块级，五端一致，任意 block size）
  *
  * 大网格原子用例（n=100000）超过 CPU 后端 OpenMP 并行阈值，用于捕获
  * “非原子读改写”导致的丢失更新；所有后端都必须在并行规模下给出正确累加和。
@@ -145,6 +146,28 @@ ACE_KERNEL(port_reduce_odd,
         T v = (i < n) ? in[i] : K_ZERO;
         k_reduce_sum(v, work);
         if (LID == 0) out[BID] = work[0];
+    }
+)
+
+/* 语义化前缀扫描探针：每个 block 对一段元素做 inclusive scan，
+ * 结果写入 out[BID*BSIZE + LID]。使用端不接触 barrier，仅 ACE_SHARED + k_prefix_scan。 */
+ACE_KERNEL(port_scan,
+    void port_scan(int n, T* in, T* out) {
+        ACE_SHARED(T, work, 64);
+        int i = GID;
+        T v = (i < n) ? in[i] : K_ZERO;
+        k_prefix_scan(v, work);
+        out[BID * BSIZE + LID] = work[LID];
+    }
+)
+/* 非 2 的幂 block size 前缀扫描：block=100，验证扫描算法对任意 block 大小正确。 */
+ACE_KERNEL(port_scan_odd,
+    void port_scan_odd(int n, T* in, T* out) {
+        ACE_SHARED(T, work, 100);
+        int i = GID;
+        T v = (i < n) ? in[i] : K_ZERO;
+        k_prefix_scan(v, work);
+        out[BID * BSIZE + LID] = work[LID];
     }
 )
 
@@ -368,6 +391,73 @@ static int test_reduce_odd(ace_device_t dev, void* ud) {
     return ACE_TEST_PASS;
 }
 
+/* 前缀扫描：n=256，block=64，4 个 block。每个 block 对 in[b*64..b*64+63] 做
+ * inclusive scan，结果写入 out[b*64 + lid]。验证 out 等于该区间的前缀和。 */
+static int run_scan(ace_device_t dev, ace_kernel_t kernel, int block) {
+    const int n = 256, nblocks = n / block;
+    float in[256], out[256] = {0};
+    for (int i = 0; i < n; i++) in[i] = (float)(i + 1);
+
+    ace_buffer_t bin = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bout};
+    int sizes[] = {sizeof(int), 0, 0};
+    ace_launch_config_t cfg = ace_launch_1d((size_t)n, (size_t)block);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, kernel, ACE_DTYPE_FLOAT32,
+                                     &cfg, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
+
+    /* 逐 block 验证 inclusive scan：out[b*block + j] == sum(in[b*block..b*block+j]) */
+    for (int b = 0; b < nblocks; b++) {
+        float acc = 0.f;
+        for (int j = 0; j < block; j++) {
+            acc += in[b * block + j];
+            float got = out[b * block + j];
+            ACE_TEST_CHECK_MSG(fabsf(got - acc) <= 1e-2f,
+                               "scan[%d][%d] got=%g expected=%g", b, j, got, acc);
+        }
+    }
+    ace_buffer_free(bin);
+    ace_buffer_free(bout);
+    return ACE_TEST_PASS;
+}
+
+static int test_scan(ace_device_t dev, void* ud) { (void)ud; return run_scan(dev, _ace_get_port_scan(), 64); }
+
+/* 非 2 幂 block=100 单块前缀扫描：in[i]=i+1，期望 out[j]=sum(1..j+1) */
+static int test_scan_odd(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int n = 100;
+    float in[100], out[100] = {0};
+    for (int i = 0; i < n; i++) in[i] = (float)(i + 1);
+    ace_buffer_t bin = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bout};
+    int sizes[] = {sizeof(int), 0, 0};
+    ace_launch_config_t cfg = ace_launch_1d((size_t)n, 100);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_port_scan_odd(), ACE_DTYPE_FLOAT32,
+                                     &cfg, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
+    float acc = 0.f;
+    for (int j = 0; j < n; j++) {
+        acc += in[j];
+        ACE_TEST_CHECK_MSG(fabsf(out[j] - acc) <= 1e-2f,
+                           "scan_odd[%d] got=%g expected=%g", j, out[j], acc);
+    }
+    ace_buffer_free(bin);
+    ace_buffer_free(bout);
+    return ACE_TEST_PASS;
+}
+
 static int run_vsum4(ace_device_t dev) {
     const int ngroups = 8, n = ngroups * 4;
     float in[32], out[32], expected[32];
@@ -499,6 +589,8 @@ static ace_test_case_t cases[] = {
     {"reduce_max",         test_reduce_max,         NULL},
     {"reduce_min",         test_reduce_min,         NULL},
     {"reduce_odd",         test_reduce_odd,         NULL},
+    {"scan",               test_scan,               NULL},
+    {"scan_odd",           test_scan_odd,           NULL},
     {"vsum4",              test_vsum4,              NULL},
     {"vfill4",             test_vfill4,             NULL},
     {"config_variants",    test_config_variants,    NULL},

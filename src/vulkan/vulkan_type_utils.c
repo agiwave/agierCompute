@@ -337,7 +337,12 @@ static const char* VK_WAVE_PREFIX =
     "#define k_reduce_max(v, w) do { (w)[LID]=(v); ace_barrier(); " \
         "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID]<(w)[LID+_h]) (w)[LID]=(w)[LID+_h]; ace_barrier(); _n=_h; } } while(false)\n"
     "#define k_reduce_min(v, w) do { (w)[LID]=(v); ace_barrier(); " \
-        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID+_h]<(w)[LID]) (w)[LID]=(w)[LID+_h]; ace_barrier(); _n=_h; } } while(false)\n";
+        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID+_h]<(w)[LID]) (w)[LID]=(w)[LID+_h]; ace_barrier(); _n=_h; } } while(false)\n"
+    /* 块级语义化前缀扫描（inclusive）：结束后 (w)[LID]=v[0]+...+v[LID]，对任意 block size 正确。
+     * 注意 GLSL 不支持 C 风格强转 (T)0，改用构造形式 T(0)（T 由 #define T <type> 提供）。 */
+    "#define k_prefix_scan(v, w) do { (w)[LID]=(v); ace_barrier(); " \
+        "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:T(0); ace_barrier(); " \
+        "if (LID>=_o) (w)[LID]=(w)[LID]+_t; ace_barrier(); } } while(false)\n";
 
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
                            ace_dtype_t dtype, int* n_buffers, int* n_scalars) {

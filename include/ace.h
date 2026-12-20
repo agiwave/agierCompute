@@ -569,6 +569,20 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
             if (LID < _h && LID + _h < _n && work[LID + _h] < work[LID]) work[LID] = work[LID + _h]; \
             BARRIER(); _n = _h; \
         } \
+    } \
+    /* ---- 块级语义化前缀扫描（inclusive scan，五端统一） ---- \
+     * k_prefix_scan(v, work)：结束后 work[LID] = v[0] op v[1] op ... op v[LID]。 \
+     * 使用端需 ACE_SHARED(T, work, BSIZE) 提供工作区（N >= BSIZE）。 \
+     * Hillis-Steele 并行扫描，对任意 block size 正确；使用端不接触 barrier 机制。 \
+     * 每步 in-place：work[LID] += work[LID-offset]，步后一个屏障分隔。 */ \
+    template<typename X> void k_prefix_scan(X v, X* work) { \
+        work[LID] = v; BARRIER(); \
+        for (int _o = 1; _o < BSIZE; _o <<= 1) { \
+            X _t = (LID >= _o) ? work[LID - _o] : X(0); \
+            BARRIER(); \
+            if (LID >= _o) work[LID] = work[LID] + _t; \
+            BARRIER(); \
+        } \
     }
 
 #define ACE_SHARED(type, name, count) \

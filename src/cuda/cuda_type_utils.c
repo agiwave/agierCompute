@@ -52,7 +52,11 @@ static const char* CUDA_WAVE_PREFIX =
     "#define k_reduce_max(v, w) do { (w)[LID]=(v); __syncthreads(); " \
         "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID]<(w)[LID+_h]) (w)[LID]=(w)[LID+_h]; __syncthreads(); _n=_h; } } while(0)\n"
     "#define k_reduce_min(v, w) do { (w)[LID]=(v); __syncthreads(); " \
-        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID+_h]<(w)[LID]) (w)[LID]=(w)[LID+_h]; __syncthreads(); _n=_h; } } while(0)\n";
+        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID+_h]<(w)[LID]) (w)[LID]=(w)[LID+_h]; __syncthreads(); _n=_h; } } while(0)\n"
+    /* 块级语义化前缀扫描（inclusive）：结束后 (w)[LID]=v[0]+...+v[LID]，对任意 block size 正确 */
+    "#define k_prefix_scan(v, w) do { (w)[LID]=(v); __syncthreads(); " \
+        "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:(T)0; __syncthreads(); " \
+        "if (LID>=_o) (w)[LID]=(w)[LID]+_t; __syncthreads(); } } while(0)\n";
 
 char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = cuda_dtype_info(&dev->dtype_table, dtype);
