@@ -75,6 +75,8 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "#define kabs(x) fabsf(x)\n"
         "#define kmax(a, b) fmaxf((a), (b))\n"
         "#define kmin(a, b) fminf((a), (b))\n"
+        "#define BARRIER() __syncthreads()\n"
+        "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,

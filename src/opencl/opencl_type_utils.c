@@ -76,7 +76,9 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kpow(x, y) pow((float)(x), (float)(y))\n"
         "#define kabs(x) fabs((float)(x))\n"
         "#define kmax(a, b) fmax((float)(a), (float)(b))\n"
-        "#define kmin(a, b) fmin((float)(a), (float)(b))\n",
+        "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
+        "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
+        "#define ACE_SHARED(type, name, count) __local type name[count]\n",
         type->extension,
         type->k_zero,
         type->k_one,

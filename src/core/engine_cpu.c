@@ -5,9 +5,18 @@
 #include "engine_internal.h"
 
 static ace_cpu_dispatch_impl_t g_cpu_dispatch_impl = NULL;
+static ace_cpu_barrier_impl_t g_cpu_barrier_impl = NULL;
 
 void ace_cpu_set_dispatch(ace_cpu_dispatch_impl_t fn) {
     g_cpu_dispatch_impl = fn;
+}
+
+void ace_cpu_set_barrier(ace_cpu_barrier_impl_t fn) {
+    g_cpu_barrier_impl = fn;
+}
+
+void ace_cpu_barrier(void) {
+    if (g_cpu_barrier_impl) g_cpu_barrier_impl();
 }
 
 ace_error_t ace_cpu_dispatch(const ace_launch_config_t* cfg, void* kernel_ctx,

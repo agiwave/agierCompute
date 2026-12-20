@@ -297,8 +297,19 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     inline static thread_local int BID = 0, BID_X = 0, BID_Y = 0, BID_Z = 0; \
     inline static thread_local int BSIZE = 1, BSIZE_X = 1, BSIZE_Y = 1, BSIZE_Z = 1; \
     inline static thread_local int NBLOCKS = 1, GRID_X = 1, GRID_Y = 1, GRID_Z = 1; \
+    inline static thread_local void* _ace_shared_base = nullptr; \
+    inline static thread_local size_t _ace_shared_offset = 0; \
+    inline static thread_local size_t _ace_shared_capacity = 0; \
+    static void* _ace_shared_alloc(size_t bytes) { \
+        size_t aligned = (_ace_shared_offset + 15u) & ~(size_t)15u; \
+        if (!_ace_shared_base || aligned > _ace_shared_capacity || \
+            bytes > _ace_shared_capacity - aligned) return nullptr; \
+        void* p = static_cast<unsigned char*>(_ace_shared_base) + aligned; \
+        _ace_shared_offset = aligned + bytes; \
+        return p; \
+    } \
+    void BARRIER() { ace_cpu_barrier(); } \
     T K_ZERO = T(0), K_ONE = T(1), K_NEG_ONE = T(-1); \
-    void BARRIER() {} \
     template<typename A, typename B> \
     static auto kadd(A a, B b) -> decltype(a + b) { return a + b; } \
     template<typename A, typename B> \
@@ -339,6 +350,9 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     static float kmax(float a, float b) { return a > b ? a : b; } \
     static float kmin(float a, float b) { return a < b ? a : b; }
 
+#define ACE_SHARED(type, name, count) \
+    type* name = static_cast<type*>(_ace_shared_alloc(sizeof(type) * (size_t)(count)))
+
 #define ACE_KERNEL(name, code) \
     static ace_kernel_t k_##name = NULL; \
     static const char* _ace_src_##name = #code; \
@@ -355,6 +369,8 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
         obj->BID = info->bid; obj->BID_X = info->bid_x; obj->BID_Y = info->bid_y; obj->BID_Z = info->bid_z; \
         obj->BSIZE = info->bsize; obj->BSIZE_X = info->bsize_x; obj->BSIZE_Y = info->bsize_y; obj->BSIZE_Z = info->bsize_z; \
         obj->NBLOCKS = info->nblocks; obj->GRID_X = info->grid_x; obj->GRID_Y = info->grid_y; obj->GRID_Z = info->grid_z; \
+        obj->_ace_shared_base = info->shared_mem; obj->_ace_shared_offset = 0; \
+        obj->_ace_shared_capacity = info->shared_mem_size; \
         ace::cpu_call_member(obj, &_AceKernel_##name<T>::name, args); \
     } \
     static ace_error_t _ace_cpu_launch_##name(ace_dtype_t dtype, const ace_launch_config_t* cfg, \
@@ -500,6 +516,8 @@ typedef struct {
     int bsize, nblocks;
     int bsize_x, bsize_y, bsize_z;
     int grid_x, grid_y, grid_z;
+    void* shared_mem;
+    size_t shared_mem_size;
 } ace_cpu_thread_info_t;
 
 /* CPU 单线程执行回调，由 ACE_KERNEL 宏生成；调度与优化由 CPU 后端实现 */
@@ -509,6 +527,9 @@ typedef void (*ace_cpu_thread_fn_t)(void* kernel_ctx, void** args,
 /* 内核分发入口（内部使用；真正实现在 CPU 后端） */
 ACE_API ace_error_t ace_cpu_dispatch(const ace_launch_config_t* cfg, void* kernel_ctx,
                                      void** args, ace_cpu_thread_fn_t thread_fn);
+
+/* CPU 块内屏障（由 CPU 后端的块级调度实现；用户代码通过 BARRIER() 调用） */
+ACE_API void ace_cpu_barrier(void);
 
 /* 注册内核 */
 ACE_API ace_kernel_t ace_kernel_register(const char* name, const char* src);

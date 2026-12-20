@@ -18,6 +18,10 @@
     #include <unistd.h>
 #endif
 
+#ifdef ACE_CPU_USE_OPENMP
+#include <omp.h>
+#endif
+
 /* ============================================================================
  * 内部结构
  * ============================================================================ */
@@ -57,9 +61,18 @@ static int cpu_compute_units(void) {
 #endif
 }
 
+static void cpu_barrier_impl(void) {
+#ifdef ACE_CPU_USE_OPENMP
+    if (omp_in_parallel()) {
+        #pragma omp barrier
+    }
+#endif
+}
+
 static ace_error_t cpu_init(ace_backend_info_t* info) {
     (void)info;
     cpu_dispatch_register();
+    ace_cpu_set_barrier(cpu_barrier_impl);
     printf("[CPU] Backend initialized (static kernel execution)\n");
     return ACE_OK;
 }
@@ -67,6 +80,7 @@ static ace_error_t cpu_init(ace_backend_info_t* info) {
 static void cpu_shutdown(ace_backend_info_t* info) {
     (void)info;
     cpu_dispatch_unregister();
+    ace_cpu_set_barrier(NULL);
 }
 
 static ace_error_t cpu_device_count(int* count) {
@@ -163,7 +177,15 @@ static ace_error_t cpu_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
         return ACE_ERROR_LAUNCH;
     }
 
-    return kernel_def->cpu_launch((ace_dtype_t)kernel_def->dtype, cfg, args, sizes, n);
+    int needs_block = 0;
+    if (kernel_def->src) {
+        needs_block = (strstr(kernel_def->src, "BARRIER(") != NULL) ||
+                      (strstr(kernel_def->src, "ACE_SHARED(") != NULL);
+    }
+    cpu_dispatch_set_blocked(needs_block);
+    ace_error_t err = kernel_def->cpu_launch((ace_dtype_t)kernel_def->dtype, cfg, args, sizes, n);
+    cpu_dispatch_set_blocked(0);
+    return err;
 }
 
 /* ============================================================================

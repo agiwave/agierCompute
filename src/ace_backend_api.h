@@ -63,6 +63,9 @@ typedef ace_error_t (*ace_cpu_dispatch_impl_t)(const ace_launch_config_t* cfg,
                                                ace_cpu_thread_fn_t thread_fn);
 ACE_API void ace_cpu_set_dispatch(ace_cpu_dispatch_impl_t fn);
 
+typedef void (*ace_cpu_barrier_impl_t)(void);
+ACE_API void ace_cpu_set_barrier(ace_cpu_barrier_impl_t fn);
+
 /* ============================================================================
  * 后端信息结构
  * ============================================================================ */

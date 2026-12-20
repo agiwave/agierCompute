@@ -129,6 +129,21 @@ ACE_KERNEL(index_probe,
     }
 )
 
+ACE_KERNEL(block_reduce_sum,
+    void block_reduce_sum(int n, T* out) {
+        ACE_SHARED(float, smem, 64);
+        int tid = LID;
+        int i = GID;
+        smem[tid] = (i < n) ? (float)(i + 1) : 0.0f;
+        BARRIER();
+        for (int stride = 32; stride > 0; stride >>= 1) {
+            if (tid < stride) smem[tid] += smem[tid + stride];
+            BARRIER();
+        }
+        if (tid == 0) out[BID] = k_from_float(smem[0]);
+    }
+)
+
 /* ============================================================================
  * Helpers
  * ============================================================================ */
@@ -601,6 +616,31 @@ static int test_multi_dim_indexing(ace_device_t dev, void* user_data) {
     return run_index_probe(dev, ace_launch_3d(4, 2, 2, 2, 1, 2));
 }
 
+static int test_shared_memory_barrier(ace_device_t dev, void* user_data) {
+    (void)user_data;
+    const int n = 100;
+    const int out_count = (n + 63) / 64;
+    size_t out_bytes = (size_t)out_count * sizeof(float);
+    float out[2] = {-1.0f, -1.0f};
+
+    ace_buffer_t bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, out_bytes, &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bout, out, out_bytes) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bout};
+    int sizes[] = {sizeof(int), 0};
+    ace_launch_config_t cfg = ace_launch_1d((size_t)n, 64);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_block_reduce_sum(), ACE_DTYPE_FLOAT32,
+                                     &cfg, args, sizes, 2) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, out_bytes) == ACE_OK);
+
+    ACE_TEST_NEAR(out[0], 2080.0f, 1e-3f);
+    ACE_TEST_NEAR(out[1], 2970.0f, 1e-3f);
+    ace_buffer_free(bout);
+    return ACE_TEST_PASS;
+}
+
 static int test_large_dispatch(ace_device_t dev, void* user_data) {
     (void)user_data;
 
@@ -660,6 +700,7 @@ int main(void) {
         {"repeat_and_cache", test_repeat_and_cache, NULL},
         {"large_dispatch", test_large_dispatch, NULL},
         {"multi_dim_indexing", test_multi_dim_indexing, NULL},
+        {"shared_memory_barrier", test_shared_memory_barrier, NULL},
     };
     return ace_test_run_devices("Kernel Tests", cases, sizeof(cases) / sizeof(cases[0]));
 }

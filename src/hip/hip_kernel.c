@@ -159,10 +159,11 @@ ace_error_t hip_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
 #endif
     }
 
-    void* kernel_args[16];
-    void* ptr_values[16];
+    if (n > 32) return ACE_ERROR_INVALID;
+    void* kernel_args[32];
+    void* ptr_values[32];
 
-    for (int i = 0; i < n && i < 16; i++) {
+    for (int i = 0; i < n; i++) {
         if (sizes[i] <= 0) {
             hip_buffer_t* buf = (hip_buffer_t*)args[i];
             ptr_values[i] = buf ? buf->ptr : NULL;

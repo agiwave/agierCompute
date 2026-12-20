@@ -235,7 +235,29 @@ ACE_KERNEL(name, code)
 - `GRID_X` / `GRID_Y` / `GRID_Z` / `NBLOCKS` - 网格大小
 - `k_to_float(x)` / `k_from_float(x)` - FP32 与内核数据类型转换
 - `kexp` / `klog` / `kpow` / `ksqrt` / `krsqrt` / `ktanh` / `kabs` / `kmax` / `kmin` - 通用数学函数
-- `BARRIER()` - 屏障同步（CPU 当前为空实现，共享内存支持规划中）
+- `ACE_SHARED(type, name, count)` - 工作组共享内存数组
+- `BARRIER()` - 工作组屏障同步（GPU/OpenCL 原生 barrier；CPU 支持块级 OpenMP barrier，要求 `ACE_CPU_ENABLE_OPENMP`）
+
+共享内存示例：
+```c
+ACE_KERNEL(reduce_sum,
+    void reduce_sum(int n, T* out) {
+        ACE_SHARED(float, smem, 64);
+        smem[LID] = (GID < n) ? (float)GID : 0.0f;
+        BARRIER();
+        for (int s = 32; s > 0; s >>= 1) {
+            if (LID < s) smem[LID] += smem[LID + s];
+            BARRIER();
+        }
+        if (LID == 0) out[BID] = k_from_float(smem[0]);
+    }
+)
+```
+
+说明：
+- `ACE_SHARED` 声明必须在工作组内所有线程中按相同顺序执行；共享数组总大小受设备共享内存限制。
+- CPU 后端的块级模式由框架自动检测（内核源码出现 `ACE_SHARED(` 或 `BARRIER(` 时启用），每个 block 用 OpenMP 线程组执行；块大小请不超过线程数上限。
+- OpenCL 动态 `cfg.shared_mem` 传递和 Vulkan 共享内存支持仍在后续路线图中。
 
 **示例：**
 ```c

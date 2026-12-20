@@ -12,10 +12,23 @@
 
 #include <limits.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 #ifdef ACE_CPU_USE_OPENMP
 #include <omp.h>
 #endif
+
+#ifdef _MSC_VER
+#define ACE_THREAD_LOCAL __declspec(thread)
+#else
+#define ACE_THREAD_LOCAL __thread
+#endif
+
+static ACE_THREAD_LOCAL int g_blocked_mode = 0;
+
+void cpu_dispatch_set_blocked(int blocked) {
+    g_blocked_mode = blocked ? 1 : 0;
+}
 
 #ifndef ACE_CPU_OPENMP_THRESHOLD
 #define ACE_CPU_OPENMP_THRESHOLD 4096u
@@ -66,6 +79,8 @@ static void cpu_fill_thread_info(ace_cpu_thread_info_t* info, size_t idx,
     info->grid_x = (int)g->gx;
     info->grid_y = (int)g->gy;
     info->grid_z = (int)g->gz;
+    info->shared_mem = NULL;
+    info->shared_mem_size = 0;
 }
 
 static ace_error_t cpu_dispatch_impl(const ace_launch_config_t* cfg, void* kernel_ctx,
@@ -89,6 +104,52 @@ static ace_error_t cpu_dispatch_impl(const ace_launch_config_t* cfg, void* kerne
     if (total / g.nx != g.ny * g.nz) return ACE_ERROR_INVALID;
     g.bsize = g.bx * g.by * g.bz;
     g.nblocks = g.gx * g.gy * g.gz;
+
+#ifdef ACE_CPU_USE_OPENMP
+    if (g_blocked_mode) {
+        if (g.bsize == 0 || g.bsize > (size_t)INT_MAX) return ACE_ERROR_INVALID;
+        size_t shared_size = cfg->shared_mem ? cfg->shared_mem : (size_t)256 * 1024;
+        void* shared = calloc(1, shared_size);
+        if (!shared) return ACE_ERROR_MEM;
+        int bsize_i = (int)g.bsize;
+        ace_error_t result = ACE_OK;
+
+        for (size_t bz = 0; bz < g.gz && result == ACE_OK; bz++) {
+            for (size_t by = 0; by < g.gy && result == ACE_OK; by++) {
+                for (size_t bx = 0; bx < g.gx && result == ACE_OK; bx++) {
+                    int team_ok = 1;
+                    #pragma omp parallel num_threads(bsize_i)
+                    {
+                        int tid = omp_get_thread_num();
+                        if (omp_get_num_threads() != bsize_i) {
+                            #pragma omp atomic write
+                            team_ok = 0;
+                        } else {
+                            size_t lx = (size_t)tid % g.bx;
+                            size_t rest = (size_t)tid / g.bx;
+                            size_t ly = rest % g.by;
+                            size_t lz = rest / g.by;
+                            size_t x = bx * g.bx + lx;
+                            size_t y = by * g.by + ly;
+                            size_t z = bz * g.bz + lz;
+                            size_t idx = x + g.nx * (y + g.ny * z);
+                            ace_cpu_thread_info_t info;
+                            cpu_fill_thread_info(&info, idx, &g);
+                            info.shared_mem = shared;
+                            info.shared_mem_size = shared_size;
+                            thread_fn(kernel_ctx, args, &info);
+                        }
+                    }
+                    if (!team_ok) result = ACE_ERROR_LAUNCH;
+                }
+            }
+        }
+        free(shared);
+        return result;
+    }
+#else
+    if (g_blocked_mode) return ACE_ERROR_BACKEND;
+#endif
 
 #ifdef ACE_CPU_USE_OPENMP
     if (total >= (size_t)ACE_CPU_OPENMP_THRESHOLD && total <= (size_t)LLONG_MAX) {

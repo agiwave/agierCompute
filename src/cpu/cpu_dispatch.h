@@ -12,6 +12,9 @@ extern "C" {
 void cpu_dispatch_register(void);
 void cpu_dispatch_unregister(void);
 
+/* Enable block-level dispatch when a kernel uses ACE_SHARED/BARRIER. */
+void cpu_dispatch_set_blocked(int blocked);
+
 #ifdef __cplusplus
 }
 #endif

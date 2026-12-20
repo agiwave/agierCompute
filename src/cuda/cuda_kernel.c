@@ -16,13 +16,24 @@
 
 #ifdef NVRTC_AVAILABLE
 
+static int cuda_kernel_debug_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("ACE_DEBUG_KERNEL");
+        enabled = (v && v[0] && v[0] != '0') ? 1 : 0;
+    }
+    return enabled;
+}
+
 static ace_error_t compile_and_cache_kernel(cuda_device_t* d, ace_kernel_def_t* kernel_def,
                                              int kernel_id, int bucket, cuda_kernel_t** out_kernel) {
     ace_dtype_t dtype = (ace_dtype_t)kernel_def->dtype;
     char* cuda_src = cuda_translate_code(d, kernel_def->name, kernel_def->src, dtype);
     
-    /* 调试输出：打印生成的 CUDA 代码 */
-    printf("[CUDA] Generated code for %s:\n---\n%s\n---\n", kernel_def->name, cuda_src);
+    /* 可选调试输出：ACE_DEBUG_KERNEL=1 时打印生成的 CUDA 代码 */
+    if (cuda_kernel_debug_enabled()) {
+        printf("[CUDA] Generated code for %s:\n---\n%s\n---\n", kernel_def->name, cuda_src);
+    }
 
     nvrtcProgram prog;
     nvrtcResult res = nvrtcCreateProgram(&prog, cuda_src, kernel_def->name, 0, NULL, NULL);
@@ -152,10 +163,11 @@ ace_error_t cuda_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
     }
 
     /* 执行内核 */
-    void* kernel_args[16];
-    CUdeviceptr ptr_values[16];
+    if (n > 32) return ACE_ERROR_INVALID;
+    void* kernel_args[32];
+    CUdeviceptr ptr_values[32];
 
-    for (int i = 0; i < n && i < 16; i++) {
+    for (int i = 0; i < n; i++) {
         if (sizes[i] <= 0) {
             cuda_buffer_t* buf = (cuda_buffer_t*)args[i];
             ptr_values[i] = buf->ptr;
