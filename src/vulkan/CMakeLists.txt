@@ -28,18 +28,28 @@ if(Vulkan_FOUND)
         VULKAN_AVAILABLE=1
     )
 
-    # 查找 shaderc
-    find_library(SHADERC_LIB shaderc_shared
+    # 查找 shaderc（不同发行版库名可能是 shaderc_shared 或 shaderc）
+    find_library(SHADERC_LIB
+        NAMES shaderc_shared shaderc
         HINTS
             /usr/lib
             /usr/local/lib
             "C:/VulkanSDK/*/Lib"
     )
+    find_path(SHADERC_INCLUDE_DIR shaderc/shaderc.h
+        HINTS
+            /usr/include
+            /usr/local/include
+            "C:/VulkanSDK/*/Include"
+    )
 
-    if(SHADERC_LIB)
+    if(SHADERC_LIB AND SHADERC_INCLUDE_DIR)
         target_compile_definitions(ace_be_vulkan PRIVATE SHADERC_AVAILABLE=1)
+        target_include_directories(ace_be_vulkan PRIVATE ${SHADERC_INCLUDE_DIR})
         target_link_libraries(ace_be_vulkan PRIVATE ${SHADERC_LIB})
-        message(STATUS "shaderc found - Vulkan backend will support SPIR-V compilation")
+        message(STATUS "shaderc found (${SHADERC_LIB}) - Vulkan backend will support SPIR-V compilation")
+    elseif(SHADERC_LIB)
+        message(STATUS "shaderc library found but shaderc/shaderc.h missing - SPIR-V compilation disabled")
     else()
         message(STATUS "shaderc not found - Vulkan backend will work but cannot compile shaders")
     endif()

@@ -101,7 +101,7 @@ make -j4
   - CMake 会自动搜索 `/usr`、`/usr/local/cuda` 和 `/usr/local/cuda-*`；如安装在其他目录，使用 `-DCUDAToolkit_ROOT=/path/to/cuda` 指定。编译 CUDA 后端不需要 `nvcc`，只需要 `cuda.h`、NVRTC 和驱动库。
 - **HIP**: AMD ROCm/HIP（包含 `hip/hip_runtime.h`、`hip/hiprtc.h`、`libamdhip64`、`libhiprtc`），默认搜索 `/opt/rocm`；也可用 `-DHIP_ROOT_DIR=/path/to/rocm` 指定。
 - **OpenCL**: OpenCL SDK
-- **Vulkan**: Vulkan SDK + shaderc
+- **Vulkan**: Vulkan 开发头文件 + shaderc。Ubuntu/Debian 可安装：`sudo apt-get update && sudo apt-get install -y libvulkan-dev libshaderc-dev`（可选 `vulkan-tools` 用于 `vulkaninfo`）。
 
 ## 运行测试
 
@@ -129,13 +129,13 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `Example_UserKernels` | 用户内核示例 | 每设备 |
 | `Demo_CPP` | C++ 示例 | 每设备 |
 
-当前环境（CPU + NVIDIA CUDA + HIP + OpenCL）已验证 **9/9 通过**：
+当前环境（CPU + NVIDIA CUDA + HIP + OpenCL + Vulkan）已验证 **9/9 通过**：
 - `API_Test`：6/6
-- `Memory_Test`：20/20（5 用例 × 4 设备）
-- `Kernel_Test`：40/40（10 用例 × 4 设备）
-- `Data_Type_Test`：36/36（9 dtype × 4 设备，覆盖 540 个 dtype/操作组合）
-- `LLM_Kernel_Test`：12/12（3 dtype × 4 设备，4 个 LLM 内核）
-- `MultiDevice_Test`：1/1（跨 CPU/CUDA/OpenCL/HIP 拷贝与执行）
+- `Memory_Test`：40/40
+- `Kernel_Test`：80/80
+- `Data_Type_Test`：72/72
+- `LLM_Kernel_Test`：24/24
+- `MultiDevice_Test`：1/1
 
 ## 示例程序
 

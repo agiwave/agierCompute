@@ -46,8 +46,58 @@ static ace_error_t compile_spirv(const char* glsl_src, uint32_t** spirv_out, siz
 
 #endif /* SHADERC_AVAILABLE */
 
+static ace_error_t create_pipeline_for_block(vk_device_internal_t* d, vk_cached_kernel_t* k,
+                                               const uint32_t block[3]) {
+    uint32_t spec_data[3] = {
+        block[0] ? block[0] : 1,
+        block[1] ? block[1] : 1,
+        block[2] ? block[2] : 1
+    };
+    VkSpecializationMapEntry entries[3] = {
+        { 0, 0 * sizeof(uint32_t), sizeof(uint32_t) },
+        { 1, 1 * sizeof(uint32_t), sizeof(uint32_t) },
+        { 2, 2 * sizeof(uint32_t), sizeof(uint32_t) }
+    };
+    VkSpecializationInfo spec_info = {
+        .mapEntryCount = 3,
+        .pMapEntries = entries,
+        .dataSize = sizeof(spec_data),
+        .pData = spec_data
+    };
+
+    VkPipelineShaderStageCreateInfo stage_info = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+        .module = k->shader,
+        .pName = "main",
+        .pSpecializationInfo = &spec_info
+    };
+
+    VkComputePipelineCreateInfo pipeline_info = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = stage_info,
+        .layout = k->layout
+    };
+
+    VkPipeline new_pipeline = VK_NULL_HANDLE;
+    VkResult result = vkCreateComputePipelines(d->dev->device, VK_NULL_HANDLE, 1,
+                                               &pipeline_info, NULL, &new_pipeline);
+    if (result != VK_SUCCESS) {
+        return ACE_ERROR_COMPILE;
+    }
+
+    if (k->pipeline) {
+        vkDestroyPipeline(d->dev->device, k->pipeline, NULL);
+    }
+    k->pipeline = new_pipeline;
+    k->block[0] = spec_data[0];
+    k->block[1] = spec_data[1];
+    k->block[2] = spec_data[2];
+    return ACE_OK;
+}
+
 static ace_error_t create_pipeline(vk_device_internal_t* d, ace_kernel_def_t* kernel_def,
-                                    int* n_buffers, int* n_scalars) {
+                                    int* n_buffers, int* n_scalars, const uint32_t block[3]) {
     if (d->kernel_count >= MAX_CACHED_KERNELS) return ACE_ERROR_COMPILE;
 
     vk_cached_kernel_t* k = &d->kernels[d->kernel_count];
@@ -205,28 +255,15 @@ static ace_error_t create_pipeline(vk_device_internal_t* d, ace_kernel_def_t* ke
         return ACE_ERROR_COMPILE;
     }
 
-    /* 创建 Compute Pipeline */
-    VkPipelineShaderStageCreateInfo stage_info = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-        .module = k->shader,
-        .pName = "main"
-    };
-
-    VkComputePipelineCreateInfo pipeline_info = {
-        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = stage_info,
-        .layout = k->layout
-    };
-
-    result = vkCreateComputePipelines(d->dev->device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &k->pipeline);
-    if (result != VK_SUCCESS) {
+    /* 创建 Compute Pipeline（通过 specialization constants 设置工作组大小） */
+    ace_error_t pipeline_err = create_pipeline_for_block(d, k, block);
+    if (pipeline_err != ACE_OK) {
         vkDestroyPipelineLayout(d->dev->device, k->layout, NULL);
         vkDestroyDescriptorSetLayout(d->dev->device, k->desc_layout, NULL);
         vkDestroyShaderModule(d->dev->device, k->shader, NULL);
         free(k->name);
         free(k->src);
-        return ACE_ERROR_COMPILE;
+        return pipeline_err;
     }
 
     /* 创建 Descriptor Pool 和 Set */
@@ -296,11 +333,17 @@ ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
     int kernel_id = kernel_def->id * 16 + kernel_def->dtype;
     vk_cached_kernel_t* k = find_cached_kernel(d, kernel_id);
 
+    uint32_t block[3] = {
+        (uint32_t)(cfg->block[0] ? cfg->block[0] : 1),
+        (uint32_t)(cfg->block[1] ? cfg->block[1] : 1),
+        (uint32_t)(cfg->block[2] ? cfg->block[2] : 1)
+    };
+
     int n_buffers = 0, n_scalars = 0;
 
     /* 如果未缓存，创建 pipeline */
     if (!k) {
-        ace_error_t err = create_pipeline(d, kernel_def, &n_buffers, &n_scalars);
+        ace_error_t err = create_pipeline(d, kernel_def, &n_buffers, &n_scalars, block);
         if (err != ACE_OK) {
             return err;
         }
@@ -308,6 +351,12 @@ ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
     } else {
         n_buffers = k->n_buffers;
         n_scalars = k->n_scalars;
+        if (k->block[0] != block[0] || k->block[1] != block[1] || k->block[2] != block[2]) {
+            ace_error_t err = create_pipeline_for_block(d, k, block);
+            if (err != ACE_OK) {
+                return err;
+            }
+        }
     }
 
     /* 获取数据类型 */
@@ -398,10 +447,11 @@ ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
             0, push_size, push_data);
     }
 
-    uint32_t groups = (uint32_t)((cfg->grid[0] * cfg->block[0] + 255) / 256);
-    vkCmdDispatch(cmd, groups, 1, 1);
+    vkCmdDispatch(cmd, (uint32_t)cfg->grid[0], (uint32_t)cfg->grid[1], (uint32_t)cfg->grid[2]);
 
-    vkEndCommandBuffer(cmd);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        return ACE_ERROR_LAUNCH;
+    }
 
     VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -409,7 +459,13 @@ ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
         .pCommandBuffers = &cmd
     };
 
-    vkQueueSubmit(d->dev->queue, 1, &submit, fence);
+    if (vkQueueSubmit(d->dev->queue, 1, &submit, fence) != VK_SUCCESS) {
+        return ACE_ERROR_LAUNCH;
+    }
+    /* 当前运行时默认同步，保证 buffer_read 和后续 launch 能看到结果。 */
+    if (vkWaitForFences(d->dev->device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        return ACE_ERROR_LAUNCH;
+    }
 
     /* 更新命令缓冲索引 */
     d->cmd_buffer_index = (cmd_idx + 1) % MAX_CMD_BUFFERS;

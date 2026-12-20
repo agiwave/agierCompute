@@ -151,7 +151,7 @@
 - `MultiDevice_Test`：1/1 通过（CPU/CUDA/OpenCL/HIP 跨设备拷贝与内核执行）
 - 示例测试：`Example_DeviceEnum`、`Example_UserKernels`、`Demo_CPP` 均通过
 
-> Vulkan 后端因当前环境缺少 Vulkan SDK/shaderc 未构建，本轮未验证 Vulkan。
+> Vulkan 后端已在当前环境构建并验证：9/9 测试通过（使用本地安装的 `libvulkan-dev` + `libshaderc-dev`；官方 apt 包同样适用）。
 
 ### 后端测试覆盖
 - CPU: ✅ 通过（单线程静态模板执行）

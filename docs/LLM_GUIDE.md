@@ -148,7 +148,7 @@ ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size);
 
 - **共享内存与屏障**：已支持 `ACE_SHARED(type, name, count)` 和 `BARRIER()`，覆盖 CUDA/HIP/OpenCL/CPU。CPU 后端在检测到这两个原语时自动切换为块级调度（每个 block 用 OpenMP 线程组执行，默认共享缓冲区 256KB，可用 `cfg.shared_mem` 调整）；未启用 OpenMP 构建的 CPU 后端会返回错误。OpenCL 动态本地内存和 Vulkan 共享内存仍需后续补齐。
 - **warp/子组原语与 Tensor Core**：尚未提供 `__shfl_*`、WMMA/MMA、subgroup、atomic 等可移植封装；若 strata 内核依赖这些高级指令，需要后续增加跨后端操作表或后端专用内核入口。
-- **Vulkan**：当前环境缺少 Vulkan SDK/shaderc，未构建和验证。
+- **Vulkan**：当前环境已构建并验证（`libvulkan-dev` + `libshaderc-dev`）；`ACE_SHARED`/`BARRIER()` 仍需后续补齐。
 - **OpenCL FP16**：设备不支持 `cl_khr_fp16` 时使用 `ushort` 模拟转换，性能和精度不同于原生 FP16。
 - **异步/流**：现有多数后端调用后会同步等待；高吞吐流水线需要后续的 stream/event 支持。
 - **大 tensor 跨设备拷贝**：当前通过主机一次性暂存，极大张量需要后续分块/peer copy 支持。

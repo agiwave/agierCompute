@@ -77,6 +77,10 @@ static int inject_lt(char* buf, const dtype_info_t* type) {
     if (!type->needs_emulation) {
         return sprintf(buf, "#define klt(a, b) ((a) < (b))\n");
     }
+    if (type->fn_to_f32) {
+        return sprintf(buf, "bool klt(%s a, %s b) { return %s(a) < %s(b); }\n",
+                       type->name, type->name, type->fn_to_f32, type->fn_to_f32);
+    }
     return sprintf(buf, "bool klt(%s a, %s b) { return (a) < (b); }\n",
                    type->name, type->name);
 }
@@ -84,6 +88,10 @@ static int inject_lt(char* buf, const dtype_info_t* type) {
 static int inject_le(char* buf, const dtype_info_t* type) {
     if (!type->needs_emulation) {
         return sprintf(buf, "#define kle(a, b) ((a) <= (b))\n");
+    }
+    if (type->fn_to_f32) {
+        return sprintf(buf, "bool kle(%s a, %s b) { return %s(a) <= %s(b); }\n",
+                       type->name, type->name, type->fn_to_f32, type->fn_to_f32);
     }
     return sprintf(buf, "bool kle(%s a, %s b) { return (a) <= (b); }\n",
                    type->name, type->name);
@@ -93,6 +101,10 @@ static int inject_gt(char* buf, const dtype_info_t* type) {
     if (!type->needs_emulation) {
         return sprintf(buf, "#define kgt(a, b) ((a) > (b))\n");
     }
+    if (type->fn_to_f32) {
+        return sprintf(buf, "bool kgt(%s a, %s b) { return %s(a) > %s(b); }\n",
+                       type->name, type->name, type->fn_to_f32, type->fn_to_f32);
+    }
     return sprintf(buf, "bool kgt(%s a, %s b) { return (a) > (b); }\n",
                    type->name, type->name);
 }
@@ -100,6 +112,10 @@ static int inject_gt(char* buf, const dtype_info_t* type) {
 static int inject_ge(char* buf, const dtype_info_t* type) {
     if (!type->needs_emulation) {
         return sprintf(buf, "#define kge(a, b) ((a) >= (b))\n");
+    }
+    if (type->fn_to_f32) {
+        return sprintf(buf, "bool kge(%s a, %s b) { return %s(a) >= %s(b); }\n",
+                       type->name, type->name, type->fn_to_f32, type->fn_to_f32);
     }
     return sprintf(buf, "bool kge(%s a, %s b) { return (a) >= (b); }\n",
                    type->name, type->name);
@@ -109,6 +125,10 @@ static int inject_eq(char* buf, const dtype_info_t* type) {
     if (!type->needs_emulation) {
         return sprintf(buf, "#define keq(a, b) ((a) == (b))\n");
     }
+    if (type->fn_to_f32) {
+        return sprintf(buf, "bool keq(%s a, %s b) { return %s(a) == %s(b); }\n",
+                       type->name, type->name, type->fn_to_f32, type->fn_to_f32);
+    }
     return sprintf(buf, "bool keq(%s a, %s b) { return (a) == (b); }\n",
                    type->name, type->name);
 }
@@ -116,6 +136,10 @@ static int inject_eq(char* buf, const dtype_info_t* type) {
 static int inject_ne(char* buf, const dtype_info_t* type) {
     if (!type->needs_emulation) {
         return sprintf(buf, "#define kne(a, b) ((a) != (b))\n");
+    }
+    if (type->fn_to_f32) {
+        return sprintf(buf, "bool kne(%s a, %s b) { return %s(a) != %s(b); }\n",
+                       type->name, type->name, type->fn_to_f32, type->fn_to_f32);
     }
     return sprintf(buf, "bool kne(%s a, %s b) { return (a) != (b); }\n",
                    type->name, type->name);

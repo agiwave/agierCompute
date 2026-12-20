@@ -51,6 +51,7 @@ typedef struct {
     VkDescriptorSet desc_set;
     int n_buffers;
     int n_scalars;
+    uint32_t block[3];     /* 当前 pipeline 使用的 specialization 常量（工作组大小） */
 } vk_cached_kernel_t;
 
 #define MAX_CACHED_KERNELS 64

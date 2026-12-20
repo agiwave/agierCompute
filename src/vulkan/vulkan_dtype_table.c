@@ -114,15 +114,15 @@ void vk_dtype_table_init(vk_dtype_table_t* table, const vk_device_features_t* fe
         .extensions = native_fp16 ? EXT_FP16 : EXT_EMU,
         .type_def = FP16_DEF,
         .k_zero = native_fp16 ? "#define K_ZERO float16_t(0)" : "#define K_ZERO uint16_t(0)",
-        .k_one = native_fp16 ? "#define K_ONE float16_t(1)" : "#define K_ONE uint16_t(1)",
-        .k_neg_one = native_fp16 ? "#define K_NEG_ONE float16_t(-1)" : "#define K_NEG_ONE uint16_t(-1)",
+        .k_one = native_fp16 ? "#define K_ONE float16_t(1)" : "#define K_ONE f32_to_f16(1.0)",
+        .k_neg_one = native_fp16 ? "#define K_NEG_ONE float16_t(-1)" : "#define K_NEG_ONE f32_to_f16(-1.0)",
         .fn_to_f32 = "f16_to_f32", .fn_from_f32 = "f32_to_f16",
         .size = 2, .needs_emulation = !native_fp16
     };
     table->entries[ACE_DTYPE_BFLOAT16] = (dtype_info_t){
         .dtype = ACE_DTYPE_BFLOAT16, .name = "uint16_t", .extensions = EXT_EMU,
         .type_def = BF16_DEF, .k_zero = "#define K_ZERO uint16_t(0)",
-        .k_one = "#define K_ONE uint16_t(1)", .k_neg_one = "#define K_NEG_ONE uint16_t(-1)",
+        .k_one = "#define K_ONE f32_to_bf16(1.0)", .k_neg_one = "#define K_NEG_ONE f32_to_bf16(-1.0)",
         .fn_to_f32 = "bf16_to_f32", .fn_from_f32 = "f32_to_bf16",
         .size = 2, .needs_emulation = 1
     };
