@@ -79,6 +79,8 @@ ace_error_t cuda_mem_alloc(void* dev, size_t size, void** ptr);
 void cuda_mem_free(void* dev, void* ptr);
 ace_error_t cuda_mem_write(void* dev, void* dst, const void* src, size_t size);
 ace_error_t cuda_mem_read(void* dev, void* dst, const void* src, size_t size);
+ace_error_t cuda_mem_copy(void* dev, void* dst, const void* src,
+                          size_t dst_offset, size_t src_offset, size_t size);
 ace_error_t cuda_finish(void* dev);
 
 /* ============================================================================

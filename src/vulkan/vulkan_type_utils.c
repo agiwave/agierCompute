@@ -113,7 +113,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     body[body_len] = '\0';
 
     /* 构建基础 GLSL 代码 */
-    size_t len = 4096 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
+    size_t len = 8192 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(type->extensions) + strlen(type->type_def) + strlen(body);
     char* out = (char*)malloc(len);
 
@@ -126,9 +126,37 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s"
         "%s"
         "%s"
-        "#define GID int(gl_GlobalInvocationID.x)\n"
-        "#define LID int(gl_LocalInvocationID.x)\n"
-        "#define BSIZE 256\n"
+        "#define GID_X int(gl_GlobalInvocationID.x)\n"
+        "#define GID_Y int(gl_GlobalInvocationID.y)\n"
+        "#define GID_Z int(gl_GlobalInvocationID.z)\n"
+        "#define GID (GID_X + int(gl_NumWorkGroups.x * gl_WorkGroupSize.x) * (GID_Y + int(gl_NumWorkGroups.y * gl_WorkGroupSize.y) * GID_Z))\n"
+        "#define LID_X int(gl_LocalInvocationID.x)\n"
+        "#define LID_Y int(gl_LocalInvocationID.y)\n"
+        "#define LID_Z int(gl_LocalInvocationID.z)\n"
+        "#define LID (LID_X + int(gl_WorkGroupSize.x) * (LID_Y + int(gl_WorkGroupSize.y) * LID_Z))\n"
+        "#define BID_X int(gl_WorkGroupID.x)\n"
+        "#define BID_Y int(gl_WorkGroupID.y)\n"
+        "#define BID_Z int(gl_WorkGroupID.z)\n"
+        "#define BID (BID_X + int(gl_NumWorkGroups.x) * (BID_Y + int(gl_NumWorkGroups.y) * BID_Z))\n"
+        "#define BSIZE_X int(gl_WorkGroupSize.x)\n"
+        "#define BSIZE_Y int(gl_WorkGroupSize.y)\n"
+        "#define BSIZE_Z int(gl_WorkGroupSize.z)\n"
+        "#define BSIZE (BSIZE_X * BSIZE_Y * BSIZE_Z)\n"
+        "#define GRID_X int(gl_NumWorkGroups.x)\n"
+        "#define GRID_Y int(gl_NumWorkGroups.y)\n"
+        "#define GRID_Z int(gl_NumWorkGroups.z)\n"
+        "#define NBLOCKS (GRID_X * GRID_Y * GRID_Z)\n"
+        "#define k_to_float(x) float(x)\n"
+        "#define k_from_float(x) T(x)\n"
+        "#define kexp(x) exp(float(x))\n"
+        "#define ksqrt(x) sqrt(float(x))\n"
+        "#define krsqrt(x) inversesqrt(float(x))\n"
+        "#define ktanh(x) tanh(float(x))\n"
+        "#define klog(x) log(float(x))\n"
+        "#define kpow(x, y) pow(float(x), float(y))\n"
+        "#define kabs(x) abs(float(x))\n"
+        "#define kmax(a, b) max(float(a), float(b))\n"
+        "#define kmin(a, b) min(float(a), float(b))\n"
         "#define BARRIER() barrier()\n"
         "%s\n%s\n%s\n"
         "void main() {\n"

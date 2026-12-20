@@ -107,31 +107,35 @@ make -j4
 
 ```bash
 cd build
-ctest --output-on-failure      # 所有测试（7 项）
-ctest -L Core                  # 仅核心测试（API/内存/内核/数据类型）
-ctest -R Kernel_Test           # 单个测试
+ctest --output-on-failure      # 所有测试（9 项）
+ctest -L Core                  # 仅核心测试（API/内存/内核/数据类型/LLM/多设备）
+ctest -R LLM_Kernel_Test       # 单个测试
 ./bin/benchmark                # 性能基准测试（手动运行）
 ```
 
 ### 测试体系
 
-测试按职责划分为 4 个核心可执行文件和 3 个示例测试：
+测试按职责划分为 6 个核心可执行文件和 3 个示例测试：
 
 | 测试 | 说明 | 设备覆盖 |
 |------|------|----------|
 | `API_Test` | C API 约定：设备枚举、dtype 辅助函数、错误字符串、内存/内核参数校验 | 全局 |
-| `Memory_Test` | 1B~1MB 读写、部分读写、多 buffer 隔离、分配复用 | 每设备 |
-| `Kernel_Test` | 二元运算、标量参数、fill/copy、激活/数学函数、边界 guard、自定义 launch、缓存重复调用 | 每设备 |
+| `Memory_Test` | 1B~1MB 读写、部分读写、多 buffer 隔离、分配复用、缓冲区拷贝与越界检查 | 每设备 |
+| `Kernel_Test` | 二元运算、标量参数、fill/copy、激活/数学函数、边界 guard、自定义 launch、缓存重复调用、2D/3D 索引一致性 | 每设备 |
 | `Data_Type_Test` | 9 种 dtype × 15 种操作（算术、比较、SCALE 等）矩阵 | 每设备 |
+| `LLM_Kernel_Test` | RMSNorm、SwiGLU、softmax、行向量线性层；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `MultiDevice_Test` | 跨设备缓冲区拷贝、各设备内核执行、设备间数据互操作 | 全局（多设备） |
 | `Example_DeviceEnum` | 设备枚举示例 | 全局 |
 | `Example_UserKernels` | 用户内核示例 | 每设备 |
 | `Demo_CPP` | C++ 示例 | 每设备 |
 
-当前环境（CPU + NVIDIA CUDA + HIP + OpenCL）已验证 **7/7 通过**：
+当前环境（CPU + NVIDIA CUDA + HIP + OpenCL）已验证 **9/9 通过**：
 - `API_Test`：6/6
-- `Memory_Test`：16/16（4 用例 × 4 设备）
-- `Kernel_Test`：32/32（8 用例 × 4 设备）
+- `Memory_Test`：20/20（5 用例 × 4 设备）
+- `Kernel_Test`：36/36（9 用例 × 4 设备）
 - `Data_Type_Test`：36/36（9 dtype × 4 设备，覆盖 540 个 dtype/操作组合）
+- `LLM_Kernel_Test`：12/12（3 dtype × 4 设备，4 个 LLM 内核）
+- `MultiDevice_Test`：1/1（跨 CPU/CUDA/OpenCL/HIP 拷贝与执行）
 
 ## 示例程序
 
@@ -149,7 +153,18 @@ ctest -R Kernel_Test           # 单个测试
 | `GID` | 全局线程 ID |
 | `LID` | 局部线程 ID |
 | `BSIZE` | 工作组大小 |
-| `BARRIER()` | 屏障同步 |
+| `GID_X / GID_Y / GID_Z` | 3D 全局线程坐标，所有后端一致 |
+| `LID_X / LID_Y / LID_Z` | 3D 局部线程坐标 |
+| `BID_X / BID_Y / BID_Z` | 3D 工作组坐标 |
+| `BSIZE_X / BSIZE_Y / BSIZE_Z` | 工作组各维大小；`BSIZE` 为总线程数 |
+| `GRID_X / GRID_Y / GRID_Z` | 网格各维大小；`NBLOCKS` 为总工作组数 |
+| `BARRIER()` | 屏障同步（当前 CPU 后端为空实现，共享内存支持规划中） |
+
+### LLM 内核辅助函数
+
+- 类型转换：`k_to_float(x)`、`k_from_float(x)`，在 FLOAT16/BFLOAT16/整数上统一转为 FP32 累加后再写回 `T`。
+- 数学函数：`kexp`、`ksqrt`、`krsqrt`、`ktanh`、`klog`、`kpow`、`kabs`、`kmax`、`kmin`。
+- FLOAT32/FLOAT16/BFLOAT16 均可使用同一份 `ACE_KERNEL` 代码，详见 [LLM 内核开发指南](docs/LLM_GUIDE.md)。
 
 ## 架构
 
@@ -203,6 +218,8 @@ ctest -R Kernel_Test           # 单个测试
 ## 文档
 
 - [API 参考](docs/API.md) - 完整 API 文档
+- [LLM 内核开发指南](docs/LLM_GUIDE.md) - LLM 常用内核模式、多设备数据搬运与限制
+- [完善路线图](docs/ROADMAP.md) - 面向 LLM 推理和多设备支持的后续计划
 - [后端状态](docs/BACKEND_STATUS.md) - 各后端实现状态和测试报告
 
 ## 许可证

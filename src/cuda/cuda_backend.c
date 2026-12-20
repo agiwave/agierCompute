@@ -18,6 +18,7 @@ static ace_backend_ops_t cuda_ops = {
     .mem_free = cuda_mem_free,
     .mem_write = cuda_mem_write,
     .mem_read = cuda_mem_read,
+    .mem_copy = cuda_mem_copy,
     .finish = cuda_finish,
     .kernel_launch = cuda_kernel_launch,
 };

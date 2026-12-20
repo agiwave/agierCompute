@@ -82,6 +82,8 @@ ace_error_t ocl_mem_alloc(void* dev, size_t size, void** ptr);
 void ocl_mem_free(void* dev, void* ptr);
 ace_error_t ocl_mem_write(void* dev, void* dst, const void* src, size_t size);
 ace_error_t ocl_mem_read(void* dev, void* dst, const void* src, size_t size);
+ace_error_t ocl_mem_copy(void* dev, void* dst, const void* src,
+                         size_t dst_offset, size_t src_offset, size_t size);
 ace_error_t ocl_finish(void* dev);
 
 /* ============================================================================

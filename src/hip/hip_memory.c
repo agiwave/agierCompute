@@ -57,6 +57,19 @@ ace_error_t hip_mem_read(void* dev, void* dst, const void* src, size_t size) {
         ? ACE_OK : ACE_ERROR_IO;
 }
 
+ace_error_t hip_mem_copy(void* dev, void* dst, const void* src,
+                         size_t dst_offset, size_t src_offset, size_t size) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_buffer_t* dbuf = (hip_buffer_t*)dst;
+    hip_buffer_t* sbuf = (hip_buffer_t*)src;
+    if (!d || !dbuf || !sbuf || !dbuf->ptr || !sbuf->ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+    return (hipMemcpy((unsigned char*)dbuf->ptr + dst_offset,
+                      (const unsigned char*)sbuf->ptr + src_offset,
+                      size, hipMemcpyDeviceToDevice) == hipSuccess)
+        ? ACE_OK : ACE_ERROR_IO;
+}
+
 ace_error_t hip_finish(void* dev) {
     hip_device_t* d = (hip_device_t*)dev;
     if (!d) return ACE_ERROR_DEVICE;

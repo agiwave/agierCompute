@@ -27,23 +27,63 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
     size_t body_len = body_end - body_start - 1;
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 4096 +
+    size_t total_len = strlen(name) + body_len + 8192 +
                        strlen(type->headers) + strlen(type->k_zero);
     char* out = (char*)malloc(total_len);
+
+    char conv_macros[512];
+    if (type->fn_to_f32 && type->fn_from_f32) {
+        snprintf(conv_macros, sizeof(conv_macros),
+                 "#define k_to_float(x) %s((x))\n"
+                 "#define k_from_float(x) %s((x))\n",
+                 type->fn_to_f32, type->fn_from_f32);
+    } else {
+        snprintf(conv_macros, sizeof(conv_macros),
+                 "#define k_to_float(x) ((float)(x))\n"
+                 "#define k_from_float(x) ((T)(x))\n");
+    }
 
     snprintf(out, total_len,
         "%s"
         "%s\n%s\n%s\n"
         "#define T %s\n"
-        "#define GID (blockIdx.x * blockDim.x + threadIdx.x)\n"
-        "#define LID threadIdx.x\n"
-        "#define BSIZE blockDim.x\n"
+        "#define GID_X ((int)(blockIdx.x * blockDim.x + threadIdx.x))\n"
+        "#define GID_Y ((int)(blockIdx.y * blockDim.y + threadIdx.y))\n"
+        "#define GID_Z ((int)(blockIdx.z * blockDim.z + threadIdx.z))\n"
+        "#define GID (GID_X + ((int)(gridDim.x * blockDim.x)) * (GID_Y + ((int)(gridDim.y * blockDim.y)) * GID_Z))\n"
+        "#define LID_X ((int)threadIdx.x)\n"
+        "#define LID_Y ((int)threadIdx.y)\n"
+        "#define LID_Z ((int)threadIdx.z)\n"
+        "#define LID (LID_X + ((int)blockDim.x) * (LID_Y + ((int)blockDim.y) * LID_Z))\n"
+        "#define BID_X ((int)blockIdx.x)\n"
+        "#define BID_Y ((int)blockIdx.y)\n"
+        "#define BID_Z ((int)blockIdx.z)\n"
+        "#define BID (BID_X + ((int)gridDim.x) * (BID_Y + ((int)gridDim.y) * BID_Z))\n"
+        "#define BSIZE_X ((int)blockDim.x)\n"
+        "#define BSIZE_Y ((int)blockDim.y)\n"
+        "#define BSIZE_Z ((int)blockDim.z)\n"
+        "#define BSIZE (BSIZE_X * BSIZE_Y * BSIZE_Z)\n"
+        "#define GRID_X ((int)gridDim.x)\n"
+        "#define GRID_Y ((int)gridDim.y)\n"
+        "#define GRID_Z ((int)gridDim.z)\n"
+        "#define NBLOCKS (GRID_X * GRID_Y * GRID_Z)\n"
+        "%s"
+        "#define kexp(x) expf(x)\n"
+        "#define ksqrt(x) sqrtf(x)\n"
+        "#define krsqrt(x) rsqrtf(x)\n"
+        "#define ktanh(x) tanhf(x)\n"
+        "#define klog(x) logf(x)\n"
+        "#define kpow(x, y) powf((x), (y))\n"
+        "#define kabs(x) fabsf(x)\n"
+        "#define kmax(a, b) fmaxf((a), (b))\n"
+        "#define kmin(a, b) fminf((a), (b))\n"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
         type->k_one,
         type->k_neg_one,
         type->name,
+        conv_macros,
         name, strchr(src, '(')
     );
 

@@ -102,6 +102,9 @@ typedef struct {
     void (*mem_free)(void* dev, void* ptr);
     ace_error_t (*mem_write)(void* dev, void* dst, const void* src, size_t size);
     ace_error_t (*mem_read)(void* dev, void* dst, const void* src, size_t size);
+    /* Same-device buffer-to-buffer copy (optional; NULL falls back to staging). */
+    ace_error_t (*mem_copy)(void* dev, void* dst, const void* src,
+                            size_t dst_offset, size_t src_offset, size_t size);
     ace_error_t (*finish)(void* dev);  /* 同步等待 */
     
     /* 内核执行：后端负责编译和缓存 */

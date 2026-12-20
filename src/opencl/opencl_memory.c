@@ -45,6 +45,18 @@ ace_error_t ocl_mem_read(void* dev, void* dst, const void* src, size_t size) {
     return (err == CL_SUCCESS) ? ACE_OK : ACE_ERROR_IO;
 }
 
+ace_error_t ocl_mem_copy(void* dev, void* dst, const void* src,
+                         size_t dst_offset, size_t src_offset, size_t size) {
+    ocl_device_t* d = (ocl_device_t*)dev;
+    ocl_buffer_t* dbuf = (ocl_buffer_t*)dst;
+    ocl_buffer_t* sbuf = (ocl_buffer_t*)src;
+    if (!d || !dbuf || !sbuf) return ACE_ERROR_DEVICE;
+    cl_int err = clEnqueueCopyBuffer(d->queue, sbuf->mem, dbuf->mem,
+                                     src_offset, dst_offset, size, 0, NULL, NULL);
+    if (err == CL_SUCCESS) err = clFinish(d->queue);
+    return (err == CL_SUCCESS) ? ACE_OK : ACE_ERROR_IO;
+}
+
 ace_error_t ocl_finish(void* dev) {
     ocl_device_t* d = (ocl_device_t*)dev;
     if (!d || !d->queue) return ACE_ERROR_DEVICE;

@@ -18,6 +18,7 @@ static ace_backend_ops_t ocl_ops = {
     .mem_free = ocl_mem_free,
     .mem_write = ocl_mem_write,
     .mem_read = ocl_mem_read,
+    .mem_copy = ocl_mem_copy,
     .finish = ocl_finish,
     .kernel_launch = ocl_kernel_launch,
 };

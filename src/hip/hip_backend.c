@@ -17,6 +17,7 @@ static ace_backend_ops_t hip_ops = {
     .mem_free = hip_mem_free,
     .mem_write = hip_mem_write,
     .mem_read = hip_mem_read,
+    .mem_copy = hip_mem_copy,
     .finish = hip_finish,
     .kernel_launch = hip_kernel_launch,
 };

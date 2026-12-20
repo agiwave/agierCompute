@@ -135,6 +135,14 @@ static ace_error_t cpu_mem_read(void* dev, void* dst, const void* src, size_t si
     return ACE_OK;
 }
 
+static ace_error_t cpu_mem_copy(void* dev, void* dst, const void* src,
+                                size_t dst_offset, size_t src_offset, size_t size) {
+    (void)dev;
+    if (!dst || !src) return ACE_ERROR_INVALID;
+    memcpy((unsigned char*)dst + dst_offset, (const unsigned char*)src + src_offset, size);
+    return ACE_OK;
+}
+
 static ace_error_t cpu_finish(void* dev) {
     (void)dev;
     /* CPU 执行是同步的 */
@@ -173,6 +181,7 @@ static ace_backend_ops_t cpu_ops = {
     .mem_free = cpu_mem_free,
     .mem_write = cpu_mem_write,
     .mem_read = cpu_mem_read,
+    .mem_copy = cpu_mem_copy,
     .finish = cpu_finish,
     .kernel_launch = cpu_kernel_launch,
 };

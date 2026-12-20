@@ -21,41 +21,92 @@
 #define ACE_CPU_OPENMP_THRESHOLD 4096u
 #endif
 
+typedef struct {
+    size_t nx, ny, nz;
+    size_t bx, by, bz;
+    size_t gx, gy, gz;
+    size_t bsize, nblocks;
+} cpu_grid_t;
+
+static void cpu_fill_thread_info(ace_cpu_thread_info_t* info, size_t idx,
+                                 const cpu_grid_t* g) {
+    size_t x = idx % g->nx;
+    size_t rest = idx / g->nx;
+    size_t y = rest % g->ny;
+    size_t z = rest / g->ny;
+
+    size_t bx_id = x / g->bx;
+    size_t by_id = y / g->by;
+    size_t bz_id = z / g->bz;
+    size_t lx = x % g->bx;
+    size_t ly = y % g->by;
+    size_t lz = z % g->bz;
+
+    info->gid = (int)idx;
+    info->gid_x = (int)x;
+    info->gid_y = (int)y;
+    info->gid_z = (int)z;
+
+    info->lid_x = (int)lx;
+    info->lid_y = (int)ly;
+    info->lid_z = (int)lz;
+    info->lid = (int)(lx + g->bx * (ly + g->by * lz));
+
+    info->bid_x = (int)bx_id;
+    info->bid_y = (int)by_id;
+    info->bid_z = (int)bz_id;
+    info->bid = (int)(bx_id + g->gx * (by_id + g->gy * bz_id));
+
+    info->bsize = (int)g->bsize;
+    info->bsize_x = (int)g->bx;
+    info->bsize_y = (int)g->by;
+    info->bsize_z = (int)g->bz;
+
+    info->nblocks = (int)g->nblocks;
+    info->grid_x = (int)g->gx;
+    info->grid_y = (int)g->gy;
+    info->grid_z = (int)g->gz;
+}
+
 static ace_error_t cpu_dispatch_impl(const ace_launch_config_t* cfg, void* kernel_ctx,
                                      void** args, ace_cpu_thread_fn_t thread_fn) {
     if (!cfg || !kernel_ctx || !thread_fn) return ACE_ERROR_INVALID;
 
-    size_t bx = cfg->block[0] ? cfg->block[0] : 1;
-    size_t by = cfg->block[1] ? cfg->block[1] : 1;
-    size_t bz = cfg->block[2] ? cfg->block[2] : 1;
-    size_t gx = cfg->grid[0] ? cfg->grid[0] : 1;
-    size_t gy = cfg->grid[1] ? cfg->grid[1] : 1;
-    size_t gz = cfg->grid[2] ? cfg->grid[2] : 1;
+    cpu_grid_t g;
+    g.bx = cfg->block[0] ? cfg->block[0] : 1;
+    g.by = cfg->block[1] ? cfg->block[1] : 1;
+    g.bz = cfg->block[2] ? cfg->block[2] : 1;
+    g.gx = cfg->grid[0] ? cfg->grid[0] : 1;
+    g.gy = cfg->grid[1] ? cfg->grid[1] : 1;
+    g.gz = cfg->grid[2] ? cfg->grid[2] : 1;
 
-    size_t nx = gx * bx;
-    size_t ny = gy * by;
-    size_t nz = gz * bz;
-    if (nx == 0 || ny == 0 || nz == 0) return ACE_OK;
+    g.nx = g.gx * g.bx;
+    g.ny = g.gy * g.by;
+    g.nz = g.gz * g.bz;
+    if (g.nx == 0 || g.ny == 0 || g.nz == 0) return ACE_OK;
 
-    size_t total = nx * ny * nz;
-    if (total / nx != ny * nz) return ACE_ERROR_INVALID;
+    size_t total = g.nx * g.ny * g.nz;
+    if (total / g.nx != g.ny * g.nz) return ACE_ERROR_INVALID;
+    g.bsize = g.bx * g.by * g.bz;
+    g.nblocks = g.gx * g.gy * g.gz;
 
 #ifdef ACE_CPU_USE_OPENMP
     if (total >= (size_t)ACE_CPU_OPENMP_THRESHOLD && total <= (size_t)LLONG_MAX) {
         long long total_ll = (long long)total;
         #pragma omp parallel for schedule(static)
         for (long long idx = 0; idx < total_ll; idx++) {
-            size_t ti = (size_t)idx;
-            size_t x = ti % nx;
-            thread_fn(kernel_ctx, args, (int)ti, (int)(x % bx), (int)bx);
+            ace_cpu_thread_info_t info;
+            cpu_fill_thread_info(&info, (size_t)idx, &g);
+            thread_fn(kernel_ctx, args, &info);
         }
         return ACE_OK;
     }
 #endif
 
     for (size_t idx = 0; idx < total; idx++) {
-        size_t x = idx % nx;
-        thread_fn(kernel_ctx, args, (int)idx, (int)(x % bx), (int)bx);
+        ace_cpu_thread_info_t info;
+        cpu_fill_thread_info(&info, idx, &g);
+        thread_fn(kernel_ctx, args, &info);
     }
     return ACE_OK;
 }

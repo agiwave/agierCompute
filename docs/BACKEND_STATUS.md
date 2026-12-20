@@ -141,11 +141,13 @@
 ## 测试状态
 
 当前环境（CPU + NVIDIA CUDA 13.1 + AMD HIP/ROCm + OpenCL）运行 `ctest`：
-**7/7 测试通过**，核心用例按设备统计如下：
+**9/9 测试通过**，核心用例按设备统计如下：
 - `API_Test`：6/6 通过
-- `Memory_Test`：16/16 通过（4 用例 × 4 设备）
-- `Kernel_Test`：32/32 通过（8 用例 × 4 设备）
+- `Memory_Test`：20/20 通过（5 用例 × 4 设备，含拷贝与越界检查）
+- `Kernel_Test`：36/36 通过（9 用例 × 4 设备，含 2D/3D 索引一致性）
 - `Data_Type_Test`：36/36 通过（9 dtype × 4 设备，540 个 dtype/操作组合）
+- `LLM_Kernel_Test`：12/12 通过（RMSNorm/SwiGLU/softmax/matvec × FLOAT32/FLOAT16/BFLOAT16 × 4 设备）
+- `MultiDevice_Test`：1/1 通过（CPU/CUDA/OpenCL/HIP 跨设备拷贝与内核执行）
 - 示例测试：`Example_DeviceEnum`、`Example_UserKernels`、`Demo_CPP` 均通过
 
 > Vulkan 后端因当前环境缺少 Vulkan SDK/shaderc 未构建，本轮未验证 Vulkan。
@@ -227,7 +229,15 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.1.0 (最新)
+### v1.2.0 (最新)
+- ✅ 统一 1D/2D/3D 索引语义：`GID_X/Y/Z`、`LID_X/Y/Z`、`BID_X/Y/Z`、`BSIZE`、`NBLOCKS`、`GRID_X/Y/Z`
+- ✅ 新增 LLM 类型转换与数学辅助函数：`k_to_float`、`k_from_float`、`kexp`、`krsqrt` 等
+- ✅ 新增 `ace_buffer_copy`（同设备后端直拷、跨设备自动经主机暂存）和缓冲区越界检查
+- ✅ 修复 CUDA 多设备上下文切换下内存读/写/释放的上下文选择
+- ✅ 新增 LLM 内核测试（RMSNorm/SwiGLU/softmax/行向量线性层）和多设备测试
+- ✅ 新增 `docs/LLM_GUIDE.md` 与 `docs/ROADMAP.md`
+
+### v1.1.0
 - ✅ 重构：将数据类型表从全局改为设备级别
   - CUDA: 根据计算能力动态初始化
   - OpenCL: 根据设备扩展支持动态初始化

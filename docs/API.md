@@ -148,7 +148,12 @@ ace_error_t ace_buffer_write(ace_buffer_t buf, const void* data, size_t size);
 
 /* 从设备读取数据（自动同步） */
 ace_error_t ace_buffer_read(ace_buffer_t buf, void* data, size_t size);
+
+/* 拷贝缓冲区数据（同设备后端直拷，跨设备经主机暂存） */
+ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size);
 ```
+
+读写与拷贝都会检查 `size <= buffer.size`，越界返回 `ACE_ERROR_INVALID`。
 
 **示例：**
 ```c
@@ -222,11 +227,15 @@ ace_error_t ace_finish(ace_device_t dev);
 ACE_KERNEL(name, code)
 ```
 
-**内核内建变量：**
-- `GID` - 全局线程 ID
-- `LID` - 局部线程 ID  
-- `BSIZE` - 工作组大小
-- `BARRIER()` - 屏障同步
+**内核内建变量与辅助函数：**
+- `GID` / `GID_X` / `GID_Y` / `GID_Z` - 全局线程 ID（1D/2D/3D 一致）
+- `LID` / `LID_X` / `LID_Y` / `LID_Z` - 局部线程 ID
+- `BID` / `BID_X` / `BID_Y` / `BID_Z` - 工作组 ID
+- `BSIZE` / `BSIZE_X` / `BSIZE_Y` / `BSIZE_Z` - 工作组大小
+- `GRID_X` / `GRID_Y` / `GRID_Z` / `NBLOCKS` - 网格大小
+- `k_to_float(x)` / `k_from_float(x)` - FP32 与内核数据类型转换
+- `kexp` / `klog` / `kpow` / `ksqrt` / `krsqrt` / `ktanh` / `kabs` / `kmax` / `kmin` - 通用数学函数
+- `BARRIER()` - 屏障同步（CPU 当前为空实现，共享内存支持规划中）
 
 **示例：**
 ```c

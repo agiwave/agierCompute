@@ -91,7 +91,8 @@ void ocl_dtype_table_init(ocl_dtype_table_t* table, const ocl_device_extensions_
         .k_zero = native_fp16 ? "#define K_ZERO ((half)0)" : "#define K_ZERO (ushort)0x0000",
         .k_one = native_fp16 ? "#define K_ONE ((half)1)" : "#define K_ONE (ushort)0x3C00",
         .k_neg_one = native_fp16 ? "#define K_NEG_ONE ((half)-1)" : "#define K_NEG_ONE (ushort)0xBC00",
-        .fn_to_f32 = "f16_to_f32", .fn_from_f32 = "f32_to_f16",
+        .fn_to_f32 = native_fp16 ? "(float)" : "f16_to_f32",
+        .fn_from_f32 = native_fp16 ? "(half)" : "f32_to_f16",
         .size = 2, .needs_emulation = !native_fp16
     };
     table->entries[ACE_DTYPE_BFLOAT16] = (dtype_info_t){

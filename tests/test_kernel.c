@@ -104,6 +104,31 @@ ACE_KERNEL(math_builtins,
     }
 )
 
+ACE_KERNEL(index_probe,
+    void index_probe(int n, T* out) {
+        if (GID < n) {
+            int base = GID * 17;
+            out[base + 0] = GID;
+            out[base + 1] = GID_X;
+            out[base + 2] = GID_Y;
+            out[base + 3] = GID_Z;
+            out[base + 4] = LID;
+            out[base + 5] = LID_X;
+            out[base + 6] = LID_Y;
+            out[base + 7] = LID_Z;
+            out[base + 8] = BID;
+            out[base + 9] = BID_X;
+            out[base + 10] = BID_Y;
+            out[base + 11] = BID_Z;
+            out[base + 12] = BSIZE;
+            out[base + 13] = NBLOCKS;
+            out[base + 14] = GRID_X;
+            out[base + 15] = GRID_Y;
+            out[base + 16] = GRID_Z;
+        }
+    }
+)
+
 /* ============================================================================
  * Helpers
  * ============================================================================ */
@@ -508,6 +533,74 @@ static int test_repeat_and_cache(ace_device_t dev, void* user_data) {
     return ACE_TEST_PASS;
 }
 
+static int run_index_probe(ace_device_t dev, ace_launch_config_t cfg) {
+    const size_t nx = cfg.grid[0] * cfg.block[0];
+    const size_t ny = cfg.grid[1] * cfg.block[1];
+    const size_t nz = cfg.grid[2] * cfg.block[2];
+    const size_t total = nx * ny * nz;
+    const size_t out_bytes = total * 17 * sizeof(int);
+    int* out = (int*)malloc(out_bytes);
+    if (!out) {
+        ace_test_failf(__FILE__, __LINE__, "host allocation failed");
+        return ACE_TEST_FAIL;
+    }
+    for (size_t i = 0; i < total * 17; i++) out[i] = -1;
+
+    ace_buffer_t bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, out_bytes, &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bout, out, out_bytes) == ACE_OK);
+
+    int arg_n = (int)total;
+    void* args[] = {&arg_n, bout};
+    int sizes[] = {sizeof(int), 0};
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_index_probe(), ACE_DTYPE_INT32,
+                                     &cfg, args, sizes, 2) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    memset(out, 0, out_bytes);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, out_bytes) == ACE_OK);
+
+    const size_t bsize = cfg.block[0] * cfg.block[1] * cfg.block[2];
+    const size_t nblocks = cfg.grid[0] * cfg.grid[1] * cfg.grid[2];
+    for (size_t idx = 0; idx < total; idx++) {
+        size_t x = idx % nx;
+        size_t rest = idx / nx;
+        size_t y = rest % ny;
+        size_t z = rest / ny;
+        size_t lx = x % cfg.block[0], ly = y % cfg.block[1], lz = z % cfg.block[2];
+        size_t bx = x / cfg.block[0], by = y / cfg.block[1], bz = z / cfg.block[2];
+        int expected[17] = {
+            (int)idx, (int)x, (int)y, (int)z,
+            (int)(lx + cfg.block[0] * (ly + cfg.block[1] * lz)),
+            (int)lx, (int)ly, (int)lz,
+            (int)(bx + cfg.grid[0] * (by + cfg.grid[1] * bz)),
+            (int)bx, (int)by, (int)bz,
+            (int)bsize, (int)nblocks,
+            (int)cfg.grid[0], (int)cfg.grid[1], (int)cfg.grid[2]
+        };
+        for (int k = 0; k < 17; k++) {
+            int actual = out[idx * 17 + k];
+            if (actual != expected[k]) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "gid %zu field %d: actual=%d expected=%d",
+                               idx, k, actual, expected[k]);
+                ace_buffer_free(bout);
+                free(out);
+                return ACE_TEST_FAIL;
+            }
+        }
+    }
+    ace_buffer_free(bout);
+    free(out);
+    return ACE_TEST_PASS;
+}
+
+static int test_multi_dim_indexing(ace_device_t dev, void* user_data) {
+    (void)user_data;
+    int rc = run_index_probe(dev, ace_launch_2d(6, 4, 3, 2));
+    if (rc != ACE_TEST_PASS) return rc;
+    return run_index_probe(dev, ace_launch_3d(4, 2, 2, 2, 1, 2));
+}
+
 static int test_large_dispatch(ace_device_t dev, void* user_data) {
     (void)user_data;
 
@@ -566,6 +659,7 @@ int main(void) {
         {"launch_configs", test_launch_configs, NULL},
         {"repeat_and_cache", test_repeat_and_cache, NULL},
         {"large_dispatch", test_large_dispatch, NULL},
+        {"multi_dim_indexing", test_multi_dim_indexing, NULL},
     };
     return ace_test_run_devices("Kernel Tests", cases, sizeof(cases) / sizeof(cases[0]));
 }

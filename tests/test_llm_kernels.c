@@ -1,0 +1,359 @@
+/**
+ * @file test_llm_kernels.c
+ * @brief Representative LLM kernels: RMSNorm, SwiGLU, softmax, linear row
+ *
+ * Compiled as C++. Runs FLOAT32 / FLOAT16 / BFLOAT16 on every device.
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ace.h"
+#include "ace_test.h"
+
+/* ============================================================================
+ * Kernels written with the same portable DSL
+ * ============================================================================ */
+
+ACE_KERNEL(llm_rmsnorm,
+    void llm_rmsnorm(int rows, int dim, float eps, T* x, T* weight, T* out) {
+        int row = GID;
+        if (row < rows) {
+            int base = row * dim;
+            float sum = 0.0f;
+            for (int j = 0; j < dim; j++) {
+                float v = k_to_float(x[base + j]);
+                sum += v * v;
+            }
+            float inv = krsqrt(sum / (float)dim + eps);
+            for (int j = 0; j < dim; j++) {
+                float v = k_to_float(x[base + j]);
+                float w = k_to_float(weight[j]);
+                out[base + j] = k_from_float(v * inv * w);
+            }
+        }
+    }
+)
+
+ACE_KERNEL(llm_swiglu,
+    void llm_swiglu(int n, T* gate, T* up, T* out) {
+        int i = GID;
+        if (i < n) {
+            float g = k_to_float(gate[i]);
+            float u = k_to_float(up[i]);
+            float silu = g / (1.0f + kexp(-g));
+            out[i] = k_from_float(silu * u);
+        }
+    }
+)
+
+ACE_KERNEL(llm_softmax,
+    void llm_softmax(int rows, int dim, T* x, T* out) {
+        int row = GID;
+        if (row < rows) {
+            int base = row * dim;
+            float maxv = k_to_float(x[base]);
+            for (int j = 1; j < dim; j++) {
+                float v = k_to_float(x[base + j]);
+                maxv = kmax(maxv, v);
+            }
+            float sum = 0.0f;
+            for (int j = 0; j < dim; j++) {
+                sum += kexp(k_to_float(x[base + j]) - maxv);
+            }
+            float inv = 1.0f / sum;
+            for (int j = 0; j < dim; j++) {
+                out[base + j] = k_from_float(kexp(k_to_float(x[base + j]) - maxv) * inv);
+            }
+        }
+    }
+)
+
+ACE_KERNEL(llm_matvec_row,
+    void llm_matvec_row(int m, int k, T* x, T* w, T* out) {
+        int row = GID;
+        if (row < m) {
+            int wbase = row * k;
+            float sum = 0.0f;
+            for (int j = 0; j < k; j++) {
+                sum += k_to_float(x[j]) * k_to_float(w[wbase + j]);
+            }
+            out[row] = k_from_float(sum);
+        }
+    }
+)
+
+/* ============================================================================
+ * Host dtype helpers
+ * ============================================================================ */
+
+typedef struct {
+    ace_dtype_t dtype;
+    const char* name;
+    size_t elem_size;
+    float tolerance;
+} llm_cfg_t;
+
+static llm_cfg_t g_cfgs[] = {
+    {ACE_DTYPE_FLOAT32,  "FLOAT32",  4, 1e-3f},
+    {ACE_DTYPE_FLOAT16,  "FLOAT16",  2, 0.02f},
+    {ACE_DTYPE_BFLOAT16, "BFLOAT16", 2, 0.06f},
+};
+
+static float host_read(const unsigned char* raw, int idx, const llm_cfg_t* cfg) {
+    const unsigned char* p = raw + (size_t)idx * cfg->elem_size;
+    if (cfg->dtype == ACE_DTYPE_FLOAT32) {
+        float v;
+        memcpy(&v, p, sizeof(v));
+        return v;
+    }
+    uint16_t h;
+    memcpy(&h, p, sizeof(h));
+    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? float16_to_float(h) : bfloat16_to_float(h);
+}
+
+static void host_write(unsigned char* raw, int idx, const llm_cfg_t* cfg, float v) {
+    unsigned char* p = raw + (size_t)idx * cfg->elem_size;
+    if (cfg->dtype == ACE_DTYPE_FLOAT32) {
+        memcpy(p, &v, sizeof(v));
+        return;
+    }
+    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? float_to_float16(v)
+                                                    : float_to_bfloat16(v);
+    memcpy(p, &h, sizeof(h));
+}
+
+static int host_alloc_copy_to_buffer(ace_device_t dev, size_t bytes, const void* data,
+                                     ace_buffer_t* out_buf) {
+    ace_buffer_t b = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &b) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(b, data, bytes) == ACE_OK);
+    *out_buf = b;
+    return ACE_TEST_PASS;
+}
+
+static int run_rmsnorm(ace_device_t dev, const llm_cfg_t* cfg) {
+    const int rows = 3, dim = 16;
+    const int count = rows * dim;
+    const size_t bytes = (size_t)count * cfg->elem_size;
+    const size_t wbytes = (size_t)dim * cfg->elem_size;
+    unsigned char* hx = (unsigned char*)calloc(1, bytes);
+    unsigned char* hw = (unsigned char*)calloc(1, wbytes);
+    unsigned char* hout = (unsigned char*)calloc(1, bytes);
+    if (!hx || !hw || !hout) {
+        free(hx); free(hw); free(hout);
+        ace_test_failf(__FILE__, __LINE__, "host allocation failed");
+        return ACE_TEST_FAIL;
+    }
+    for (int i = 0; i < count; i++)
+        host_write(hx, i, cfg, (float)((i * 7) % 17 - 8) * 0.125f);
+    for (int j = 0; j < dim; j++)
+        host_write(hw, j, cfg, (float)((j % 5) + 2) * 0.25f);
+
+    ace_buffer_t bx = NULL, bw = NULL, bout = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, bytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, wbytes, hw, &bw) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bout) == ACE_OK);
+
+    int arg_rows = rows, arg_dim = dim;
+    float eps = 1e-5f;
+    void* args[] = {&arg_rows, &arg_dim, &eps, bx, bw, bout};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(float), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_rmsnorm(), cfg->dtype,
+                                     (size_t)rows, args, sizes, 6) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, hout, bytes) == ACE_OK);
+
+    for (int r = 0; r < rows; r++) {
+        int base = r * dim;
+        float sum = 0.0f;
+        for (int j = 0; j < dim; j++) {
+            float v = host_read(hx, base + j, cfg);
+            sum += v * v;
+        }
+        float inv = 1.0f / sqrtf(sum / (float)dim + eps);
+        for (int j = 0; j < dim; j++) {
+            float expected = host_read(hx, base + j, cfg) * inv * host_read(hw, j, cfg);
+            float actual = host_read(hout, base + j, cfg);
+            if (fabsf(actual - expected) > cfg->tolerance) {
+                ace_test_failf(__FILE__, __LINE__, "%s RMSNorm at %d,%d: %g vs %g",
+                               cfg->name, r, j, actual, expected);
+                ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bout);
+                free(hx); free(hw); free(hout);
+                return ACE_TEST_FAIL;
+            }
+        }
+    }
+    ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bout);
+    free(hx); free(hw); free(hout);
+    return ACE_TEST_PASS;
+}
+
+static int run_swiglu(ace_device_t dev, const llm_cfg_t* cfg) {
+    const int n = 32;
+    const size_t bytes = (size_t)n * cfg->elem_size;
+    unsigned char* hg = (unsigned char*)calloc(1, bytes);
+    unsigned char* hu = (unsigned char*)calloc(1, bytes);
+    unsigned char* hout = (unsigned char*)calloc(1, bytes);
+    if (!hg || !hu || !hout) {
+        free(hg); free(hu); free(hout);
+        ace_test_failf(__FILE__, __LINE__, "host allocation failed");
+        return ACE_TEST_FAIL;
+    }
+    for (int i = 0; i < n; i++) {
+        host_write(hg, i, cfg, (float)((i % 13) - 6) * 0.25f);
+        host_write(hu, i, cfg, (float)((i * 3) % 11 - 5) * 0.25f);
+    }
+    ace_buffer_t bg = NULL, bu = NULL, bout = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, bytes, hg, &bg) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, bytes, hu, &bu) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bout) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bg, bu, bout};
+    int sizes[] = {sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_swiglu(), cfg->dtype,
+                                     (size_t)n, args, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, hout, bytes) == ACE_OK);
+
+    for (int i = 0; i < n; i++) {
+        float g = host_read(hg, i, cfg);
+        float u = host_read(hu, i, cfg);
+        float expected = (g / (1.0f + expf(-g))) * u;
+        float actual = host_read(hout, i, cfg);
+        if (fabsf(actual - expected) > cfg->tolerance) {
+            ace_test_failf(__FILE__, __LINE__, "%s SwiGLU at %d: %g vs %g",
+                           cfg->name, i, actual, expected);
+            ace_buffer_free(bg); ace_buffer_free(bu); ace_buffer_free(bout);
+            free(hg); free(hu); free(hout);
+            return ACE_TEST_FAIL;
+        }
+    }
+    ace_buffer_free(bg); ace_buffer_free(bu); ace_buffer_free(bout);
+    free(hg); free(hu); free(hout);
+    return ACE_TEST_PASS;
+}
+
+static int run_softmax(ace_device_t dev, const llm_cfg_t* cfg) {
+    const int rows = 3, dim = 16;
+    const int count = rows * dim;
+    const size_t bytes = (size_t)count * cfg->elem_size;
+    unsigned char* hx = (unsigned char*)calloc(1, bytes);
+    unsigned char* hout = (unsigned char*)calloc(1, bytes);
+    if (!hx || !hout) {
+        free(hx); free(hout);
+        ace_test_failf(__FILE__, __LINE__, "host allocation failed");
+        return ACE_TEST_FAIL;
+    }
+    for (int i = 0; i < count; i++)
+        host_write(hx, i, cfg, (float)(((i * 5) % 11) - 5) * 0.5f);
+
+    ace_buffer_t bx = NULL, bout = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, bytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bout) == ACE_OK);
+
+    int arg_rows = rows, arg_dim = dim;
+    void* args[] = {&arg_rows, &arg_dim, bx, bout};
+    int sizes[] = {sizeof(int), sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_softmax(), cfg->dtype,
+                                     (size_t)rows, args, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, hout, bytes) == ACE_OK);
+
+    for (int r = 0; r < rows; r++) {
+        int base = r * dim;
+        float maxv = host_read(hx, base, cfg);
+        for (int j = 1; j < dim; j++) {
+            float v = host_read(hx, base + j, cfg);
+            if (v > maxv) maxv = v;
+        }
+        float sum = 0.0f;
+        for (int j = 0; j < dim; j++) sum += expf(host_read(hx, base + j, cfg) - maxv);
+        for (int j = 0; j < dim; j++) {
+            float expected = expf(host_read(hx, base + j, cfg) - maxv) / sum;
+            float actual = host_read(hout, base + j, cfg);
+            if (fabsf(actual - expected) > cfg->tolerance) {
+                ace_test_failf(__FILE__, __LINE__, "%s softmax at %d,%d: %g vs %g",
+                               cfg->name, r, j, actual, expected);
+                ace_buffer_free(bx); ace_buffer_free(bout);
+                free(hx); free(hout);
+                return ACE_TEST_FAIL;
+            }
+        }
+    }
+    ace_buffer_free(bx); ace_buffer_free(bout);
+    free(hx); free(hout);
+    return ACE_TEST_PASS;
+}
+
+static int run_matvec(ace_device_t dev, const llm_cfg_t* cfg) {
+    const int m = 8, k = 16;
+    const size_t xbytes = (size_t)k * cfg->elem_size;
+    const size_t wbytes = (size_t)m * k * cfg->elem_size;
+    const size_t obytes = (size_t)m * cfg->elem_size;
+    unsigned char* hx = (unsigned char*)calloc(1, xbytes);
+    unsigned char* hw = (unsigned char*)calloc(1, wbytes);
+    unsigned char* hout = (unsigned char*)calloc(1, obytes);
+    if (!hx || !hw || !hout) {
+        free(hx); free(hw); free(hout);
+        ace_test_failf(__FILE__, __LINE__, "host allocation failed");
+        return ACE_TEST_FAIL;
+    }
+    for (int j = 0; j < k; j++) host_write(hx, j, cfg, (float)((j % 7) - 3) * 0.25f);
+    for (int r = 0; r < m; r++) {
+        for (int j = 0; j < k; j++) {
+            host_write(hw, r * k + j, cfg, (float)(((r + j) % 9) - 4) * 0.125f);
+        }
+    }
+
+    ace_buffer_t bx = NULL, bw = NULL, bout = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, xbytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, wbytes, hw, &bw) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, obytes, &bout) == ACE_OK);
+
+    int arg_m = m, arg_k = k;
+    void* args[] = {&arg_m, &arg_k, bx, bw, bout};
+    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_matvec_row(), cfg->dtype,
+                                     (size_t)m, args, sizes, 5) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, hout, obytes) == ACE_OK);
+
+    for (int r = 0; r < m; r++) {
+        float expected = 0.0f;
+        for (int j = 0; j < k; j++) {
+            expected += host_read(hx, j, cfg) * host_read(hw, r * k + j, cfg);
+        }
+        float actual = host_read(hout, r, cfg);
+        if (fabsf(actual - expected) > cfg->tolerance * 2.0f) {
+            ace_test_failf(__FILE__, __LINE__, "%s matvec row %d: %g vs %g",
+                           cfg->name, r, actual, expected);
+            ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bout);
+            free(hx); free(hw); free(hout);
+            return ACE_TEST_FAIL;
+        }
+    }
+    ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bout);
+    free(hx); free(hw); free(hout);
+    return ACE_TEST_PASS;
+}
+
+static int run_llm_kernels(ace_device_t dev, void* user_data) {
+    const llm_cfg_t* cfg = (const llm_cfg_t*)user_data;
+    int rc = run_rmsnorm(dev, cfg);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_swiglu(dev, cfg);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_softmax(dev, cfg);
+    if (rc != ACE_TEST_PASS) return rc;
+    return run_matvec(dev, cfg);
+}
+
+int main(void) {
+    ace_test_case_t cases[sizeof(g_cfgs) / sizeof(g_cfgs[0])];
+    for (size_t i = 0; i < sizeof(g_cfgs) / sizeof(g_cfgs[0]); i++) {
+        cases[i].name = g_cfgs[i].name;
+        cases[i].run = run_llm_kernels;
+        cases[i].user_data = &g_cfgs[i];
+    }
+    return ace_test_run_devices("LLM Kernel Tests", cases,
+                                sizeof(cases) / sizeof(cases[0]));
+}

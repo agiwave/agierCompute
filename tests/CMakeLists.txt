@@ -21,6 +21,8 @@ target_include_directories(ace_test
 set_source_files_properties(
     test_kernel.c
     test_dtype.c
+    test_multidevice.c
+    test_llm_kernels.c
     benchmark.c
     PROPERTIES LANGUAGE CXX
 )
@@ -49,7 +51,23 @@ else()
     target_link_libraries(test_dtype PRIVATE ace_core ace_test m)
 endif()
 
-# 5. Bandwidth benchmark (manual)
+# 5. Representative LLM kernels
+add_executable(test_llm_kernels test_llm_kernels.c)
+if(WIN32)
+    target_link_libraries(test_llm_kernels PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_llm_kernels PRIVATE ace_core ace_test m)
+endif()
+
+# 6. Multi-device copy and launch tests
+add_executable(test_multidevice test_multidevice.c)
+if(WIN32)
+    target_link_libraries(test_multidevice PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_multidevice PRIVATE ace_core ace_test m)
+endif()
+
+# 7. Bandwidth benchmark (manual)
 add_executable(benchmark benchmark.c)
 if(WIN32)
     target_link_libraries(benchmark PRIVATE ace_core)
@@ -73,6 +91,12 @@ set_tests_properties(Kernel_Test PROPERTIES LABELS "Core;Kernel" TIMEOUT 300)
 add_test(NAME Data_Type_Test COMMAND test_dtype)
 set_tests_properties(Data_Type_Test PROPERTIES LABELS "Core;DataType" TIMEOUT 300)
 
+add_test(NAME LLM_Kernel_Test COMMAND test_llm_kernels)
+set_tests_properties(LLM_Kernel_Test PROPERTIES LABELS "Core;LLM" TIMEOUT 300)
+
+add_test(NAME MultiDevice_Test COMMAND test_multidevice)
+set_tests_properties(MultiDevice_Test PROPERTIES LABELS "Core;MultiDevice" TIMEOUT 300)
+
 # =============================================================================
 # Custom targets
 # =============================================================================
@@ -85,7 +109,7 @@ add_custom_target(test-quick
 
 add_custom_target(test-all
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS test_api test_memory test_kernel test_dtype
+    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice
     COMMENT "Running all tests..."
 )
 

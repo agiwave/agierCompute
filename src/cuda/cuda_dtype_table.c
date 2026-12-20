@@ -95,7 +95,8 @@ void cuda_dtype_table_init(cuda_dtype_table_t* table, int compute_major, int com
         .k_zero = native_fp16 ? "#define K_ZERO __float2half(0.0f)" : "#define K_ZERO (unsigned short)0x0000",
         .k_one = native_fp16 ? "#define K_ONE __float2half(1.0f)" : "#define K_ONE (unsigned short)0x3C00",
         .k_neg_one = native_fp16 ? "#define K_NEG_ONE __float2half(-1.0f)" : "#define K_NEG_ONE (unsigned short)0xBC00",
-        .fn_to_f32 = "f16_to_f32", .fn_from_f32 = "f32_to_f16",
+        .fn_to_f32 = native_fp16 ? "__half2float" : "f16_to_f32",
+        .fn_from_f32 = native_fp16 ? "__float2half" : "f32_to_f16",
         .size = 2, .needs_emulation = !native_fp16
     };
     table->entries[ACE_DTYPE_BFLOAT16] = (dtype_info_t){
@@ -105,7 +106,8 @@ void cuda_dtype_table_init(cuda_dtype_table_t* table, int compute_major, int com
         .k_zero = native_bf16 ? "#define K_ZERO __float2bfloat16(0.0f)" : "#define K_ZERO (unsigned short)0x0000",
         .k_one = native_bf16 ? "#define K_ONE __float2bfloat16(1.0f)" : "#define K_ONE (unsigned short)0x3F80",
         .k_neg_one = native_bf16 ? "#define K_NEG_ONE __float2bfloat16(-1.0f)" : "#define K_NEG_ONE (unsigned short)0xBF80",
-        .fn_to_f32 = "bf16_to_f32", .fn_from_f32 = "f32_to_bf16",
+        .fn_to_f32 = native_bf16 ? "__bfloat162float" : "bf16_to_f32",
+        .fn_from_f32 = native_bf16 ? "__float2bfloat16" : "f32_to_bf16",
         .size = 2, .needs_emulation = !native_bf16
     };
     table->entries[ACE_DTYPE_INT8] = (dtype_info_t){

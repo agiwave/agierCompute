@@ -36,15 +36,48 @@ void ace_buffer_free(ace_buffer_t buf) {
 }
 
 ace_error_t ace_buffer_write(ace_buffer_t buf, const void* data, size_t size) {
-    if (!buf || !data || !buf->dev) return ACE_ERROR_INVALID;
+    if (!buf || !buf->dev) return ACE_ERROR_INVALID;
+    if (!data && size > 0) return ACE_ERROR_INVALID;
+    if (size > buf->size) return ACE_ERROR_INVALID;
     if (!buf->dev->backend || !buf->dev->backend->ops.mem_write) return ACE_ERROR_BACKEND;
     return buf->dev->backend->ops.mem_write(buf->dev->handle, buf->ptr, data, size);
 }
 
 ace_error_t ace_buffer_read(ace_buffer_t buf, void* data, size_t size) {
-    if (!buf || !data || !buf->dev) return ACE_ERROR_INVALID;
+    if (!buf || !buf->dev) return ACE_ERROR_INVALID;
+    if (!data && size > 0) return ACE_ERROR_INVALID;
+    if (size > buf->size) return ACE_ERROR_INVALID;
     if (!buf->dev->backend || !buf->dev->backend->ops.mem_read) return ACE_ERROR_BACKEND;
     return buf->dev->backend->ops.mem_read(buf->dev->handle, data, buf->ptr, size);
+}
+
+ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size) {
+    if (!dst || !src || !dst->dev || !src->dev) return ACE_ERROR_INVALID;
+    if (size > dst->size || size > src->size) return ACE_ERROR_INVALID;
+    if (size == 0) return ACE_OK;
+
+    if (!dst->dev->backend || !src->dev->backend) return ACE_ERROR_BACKEND;
+
+    /* Fast path: same device and backend supports direct device copy. */
+    if (dst->dev == src->dev && dst->dev->backend->ops.mem_copy) {
+        return dst->dev->backend->ops.mem_copy(dst->dev->handle, dst->ptr, src->ptr,
+                                               0, 0, size);
+    }
+
+    /* Cross-device (or backend without mem_copy): stage through host memory. */
+    if (!src->dev->backend->ops.mem_read || !dst->dev->backend->ops.mem_write) {
+        return ACE_ERROR_BACKEND;
+    }
+
+    unsigned char* tmp = (unsigned char*)malloc(size);
+    if (!tmp) return ACE_ERROR_MEM;
+
+    ace_error_t err = src->dev->backend->ops.mem_read(src->dev->handle, tmp, src->ptr, size);
+    if (err == ACE_OK) {
+        err = dst->dev->backend->ops.mem_write(dst->dev->handle, dst->ptr, tmp, size);
+    }
+    free(tmp);
+    return err;
 }
 
 ace_error_t ace_finish(ace_device_t dev) {

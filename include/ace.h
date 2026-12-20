@@ -292,7 +292,11 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
 
 /* CPU 内核类模板内的内核符号定义 */
 #define _ACE_CPU_KERNEL_MEMBERS \
-    inline static thread_local int GID = 0, LID = 0, BSIZE = 1; \
+    inline static thread_local int GID = 0, GID_X = 0, GID_Y = 0, GID_Z = 0; \
+    inline static thread_local int LID = 0, LID_X = 0, LID_Y = 0, LID_Z = 0; \
+    inline static thread_local int BID = 0, BID_X = 0, BID_Y = 0, BID_Z = 0; \
+    inline static thread_local int BSIZE = 1, BSIZE_X = 1, BSIZE_Y = 1, BSIZE_Z = 1; \
+    inline static thread_local int NBLOCKS = 1, GRID_X = 1, GRID_Y = 1, GRID_Z = 1; \
     T K_ZERO = T(0), K_ONE = T(1), K_NEG_ONE = T(-1); \
     void BARRIER() {} \
     template<typename A, typename B> \
@@ -322,7 +326,18 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     template<typename X> static double cos(X x) { return std::cos((double)x); } \
     template<typename X> static double tanh(X x) { return std::tanh((double)x); } \
     template<typename X> static double log(X x) { return std::log((double)x); } \
-    template<typename X, typename Y> static double pow(X x, Y y) { return std::pow((double)x, (double)y); }
+    template<typename X, typename Y> static double pow(X x, Y y) { return std::pow((double)x, (double)y); } \
+    template<typename X> static float k_to_float(X x) { return (float)x; } \
+    template<typename X> static T k_from_float(X x) { return T((float)x); } \
+    static float kexp(float x) { return std::exp(x); } \
+    static float ksqrt(float x) { return std::sqrt(x); } \
+    static float krsqrt(float x) { return 1.0f / std::sqrt(x); } \
+    static float ktanh(float x) { return std::tanh(x); } \
+    static float klog(float x) { return std::log(x); } \
+    static float kpow(float x, float y) { return std::pow(x, y); } \
+    static float kabs(float x) { return std::fabs(x); } \
+    static float kmax(float a, float b) { return a > b ? a : b; } \
+    static float kmin(float a, float b) { return a < b ? a : b; }
 
 #define ACE_KERNEL(name, code) \
     static ace_kernel_t k_##name = NULL; \
@@ -333,11 +348,13 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
         code \
     }; \
     template <typename T> \
-    static void _ace_cpu_thread_##name(void* ctx, void** args, int gid, int lid, int bsize) { \
+    static void _ace_cpu_thread_##name(void* ctx, void** args, const ace_cpu_thread_info_t* info) { \
         _AceKernel_##name<T>* obj = static_cast<_AceKernel_##name<T>*>(ctx); \
-        obj->GID = gid; \
-        obj->LID = lid; \
-        obj->BSIZE = bsize; \
+        obj->GID = info->gid; obj->GID_X = info->gid_x; obj->GID_Y = info->gid_y; obj->GID_Z = info->gid_z; \
+        obj->LID = info->lid; obj->LID_X = info->lid_x; obj->LID_Y = info->lid_y; obj->LID_Z = info->lid_z; \
+        obj->BID = info->bid; obj->BID_X = info->bid_x; obj->BID_Y = info->bid_y; obj->BID_Z = info->bid_z; \
+        obj->BSIZE = info->bsize; obj->BSIZE_X = info->bsize_x; obj->BSIZE_Y = info->bsize_y; obj->BSIZE_Z = info->bsize_z; \
+        obj->NBLOCKS = info->nblocks; obj->GRID_X = info->grid_x; obj->GRID_Y = info->grid_y; obj->GRID_Z = info->grid_z; \
         ace::cpu_call_member(obj, &_AceKernel_##name<T>::name, args); \
     } \
     static ace_error_t _ace_cpu_launch_##name(ace_dtype_t dtype, const ace_launch_config_t* cfg, \
@@ -464,6 +481,9 @@ ACE_API ace_error_t ace_buffer_write(ace_buffer_t buf, const void* data, size_t 
 /* 从设备读取数据（自动同步） */
 ACE_API ace_error_t ace_buffer_read(ace_buffer_t buf, void* data, size_t size);
 
+/* 复制缓冲区内容；同一设备优先使用后端拷贝，跨设备自动经主机暂存 */
+ACE_API ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size);
+
 /* ----------------------------------------------------------------------------
  * 内核管理
  * ---------------------------------------------------------------------------- */
@@ -472,8 +492,19 @@ ACE_API ace_error_t ace_buffer_read(ace_buffer_t buf, void* data, size_t size);
 typedef ace_error_t (*ace_cpu_launch_fn_t)(ace_dtype_t dtype, const ace_launch_config_t* cfg,
                                            void** args, size_t* sizes, int nargs);
 
+/* CPU 单线程执行上下文（坐标信息由 CPU 后端填充） */
+typedef struct {
+    int gid, gid_x, gid_y, gid_z;
+    int lid, lid_x, lid_y, lid_z;
+    int bid, bid_x, bid_y, bid_z;
+    int bsize, nblocks;
+    int bsize_x, bsize_y, bsize_z;
+    int grid_x, grid_y, grid_z;
+} ace_cpu_thread_info_t;
+
 /* CPU 单线程执行回调，由 ACE_KERNEL 宏生成；调度与优化由 CPU 后端实现 */
-typedef void (*ace_cpu_thread_fn_t)(void* kernel_ctx, void** args, int gid, int lid, int bsize);
+typedef void (*ace_cpu_thread_fn_t)(void* kernel_ctx, void** args,
+                                    const ace_cpu_thread_info_t* info);
 
 /* 内核分发入口（内部使用；真正实现在 CPU 后端） */
 ACE_API ace_error_t ace_cpu_dispatch(const ace_launch_config_t* cfg, void* kernel_ctx,

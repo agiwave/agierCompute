@@ -27,22 +27,62 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
     size_t body_len = body_end - body_start - 1;
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 4096 +
+    size_t total_len = strlen(name) + body_len + 8192 +
                        strlen(type->extension) + strlen(type->k_zero);
     char* out = (char*)malloc(total_len);
+
+    char conv_macros[512];
+    if (type->fn_to_f32 && type->fn_from_f32) {
+        snprintf(conv_macros, sizeof(conv_macros),
+                 "#define k_to_float(x) %s((x))\n"
+                 "#define k_from_float(x) %s((x))\n",
+                 type->fn_to_f32, type->fn_from_f32);
+    } else {
+        snprintf(conv_macros, sizeof(conv_macros),
+                 "#define k_to_float(x) ((float)(x))\n"
+                 "#define k_from_float(x) ((T)(x))\n");
+    }
 
     snprintf(out, total_len,
         "%s"
         "%s\n%s\n%s\n"
         "#define T %s\n"
-        "#define GID get_global_id(0)\n"
-        "#define LID get_local_id(0)\n"
-        "#define BSIZE get_local_size(0)\n",
+        "#define GID_X ((int)get_global_id(0))\n"
+        "#define GID_Y ((int)get_global_id(1))\n"
+        "#define GID_Z ((int)get_global_id(2))\n"
+        "#define GID (GID_X + ((int)get_global_size(0)) * (GID_Y + ((int)get_global_size(1)) * GID_Z))\n"
+        "#define LID_X ((int)get_local_id(0))\n"
+        "#define LID_Y ((int)get_local_id(1))\n"
+        "#define LID_Z ((int)get_local_id(2))\n"
+        "#define LID (LID_X + ((int)get_local_size(0)) * (LID_Y + ((int)get_local_size(1)) * LID_Z))\n"
+        "#define BID_X ((int)get_group_id(0))\n"
+        "#define BID_Y ((int)get_group_id(1))\n"
+        "#define BID_Z ((int)get_group_id(2))\n"
+        "#define BID (BID_X + ((int)get_num_groups(0)) * (BID_Y + ((int)get_num_groups(1)) * BID_Z))\n"
+        "#define BSIZE_X ((int)get_local_size(0))\n"
+        "#define BSIZE_Y ((int)get_local_size(1))\n"
+        "#define BSIZE_Z ((int)get_local_size(2))\n"
+        "#define BSIZE (BSIZE_X * BSIZE_Y * BSIZE_Z)\n"
+        "#define GRID_X ((int)get_num_groups(0))\n"
+        "#define GRID_Y ((int)get_num_groups(1))\n"
+        "#define GRID_Z ((int)get_num_groups(2))\n"
+        "#define NBLOCKS (GRID_X * GRID_Y * GRID_Z)\n"
+        "%s"
+        "#define kexp(x) exp((float)(x))\n"
+        "#define ksqrt(x) sqrt((float)(x))\n"
+        "#define krsqrt(x) rsqrt((float)(x))\n"
+        "#define ktanh(x) tanh((float)(x))\n"
+        "#define klog(x) log((float)(x))\n"
+        "#define kpow(x, y) pow((float)(x), (float)(y))\n"
+        "#define kabs(x) fabs((float)(x))\n"
+        "#define kmax(a, b) fmax((float)(a), (float)(b))\n"
+        "#define kmin(a, b) fmin((float)(a), (float)(b))\n",
         type->extension,
         type->k_zero,
         type->k_one,
         type->k_neg_one,
-        type->name
+        type->name,
+        conv_macros
     );
 
     /* 处理参数列表，添加 __global 限定符 */
