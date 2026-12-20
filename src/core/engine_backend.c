@@ -82,6 +82,11 @@ void engine_load_backend(const char* path) {
         return;
     }
 
+    /* 可选：后端导出扩展 ops 注册入口（ace_runtime.h 能力） */
+    typedef void (*init_extra_fn)(void);
+    init_extra_fn init_extra = (init_extra_fn)GET_SYM(h, "ace_backend_init_extra");
+    if (init_extra) init_extra();
+
     if (ops->init) {
         ace_error_t err = ops->init(info);
         if (err != 0) {

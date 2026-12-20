@@ -1,0 +1,469 @@
+/**
+ * @file cuda_runtime_ext.c
+ * @brief CUDA backend runtime extensions: stream/event/graph, async & P2P
+ *        memory, and precompiled-module (fatbin) pass-through.
+ *
+ * All operations map directly onto the CUDA Driver API. The stream/event/
+ * graph handles stored here ARE the native CUstream/CUevent/CUgraph handles,
+ * so specialized code can still reach them via ace_device_native_handle.
+ */
+#include "cuda_backend.h"
+
+#ifdef CUDA_AVAILABLE
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ============================================================================
+ * Stream (CUstream)
+ * ============================================================================ */
+
+static ace_error_t cuda_stream_create(void* dev, void** stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !stream) return ACE_ERROR_DEVICE;
+
+    cuCtxSetCurrent(d->context);
+    CUstream s = NULL;
+    CUresult r = cuStreamCreate(&s, CU_STREAM_NON_BLOCKING);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuStreamCreate failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    *stream = (void*)s;
+    return ACE_OK;
+}
+
+static void cuda_stream_destroy(void* stream) {
+    if (stream) cuStreamDestroy((CUstream)stream);
+}
+
+static ace_error_t cuda_stream_sync(void* stream) {
+    CUresult r = cuStreamSynchronize((CUstream)stream);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuStreamSynchronize failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
+static const ace_stream_ops_t g_cuda_stream_ops = {
+    .create = cuda_stream_create,
+    .destroy = cuda_stream_destroy,
+    .sync = cuda_stream_sync,
+};
+
+/* ============================================================================
+ * Event (CUevent)
+ * ============================================================================ */
+
+static ace_error_t cuda_event_create(void* dev, int flags, void** event) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !event) return ACE_ERROR_DEVICE;
+
+    cuCtxSetCurrent(d->context);
+    CUevent e = NULL;
+    unsigned int f = (flags & 1) ? CU_EVENT_DISABLE_TIMING : 0;
+    CUresult r = cuEventCreate(&e, f);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuEventCreate failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    *event = (void*)e;
+    return ACE_OK;
+}
+
+static void cuda_event_destroy(void* event) {
+    if (event) cuEventDestroy((CUevent)event);
+}
+
+static ace_error_t cuda_event_record(void* stream, void* event) {
+    CUresult r = cuEventRecord((CUevent)event, (CUstream)stream);
+    if (r != CUDA_SUCCESS) return ACE_ERROR_LAUNCH;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_event_sync(void* event) {
+    CUresult r = cuEventSynchronize((CUevent)event);
+    if (r != CUDA_SUCCESS) return ACE_ERROR_LAUNCH;
+    return ACE_OK;
+}
+
+static const ace_event_ops_t g_cuda_event_ops = {
+    .create = cuda_event_create,
+    .destroy = cuda_event_destroy,
+    .record = cuda_event_record,
+    .sync = cuda_event_sync,
+};
+
+/* ============================================================================
+ * Graph (stream capture -> instantiate -> launch)
+ * ============================================================================ */
+
+/* Captured graphs are owned by the core ace_graph_t wrapper; here we pass
+ * the raw CUgraph through. Instantiate produces a CUgraphExec. */
+
+static ace_error_t cuda_graph_begin_capture(void* stream) {
+    CUresult r = cuStreamBeginCapture((CUstream)stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuStreamBeginCapture failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
+static ace_error_t cuda_graph_end_capture(void* stream, void** graph) {
+    if (!graph) return ACE_ERROR_INVALID;
+    CUgraph g = NULL;
+    CUresult r = cuStreamEndCapture((CUstream)stream, &g);
+    if (r != CUDA_SUCCESS || !g) {
+        printf("[CUDA] cuStreamEndCapture failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    *graph = (void*)g;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_graph_cancel_capture(void* stream) {
+    cuStreamEndCapture((CUstream)stream, NULL);
+    return ACE_OK;
+}
+
+static ace_error_t cuda_graph_instantiate(void* graph, void** exec) {
+    if (!graph || !exec) return ACE_ERROR_INVALID;
+    CUgraphExec e = NULL;
+    CUresult r = cuGraphInstantiate(&e, (CUgraph)graph, 0);
+    if (r != CUDA_SUCCESS || !e) {
+        printf("[CUDA] cuGraphInstantiate failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    *exec = (void*)e;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_graph_launch(void* stream, void* exec) {
+    CUresult r = cuGraphLaunch((CUgraphExec)exec, (CUstream)stream);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuGraphLaunch failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
+static void cuda_graph_exec_destroy(void* exec) {
+    if (exec) cuGraphExecDestroy((CUgraphExec)exec);
+}
+
+static void cuda_graph_graph_destroy(void* graph) {
+    if (graph) cuGraphDestroy((CUgraph)graph);
+}
+
+static const ace_graph_ops_t g_cuda_graph_ops = {
+    .begin_capture = cuda_graph_begin_capture,
+    .end_capture = cuda_graph_end_capture,
+    .cancel_capture = cuda_graph_cancel_capture,
+    .instantiate = cuda_graph_instantiate,
+    .launch = cuda_graph_launch,
+    .exec_destroy = cuda_graph_exec_destroy,
+    .graph_destroy = cuda_graph_graph_destroy,
+};
+
+/* ============================================================================
+ * Async / cross-device memory
+ * ============================================================================ */
+
+static ace_error_t cuda_write_async(void* dev, void* dst, const void* src,
+                                    size_t size, void* stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+    /* NOTE: the core passes the cuda_buffer_t* object (same model as
+     * cuda_mem_write), not the raw CUdeviceptr. */
+    cuda_buffer_t* buf = (cuda_buffer_t*)dst;
+    CUresult r = cuMemcpyHtoDAsync(buf->ptr, src, size, (CUstream)stream);
+    if (r != CUDA_SUCCESS) return ACE_ERROR_IO;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_read_async(void* dev, void* dst, const void* src,
+                                   size_t size, void* stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+    cuda_buffer_t* buf = (cuda_buffer_t*)src;
+    CUresult r = cuMemcpyDtoHAsync(dst, buf->ptr, size, (CUstream)stream);
+    if (r != CUDA_SUCCESS) return ACE_ERROR_IO;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_copy_async(void* dev, void* dst, const void* src,
+                                   size_t dst_offset, size_t src_offset,
+                                   size_t size, void* stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+    cuda_buffer_t* db = (cuda_buffer_t*)dst;
+    cuda_buffer_t* sb = (cuda_buffer_t*)src;
+    CUresult r = cuMemcpyDtoDAsync((CUdeviceptr)(db->ptr + dst_offset),
+                                   (CUdeviceptr)(sb->ptr + src_offset),
+                                   size, (CUstream)stream);
+    if (r != CUDA_SUCCESS) return ACE_ERROR_IO;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_can_access_peer(void* dev, void* peer, int* supported) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuda_device_t* p = (cuda_device_t*)peer;
+    if (!d || !p || !supported) return ACE_ERROR_DEVICE;
+    *supported = 0;
+
+    int can = 0;
+    cuDeviceCanAccessPeer(&can, d->device, p->device);
+    if (can) {
+        /* Also verify the contexts allow peer access */
+        CUresult r = cuCtxEnablePeerAccess(p->context, 0);
+        if (r == CUDA_SUCCESS) {
+            *supported = 1;
+        } else if (r == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) {
+            *supported = 1;
+        }
+        /* Other errors: peer memory exists but not accessible this way */
+    }
+    return ACE_OK;
+}
+
+static ace_error_t cuda_enable_peer(void* dev, void* peer) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuda_device_t* p = (cuda_device_t*)peer;
+    if (!d || !p) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    CUresult r = cuCtxEnablePeerAccess(p->context, 0);
+    if (r == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) return ACE_OK;
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuCtxEnablePeerAccess failed: %d\n", r);
+        return ACE_ERROR_NO_PEER;
+    }
+    return ACE_OK;
+}
+
+static ace_error_t cuda_export_mem_handle(void* dev, void* buf_ptr, void** handle) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !buf_ptr || !handle) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    cuda_buffer_t* buf = (cuda_buffer_t*)buf_ptr;
+    CUipcMemHandle* h = (CUipcMemHandle*)malloc(sizeof(CUipcMemHandle));
+    if (!h) return ACE_ERROR_MEM;
+
+    CUresult r = cuIpcGetMemHandle(h, buf->ptr);
+    if (r != CUDA_SUCCESS) {
+        free(h);
+        printf("[CUDA] cuIpcGetMemHandle failed: %d\n", r);
+        return ACE_ERROR_MEM;
+    }
+    *handle = (void*)h;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_import_mem_handle(void* dev, const void* handle,
+                                          void** ptr, size_t* size) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !handle || !ptr) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    CUdeviceptr dptr = 0;
+    CUresult r = cuIpcOpenMemHandle(&dptr, *(const CUipcMemHandle*)handle,
+                                    CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuIpcOpenMemHandle failed: %d\n", r);
+        return ACE_ERROR_MEM;
+    }
+    *ptr = (void*)dptr;
+    if (size) *size = 0;  /* size not carried by IPC handle; caller tracks it */
+    return ACE_OK;
+}
+
+static void cuda_release_mapped_ptr(void* dev, void* ptr) {
+    /* Imported IPC pointers are released by the importing side tracking them;
+     * no-op here, kept for ops-table symmetry. */
+    (void)dev;
+    (void)ptr;
+}
+
+static ace_error_t cuda_alloc_managed(void* dev, size_t size, void** ptr) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !ptr) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    cuda_buffer_t* buf = (cuda_buffer_t*)calloc(1, sizeof(*buf));
+    if (!buf) return ACE_ERROR_MEM;
+
+    CUresult r = cuMemAllocManaged(&buf->ptr, size, CU_MEM_ATTACH_GLOBAL);
+    if (r != CUDA_SUCCESS) {
+        free(buf);
+        return ACE_ERROR_MEM;
+    }
+    buf->size = size;
+    *ptr = buf;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_prefetch(void* dev, void* buf_ptr, void* target) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuda_device_t* t = (cuda_device_t*)target;
+    if (!d || !buf_ptr || !t) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    cuda_buffer_t* buf = (cuda_buffer_t*)buf_ptr;
+#if CUDA_VERSION >= 13000
+    /* CUDA 13 remaps cuMemPrefetchAsync to the CUmemLocation-based v2 form. */
+    CUmemLocation loc;
+    loc.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    loc.id = (long long)t->device;
+    CUresult r = cuMemPrefetchAsync(buf->ptr, buf->size, loc, 0, (CUstream)0);
+#else
+    CUresult r = cuMemPrefetchAsync(buf->ptr, buf->size, t->device, (CUstream)0);
+#endif
+    if (r != CUDA_SUCCESS) return ACE_ERROR_IO;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_device_native_handle(void* dev, void** native) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !native) return ACE_ERROR_DEVICE;
+    *native = (void*)(intptr_t)d->device;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_buffer_native_ptr(void* buf_ptr, void** native) {
+    cuda_buffer_t* buf = (cuda_buffer_t*)buf_ptr;
+    if (!buf || !native) return ACE_ERROR_DEVICE;
+    *native = (void*)(intptr_t)buf->ptr;
+    return ACE_OK;
+}
+
+static const ace_mem_ext_ops_t g_cuda_mem_ext_ops = {
+    .write_async = cuda_write_async,
+    .read_async = cuda_read_async,
+    .copy_async = cuda_copy_async,
+    .can_access_peer = cuda_can_access_peer,
+    .enable_peer = cuda_enable_peer,
+    .export_mem_handle = cuda_export_mem_handle,
+    .import_mem_handle = cuda_import_mem_handle,
+    .release_mapped_ptr = cuda_release_mapped_ptr,
+    .alloc_managed = cuda_alloc_managed,
+    .prefetch = cuda_prefetch,
+    .device_native_handle = cuda_device_native_handle,
+    .buffer_native_ptr = cuda_buffer_native_ptr,
+};
+
+/* ============================================================================
+ * Native module pass-through (precompiled fatbin)
+ * ============================================================================ */
+
+static ace_error_t cuda_module_load(void* dev, const void* image, size_t image_size,
+                                    const char* fmt, void** module_out) {
+    (void)fmt;  /* driver auto-detects fatbin content */
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !image || !module_out) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    CUmodule m = NULL;
+    CUresult r = cuModuleLoadDataEx(&m, image, 0, NULL, NULL);
+    if (r != CUDA_SUCCESS || !m) {
+        printf("[CUDA] cuModuleLoadDataEx failed: %d (image %zu bytes)\n", r, image_size);
+        return ACE_ERROR_COMPILE;
+    }
+    *module_out = (void*)m;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_module_load_file(void* dev, const char* path, void** module_out) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !path || !module_out) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    CUmodule m = NULL;
+    CUresult r = cuModuleLoad(&m, path);
+    if (r != CUDA_SUCCESS || !m) {
+        printf("[CUDA] cuModuleLoad(%s) failed: %d\n", path, r);
+        return ACE_ERROR_COMPILE;
+    }
+    *module_out = (void*)m;
+    return ACE_OK;
+}
+
+static void cuda_module_destroy(void* module) {
+    if (module) cuModuleUnload((CUmodule)module);
+}
+
+static ace_error_t cuda_native_get_kernel(void* module, const char* name, void** func_out) {
+    if (!module || !name || !func_out) return ACE_ERROR_INVALID;
+    CUfunction f = NULL;
+    CUresult r = cuModuleGetFunction(&f, (CUmodule)module, name);
+    if (r != CUDA_SUCCESS || !f) {
+        printf("[CUDA] cuModuleGetFunction(%s) failed: %d\n", name, r);
+        return ACE_ERROR_NOT_FOUND;
+    }
+    *func_out = (void*)f;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_native_launch(void* dev, void* func, ace_launch_config_t* cfg,
+                                      void** args, size_t* sizes, int n, void* stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !func || !cfg) return ACE_ERROR_DEVICE;
+    if (n > 32) return ACE_ERROR_INVALID;
+    cuCtxSetCurrent(d->context);
+
+    void* kernel_args[32];
+    CUdeviceptr ptr_values[32];
+
+    for (int i = 0; i < n; i++) {
+        if (sizes && sizes[i] <= 0) {
+            /* Core layer (ace_native_kernel_launch) already unwrapped
+             * ace_buffer_t to the backend buffer object (cuda_buffer_t*).
+             * Same contract as cuda_kernel_launch_async. */
+            cuda_buffer_t* buf = (cuda_buffer_t*)args[i];
+            ptr_values[i] = buf ? buf->ptr : 0;
+            kernel_args[i] = &ptr_values[i];
+        } else {
+            kernel_args[i] = args[i];
+        }
+    }
+
+    CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
+    CUresult r = cuLaunchKernel(
+        (CUfunction)func,
+        (unsigned int)cfg->grid[0], (unsigned int)cfg->grid[1], (unsigned int)cfg->grid[2],
+        (unsigned int)cfg->block[0], (unsigned int)cfg->block[1], (unsigned int)cfg->block[2],
+        (unsigned int)cfg->shared_mem, s,
+        kernel_args, NULL
+    );
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuLaunchKernel (native) failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
+static const ace_native_ops_t g_cuda_native_ops = {
+    .module_load = cuda_module_load,
+    .module_load_file = cuda_module_load_file,
+    .module_destroy = cuda_module_destroy,
+    .get_kernel = cuda_native_get_kernel,
+    .launch = cuda_native_launch,
+};
+
+/* ============================================================================
+ * Ops table exposure
+ * ============================================================================ */
+
+const ace_stream_ops_t* cuda_get_stream_ops(void) { return &g_cuda_stream_ops; }
+const ace_event_ops_t* cuda_get_event_ops(void) { return &g_cuda_event_ops; }
+const ace_graph_ops_t* cuda_get_graph_ops(void) { return &g_cuda_graph_ops; }
+const ace_mem_ext_ops_t* cuda_get_mem_ext_ops(void) { return &g_cuda_mem_ext_ops; }
+const ace_native_ops_t* cuda_get_native_ops(void) { return &g_cuda_native_ops; }
+
+#endif /* CUDA_AVAILABLE */

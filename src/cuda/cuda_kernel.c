@@ -134,6 +134,14 @@ static ace_error_t compile_and_cache_kernel(cuda_device_t* d, ace_kernel_def_t* 
 
 ace_error_t cuda_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
                                 ace_launch_config_t* cfg, void** args, size_t* sizes, int n) {
+    ace_error_t err = cuda_kernel_launch_async(dev, kernel_def, cfg, args, sizes, n, NULL);
+    if (err != ACE_OK) return err;
+    return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
+}
+
+ace_error_t cuda_kernel_launch_async(void* dev, ace_kernel_def_t* kernel_def,
+                                      ace_launch_config_t* cfg, void** args, size_t* sizes,
+                                      int n, void* stream) {
     cuda_device_t* d = (cuda_device_t*)dev;
     if (!d) return ACE_ERROR_DEVICE;
 
@@ -162,37 +170,36 @@ ace_error_t cuda_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
 #endif
     }
 
-    /* 执行内核 */
+    /* 执行内核。
+     * 编组契约：ace_buffer_t 的 ptr 字段存放的是后端 buffer 对象
+     * （此处为 cuda_buffer_t*，内含真实 CUdeviceptr）。核心层透传该对象，
+     * 由后端自行解引用取真实设备指针。
+     * sizes[i] <= 0 表示该参数是 buffer 对象，否则是标量值指针。 */
     if (n > 32) return ACE_ERROR_INVALID;
     void* kernel_args[32];
     CUdeviceptr ptr_values[32];
 
     for (int i = 0; i < n; i++) {
-        if (sizes[i] <= 0) {
+        if (sizes && sizes[i] <= 0) {
             cuda_buffer_t* buf = (cuda_buffer_t*)args[i];
-            ptr_values[i] = buf->ptr;
+            ptr_values[i] = buf ? buf->ptr : 0;
             kernel_args[i] = &ptr_values[i];
         } else {
             kernel_args[i] = args[i];
         }
     }
 
+    CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
     CUresult err = cuLaunchKernel(
         cached->func,
         (unsigned int)cfg->grid[0], (unsigned int)cfg->grid[1], (unsigned int)cfg->grid[2],
         (unsigned int)cfg->block[0], (unsigned int)cfg->block[1], (unsigned int)cfg->block[2],
-        (unsigned int)cfg->shared_mem, NULL,
+        (unsigned int)cfg->shared_mem, s,
         kernel_args, NULL
     );
 
     if (err != CUDA_SUCCESS) {
         printf("[CUDA] cuLaunchKernel failed: %d\n", err);
-        return ACE_ERROR_LAUNCH;
-    }
-
-    err = cuCtxSynchronize();
-    if (err != CUDA_SUCCESS) {
-        printf("[CUDA] cuCtxSynchronize failed: %d\n", err);
         return ACE_ERROR_LAUNCH;
     }
 

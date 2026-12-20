@@ -6,6 +6,7 @@
 #define ENGINE_INTERNAL_H
 
 #include "ace.h"
+#include "ace_runtime.h"
 #include "ace_backend_api.h"
 
 #ifdef _WIN32
@@ -66,6 +67,19 @@ typedef struct {
     char* src;
     ace_cpu_launch_fn_t cpu_launch;
 } kernel_template_t;
+
+/* 预编译内核模板（直通路径；src 为 NULL） */
+typedef struct {
+    char* name;
+    void* module;        /* 后端原生模块句柄 */
+    void* func;          /* 后端原生内核函数句柄 */
+    ace_device_t dev;    /* 模块所属设备 */
+} native_kernel_t;
+
+#define MAX_NATIVE_KERNELS 256
+
+extern native_kernel_t g_native_kernels[MAX_NATIVE_KERNELS];
+extern int g_native_kernel_count;
 
 #define MAX_TEMPLATES 256
 #define MAX_BACKENDS 16

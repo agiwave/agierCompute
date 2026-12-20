@@ -42,6 +42,8 @@ typedef int ace_error_t;
 #define ACE_ERROR_LAUNCH   -5
 #define ACE_ERROR_IO       -6
 #define ACE_ERROR_BACKEND  -7
+#define ACE_ERROR_NOT_SUPPORTED -10
+#define ACE_ERROR_NO_PEER  -11
 
 /* 设备类型 - 使用int以兼容枚举 */
 typedef enum {
@@ -89,6 +91,68 @@ typedef struct {
 } ace_kernel_def_t;
 
 /* ============================================================================
+ * 扩展操作表（ace_runtime.h API 使用；全部可选，NULL = NOT_SUPPORTED）
+ * ============================================================================ */
+
+typedef struct ace_stream_ops_s {
+    /* stream 句柄即后端原生流（如 CUstream） */
+    ace_error_t (*create)(void* dev, void** stream);
+    void (*destroy)(void* stream);
+    ace_error_t (*sync)(void* stream);
+} ace_stream_ops_t;
+
+typedef struct ace_event_ops_s {
+    ace_error_t (*create)(void* dev, int flags, void** event);
+    void (*destroy)(void* event);
+    ace_error_t (*record)(void* stream, void* event);
+    ace_error_t (*sync)(void* event);
+} ace_event_ops_t;
+
+typedef struct ace_graph_ops_s {
+    ace_error_t (*begin_capture)(void* stream);
+    ace_error_t (*end_capture)(void* stream, void** graph);
+    ace_error_t (*cancel_capture)(void* stream);
+    ace_error_t (*instantiate)(void* graph, void** exec);
+    ace_error_t (*launch)(void* stream, void* exec);
+    void (*exec_destroy)(void* exec);
+    void (*graph_destroy)(void* graph);
+} ace_graph_ops_t;
+
+typedef struct ace_mem_ext_ops_s {
+    ace_error_t (*write_async)(void* dev, void* dst, const void* src,
+                               size_t size, void* stream);
+    ace_error_t (*read_async)(void* dev, void* dst, const void* src,
+                              size_t size, void* stream);
+    ace_error_t (*copy_async)(void* dev, void* dst, const void* src,
+                              size_t dst_offset, size_t src_offset,
+                              size_t size, void* stream);
+    ace_error_t (*can_access_peer)(void* dev, void* peer, int* supported);
+    ace_error_t (*enable_peer)(void* dev, void* peer);
+    ace_error_t (*export_mem_handle)(void* dev, void* buf_ptr, void** handle);
+    ace_error_t (*import_mem_handle)(void* dev, const void* handle,
+                                     void** ptr, size_t* size);
+    void (*release_mapped_ptr)(void* dev, void* ptr);
+    ace_error_t (*alloc_managed)(void* dev, size_t size, void** ptr);
+    ace_error_t (*prefetch)(void* dev, void* buf_ptr, void* target);
+    /* 原生句柄触达 */
+    ace_error_t (*device_native_handle)(void* dev, void** native);
+    ace_error_t (*buffer_native_ptr)(void* buf_ptr, void** native);
+} ace_mem_ext_ops_t;
+
+typedef struct ace_native_ops_s {
+    /* 从内存镜像/文件加载预编译模块，module_out 为后端原生模块句柄 */
+    ace_error_t (*module_load)(void* dev, const void* image, size_t image_size,
+                               const char* fmt, void** module_out);
+    ace_error_t (*module_load_file)(void* dev, const char* path, void** module_out);
+    void (*module_destroy)(void* module);
+    /* 按符号名取内核函数句柄 */
+    ace_error_t (*get_kernel)(void* module, const char* name, void** func_out);
+    /* 在流上启动（stream 可为 NULL = 默认流） */
+    ace_error_t (*launch)(void* dev, void* func, ace_launch_config_t* cfg,
+                          void** args, size_t* sizes, int n, void* stream);
+} ace_native_ops_t;
+
+/* ============================================================================
  * 后端操作函数表
  * ============================================================================ */
 
@@ -109,10 +173,26 @@ typedef struct {
     ace_error_t (*mem_copy)(void* dev, void* dst, const void* src,
                             size_t dst_offset, size_t src_offset, size_t size);
     ace_error_t (*finish)(void* dev);  /* 同步等待 */
-    
+
     /* 内核执行：后端负责编译和缓存 */
     ace_error_t (*kernel_launch)(void* dev, ace_kernel_def_t* kernel_def,
                                   ace_launch_config_t* cfg, void** args, size_t* sizes, int n);
+
+    /* 内核在指定流上异步执行（可选；NULL 时核心层回退到 kernel_launch + 同步） */
+    ace_error_t (*kernel_launch_async)(void* dev, ace_kernel_def_t* kernel_def,
+                                       ace_launch_config_t* cfg, void** args, size_t* sizes,
+                                       int n, void* stream);
+
+    /* ---- 扩展操作表（ace_runtime.h；均为可选） ---- */
+    const ace_stream_ops_t* streams;
+    const ace_event_ops_t* events;
+    const ace_graph_ops_t* graphs;
+    const ace_mem_ext_ops_t* mem_ext;
+    const ace_native_ops_t* native;
+
+    /* 后端标识（用于 ace_backend_native_info） */
+    ace_device_type_t device_type;
+    const char* backend_name;
 } ace_backend_ops_t;
 
 /* ============================================================================

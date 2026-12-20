@@ -65,6 +65,7 @@ if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIBRARY)
         cuda_device.c
         cuda_memory.c
         cuda_kernel.c
+        cuda_runtime_ext.c
         cuda_type_utils.c
         cuda_dtype_table.c
         cuda_kernel_ops_table.c
