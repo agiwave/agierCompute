@@ -5,25 +5,26 @@
 | 后端 | 状态 | 说明 |
 |------|------|------|
 | CUDA | ✅ 完整 | NVRTC 运行时编译，表驱动架构 |
+| HIP | ✅ 完整 | hipRTC 运行时编译，表驱动架构，支持 AMD gfx906 等架构 |
 | OpenCL | ✅ 完整 | 运行时编译，表驱动架构 |
 | Vulkan | ✅ 完整 | SPIR-V 编译（需 shaderc），表驱动架构 |
-| CPU | ❌ 未实现 | 占位实现，无内核执行能力 |
+| CPU | ✅ 完整 | 宏展开为源码字符串 + C++ 类模板，统一内核直接执行 |
 | Metal | ❌ 未实现 | 未实现 |
 
 ## 数据类型支持矩阵
 
-| 数据类型 | 大小 | CUDA | OpenCL | Vulkan | 说明 |
-|----------|------|------|--------|--------|------|
-| **FLOAT32** | 4B | ✅ | ✅ | ✅ | 单精度浮点 - 完全支持 |
-| **FLOAT64** | 8B | ✅ | ✅ | ✅ | 双精度浮点 - 完全支持 |
-| **INT32** | 4B | ✅ | ✅ | ✅ | 32 位整数 - 完全支持 |
-| **INT64** | 8B | ✅ | ✅ | ✅ | 64 位整数 - 完全支持 |
-| **FLOAT16** | 2B | ✅ | ✅ | ✅ | 半精度浮点 - AI 推理常用 |
-| **BFLOAT16** | 2B | ✅ | ✅ | ✅ | Brain 浮点 - AI 训练常用 |
-| **INT8** | 1B | ✅ | ✅ | ✅ | 8 位整数 - 量化常用 |
-| **UINT8** | 1B | ✅ | ✅ | ✅ | 8 位无符号整数 |
-| **INT16** | 2B | ✅ | ✅ | ✅ | 16 位整数 |
-| **BOOL** | 1B | ⚠️ | ⚠️ | ⚠️ | 布尔值 - 有限支持 |
+| 数据类型 | 大小 | CUDA | HIP | OpenCL | Vulkan | CPU | 说明 |
+|----------|------|------|-----|--------|--------|-----|------|
+| **FLOAT32** | 4B | ✅ | ✅ | ✅ | ✅ | ✅ | 单精度浮点 - 完全支持 |
+| **FLOAT64** | 8B | ✅ | ✅ | ✅ | ✅ | ✅ | 双精度浮点 - 完全支持 |
+| **INT32** | 4B | ✅ | ✅ | ✅ | ✅ | ✅ | 32 位整数 - 完全支持 |
+| **INT64** | 8B | ✅ | ✅ | ✅ | ✅ | ✅ | 64 位整数 - 完全支持 |
+| **FLOAT16** | 2B | ✅ | ✅ | ✅ | ✅ | ✅ | 半精度浮点 - AI 推理常用 |
+| **BFLOAT16** | 2B | ✅ | ✅ | ✅ | ✅ | ✅ | Brain 浮点 - AI 训练常用 |
+| **INT8** | 1B | ✅ | ✅ | ✅ | ✅ | ✅ | 8 位整数 - 量化常用 |
+| **UINT8** | 1B | ✅ | ✅ | ✅ | ✅ | ✅ | 8 位无符号整数 |
+| **INT16** | 2B | ✅ | ✅ | ✅ | ✅ | ✅ | 16 位整数 |
+| **BOOL** | 1B | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ✅ | 布尔值 - 有限支持 |
 
 ## 后端架构
 
@@ -44,15 +45,15 @@
                           │
 ┌─────────────────────────────────────────────────────┐
 │                   后端实现层                         │
-│  ┌──────────┬──────────┬──────────┬─────────────┐  │
-│  │   CUDA   │  OpenCL  │  Vulkan  │    CPU      │  │
-│  │ device-> │ device-> │ device-> │ (placeholder)│  │
-│  │ dtype_   │ dtype_   │ dtype_   │             │  │
-│  │ table    │ table    │ table    │             │  │
-│  │ ops_     │ ops_     │ ops_     │             │  │
-│  │ table    │ table    │ table    │             │  │
-│  │ (global) │ (global) │ (global) │             │  │
-│  └──────────┴──────────┴──────────┴─────────────┘  │
+│  ┌──────────┬──────────┬──────────┬──────────┬────────────┐  │
+│  │   CUDA   │    HIP   │  OpenCL  │  Vulkan  │    CPU     │  │
+│  │ device-> │ device-> │ device-> │ device-> │ templates  │  │
+│  │ dtype_   │ dtype_   │ dtype_   │ dtype_   │ + dispatch │  │
+│  │ table    │ table    │ table    │ table    │  loop      │  │
+│  │ ops_     │ ops_     │ ops_     │ ops_     │            │  │
+│  │ table    │ table    │ table    │ table    │            │  │
+│  │ (global) │ (global) │ (global) │ (global) │            │  │
+│  └──────────┴──────────┴──────────┴──────────┴────────────┘  │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -87,6 +88,18 @@
   - 自动启用 `-use_fast_math` 优化性能
 - **最低要求**: CUDA Compute Capability 6.0+ (推荐 FP16 支持)
 
+### HIP ✅
+- **编译方式**: hipRTC 运行时编译
+- **依赖**: AMD ROCm/HIP（默认 `/opt/rocm`，可用 `-DHIP_ROOT_DIR` 指定）
+- **表驱动实现**:
+  - `hip_dtype_table.h/c`: 数据类型表
+  - `hip_kernel_ops_table.h/c`: 内核操作表
+- **特性**:
+  - 使用 `hipGetDeviceProperties` 获取设备架构（如 `gfx906`），自动传给 hipRTC 的 `--offload-arch`
+  - FLOAT16 使用 `__half`，BFLOAT16 使用 `__hip_bfloat16`
+  - 支持标量参数、内存读写和同步，与 CUDA 后端行为一致
+- **已验证**: AMD Radeon gfx906 上全部核心测试通过
+
 ### OpenCL ✅
 - **编译方式**: 运行时编译
 - **依赖**: OpenCL SDK
@@ -115,34 +128,46 @@
   - FLOAT16: `GL_EXT_shader_explicit_arithmetic_types_float16`
   - INT64: `GL_EXT_shader_explicit_arithmetic_types_int64`
 
-### CPU ❌
-- **状态**: 占位实现
-- **设备数量**: 0
-- **缺失**: 内核编译和执行（需要 GCC JIT/TCC/LLVM）
+### CPU ✅
+- **状态**: 完整实现，无需运行时动态编译
+- **设备数量**: 1（本机 CPU）
+- **实现方式**: `ACE_KERNEL` 宏同时展开内核源码字符串和 C++ 类模板，CPU 后端按数据类型实例化并执行
+- **分发实现**: 用户文件中的 `ACE_KERNEL` 只生成单线程执行回调 `_ace_cpu_thread_*`；回调通过核心桥接 `src/core/engine_cpu.c` 转发到 CPU 后端的 `src/cpu/cpu_dispatch.c`。grid/block 循环、线程数和 OpenMP 并行调度全部位于 CPU 后端，不在 `ace.h` 中。
+- **并行性**: 后端通过 CMake 自动检测 OpenMP（`ACE_CPU_ENABLE_OPENMP` 默认 ON），逻辑线程数 >= 4096 时并行执行，否则串行执行；线程数由标准 `OMP_NUM_THREADS` 控制。`GID/LID/BSIZE` 为线程局部变量，OpenMP 并行安全。
+- **限制**: `BARRIER()` 为空实现；`GID` 按 `x + nx*(y + ny*z)` 线性化，与 GPU 后端的 1D `GID` 约定在 1D 启动下一致
+- **使用方式**: 与其他后端完全一致；定义 `ACE_KERNEL` 的源文件需按 C++ 编译
+- **支持**: 全部数据类型、标量参数、内存读写和同步；`test_kernel`、`test_dtype`、`test_memory` 均把 CPU 作为真实设备逐一运行
 
 ## 测试状态
 
-### 后端测试
-- CUDA: ✅ 通过
+当前环境（CPU + NVIDIA CUDA 13.1 + AMD HIP/ROCm + OpenCL）运行 `ctest`：
+**7/7 测试通过**，核心用例按设备统计如下：
+- `API_Test`：6/6 通过
+- `Memory_Test`：16/16 通过（4 用例 × 4 设备）
+- `Kernel_Test`：32/32 通过（8 用例 × 4 设备）
+- `Data_Type_Test`：36/36 通过（9 dtype × 4 设备，540 个 dtype/操作组合）
+- 示例测试：`Example_DeviceEnum`、`Example_UserKernels`、`Demo_CPP` 均通过
+
+> Vulkan 后端因当前环境缺少 Vulkan SDK/shaderc 未构建，本轮未验证 Vulkan。
+
+### 后端测试覆盖
+- CPU: ✅ 通过（单线程静态模板执行）
+- CUDA: ✅ 通过（使用系统 `/usr/local/cuda-13.1`）
+- HIP: ✅ 通过
 - OpenCL: ✅ 通过
-- Vulkan: ✅ 通过
 
-### 数据类型测试
-- FLOAT32/FLOAT64/INT32: ✅ 所有后端通过
-- INT64: ✅ 所有后端完全支持
-- INT8/UINT8/INT16: ✅ 所有后端通过（包括 DIV 和 SCALE）
-- FLOAT16/BFLOAT16: ✅ 所有后端通过
+### 数据类型测试 (`test_dtype`)
+- **覆盖范围**: FLOAT32/FLOAT64/INT32/INT64/FLOAT16/BFLOAT16/INT8/UINT8/INT16
+  × ADD/SUB/MUL/DIV/SQUARE/ABS/SCALE/MAX/MIN/EQ/NE/LT/LE/GT/GE
+- **验证内容**: 通用 double 期望值、dtype 归一化、输出 guard 越界检查、重复编译缓存
+- **测试结果**: CPU/CUDA/OpenCL/HIP 四个后端设备下 36 passed, 0 failed, 0 skipped
 
-### 功能测试
-- 向量加法/乘法/减法/除法：✅ 所有后端通过
-- 标量乘法（SCALE）：✅ 所有后端通过（包括整数类型）
-- 激活函数 (ReLU/Sigmoid): ✅ 所有后端通过
-- 比较运算 (MAX/MIN): ✅ 所有后端通过
-- 算术运算 (ABS/SQUARE): ✅ 所有后端通过
-
-### 数据类型测试 (test_dtype)
-- **测试结果**: 225 passed, 0 failed, 0 skipped
-- **覆盖范围**: 9 数据类型 × 5 操作 × 5 后端设备
+### 功能测试 (`test_kernel`)
+- 二元算术：ADD/SUB/MUL/DIV
+- 标量参数：SCALE/FILL
+- 内存搬运：COPY
+- 激活与数学函数：ReLU/Sigmoid/ABS/SQUARE/sqrt/exp/sin/cos/log/pow
+- 边界 guard、1D launch 配置、重复调用缓存命中、大尺寸并行分发
 
 ## 性能基准
 
@@ -155,10 +180,7 @@ cd build && ./bin/benchmark
 - 向量加法带宽
 - 向量乘法带宽
 
-结果保存为 CSV：
-```c
-ace_benchmark_save_csv(results, count, "benchmark.csv");
-```
+输出每个设备的有效带宽（GB/s）并校验结果；基准测试不纳入 CTest。
 
 ## 使用示例
 
@@ -219,4 +241,4 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ 修复 Vulkan push constants 对齐问题
 - ✅ 修复 OpenCL `__global` 限定符位置
 - ✅ 修复 OpenCL 标量参数传递
-- ✅ 所有测试通过 (9/9)
+- ✅ 测试体系重构：4 个核心测试 + 3 个示例测试，全部通过

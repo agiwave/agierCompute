@@ -1,27 +1,28 @@
 /**
  * @file benchmark.c
- * @brief AgierCompute 性能基准测试
+ * @brief AgierCompute bandwidth benchmark (not part of CTest)
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include <time.h>
 #include "ace.h"
-#include "lib/ace_test.h"
 
 #ifdef _WIN32
-    #include <windows.h>
+#include <windows.h>
 #else
-    #include <sys/time.h>
+#include <sys/time.h>
 #endif
 
-/* 时间工具 */
 static double get_time_ms(void) {
 #ifdef _WIN32
     static LARGE_INTEGER freq;
     static int freq_set = 0;
-    if (!freq_set) { QueryPerformanceFrequency(&freq); freq_set = 1; }
+    if (!freq_set) {
+        QueryPerformanceFrequency(&freq);
+        freq_set = 1;
+    }
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
@@ -32,136 +33,129 @@ static double get_time_ms(void) {
 #endif
 }
 
-/* ============================================================================
- * 测试内核
- * ============================================================================ */
-
 ACE_KERNEL(bench_vec_add,
-    void vec_add(int n, T* a, T* b, T* c) {
+    void bench_vec_add(int n, T* a, T* b, T* c) {
         int i = GID;
         if (i < n) c[i] = a[i] + b[i];
     }
 )
 
 ACE_KERNEL(bench_vec_mul,
-    void vec_mul(int n, T* a, T* b, T* c) {
+    void bench_vec_mul(int n, T* a, T* b, T* c) {
         int i = GID;
         if (i < n) c[i] = a[i] * b[i];
     }
 )
 
-/* ============================================================================
- * 配置
- * ============================================================================ */
-
 typedef struct {
-    size_t n;
-    int iterations;
-} benchmark_config_t;
+    const char* name;
+    ace_kernel_t kernel;
+    float a_value;
+    float b_value;
+    float expected;
+} bench_case_t;
 
-/* ============================================================================
- * 向量加法测试
- * ============================================================================ */
-
-static ace_test_result_t benchmark_vec_add(ace_device_t dev, void* user_data) {
-    benchmark_config_t* cfg = (benchmark_config_t*)user_data;
-    size_t N = cfg->n, bytes = N * sizeof(float);
-    
-    float *h_a = malloc(bytes), *h_b = malloc(bytes), *h_c = malloc(bytes);
-    for (size_t i = 0; i < N; i++) { h_a[i] = 1.0f; h_b[i] = 2.0f; }
-    
-    ace_buffer_t buf_a, buf_b, buf_c;
-    ace_buffer_alloc(dev, bytes, &buf_a);
-    ace_buffer_alloc(dev, bytes, &buf_b);
-    ace_buffer_alloc(dev, bytes, &buf_c);
-    ace_buffer_write(buf_a, h_a, bytes);
-    ace_buffer_write(buf_b, h_b, bytes);
-
-    /* 预热 */
-    ACE_INVOKE(dev, bench_vec_add, ACE_DTYPE_FLOAT32, N, N, buf_a, buf_b, buf_c);
-    ace_finish(dev);
-
-    /* 测试 */
-    double start = get_time_ms();
-    for (int i = 0; i < cfg->iterations; i++) {
-        ACE_INVOKE(dev, bench_vec_add, ACE_DTYPE_FLOAT32, N, N, buf_a, buf_b, buf_c);
+static int run_benchmark(ace_device_t dev, size_t n, int iterations, const bench_case_t* tc) {
+    size_t bytes = n * sizeof(float);
+    float* h_a = (float*)malloc(bytes);
+    float* h_b = (float*)malloc(bytes);
+    float* h_c = (float*)malloc(bytes);
+    if (!h_a || !h_b || !h_c) {
+        free(h_a); free(h_b); free(h_c);
+        printf("  %-8s ALLOC_FAIL\n", tc->name);
+        return 1;
     }
-    ace_finish(dev);
-    double elapsed = (get_time_ms() - start) / cfg->iterations;
-    
-    /* 验证 */
-    ace_buffer_read(buf_c, h_c, bytes);
-    int ok = 1;
-    for (size_t i = 0; i < 10 && ok; i++)
-        if (fabs(h_c[i] - 3.0f) > 1e-5f) ok = 0;
-    
-    double bw = (3.0 * bytes / 1e9) / (elapsed / 1000.0);
-    printf("  %.2f GB/s %s\n", bw, ok ? "OK" : "FAIL");
-    
-    free(h_a); free(h_b); free(h_c);
-    ace_buffer_free(buf_a); ace_buffer_free(buf_b); ace_buffer_free(buf_c);
-    return ok ? ACE_TEST_PASS : ACE_TEST_FAIL;
-}
+    for (size_t i = 0; i < n; i++) {
+        h_a[i] = tc->a_value;
+        h_b[i] = tc->b_value;
+    }
 
-/* ============================================================================
- * 向量乘法测试
- * ============================================================================ */
+    ace_buffer_t ba = NULL, bb = NULL, bc = NULL;
+    if (ace_buffer_alloc(dev, bytes, &ba) != ACE_OK ||
+        ace_buffer_alloc(dev, bytes, &bb) != ACE_OK ||
+        ace_buffer_alloc(dev, bytes, &bc) != ACE_OK) {
+        printf("  %-8s BUFFER_FAIL\n", tc->name);
+        if (ba) ace_buffer_free(ba);
+        if (bb) ace_buffer_free(bb);
+        if (bc) ace_buffer_free(bc);
+        free(h_a); free(h_b); free(h_c);
+        return 1;
+    }
 
-static ace_test_result_t benchmark_vec_mul(ace_device_t dev, void* user_data) {
-    benchmark_config_t* cfg = (benchmark_config_t*)user_data;
-    size_t N = cfg->n, bytes = N * sizeof(float);
-    
-    float *h_a = malloc(bytes), *h_b = malloc(bytes), *h_c = malloc(bytes);
-    for (size_t i = 0; i < N; i++) { h_a[i] = 2.0f; h_b[i] = 3.0f; }
-    
-    ace_buffer_t buf_a, buf_b, buf_c;
-    ace_buffer_alloc(dev, bytes, &buf_a);
-    ace_buffer_alloc(dev, bytes, &buf_b);
-    ace_buffer_alloc(dev, bytes, &buf_c);
-    ace_buffer_write(buf_a, h_a, bytes);
-    ace_buffer_write(buf_b, h_b, bytes);
+    ace_buffer_write(ba, h_a, bytes);
+    ace_buffer_write(bb, h_b, bytes);
 
-    ACE_INVOKE(dev, bench_vec_mul, ACE_DTYPE_FLOAT32, N, N, buf_a, buf_b, buf_c);
+    int arg_n = (int)n;
+    void* args[] = {&arg_n, ba, bb, bc};
+    int sizes[] = {sizeof(int), 0, 0, 0};
+
+    /* Warm-up (also triggers kernel compilation). */
+    ace_kernel_invoke(dev, tc->kernel, ACE_DTYPE_FLOAT32, n, args, sizes, 4);
     ace_finish(dev);
 
     double start = get_time_ms();
-    for (int i = 0; i < cfg->iterations; i++) {
-        ACE_INVOKE(dev, bench_vec_mul, ACE_DTYPE_FLOAT32, N, N, buf_a, buf_b, buf_c);
+    for (int i = 0; i < iterations; i++) {
+        ace_kernel_invoke(dev, tc->kernel, ACE_DTYPE_FLOAT32, n, args, sizes, 4);
     }
     ace_finish(dev);
-    double elapsed = (get_time_ms() - start) / cfg->iterations;
-    
-    ace_buffer_read(buf_c, h_c, bytes);
+    double elapsed = (get_time_ms() - start) / iterations;
+
+    ace_buffer_read(bc, h_c, bytes);
     int ok = 1;
-    for (size_t i = 0; i < 10 && ok; i++)
-        if (fabs(h_c[i] - 6.0f) > 1e-5f) ok = 0;
-    
-    double bw = (3.0 * bytes / 1e9) / (elapsed / 1000.0);
-    printf("  %.2f GB/s %s\n", bw, ok ? "OK" : "FAIL");
-    
+    for (size_t i = 0; i < n && ok; i++) {
+        if (fabsf(h_c[i] - tc->expected) > 1e-5f) ok = 0;
+    }
+    double bandwidth = (3.0 * (double)bytes / 1e9) / (elapsed / 1000.0);
+
+    printf("  %-8s %8.2f GB/s  %s\n", tc->name, bandwidth, ok ? "OK" : "FAIL");
+
+    ace_buffer_free(ba);
+    ace_buffer_free(bb);
+    ace_buffer_free(bc);
     free(h_a); free(h_b); free(h_c);
-    ace_buffer_free(buf_a); ace_buffer_free(buf_b); ace_buffer_free(buf_c);
-    return ok ? ACE_TEST_PASS : ACE_TEST_FAIL;
+    return ok ? 0 : 1;
 }
 
-/* ============================================================================
- * 主函数
- * ============================================================================ */
-
-int main() {
+int main(void) {
     printf("========================================\n  AgierCompute Benchmark\n========================================\n\n");
-    
-    benchmark_config_t cfg = { .n = 1024 * 1024, .iterations = 10 };
-    printf("Config: %zu elements (%.1f MB), %d iterations\n\n", 
-           cfg.n, cfg.n * sizeof(float) / 1e6, cfg.iterations);
-    
-    ace_test_case_t tests[] = {
-        ACE_TEST_DEFINE("vec_add", benchmark_vec_add, &cfg),
-        ACE_TEST_DEFINE("vec_mul", benchmark_vec_mul, &cfg),
+
+    const size_t n = 1024 * 1024;
+    const int iterations = 10;
+    printf("Config: %zu elements (%.1f MB output), %d iterations\n\n",
+           n, n * sizeof(float) / 1e6, iterations);
+
+    bench_case_t cases[] = {
+        {"vec_add", _ace_get_bench_vec_add(), 1.0f, 2.0f, 3.0f},
+        {"vec_mul", _ace_get_bench_vec_mul(), 2.0f, 3.0f, 6.0f},
     };
-    
-    ace_test_suite_t suite = { .name = "Benchmark", .tests = tests, .test_count = 2 };
-    ace_test_suite_run(&suite);
-    
-    return 0;
+
+    int failures = 0;
+    int all_count = 0;
+    if (ace_device_count(ACE_DEVICE_ALL, &all_count) != ACE_OK) {
+        printf("Device discovery failed\n");
+        return 1;
+    }
+    for (int i = 0; i < all_count; i++) {
+        ace_device_t dev = NULL;
+        if (ace_device_get(ACE_DEVICE_ALL, i, &dev) != ACE_OK || !dev) continue;
+        ace_device_props_t props;
+        ace_device_props(dev, &props);
+
+        const char* type_name = "GPU";
+        switch (props.type) {
+            case ACE_DEVICE_CPU:    type_name = "CPU"; break;
+            case ACE_DEVICE_CUDA:   type_name = "CUDA"; break;
+            case ACE_DEVICE_OPENCL: type_name = "OPENCL"; break;
+            case ACE_DEVICE_VULKAN: type_name = "VULKAN"; break;
+            case ACE_DEVICE_HIP:    type_name = "HIP"; break;
+            default: break;
+        }
+        printf("[%s] %s\n", type_name, props.name);
+        for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            failures += run_benchmark(dev, n, iterations, &cases[c]);
+        }
+        ace_device_release(dev);
+    }
+
+    return failures > 0 ? 1 : 0;
 }

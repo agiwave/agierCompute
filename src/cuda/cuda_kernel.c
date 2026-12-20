@@ -34,16 +34,21 @@ static ace_error_t compile_and_cache_kernel(cuda_device_t* d, ace_kernel_def_t* 
     char arch_opt[64];
     snprintf(arch_opt, sizeof(arch_opt), "-arch=compute_%d%d", d->compute_major, d->compute_minor);
 
+    char include_opt[512];
+#ifdef ACE_CUDA_INCLUDE_DIR
+    snprintf(include_opt, sizeof(include_opt), "--include-path=%s", ACE_CUDA_INCLUDE_DIR);
+#elif defined(_WIN32)
+    snprintf(include_opt, sizeof(include_opt), "--include-path=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6/include");
+#else
+    snprintf(include_opt, sizeof(include_opt), "--include-path=/usr/include");
+#endif
+
     const char* opts[16];
     int opt_count = 4;
     opts[0] = arch_opt;
     opts[1] = "-default-device";
     opts[2] = "--std=c++11";
-#ifdef _WIN32
-    opts[3] = "--include-path=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6/include";
-#else
-    opts[3] = "--include-path=/usr/include";
-#endif
+    opts[3] = include_opt;
 
     /* 为 FP16/BF16 启用半精度支持 */
     if (dtype == ACE_DTYPE_FLOAT16 || dtype == ACE_DTYPE_BFLOAT16) {

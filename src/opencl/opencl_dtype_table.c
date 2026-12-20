@@ -88,16 +88,17 @@ void ocl_dtype_table_init(ocl_dtype_table_t* table, const ocl_device_extensions_
         .dtype = ACE_DTYPE_FLOAT16, .name = native_fp16 ? "half" : "ushort",
         .extension = native_fp16 ? "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n" : "",
         .type_def = native_fp16 ? "" : FP16_DEF,
-        .k_zero = "#define K_ZERO (ushort)0",
-        .k_one = "#define K_ONE (ushort)1", .k_neg_one = "#define K_NEG_ONE (ushort)-1",
+        .k_zero = native_fp16 ? "#define K_ZERO ((half)0)" : "#define K_ZERO (ushort)0x0000",
+        .k_one = native_fp16 ? "#define K_ONE ((half)1)" : "#define K_ONE (ushort)0x3C00",
+        .k_neg_one = native_fp16 ? "#define K_NEG_ONE ((half)-1)" : "#define K_NEG_ONE (ushort)0xBC00",
         .fn_to_f32 = "f16_to_f32", .fn_from_f32 = "f32_to_f16",
         .size = 2, .needs_emulation = !native_fp16
     };
     table->entries[ACE_DTYPE_BFLOAT16] = (dtype_info_t){
         .dtype = ACE_DTYPE_BFLOAT16, .name = "ushort", .extension = "",
         .type_def = BF16_DEF,
-        .k_zero = "#define K_ZERO (ushort)0",
-        .k_one = "#define K_ONE (ushort)1", .k_neg_one = "#define K_NEG_ONE (ushort)-1",
+        .k_zero = "#define K_ZERO (ushort)0x0000",
+        .k_one = "#define K_ONE (ushort)0x3F80", .k_neg_one = "#define K_NEG_ONE (ushort)0xBF80",
         .fn_to_f32 = "bf16_to_f32", .fn_from_f32 = "f32_to_bf16",
         .size = 2, .needs_emulation = 1
     };

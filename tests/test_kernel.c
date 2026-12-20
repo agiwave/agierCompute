@@ -1,403 +1,571 @@
 /**
- * @file kernel_tests.c
- * @brief 内核测试 - 用户定义内核示例
- * 
- * 展示用户如何使用 ACE_KERNEL 宏定义自己的内核
+ * @file test_kernel.c
+ * @brief User kernel execution tests (compiled as C++)
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include "ace.h"
+#include "ace_test.h"
+
+#define GUARD_FLOATS 4
+#define GUARD_SENTINEL (-12345.0f)
 
 /* ============================================================================
- * 用户定义内核示例
+ * Kernels
  * ============================================================================ */
 
-/* 向量加法 */
-ACE_KERNEL(my_vec_add,
-    void my_vec_add(int n, T* a, T* b, T* c) {
+ACE_KERNEL(vec_add,
+    void vec_add(int n, T* a, T* b, T* c) {
         int i = GID;
         if (i < n) c[i] = a[i] + b[i];
     }
 )
 
-/* 向量乘法 */
-ACE_KERNEL(my_vec_mul,
-    void my_vec_mul(int n, T* a, T* b, T* c) {
+ACE_KERNEL(vec_sub,
+    void vec_sub(int n, T* a, T* b, T* c) {
+        int i = GID;
+        if (i < n) c[i] = a[i] - b[i];
+    }
+)
+
+ACE_KERNEL(vec_mul,
+    void vec_mul(int n, T* a, T* b, T* c) {
         int i = GID;
         if (i < n) c[i] = a[i] * b[i];
     }
 )
 
-/* 缩放 */
-ACE_KERNEL(my_scale,
-    void my_scale(int n, T alpha, T* in, T* out) {
+ACE_KERNEL(vec_div,
+    void vec_div(int n, T* a, T* b, T* c) {
+        int i = GID;
+        if (i < n) c[i] = a[i] / b[i];
+    }
+)
+
+ACE_KERNEL(scale,
+    void scale(int n, T alpha, T* in, T* out) {
         int i = GID;
         if (i < n) out[i] = in[i] * alpha;
     }
 )
 
-/* ReLU 激活 */
-ACE_KERNEL(my_relu,
-    void my_relu(int n, T* in, T* out) {
-        int i = GID;
-        if (i < n) out[i] = in[i] > 0 ? in[i] : 0;
-    }
-)
-
-/* Sigmoid 激活 */
-ACE_KERNEL(my_sigmoid,
-    void my_sigmoid(int n, T* in, T* out) {
-        int i = GID;
-        if (i < n) out[i] = 1.0 / (1.0 + exp(-in[i]));
-    }
-)
-
-/* 绝对值 */
-ACE_KERNEL(my_abs,
-    void my_abs(int n, T* in, T* out) {
-        int i = GID;
-        if (i < n) out[i] = in[i] < 0 ? -in[i] : in[i];
-    }
-)
-
-/* 平方 */
-ACE_KERNEL(my_square,
-    void my_square(int n, T* in, T* out) {
-        int i = GID;
-        if (i < n) out[i] = in[i] * in[i];
-    }
-)
-
-/* 填充常数 */
-ACE_KERNEL(my_fill,
-    void my_fill(int n, T val, T* out) {
+ACE_KERNEL(fill,
+    void fill(int n, T val, T* out) {
         int i = GID;
         if (i < n) out[i] = val;
     }
 )
 
-/* 拷贝 */
-ACE_KERNEL(my_copy,
-    void my_copy(int n, T* in, T* out) {
+ACE_KERNEL(copy,
+    void copy(int n, T* in, T* out) {
         int i = GID;
         if (i < n) out[i] = in[i];
     }
 )
 
-/* ============================================================================
- * 测试辅助
- * ============================================================================ */
-
-static int g_passed = 0;
-static int g_total = 0;
-
-#define ASSERT_NEAR(a, b, eps) do { \
-    if (fabs((double)(a) - (double)(b)) > (eps)) { \
-        printf("FAIL: %g != %g\n", (double)(a), (double)(b)); \
-        return 0; \
-    } \
-} while(0)
-
-#define RUN_TEST(fn, dev, name) do { \
-    g_total++; \
-    printf("  %-15s ... ", name); \
-    if (fn(dev)) { g_passed++; printf("PASS\n"); } \
-    else { printf("FAIL\n"); } \
-} while(0)
-
-/* ============================================================================
- * 测试函数
- * ============================================================================ */
-
-static int test_vec_add(ace_device_t dev) {
-    const int N = 20;
-    float a[N], b[N], c[N];
-    for (int i = 0; i < N; i++) { a[i] = i; b[i] = i * 2; }
-    
-    ace_buffer_t ba, bb, bc;
-    ace_buffer_alloc(dev, N * sizeof(float), &ba);
-    ace_buffer_alloc(dev, N * sizeof(float), &bb);
-    ace_buffer_alloc(dev, N * sizeof(float), &bc);
-    
-    ace_buffer_write(ba, a, N * sizeof(float));
-    ace_buffer_write(bb, b, N * sizeof(float));
-    
-    int n = N;
-    void* args[] = {&n, ba, bb, bc};
-    int sizes[] = {sizeof(int), 0, 0, 0};
-    
-    ace_kernel_invoke(dev, _ace_get_my_vec_add(), ACE_DTYPE_FLOAT32, N, args, sizes, 4);
-    ace_finish(dev);
-    ace_buffer_read(bc, c, N * sizeof(float));
-    
-    for (int i = 0; i < 10; i++) ASSERT_NEAR(c[i], a[i] + b[i], 1e-5f);
-    
-    ace_buffer_free(ba); ace_buffer_free(bb); ace_buffer_free(bc);
-    return 1;
-}
-
-static int test_vec_mul(ace_device_t dev) {
-    const int N = 20;
-    float a[N], b[N], c[N];
-    for (int i = 0; i < N; i++) { a[i] = i * 0.5f; b[i] = i * 2.0f; }
-    
-    ace_buffer_t ba, bb, bc;
-    ace_buffer_alloc(dev, N * sizeof(float), &ba);
-    ace_buffer_alloc(dev, N * sizeof(float), &bb);
-    ace_buffer_alloc(dev, N * sizeof(float), &bc);
-    ace_buffer_write(ba, a, N * sizeof(float));
-    ace_buffer_write(bb, b, N * sizeof(float));
-    
-    int n = N;
-    void* args[] = {&n, ba, bb, bc};
-    int sizes[] = {sizeof(int), 0, 0, 0};
-    
-    ace_kernel_invoke(dev, _ace_get_my_vec_mul(), ACE_DTYPE_FLOAT32, N, args, sizes, 4);
-    ace_finish(dev);
-    ace_buffer_read(bc, c, N * sizeof(float));
-    
-    for (int i = 0; i < 10; i++) ASSERT_NEAR(c[i], a[i] * b[i], 1e-4f);
-    
-    ace_buffer_free(ba); ace_buffer_free(bb); ace_buffer_free(bc);
-    return 1;
-}
-
-static int test_scale(ace_device_t dev) {
-    const int N = 20;
-    float in[N], out[N], alpha = 2.5f;
-    for (int i = 0; i < N; i++) in[i] = i * 0.1f;
-    
-    ace_buffer_t bin, bout;
-    ace_buffer_alloc(dev, N * sizeof(float), &bin);
-    ace_buffer_alloc(dev, N * sizeof(float), &bout);
-    ace_buffer_write(bin, in, N * sizeof(float));
-    
-    int n = N;
-    void* args[] = {&n, &alpha, bin, bout};
-    int sizes[] = {sizeof(int), sizeof(float), 0, 0};
-    
-    ace_kernel_invoke(dev, _ace_get_my_scale(), ACE_DTYPE_FLOAT32, N, args, sizes, 4);
-    ace_finish(dev);
-    ace_buffer_read(bout, out, N * sizeof(float));
-    
-    for (int i = 0; i < 10; i++) ASSERT_NEAR(out[i], in[i] * alpha, 1e-5f);
-    
-    ace_buffer_free(bin); ace_buffer_free(bout);
-    return 1;
-}
-
-static int test_relu(ace_device_t dev) {
-    const int N = 10;
-    float in[] = {-5, -2, -1, 0, 1, 2, 3, 4, 5, 10};
-    float expected[] = {0, 0, 0, 0, 1, 2, 3, 4, 5, 10};
-    float out[N];
-    
-    ace_buffer_t bin, bout;
-    ace_buffer_alloc(dev, N * sizeof(float), &bin);
-    ace_buffer_alloc(dev, N * sizeof(float), &bout);
-    ace_buffer_write(bin, in, N * sizeof(float));
-    
-    int n = N;
-    void* args[] = {&n, bin, bout};
-    int sizes[] = {sizeof(int), 0, 0};
-    
-    ace_kernel_invoke(dev, _ace_get_my_relu(), ACE_DTYPE_FLOAT32, N, args, sizes, 3);
-    ace_finish(dev);
-    ace_buffer_read(bout, out, N * sizeof(float));
-    
-    for (int i = 0; i < N; i++) ASSERT_NEAR(out[i], expected[i], 1e-5f);
-    
-    ace_buffer_free(bin); ace_buffer_free(bout);
-    return 1;
-}
-
-static int test_sigmoid(ace_device_t dev) {
-    const int N = 5;
-    float in[] = {-2, -1, 0, 1, 2};
-    float expected[] = {0.1192, 0.2689, 0.5, 0.7311, 0.8808};
-    float out[N];
-    
-    ace_buffer_t bin, bout;
-    ace_buffer_alloc(dev, N * sizeof(float), &bin);
-    ace_buffer_alloc(dev, N * sizeof(float), &bout);
-    ace_buffer_write(bin, in, N * sizeof(float));
-    
-    int n = N;
-    void* args[] = {&n, bin, bout};
-    int sizes[] = {sizeof(int), 0, 0};
-    
-    ace_kernel_invoke(dev, _ace_get_my_sigmoid(), ACE_DTYPE_FLOAT32, N, args, sizes, 3);
-    ace_finish(dev);
-    ace_buffer_read(bout, out, N * sizeof(float));
-    
-    for (int i = 0; i < N; i++) ASSERT_NEAR(out[i], expected[i], 0.01f);
-    
-    ace_buffer_free(bin); ace_buffer_free(bout);
-    return 1;
-}
-
-static int test_abs(ace_device_t dev) {
-    const int N = 10;
-    float in[] = {-5, -2, 0, 2, 5, -10, 10, -1, 1, 0};
-    float expected[] = {5, 2, 0, 2, 5, 10, 10, 1, 1, 0};
-    float out[N];
-    
-    ace_buffer_t bin, bout;
-    ace_buffer_alloc(dev, N * sizeof(float), &bin);
-    ace_buffer_alloc(dev, N * sizeof(float), &bout);
-    ace_buffer_write(bin, in, N * sizeof(float));
-    
-    int n = N;
-    void* args[] = {&n, bin, bout};
-    int sizes[] = {sizeof(int), 0, 0};
-    
-    ace_kernel_invoke(dev, _ace_get_my_abs(), ACE_DTYPE_FLOAT32, N, args, sizes, 3);
-    ace_finish(dev);
-    ace_buffer_read(bout, out, N * sizeof(float));
-    
-    for (int i = 0; i < N; i++) ASSERT_NEAR(out[i], expected[i], 1e-5f);
-    
-    ace_buffer_free(bin); ace_buffer_free(bout);
-    return 1;
-}
-
-static int test_square(ace_device_t dev) {
-    const int N = 10;
-    float in[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-    float expected[] = {0, 1, 4, 9, 16, 25, 36, 49, 64, 81};
-    float out[N];
-    
-    ace_buffer_t bin, bout;
-    ace_buffer_alloc(dev, N * sizeof(float), &bin);
-    ace_buffer_alloc(dev, N * sizeof(float), &bout);
-    ace_buffer_write(bin, in, N * sizeof(float));
-    
-    int n = N;
-    void* args[] = {&n, bin, bout};
-    int sizes[] = {sizeof(int), 0, 0};
-    
-    ace_kernel_invoke(dev, _ace_get_my_square(), ACE_DTYPE_FLOAT32, N, args, sizes, 3);
-    ace_finish(dev);
-    ace_buffer_read(bout, out, N * sizeof(float));
-    
-    for (int i = 0; i < N; i++) ASSERT_NEAR(out[i], expected[i], 1e-5f);
-    
-    ace_buffer_free(bin); ace_buffer_free(bout);
-    return 1;
-}
-
-static int test_fill(ace_device_t dev) {
-    const int N = 10;
-    float val = 3.14159f, out[N];
-    
-    ace_buffer_t bout;
-    ace_buffer_alloc(dev, N * sizeof(float), &bout);
-    
-    int n = N;
-    void* args[] = {&n, &val, bout};
-    int sizes[] = {sizeof(int), sizeof(float), 0};
-    
-    ace_kernel_invoke(dev, _ace_get_my_fill(), ACE_DTYPE_FLOAT32, N, args, sizes, 3);
-    ace_finish(dev);
-    ace_buffer_read(bout, out, N * sizeof(float));
-    
-    for (int i = 0; i < N; i++) ASSERT_NEAR(out[i], val, 1e-5f);
-    
-    ace_buffer_free(bout);
-    return 1;
-}
-
-static int test_copy(ace_device_t dev) {
-    const int N = 10;
-    float in[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-    float out[N];
-    
-    ace_buffer_t bin, bout;
-    ace_buffer_alloc(dev, N * sizeof(float), &bin);
-    ace_buffer_alloc(dev, N * sizeof(float), &bout);
-    ace_buffer_write(bin, in, N * sizeof(float));
-    
-    int n = N;
-    void* args[] = {&n, bin, bout};
-    int sizes[] = {sizeof(int), 0, 0};
-    
-    ace_kernel_invoke(dev, _ace_get_my_copy(), ACE_DTYPE_FLOAT32, N, args, sizes, 3);
-    ace_finish(dev);
-    ace_buffer_read(bout, out, N * sizeof(float));
-    
-    for (int i = 0; i < N; i++) ASSERT_NEAR(out[i], in[i], 1e-5f);
-    
-    ace_buffer_free(bin); ace_buffer_free(bout);
-    return 1;
-}
-
-/* ============================================================================
- * 设备测试
- * ============================================================================ */
-
-static void test_device(const char* name, ace_device_type_t type, int idx) {
-    ace_device_t dev;
-    if (ace_device_get(type, idx, &dev) != ACE_OK || !dev) {
-        printf("\n%s Device %d: Not available\n", name, idx);
-        return;
+ACE_KERNEL(relu,
+    void relu(int n, T* in, T* out) {
+        int i = GID;
+        if (i < n) out[i] = in[i] > 0 ? in[i] : 0;
     }
-    
-    ace_device_props_t props;
-    ace_device_props(dev, &props);
-    
-    printf("\n========================================\n");
-    printf(" %s: %s\n", name, props.name);
-    printf("========================================\n");
-    
-    printf("User Kernels:\n");
-    RUN_TEST(test_vec_add, dev, "vec_add");
-    RUN_TEST(test_vec_mul, dev, "vec_mul");
-    RUN_TEST(test_scale, dev, "scale");
-    RUN_TEST(test_relu, dev, "relu");
-    RUN_TEST(test_sigmoid, dev, "sigmoid");
-    RUN_TEST(test_abs, dev, "abs");
-    RUN_TEST(test_square, dev, "square");
-    RUN_TEST(test_fill, dev, "fill");
-    RUN_TEST(test_copy, dev, "copy");
-    
-    ace_device_release(dev);
+)
+
+ACE_KERNEL(sigmoid,
+    void sigmoid(int n, T* in, T* out) {
+        int i = GID;
+        if (i < n) out[i] = 1.0 / (1.0 + exp(-in[i]));
+    }
+)
+
+ACE_KERNEL(abs_val,
+    void abs_val(int n, T* in, T* out) {
+        int i = GID;
+        if (i < n) out[i] = in[i] < 0 ? -in[i] : in[i];
+    }
+)
+
+ACE_KERNEL(square,
+    void square(int n, T* in, T* out) {
+        int i = GID;
+        if (i < n) out[i] = in[i] * in[i];
+    }
+)
+
+ACE_KERNEL(math_builtins,
+    void math_builtins(int n, T* in, T* out) {
+        int i = GID;
+        if (i < n) {
+            T x = in[i];
+            T ax = fabs(x);
+            out[i] = sqrt(ax) + exp(x * 0.1f) + sin(x) + cos(x) + log(ax + 1.0f) + pow(ax + 1.0f, 0.5f);
+        }
+    }
+)
+
+/* ============================================================================
+ * Helpers
+ * ============================================================================ */
+
+static int check_guard(const float* out, int n) {
+    for (int i = n; i < n + GUARD_FLOATS; i++) {
+        if (out[i] != GUARD_SENTINEL) {
+            ace_test_failf(__FILE__, __LINE__,
+                           "out-of-bounds write at index %d: got %g", i, out[i]);
+            return ACE_TEST_FAIL;
+        }
+    }
+    return ACE_TEST_PASS;
+}
+
+static int check_values(const float* out, const float* expected, int n, float eps) {
+    for (int i = 0; i < n; i++) {
+        if (!(fabsf(out[i] - expected[i]) <= eps)) {
+            ace_test_failf(__FILE__, __LINE__,
+                           "index %d: actual=%g expected=%g eps=%g",
+                           i, out[i], expected[i], eps);
+            return ACE_TEST_FAIL;
+        }
+    }
+    return ACE_TEST_PASS;
+}
+
+typedef enum {
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV
+} binary_op_t;
+
+static float apply_binary(float a, float b, binary_op_t op) {
+    switch (op) {
+        case OP_ADD: return a + b;
+        case OP_SUB: return a - b;
+        case OP_MUL: return a * b;
+        case OP_DIV: return a / b;
+    }
+    return 0.0f;
+}
+
+static int run_binary(ace_device_t dev, ace_kernel_t kernel, binary_op_t op) {
+    const int n = 37;
+    const size_t in_bytes = (size_t)n * sizeof(float);
+    const size_t out_bytes = (size_t)(n + GUARD_FLOATS) * sizeof(float);
+    float a[37], b[37], expected[37];
+    float out[37 + GUARD_FLOATS];
+
+    for (int i = 0; i < n; i++) {
+        a[i] = (float)((i % 11) - 5) * 0.5f;
+        b[i] = (float)((i % 5) + 1) * 0.25f;
+        expected[i] = apply_binary(a[i], b[i], op);
+    }
+    for (int i = 0; i < n + GUARD_FLOATS; i++) out[i] = GUARD_SENTINEL;
+
+    ace_buffer_t ba = NULL, bb = NULL, bc = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, in_bytes, &ba) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, in_bytes, &bb) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, out_bytes, &bc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(ba, a, in_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bb, b, in_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bc, out, out_bytes) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, ba, bb, bc};
+    int sizes[] = {sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT32, (size_t)n,
+                                     args, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    memset(out, 0, sizeof(out));
+    ACE_TEST_CHECK(ace_buffer_read(bc, out, out_bytes) == ACE_OK);
+
+    int rc = check_values(out, expected, n, 1e-4f);
+    if (rc == ACE_TEST_PASS) rc = check_guard(out, n);
+
+    ace_buffer_free(ba);
+    ace_buffer_free(bb);
+    ace_buffer_free(bc);
+    return rc;
+}
+
+static int run_unary(ace_device_t dev, ace_kernel_t kernel,
+                     const float* in, const float* expected, int n, float eps) {
+    const size_t in_bytes = (size_t)n * sizeof(float);
+    const size_t out_bytes = (size_t)(n + GUARD_FLOATS) * sizeof(float);
+    float out[64 + GUARD_FLOATS];
+    if (n + GUARD_FLOATS > (int)(sizeof(out) / sizeof(out[0]))) {
+        ace_test_failf(__FILE__, __LINE__, "test input too large");
+        return ACE_TEST_FAIL;
+    }
+    for (int i = 0; i < n + GUARD_FLOATS; i++) out[i] = GUARD_SENTINEL;
+
+    ace_buffer_t bin = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, in_bytes, &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, out_bytes, &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, in_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bout, out, out_bytes) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bout};
+    int sizes[] = {sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT32, (size_t)n,
+                                     args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    memset(out, 0, sizeof(out));
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, out_bytes) == ACE_OK);
+
+    int rc = check_values(out, expected, n, eps);
+    if (rc == ACE_TEST_PASS) rc = check_guard(out, n);
+
+    ace_buffer_free(bin);
+    ace_buffer_free(bout);
+    return rc;
+}
+
+static int copy_handle_check(ace_device_t dev) {
+    (void)dev;
+    ace_kernel_t k1 = _ace_get_vec_add();
+    ace_kernel_t k2 = _ace_get_vec_add();
+    ACE_TEST_CHECK(k1 != NULL);
+    ACE_TEST_CHECK(k1 == k2);
+    return ACE_TEST_PASS;
 }
 
 /* ============================================================================
- * 主函数
+ * Device test cases
  * ============================================================================ */
 
-int main() {
-    printf("========================================\n");
-    printf("  AgierCompute - User Kernel Tests\n");
-    printf("========================================\n");
+static int test_binary_ops(ace_device_t dev, void* user_data) {
+    (void)user_data;
+    int rc;
 
-    /* CPU - 跳过，因为 CPU 后端是占位实现 */
-    /* test_device("CPU", ACE_DEVICE_CPU, 0); */
+    rc = run_binary(dev, _ace_get_vec_add(), OP_ADD);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_binary(dev, _ace_get_vec_sub(), OP_SUB);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_binary(dev, _ace_get_vec_mul(), OP_MUL);
+    if (rc != ACE_TEST_PASS) return rc;
+    return run_binary(dev, _ace_get_vec_div(), OP_DIV);
+}
 
-    /* CUDA */
-    int cuda_count = 0;
-    ace_device_count(ACE_DEVICE_CUDA, &cuda_count);
-    for (int i = 0; i < cuda_count; i++)
-        test_device("CUDA", ACE_DEVICE_CUDA, i);
-    
-    /* OpenCL */
-    int opencl_count = 0;
-    ace_device_count(ACE_DEVICE_OPENCL, &opencl_count);
-    for (int i = 0; i < opencl_count; i++)
-        test_device("OpenCL", ACE_DEVICE_OPENCL, i);
-    
-    /* Vulkan */
-    int vulkan_count = 0;
-    ace_device_count(ACE_DEVICE_VULKAN, &vulkan_count);
-    for (int i = 0; i < vulkan_count; i++)
-        test_device("Vulkan", ACE_DEVICE_VULKAN, i);
-    
-    printf("\n========================================\n");
-    printf("  Results: %d/%d passed\n", g_passed, g_total);
-    printf("========================================\n");
-    
-    return (g_passed == g_total) ? 0 : 1;
+static int test_scalar_scale(ace_device_t dev, void* user_data) {
+    (void)user_data;
+
+    const int n = 31;
+    const size_t in_bytes = (size_t)n * sizeof(float);
+    const size_t out_bytes = (size_t)(n + GUARD_FLOATS) * sizeof(float);
+    float in[31], out[31 + GUARD_FLOATS], expected[31];
+    float alpha = -2.5f;
+
+    for (int i = 0; i < n; i++) {
+        in[i] = (float)(i - 10) * 0.5f;
+        expected[i] = in[i] * alpha;
+    }
+    for (int i = 0; i < n + GUARD_FLOATS; i++) out[i] = GUARD_SENTINEL;
+
+    ace_buffer_t bin = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, in_bytes, &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, out_bytes, &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, in_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bout, out, out_bytes) == ACE_OK);
+
+    int arg_n = n;
+    ACE_INVOKE(dev, scale, ACE_DTYPE_FLOAT32, (size_t)n, arg_n, alpha, bin, bout);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    memset(out, 0, sizeof(out));
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, out_bytes) == ACE_OK);
+
+    int rc = check_values(out, expected, n, 1e-4f);
+    if (rc == ACE_TEST_PASS) rc = check_guard(out, n);
+    ace_buffer_free(bin);
+    ace_buffer_free(bout);
+    return rc;
+}
+
+static int test_fill_and_copy(ace_device_t dev, void* user_data) {
+    (void)user_data;
+
+    const int n = 23;
+    const size_t in_bytes = (size_t)n * sizeof(float);
+    const size_t out_bytes = (size_t)(n + GUARD_FLOATS) * sizeof(float);
+    float src[23], fill_out[23 + GUARD_FLOATS], copy_out[23 + GUARD_FLOATS];
+    float expected_fill[23], expected_copy[23];
+    float value = 3.25f;
+    for (int i = 0; i < n; i++) {
+        src[i] = (float)(i - 7) * 0.25f;
+        expected_fill[i] = value;
+        expected_copy[i] = src[i];
+    }
+    for (int i = 0; i < n + GUARD_FLOATS; i++) {
+        fill_out[i] = GUARD_SENTINEL;
+        copy_out[i] = GUARD_SENTINEL;
+    }
+
+    ace_buffer_t bin = NULL, bfill = NULL, bcopy = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, in_bytes, &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, out_bytes, &bfill) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, out_bytes, &bcopy) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, src, in_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bfill, fill_out, out_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bcopy, copy_out, out_bytes) == ACE_OK);
+
+    int arg_n = n;
+    void* fill_args[] = {&arg_n, &value, bfill};
+    int fill_sizes[] = {sizeof(int), sizeof(float), 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_fill(), ACE_DTYPE_FLOAT32, (size_t)n,
+                                     fill_args, fill_sizes, 3) == ACE_OK);
+
+    void* copy_args[] = {&arg_n, bin, bcopy};
+    int copy_sizes[] = {sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_copy(), ACE_DTYPE_FLOAT32, (size_t)n,
+                                     copy_args, copy_sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+
+    memset(fill_out, 0, sizeof(fill_out));
+    memset(copy_out, 0, sizeof(copy_out));
+    ACE_TEST_CHECK(ace_buffer_read(bfill, fill_out, out_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bcopy, copy_out, out_bytes) == ACE_OK);
+
+    int rc = check_values(fill_out, expected_fill, n, 0.0f);
+    if (rc == ACE_TEST_PASS) rc = check_guard(fill_out, n);
+    if (rc == ACE_TEST_PASS) rc = check_values(copy_out, expected_copy, n, 0.0f);
+    if (rc == ACE_TEST_PASS) rc = check_guard(copy_out, n);
+
+    ace_buffer_free(bin);
+    ace_buffer_free(bfill);
+    ace_buffer_free(bcopy);
+    return rc;
+}
+
+static int test_activations(ace_device_t dev, void* user_data) {
+    (void)user_data;
+
+    const int n = 17;
+    const float in[17] = {
+        -4.0f, -2.5f, -1.25f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 1.5f,
+        2.0f, 3.0f, 4.0f, -3.0f, 2.25f, -0.75f, 0.25f, 5.0f
+    };
+    float expected[17];
+
+    for (int i = 0; i < n; i++) expected[i] = in[i] > 0 ? in[i] : 0.0f;
+    int rc = run_unary(dev, _ace_get_relu(), in, expected, n, 0.0f);
+    if (rc != ACE_TEST_PASS) return rc;
+
+    for (int i = 0; i < n; i++) expected[i] = 1.0f / (1.0f + expf(-in[i]));
+    rc = run_unary(dev, _ace_get_sigmoid(), in, expected, n, 1e-4f);
+    if (rc != ACE_TEST_PASS) return rc;
+
+    for (int i = 0; i < n; i++) expected[i] = fabsf(in[i]);
+    rc = run_unary(dev, _ace_get_abs_val(), in, expected, n, 0.0f);
+    if (rc != ACE_TEST_PASS) return rc;
+
+    for (int i = 0; i < n; i++) expected[i] = in[i] * in[i];
+    return run_unary(dev, _ace_get_square(), in, expected, n, 1e-4f);
+}
+
+static int test_math_builtins(ace_device_t dev, void* user_data) {
+    (void)user_data;
+
+    const int n = 17;
+    float in[17], expected[17];
+    for (int i = 0; i < n; i++) {
+        in[i] = -1.5f + (float)i * 0.2f;
+        float x = in[i];
+        float ax = fabsf(x);
+        expected[i] = sqrtf(ax) + expf(x * 0.1f) + sinf(x) + cosf(x) +
+                      logf(ax + 1.0f) + powf(ax + 1.0f, 0.5f);
+    }
+    return run_unary(dev, _ace_get_math_builtins(), in, expected, n, 1e-3f);
+}
+
+static int test_launch_configs(ace_device_t dev, void* user_data) {
+    (void)user_data;
+
+    const int sizes[] = {1, 31, 64, 65, 257};
+    const size_t blocks[] = {1, 32, 64};
+
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        int n = sizes[si];
+        for (size_t bi = 0; bi < sizeof(blocks) / sizeof(blocks[0]); bi++) {
+            if (n == 1 && bi > 0) continue;
+            size_t block = blocks[bi];
+            size_t in_bytes = (size_t)n * sizeof(float);
+            size_t out_bytes = (size_t)(n + GUARD_FLOATS) * sizeof(float);
+            float* a = (float*)malloc(in_bytes);
+            float* b = (float*)malloc(in_bytes);
+            float* expected = (float*)malloc(in_bytes);
+            float* out = (float*)malloc(out_bytes);
+            if (!a || !b || !expected || !out) {
+                free(a); free(b); free(expected); free(out);
+                ace_test_failf(__FILE__, __LINE__, "host allocation failed");
+                return ACE_TEST_FAIL;
+            }
+            for (int i = 0; i < n; i++) {
+                a[i] = (float)i * 0.5f;
+                b[i] = (float)(i + 1) * 0.25f;
+                expected[i] = a[i] + b[i];
+            }
+            for (int i = 0; i < n + GUARD_FLOATS; i++) out[i] = GUARD_SENTINEL;
+
+            ace_buffer_t ba = NULL, bb = NULL, bc = NULL;
+            ACE_TEST_CHECK(ace_buffer_alloc(dev, in_bytes, &ba) == ACE_OK);
+            ACE_TEST_CHECK(ace_buffer_alloc(dev, in_bytes, &bb) == ACE_OK);
+            ACE_TEST_CHECK(ace_buffer_alloc(dev, out_bytes, &bc) == ACE_OK);
+            ACE_TEST_CHECK(ace_buffer_write(ba, a, in_bytes) == ACE_OK);
+            ACE_TEST_CHECK(ace_buffer_write(bb, b, in_bytes) == ACE_OK);
+            ACE_TEST_CHECK(ace_buffer_write(bc, out, out_bytes) == ACE_OK);
+
+            int arg_n = n;
+            void* args[] = {&arg_n, ba, bb, bc};
+            int arg_sizes[] = {sizeof(int), 0, 0, 0};
+            ace_launch_config_t cfg = ace_launch_1d((size_t)n, block);
+            ace_error_t err = ace_kernel_launch(dev, _ace_get_vec_add(), ACE_DTYPE_FLOAT32,
+                                                &cfg, args, arg_sizes, 4);
+            ACE_TEST_CHECK(err == ACE_OK);
+            ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+            memset(out, 0, out_bytes);
+            ACE_TEST_CHECK(ace_buffer_read(bc, out, out_bytes) == ACE_OK);
+
+            int rc = check_values(out, expected, n, 1e-4f);
+            if (rc == ACE_TEST_PASS) rc = check_guard(out, n);
+            ace_buffer_free(ba);
+            ace_buffer_free(bb);
+            ace_buffer_free(bc);
+            free(a); free(b); free(expected); free(out);
+            if (rc != ACE_TEST_PASS) return rc;
+        }
+    }
+
+    /* config == NULL uses default 1x1 launch configuration. */
+    const int n = 1;
+    float a[1] = {7.0f}, b[1] = {5.0f}, out[1] = {0.0f};
+    ace_buffer_t ba = NULL, bb = NULL, bc = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(float), &ba) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(float), &bb) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(float), &bc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(ba, a, sizeof(a)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bb, b, sizeof(b)) == ACE_OK);
+    int arg_n = n;
+    void* args[] = {&arg_n, ba, bb, bc};
+    int arg_sizes[] = {sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_vec_add(), ACE_DTYPE_FLOAT32,
+                                     NULL, args, arg_sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bc, out, sizeof(out)) == ACE_OK);
+    ACE_TEST_NEAR(out[0], 12.0f, 1e-5);
+
+    ace_buffer_free(ba);
+    ace_buffer_free(bb);
+    ace_buffer_free(bc);
+    return ACE_TEST_PASS;
+}
+
+static int test_repeat_and_cache(ace_device_t dev, void* user_data) {
+    (void)user_data;
+
+    ACE_TEST_CHECK(copy_handle_check(dev) == ACE_TEST_PASS);
+
+    const int n = 33;
+    size_t bytes = (size_t)n * sizeof(float);
+    float in[33], out[33];
+    for (int i = 0; i < n; i++) in[i] = (float)i * 0.25f;
+
+    ace_buffer_t bin = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, bytes) == ACE_OK);
+
+    int arg_n = n;
+    float alpha1 = 2.0f, alpha2 = -3.0f;
+    void* args1[] = {&arg_n, &alpha1, bin, bout};
+    void* args2[] = {&arg_n, &alpha2, bin, bout};
+    int sizes[] = {sizeof(int), sizeof(float), 0, 0};
+
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_scale(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args1, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, bytes) == ACE_OK);
+    for (int i = 0; i < n; i++) {
+        ACE_TEST_NEAR(out[i], in[i] * alpha1, 1e-4f);
+    }
+
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_scale(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args2, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, bytes) == ACE_OK);
+    for (int i = 0; i < n; i++) {
+        ACE_TEST_NEAR(out[i], in[i] * alpha2, 1e-4f);
+    }
+
+    /* Update input and rerun the cached add kernel. */
+    for (int i = 0; i < n; i++) in[i] = (float)(i + 1);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, bytes) == ACE_OK);
+    void* args3[] = {&arg_n, bin, bin, bout};
+    int add_sizes[] = {sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_vec_add(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args3, add_sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, bytes) == ACE_OK);
+    for (int i = 0; i < n; i++) {
+        ACE_TEST_NEAR(out[i], in[i] * 2.0f, 1e-4f);
+    }
+
+    ace_buffer_free(bin);
+    ace_buffer_free(bout);
+    return ACE_TEST_PASS;
+}
+
+static int test_large_dispatch(ace_device_t dev, void* user_data) {
+    (void)user_data;
+
+    const int n = 10000;
+    const size_t in_bytes = (size_t)n * sizeof(float);
+    const size_t out_bytes = (size_t)(n + GUARD_FLOATS) * sizeof(float);
+    float* a = (float*)malloc(in_bytes);
+    float* b = (float*)malloc(in_bytes);
+    float* expected = (float*)malloc(in_bytes);
+    float* out = (float*)malloc(out_bytes);
+    if (!a || !b || !expected || !out) {
+        free(a); free(b); free(expected); free(out);
+        ace_test_failf(__FILE__, __LINE__, "host allocation failed");
+        return ACE_TEST_FAIL;
+    }
+    for (int i = 0; i < n; i++) {
+        a[i] = (float)(i % 97) * 0.125f;
+        b[i] = (float)(i % 31) + 1.0f;
+        expected[i] = a[i] + b[i];
+    }
+    for (int i = 0; i < n + GUARD_FLOATS; i++) out[i] = GUARD_SENTINEL;
+
+    ace_buffer_t ba = NULL, bb = NULL, bc = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, in_bytes, &ba) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, in_bytes, &bb) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, out_bytes, &bc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(ba, a, in_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bb, b, in_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bc, out, out_bytes) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, ba, bb, bc};
+    int arg_sizes[] = {sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_vec_add(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args, arg_sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    memset(out, 0, out_bytes);
+    ACE_TEST_CHECK(ace_buffer_read(bc, out, out_bytes) == ACE_OK);
+
+    int rc = check_values(out, expected, n, 1e-4f);
+    if (rc == ACE_TEST_PASS) rc = check_guard(out, n);
+    ace_buffer_free(ba);
+    ace_buffer_free(bb);
+    ace_buffer_free(bc);
+    free(a); free(b); free(expected); free(out);
+    return rc;
+}
+
+int main(void) {
+    ace_test_case_t cases[] = {
+        {"binary_ops", test_binary_ops, NULL},
+        {"scalar_scale", test_scalar_scale, NULL},
+        {"fill_and_copy", test_fill_and_copy, NULL},
+        {"activations", test_activations, NULL},
+        {"math_builtins", test_math_builtins, NULL},
+        {"launch_configs", test_launch_configs, NULL},
+        {"repeat_and_cache", test_repeat_and_cache, NULL},
+        {"large_dispatch", test_large_dispatch, NULL},
+    };
+    return ace_test_run_devices("Kernel Tests", cases, sizeof(cases) / sizeof(cases[0]));
 }

@@ -1,227 +1,265 @@
 /**
  * @file test_api.c
- * @brief API 接口测试 - 测试框架基础 API 功能
- *
- * 测试内容：
- * - 设备枚举和属性
- * - 错误处理
- * - 内存管理基础
+ * @brief API contract tests (compiled as C to verify C header compatibility)
  */
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include "ace.h"
-
-/* 测试统计 */
-static int g_passed = 0;
-static int g_failed = 0;
-
-#define TEST(name, cond) do { \
-    printf("  %-30s ", name); \
-    if (cond) { printf("PASS\n"); g_passed++; } \
-    else { printf("FAIL\n"); g_failed++; } \
-} while(0)
+#include "ace_test.h"
 
 /* ============================================================================
- * 设备 API 测试
+ * Device API
  * ============================================================================ */
 
-static void test_device_api(void) {
-    printf("\n--- Device API Tests ---\n");
-    
-    /* 测试设备计数 */
-    int cuda_count = 0, opencl_count = 0, vulkan_count = 0, total = 0;
-    
-    ace_error_t err = ace_device_count(ACE_DEVICE_CUDA, &cuda_count);
-    TEST("ace_device_count(CUDA)", err == ACE_OK);
-    
-    err = ace_device_count(ACE_DEVICE_OPENCL, &opencl_count);
-    TEST("ace_device_count(OpenCL)", err == ACE_OK);
-    
-    err = ace_device_count(ACE_DEVICE_VULKAN, &vulkan_count);
-    TEST("ace_device_count(Vulkan)", err == ACE_OK);
-    
-    err = ace_device_count(ACE_DEVICE_ALL, &total);
-    TEST("ace_device_count(ALL)", err == ACE_OK && total >= cuda_count + opencl_count + vulkan_count);
-    
-    /* 测试设备属性 */
-    if (cuda_count > 0) {
-        ace_device_t dev = NULL;
-        err = ace_device_get(ACE_DEVICE_CUDA, 0, &dev);
-        TEST("ace_device_get(CUDA, 0)", err == ACE_OK && dev != NULL);
-        
-        if (dev) {
+static int test_device_enumeration(ace_device_t dev, void* user_data) {
+    (void)dev;
+    (void)user_data;
+
+    int cpu_count = 0;
+    ACE_TEST_CHECK(ace_device_count(ACE_DEVICE_CPU, &cpu_count) == ACE_OK);
+    ACE_TEST_CHECK_MSG(cpu_count == 1, "CPU device count is %d, expected 1", cpu_count);
+
+    int sum = 0;
+    int all_count = 0;
+    for (int t = 0; t < ACE_DEVICE_ALL; t++) {
+        int count = 0;
+        ACE_TEST_CHECK(ace_device_count((ace_device_type_t)t, &count) == ACE_OK);
+        ACE_TEST_CHECK_MSG(count >= 0, "negative device count for type %d", t);
+        sum += count;
+
+        for (int i = 0; i < count; i++) {
+            ace_device_t d = NULL;
+            ACE_TEST_CHECK(ace_device_get((ace_device_type_t)t, i, &d) == ACE_OK);
+            ACE_TEST_CHECK(d != NULL);
+
             ace_device_props_t props;
-            err = ace_device_props(dev, &props);
-            TEST("ace_device_props()", err == ACE_OK);
-            TEST("props.name valid", props.name[0] != '\0');
-            TEST("props.memory > 0", props.total_memory > 0);
-            TEST("props.type == CUDA", props.type == ACE_DEVICE_CUDA);
-            
-            ace_device_release(dev);
+            memset(&props, 0, sizeof(props));
+            ACE_TEST_CHECK(ace_device_props(d, &props) == ACE_OK);
+            ACE_TEST_CHECK(props.type == (ace_device_type_t)t);
+            ACE_TEST_CHECK(props.name[0] != '\0');
+            ACE_TEST_CHECK(props.vendor[0] != '\0');
+            ACE_TEST_CHECK(props.total_memory > 0);
+            ACE_TEST_CHECK(props.max_threads > 0);
+            ACE_TEST_CHECK(props.compute_units > 0);
+            ace_device_release(d);
         }
     }
-    
-    /* 测试无效设备索引 */
-    ace_device_t invalid_dev = NULL;
-    err = ace_device_get(ACE_DEVICE_CUDA, 999, &invalid_dev);
-    TEST("ace_device_get(invalid index)", err != ACE_OK || invalid_dev == NULL);
+
+    ACE_TEST_CHECK(ace_device_count(ACE_DEVICE_ALL, &all_count) == ACE_OK);
+    ACE_TEST_CHECK_MSG(all_count == sum, "ALL count %d != per-type sum %d", all_count, sum);
+
+    for (int i = 0; i < all_count; i++) {
+        ace_device_t d = NULL;
+        ACE_TEST_CHECK(ace_device_get(ACE_DEVICE_ALL, i, &d) == ACE_OK);
+        ACE_TEST_CHECK(d != NULL);
+        ace_device_props_t props;
+        ACE_TEST_CHECK(ace_device_props(d, &props) == ACE_OK);
+        ACE_TEST_CHECK(props.name[0] != '\0');
+        ace_device_release(d);
+    }
+
+    /* Invalid indices/types and NULL arguments. */
+    ace_device_t invalid = (ace_device_t)(uintptr_t)0x1;
+    ACE_TEST_CHECK(ace_device_get(ACE_DEVICE_CPU, 1, &invalid) != ACE_OK);
+    ACE_TEST_CHECK(invalid == NULL);
+
+    invalid = (ace_device_t)(uintptr_t)0x1;
+    ACE_TEST_CHECK(ace_device_get(ACE_DEVICE_ALL, all_count, &invalid) != ACE_OK);
+    ACE_TEST_CHECK(invalid == NULL);
+
+    invalid = (ace_device_t)(uintptr_t)0x1;
+    ACE_TEST_CHECK(ace_device_get((ace_device_type_t)999, 0, &invalid) != ACE_OK);
+    ACE_TEST_CHECK(invalid == NULL);
+
+    ACE_TEST_CHECK(ace_device_get(ACE_DEVICE_CPU, 0, NULL) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_device_count(ACE_DEVICE_CPU, NULL) == ACE_ERROR_INVALID);
+
+    int invalid_count = -1;
+    ACE_TEST_CHECK(ace_device_count((ace_device_type_t)999, &invalid_count) == ACE_OK);
+    ACE_TEST_CHECK(invalid_count == 0);
+
+    ace_device_t cpu = NULL;
+    ACE_TEST_CHECK(ace_device_get(ACE_DEVICE_CPU, 0, &cpu) == ACE_OK);
+    ACE_TEST_CHECK(cpu != NULL);
+
+    ace_device_props_t props;
+    ACE_TEST_CHECK(ace_device_props(NULL, &props) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_device_props(cpu, NULL) == ACE_ERROR_INVALID);
+    ace_device_release(NULL);
+    ace_device_release(cpu);
+    return ACE_TEST_PASS;
 }
 
 /* ============================================================================
- * 内存 API 测试
+ * Data type helpers
  * ============================================================================ */
 
-static void test_memory_api(void) {
-    printf("\n--- Memory API Tests ---\n");
-    
-    /* 找一个可用设备 */
-    ace_device_t dev = NULL;
-    int count = 0;
-    
-    if (ace_device_count(ACE_DEVICE_CUDA, &count) == ACE_OK && count > 0) {
-        ace_device_get(ACE_DEVICE_CUDA, 0, &dev);
-    } else if (ace_device_count(ACE_DEVICE_OPENCL, &count) == ACE_OK && count > 0) {
-        ace_device_get(ACE_DEVICE_OPENCL, 0, &dev);
-    } else if (ace_device_count(ACE_DEVICE_VULKAN, &count) == ACE_OK && count > 0) {
-        ace_device_get(ACE_DEVICE_VULKAN, 0, &dev);
+static int test_dtype_metadata(ace_device_t dev, void* user_data) {
+    (void)dev;
+    (void)user_data;
+
+    struct {
+        ace_dtype_t dtype;
+        const char* name;
+        size_t size;
+    } cases[] = {
+        {ACE_DTYPE_FLOAT32, "float32", 4},
+        {ACE_DTYPE_FLOAT64, "float64", 8},
+        {ACE_DTYPE_INT32, "int32", 4},
+        {ACE_DTYPE_INT64, "int64", 8},
+        {ACE_DTYPE_FLOAT16, "float16", 2},
+        {ACE_DTYPE_BFLOAT16, "bfloat16", 2},
+        {ACE_DTYPE_INT8, "int8", 1},
+        {ACE_DTYPE_UINT8, "uint8", 1},
+        {ACE_DTYPE_INT16, "int16", 2},
+        {ACE_DTYPE_BOOL, "bool", 1},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ACE_TEST_CHECK_MSG(ace_dtype_size(cases[i].dtype) == cases[i].size,
+                           "wrong size for dtype %d", (int)cases[i].dtype);
+        ACE_TEST_CHECK_MSG(strcmp(ace_dtype_name(cases[i].dtype), cases[i].name) == 0,
+                           "wrong name for dtype %d: %s",
+                           (int)cases[i].dtype, ace_dtype_name(cases[i].dtype));
     }
-    
-    if (!dev) {
-        printf("  (No device available, skipping memory tests)\n");
-        return;
+    return ACE_TEST_PASS;
+}
+
+static int test_dtype_conversions(ace_device_t dev, void* user_data) {
+    (void)dev;
+    (void)user_data;
+
+    const float values[] = {0.0f, 0.5f, -0.5f, 1.0f, -1.0f, 2.0f, 1.5f};
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        float v = values[i];
+        float h = float16_to_float(float_to_float16(v));
+        ACE_TEST_CHECK_MSG(fabsf(h - v) < 1e-3f,
+                           "FP16 roundtrip failed for %g: got %g", v, h);
+        float b = bfloat16_to_float(float_to_bfloat16(v));
+        ACE_TEST_CHECK_MSG(fabsf(b - v) < 1e-2f,
+                           "BF16 roundtrip failed for %g: got %g", v, b);
     }
-    
-    /* 测试内存分配 */
+    return ACE_TEST_PASS;
+}
+
+/* ============================================================================
+ * Error strings
+ * ============================================================================ */
+
+static int test_error_strings(ace_device_t dev, void* user_data) {
+    (void)dev;
+    (void)user_data;
+
+    const ace_error_t codes[] = {
+        ACE_OK, ACE_ERROR, ACE_ERROR_MEM, ACE_ERROR_DEVICE, ACE_ERROR_COMPILE,
+        ACE_ERROR_LAUNCH, ACE_ERROR_IO, ACE_ERROR_BACKEND, ACE_ERROR_NOT_FOUND,
+        ACE_ERROR_INVALID
+    };
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+        const char* s = ace_error_string(codes[i]);
+        ACE_TEST_CHECK_MSG(s != NULL && s[0] != '\0', "empty error string for %d", codes[i]);
+    }
+    ACE_TEST_CHECK(ace_error_string((ace_error_t)12345)[0] != '\0');
+    return ACE_TEST_PASS;
+}
+
+/* ============================================================================
+ * Kernel registration / argument validation
+ * ============================================================================ */
+
+static int test_kernel_registration(ace_device_t dev, void* user_data) {
+    (void)user_data;
+
+    ACE_TEST_CHECK(ace_kernel_register(NULL, "void x() {}") == NULL);
+    ACE_TEST_CHECK(ace_kernel_register("api_missing_src", NULL) == NULL);
+
+    const char* src = "void api_dummy() {}";
+    ace_kernel_t k1 = ace_kernel_register("api_dummy_kernel", src);
+    ace_kernel_t k2 = ace_kernel_register("api_dummy_kernel", src);
+    ace_kernel_t k3 = ace_kernel_register("api_dummy_kernel_2", src);
+    ACE_TEST_CHECK(k1 != NULL);
+    ACE_TEST_CHECK(k1 == k2);
+    ACE_TEST_CHECK(k3 != NULL);
+    ACE_TEST_CHECK(k3 != k1);
+
+    int dummy = 0;
+    void* args[] = {&dummy};
+    int sizes[] = {0};
+
+    ACE_TEST_CHECK(ace_kernel_invoke(NULL, k1, ACE_DTYPE_FLOAT32, 1, args, sizes, 1)
+                   == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, NULL, ACE_DTYPE_FLOAT32, 1, args, sizes, 1)
+                   == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, k1, ACE_DTYPE_FLOAT32, 1, NULL, sizes, 1)
+                   == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, k1, ACE_DTYPE_FLOAT32, 1, args, NULL, 1)
+                   == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, k1, ACE_DTYPE_FLOAT32, 1, args, sizes, -1)
+                   == ACE_ERROR_INVALID);
+
+    ACE_TEST_CHECK(ace_kernel_launch(NULL, k1, ACE_DTYPE_FLOAT32, NULL, args, sizes, 1)
+                   == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, NULL, ACE_DTYPE_FLOAT32, NULL, args, sizes, 1)
+                   == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, k1, ACE_DTYPE_FLOAT32, NULL, NULL, sizes, 1)
+                   == ACE_ERROR_INVALID);
+
+    ace_kernel_t bad_handle = (ace_kernel_t)(uintptr_t)99999;
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, bad_handle, ACE_DTYPE_FLOAT32, 1, args, sizes, 1)
+                   != ACE_OK);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, bad_handle, ACE_DTYPE_FLOAT32, NULL, args, sizes, 1)
+                   != ACE_OK);
+
+    return ACE_TEST_PASS;
+}
+
+/* ============================================================================
+ * Memory API invalid arguments
+ * ============================================================================ */
+
+static int test_memory_argument_validation(ace_device_t dev, void* user_data) {
+    (void)dev;
+    (void)user_data;
+
+    ace_device_t cpu = NULL;
+    ACE_TEST_CHECK(ace_device_get(ACE_DEVICE_CPU, 0, &cpu) == ACE_OK);
+    ACE_TEST_CHECK(cpu != NULL);
+
     ace_buffer_t buf = NULL;
-    ace_error_t err = ace_buffer_alloc(dev, 1024, &buf);
-    TEST("ace_buffer_alloc(1024)", err == ACE_OK && buf != NULL);
-    
-    if (buf) {
-        /* 测试写入 */
-        char data[] = "Hello, AgierCompute!";
-        err = ace_buffer_write(buf, data, sizeof(data));
-        TEST("ace_buffer_write()", err == ACE_OK);
-        
-        /* 测试读取 */
-        char read_back[64] = {0};
-        err = ace_buffer_read(buf, read_back, sizeof(data));
-        TEST("ace_buffer_read()", err == ACE_OK);
-        TEST("read back correct", strcmp(read_back, data) == 0);
-        
-        /* 测试释放 */
-        ace_buffer_free(buf);
-        TEST("ace_buffer_free()", 1); /* 只要没崩溃就算通过 */
-    }
-    
-    /* 测试大内存分配 */
-    ace_buffer_t big_buf = NULL;
-    err = ace_buffer_alloc(dev, 16 * 1024 * 1024, &big_buf); /* 16 MB */
-    TEST("ace_buffer_alloc(16MB)", err == ACE_OK && big_buf != NULL);
-    if (big_buf) ace_buffer_free(big_buf);
-    
-    ace_device_release(dev);
+    ACE_TEST_CHECK(ace_buffer_alloc(NULL, 64, &buf) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_buffer_alloc(cpu, 64, NULL) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_buffer_alloc(cpu, 64, &buf) == ACE_OK);
+    ACE_TEST_CHECK(buf != NULL);
+
+    const char data[] = "api memory validation";
+    char out[sizeof(data)] = {0};
+
+    ACE_TEST_CHECK(ace_buffer_write(NULL, data, sizeof(data)) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_buffer_write(buf, NULL, sizeof(data)) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_buffer_read(NULL, out, sizeof(out)) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_buffer_read(buf, NULL, sizeof(out)) == ACE_ERROR_INVALID);
+
+    ACE_TEST_CHECK(ace_buffer_write(buf, data, sizeof(data)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(buf, out, sizeof(out)) == ACE_OK);
+    ACE_TEST_CHECK(memcmp(data, out, sizeof(data)) == 0);
+
+    ACE_TEST_CHECK(ace_finish(NULL) == ACE_ERROR_INVALID);
+    ace_buffer_free(NULL);
+    ace_buffer_free(buf);
+    ace_device_release(cpu);
+    return ACE_TEST_PASS;
 }
 
-/* ============================================================================
- * 错误处理测试
- * ============================================================================ */
-
-static void test_error_handling(void) {
-    printf("\n--- Error Handling Tests ---\n");
-    
-    /* 测试错误字符串 */
-    const char* str = ace_error_string(ACE_OK);
-    TEST("ace_error_string(ACE_OK)", str != NULL && strlen(str) > 0);
-    
-    str = ace_error_string(ACE_ERROR);
-    TEST("ace_error_string(ACE_ERROR)", str != NULL && strlen(str) > 0);
-    
-    str = ace_error_string(ACE_ERROR_MEM);
-    TEST("ace_error_string(ACE_ERROR_MEM)", str != NULL && strlen(str) > 0);
-    
-    /* 测试无效参数 */
-    int count = 0;
-    ace_error_t err = ace_device_count((ace_device_type_t)999, &count);
-    TEST("ace_device_count(invalid type)", err == ACE_OK); /* 应该返回 0 设备 */
-}
-
-/* ============================================================================
- * 数据类型 API 测试
- * ============================================================================ */
-
-static void test_dtype_api(void) {
-    printf("\n--- Data Type API Tests ---\n");
-    
-    /* 测试类型大小 */
-    TEST("ace_dtype_size(FLOAT32)", ace_dtype_size(ACE_DTYPE_FLOAT32) == 4);
-    TEST("ace_dtype_size(FLOAT64)", ace_dtype_size(ACE_DTYPE_FLOAT64) == 8);
-    TEST("ace_dtype_size(INT32)", ace_dtype_size(ACE_DTYPE_INT32) == 4);
-    TEST("ace_dtype_size(INT64)", ace_dtype_size(ACE_DTYPE_INT64) == 8);
-    TEST("ace_dtype_size(FLOAT16)", ace_dtype_size(ACE_DTYPE_FLOAT16) == 2);
-    TEST("ace_dtype_size(BFLOAT16)", ace_dtype_size(ACE_DTYPE_BFLOAT16) == 2);
-    TEST("ace_dtype_size(INT8)", ace_dtype_size(ACE_DTYPE_INT8) == 1);
-    TEST("ace_dtype_size(UINT8)", ace_dtype_size(ACE_DTYPE_UINT8) == 1);
-    TEST("ace_dtype_size(INT16)", ace_dtype_size(ACE_DTYPE_INT16) == 2);
-    
-    /* 测试类型名称 */
-    TEST("ace_dtype_name(FLOAT32)", strcmp(ace_dtype_name(ACE_DTYPE_FLOAT32), "float32") == 0);
-    TEST("ace_dtype_name(FLOAT64)", strcmp(ace_dtype_name(ACE_DTYPE_FLOAT64), "float64") == 0);
-    TEST("ace_dtype_name(INT32)", strcmp(ace_dtype_name(ACE_DTYPE_INT32), "int32") == 0);
-}
-
-/* ============================================================================
- * 浮点转换测试
- * ============================================================================ */
-
-static void test_fp_conversion(void) {
-    printf("\n--- FP Conversion Tests ---\n");
-    
-    /* FP16 转换 */
-    ace_float16_t h = float_to_float16(1.0f);
-    float f = float16_to_float(h);
-    TEST("FP16 roundtrip(1.0)", f > 0.99f && f < 1.01f);
-    
-    h = float_to_float16(0.5f);
-    f = float16_to_float(h);
-    TEST("FP16 roundtrip(0.5)", f > 0.49f && f < 0.51f);
-    
-    h = float_to_float16(-1.0f);
-    f = float16_to_float(h);
-    TEST("FP16 roundtrip(-1.0)", f < -0.99f && f > -1.01f);
-    
-    /* BF16 转换 */
-    ace_bfloat16_t bf = float_to_bfloat16(1.0f);
-    f = bfloat16_to_float(bf);
-    TEST("BF16 roundtrip(1.0)", f > 0.99f && f < 1.01f);
-    
-    bf = float_to_bfloat16(0.5f);
-    f = bfloat16_to_float(bf);
-    TEST("BF16 roundtrip(0.5)", f > 0.49f && f < 0.51f);
-    
-    bf = float_to_bfloat16(-1.0f);
-    f = bfloat16_to_float(bf);
-    TEST("BF16 roundtrip(-1.0)", f < -0.99f && f > -1.01f);
-}
-
-/* ============================================================================
- * 主函数
- * ============================================================================ */
-
-int main() {
-    printf("========================================================\n");
-    printf("  AgierCompute - API Test Suite\n");
-    printf("========================================================\n");
-    
-    test_device_api();
-    test_memory_api();
-    test_error_handling();
-    test_dtype_api();
-    test_fp_conversion();
-    
-    printf("\n========================================================\n");
-    printf("  Results: %d passed, %d failed\n", g_passed, g_failed);
-    printf("========================================================\n");
-    
-    return (g_failed > 0) ? 1 : 0;
+int main(void) {
+    ace_test_case_t cases[] = {
+        {"device_enumeration", test_device_enumeration, NULL},
+        {"dtype_metadata", test_dtype_metadata, NULL},
+        {"dtype_conversions", test_dtype_conversions, NULL},
+        {"error_strings", test_error_strings, NULL},
+        {"kernel_registration", test_kernel_registration, NULL},
+        {"memory_argument_validation", test_memory_argument_validation, NULL},
+    };
+    return ace_test_run_once("API Tests", cases, sizeof(cases) / sizeof(cases[0]));
 }

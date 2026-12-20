@@ -44,6 +44,10 @@
 #define ACE_H
 
 #ifdef __cplusplus
+#include <cmath>
+#include <cstdint>
+#include <type_traits>
+#include <utility>
 extern "C" {
 #endif
 
@@ -101,8 +105,9 @@ typedef enum {
     ACE_DEVICE_OPENCL = 2,
     ACE_DEVICE_VULKAN = 3,
     ACE_DEVICE_METAL  = 4,
-    ACE_DEVICE_ALL    = 5,  /* 遍历所有类型设备 */
-    ACE_DEVICE_COUNT  = 6,
+    ACE_DEVICE_HIP    = 5,
+    ACE_DEVICE_ALL    = 6,  /* 遍历所有类型设备 */
+    ACE_DEVICE_COUNT  = 7,
 } ace_device_type_t;
 
 /* ============================================================================
@@ -283,6 +288,114 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
  * 内核定义宏
  * ============================================================================ */
 
+#ifdef __cplusplus
+
+/* CPU 内核类模板内的内核符号定义 */
+#define _ACE_CPU_KERNEL_MEMBERS \
+    inline static thread_local int GID = 0, LID = 0, BSIZE = 1; \
+    T K_ZERO = T(0), K_ONE = T(1), K_NEG_ONE = T(-1); \
+    void BARRIER() {} \
+    template<typename A, typename B> \
+    static auto kadd(A a, B b) -> decltype(a + b) { return a + b; } \
+    template<typename A, typename B> \
+    static auto ksub(A a, B b) -> decltype(a - b) { return a - b; } \
+    template<typename A, typename B> \
+    static auto kmul(A a, B b) -> decltype(a * b) { return a * b; } \
+    template<typename A, typename B> \
+    static auto kdiv(A a, B b) -> decltype(a / b) { return a / b; } \
+    template<typename A, typename B> \
+    static bool klt(A a, B b) { return a < b; } \
+    template<typename A, typename B> \
+    static bool kle(A a, B b) { return a <= b; } \
+    template<typename A, typename B> \
+    static bool kgt(A a, B b) { return a > b; } \
+    template<typename A, typename B> \
+    static bool kge(A a, B b) { return a >= b; } \
+    template<typename A, typename B> \
+    static bool keq(A a, B b) { return a == b; } \
+    template<typename A, typename B> \
+    static bool kne(A a, B b) { return a != b; } \
+    template<typename X> static double exp(X x) { return std::exp((double)x); } \
+    template<typename X> static double sqrt(X x) { return std::sqrt((double)x); } \
+    template<typename X> static double fabs(X x) { return std::fabs((double)x); } \
+    template<typename X> static double sin(X x) { return std::sin((double)x); } \
+    template<typename X> static double cos(X x) { return std::cos((double)x); } \
+    template<typename X> static double tanh(X x) { return std::tanh((double)x); } \
+    template<typename X> static double log(X x) { return std::log((double)x); } \
+    template<typename X, typename Y> static double pow(X x, Y y) { return std::pow((double)x, (double)y); }
+
+#define ACE_KERNEL(name, code) \
+    static ace_kernel_t k_##name = NULL; \
+    static const char* _ace_src_##name = #code; \
+    template <typename T> \
+    struct _AceKernel_##name { \
+        _ACE_CPU_KERNEL_MEMBERS \
+        code \
+    }; \
+    template <typename T> \
+    static void _ace_cpu_thread_##name(void* ctx, void** args, int gid, int lid, int bsize) { \
+        _AceKernel_##name<T>* obj = static_cast<_AceKernel_##name<T>*>(ctx); \
+        obj->GID = gid; \
+        obj->LID = lid; \
+        obj->BSIZE = bsize; \
+        ace::cpu_call_member(obj, &_AceKernel_##name<T>::name, args); \
+    } \
+    static ace_error_t _ace_cpu_launch_##name(ace_dtype_t dtype, const ace_launch_config_t* cfg, \
+                                              void** args, size_t* sizes, int nargs) { \
+        (void)sizes; \
+        (void)nargs; \
+        switch (dtype) { \
+            case ACE_DTYPE_FLOAT32: { \
+                _AceKernel_##name<float> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<float>); \
+            } \
+            case ACE_DTYPE_FLOAT64: { \
+                _AceKernel_##name<double> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<double>); \
+            } \
+            case ACE_DTYPE_INT32: { \
+                _AceKernel_##name<int32_t> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<int32_t>); \
+            } \
+            case ACE_DTYPE_INT64: { \
+                _AceKernel_##name<int64_t> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<int64_t>); \
+            } \
+            case ACE_DTYPE_FLOAT16: { \
+                _AceKernel_##name<ace::fp16> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<ace::fp16>); \
+            } \
+            case ACE_DTYPE_BFLOAT16: { \
+                _AceKernel_##name<ace::bf16> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<ace::bf16>); \
+            } \
+            case ACE_DTYPE_INT8: { \
+                _AceKernel_##name<int8_t> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<int8_t>); \
+            } \
+            case ACE_DTYPE_UINT8: { \
+                _AceKernel_##name<uint8_t> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<uint8_t>); \
+            } \
+            case ACE_DTYPE_INT16: { \
+                _AceKernel_##name<int16_t> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<int16_t>); \
+            } \
+            case ACE_DTYPE_BOOL: { \
+                _AceKernel_##name<uint8_t> obj; \
+                return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<uint8_t>); \
+            } \
+            default: \
+                return ACE_ERROR_INVALID; \
+        } \
+    } \
+    static ace_kernel_t _ace_get_##name(void) { \
+        if (!k_##name) k_##name = ace_kernel_register_cpu(#name, _ace_src_##name, _ace_cpu_launch_##name); \
+        return k_##name; \
+    }
+
+#else
+
 #define ACE_KERNEL(name, code) \
     static ace_kernel_t k_##name = NULL; \
     static const char* _ace_src_##name = #code; \
@@ -290,6 +403,8 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
         if (!k_##name) k_##name = ace_kernel_register(#name, _ace_src_##name); \
         return k_##name; \
     }
+
+#endif
 
 /* ============================================================================
  * 简化宏 - 推荐使用
@@ -353,8 +468,23 @@ ACE_API ace_error_t ace_buffer_read(ace_buffer_t buf, void* data, size_t size);
  * 内核管理
  * ---------------------------------------------------------------------------- */
 
+/* CPU 内核启动入口（由 ACE_KERNEL 宏自动生成） */
+typedef ace_error_t (*ace_cpu_launch_fn_t)(ace_dtype_t dtype, const ace_launch_config_t* cfg,
+                                           void** args, size_t* sizes, int nargs);
+
+/* CPU 单线程执行回调，由 ACE_KERNEL 宏生成；调度与优化由 CPU 后端实现 */
+typedef void (*ace_cpu_thread_fn_t)(void* kernel_ctx, void** args, int gid, int lid, int bsize);
+
+/* 内核分发入口（内部使用；真正实现在 CPU 后端） */
+ACE_API ace_error_t ace_cpu_dispatch(const ace_launch_config_t* cfg, void* kernel_ctx,
+                                     void** args, ace_cpu_thread_fn_t thread_fn);
+
 /* 注册内核 */
 ACE_API ace_kernel_t ace_kernel_register(const char* name, const char* src);
+
+/* 注册内核（源码 + CPU 静态入口） */
+ACE_API ace_kernel_t ace_kernel_register_cpu(const char* name, const char* src,
+                                             ace_cpu_launch_fn_t cpu_launch);
 
 /* 简化的内核调用 - 1D调度，自动异步 */
 ACE_API ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,
@@ -407,7 +537,74 @@ static inline const char* ace_error_string(ace_error_t err) {
 
 #ifdef __cplusplus
     #include <cassert>
-    #include <type_traits>
+
+namespace ace {
+
+struct fp16 {
+    uint16_t bits;
+    fp16() : bits(0) {}
+    fp16(float f) : bits(float_to_float16(f)) {}
+    explicit operator float() const { return float16_to_float(bits); }
+    explicit operator double() const { return (double)float16_to_float(bits); }
+    fp16 operator+(fp16 o) const { return fp16(float16_to_float(bits) + float16_to_float(o.bits)); }
+    fp16 operator-(fp16 o) const { return fp16(float16_to_float(bits) - float16_to_float(o.bits)); }
+    fp16 operator*(fp16 o) const { return fp16(float16_to_float(bits) * float16_to_float(o.bits)); }
+    fp16 operator/(fp16 o) const { return fp16(float16_to_float(bits) / float16_to_float(o.bits)); }
+    fp16 operator-() const { return fp16(-float16_to_float(bits)); }
+    bool operator<(fp16 o) const { return float16_to_float(bits) < float16_to_float(o.bits); }
+    bool operator<=(fp16 o) const { return float16_to_float(bits) <= float16_to_float(o.bits); }
+    bool operator>(fp16 o) const { return float16_to_float(bits) > float16_to_float(o.bits); }
+    bool operator>=(fp16 o) const { return float16_to_float(bits) >= float16_to_float(o.bits); }
+    bool operator==(fp16 o) const { return bits == o.bits; }
+    bool operator!=(fp16 o) const { return bits != o.bits; }
+};
+
+struct bf16 {
+    uint16_t bits;
+    bf16() : bits(0) {}
+    bf16(float f) : bits(float_to_bfloat16(f)) {}
+    explicit operator float() const { return bfloat16_to_float(bits); }
+    explicit operator double() const { return (double)bfloat16_to_float(bits); }
+    bf16 operator+(bf16 o) const { return bf16(bfloat16_to_float(bits) + bfloat16_to_float(o.bits)); }
+    bf16 operator-(bf16 o) const { return bf16(bfloat16_to_float(bits) - bfloat16_to_float(o.bits)); }
+    bf16 operator*(bf16 o) const { return bf16(bfloat16_to_float(bits) * bfloat16_to_float(o.bits)); }
+    bf16 operator/(bf16 o) const { return bf16(bfloat16_to_float(bits) / bfloat16_to_float(o.bits)); }
+    bf16 operator-() const { return bf16(-bfloat16_to_float(bits)); }
+    bool operator<(bf16 o) const { return bfloat16_to_float(bits) < bfloat16_to_float(o.bits); }
+    bool operator<=(bf16 o) const { return bfloat16_to_float(bits) <= bfloat16_to_float(o.bits); }
+    bool operator>(bf16 o) const { return bfloat16_to_float(bits) > bfloat16_to_float(o.bits); }
+    bool operator>=(bf16 o) const { return bfloat16_to_float(bits) >= bfloat16_to_float(o.bits); }
+    bool operator==(bf16 o) const { return bits == o.bits; }
+    bool operator!=(bf16 o) const { return bits != o.bits; }
+};
+
+static_assert(sizeof(fp16) == 2, "fp16 must be 2 bytes");
+static_assert(sizeof(bf16) == 2, "bf16 must be 2 bytes");
+
+template <typename P>
+struct cpu_arg_getter {
+    static P get(void* raw) {
+        using U = typename std::remove_cv<typename std::remove_reference<P>::type>::type;
+        if constexpr (std::is_pointer<U>::value) {
+            return reinterpret_cast<P>(raw);
+        } else {
+            return *reinterpret_cast<U*>(raw);
+        }
+    }
+};
+
+template <typename C, typename R, typename... Args, size_t... Is>
+inline void cpu_call_member(C* obj, R (C::*fn)(Args...), void** args, std::index_sequence<Is...>) {
+    (obj->*fn)(cpu_arg_getter<Args>::get(args[Is])...);
+}
+
+template <typename C, typename R, typename... Args>
+inline void cpu_call_member(C* obj, R (C::*fn)(Args...), void** args) {
+    cpu_call_member(obj, fn, args, std::index_sequence_for<Args...>{});
+}
+
+} /* namespace ace */
+
     struct KInvoker {
         static const int MAX_INVOKE_ARGS = 32;
         enum EInvokeArgType {
@@ -448,6 +645,13 @@ static inline const char* ace_error_string(ace_error_t err) {
         KInvoker() : nArgs(0) {}
 
         ace_error_t invoke(ace_device_t device, ace_kernel_t kernel, ace_dtype_t dtype, size_t n) {
+            /* 递归构造会逆序收集参数，这里恢复为调用时的顺序 */
+            for (int i = 0; i < nArgs / 2; i++) {
+                int j = nArgs - 1 - i;
+                int ts = pArgSizes[i]; pArgSizes[i] = pArgSizes[j]; pArgSizes[j] = ts;
+                EInvokeArgType tt = pArgType[i]; pArgType[i] = pArgType[j]; pArgType[j] = tt;
+                auto tmp = pArgs[i]; pArgs[i] = pArgs[j]; pArgs[j] = tmp;
+            }
             void* _args[MAX_INVOKE_ARGS];
             for (int i = 0; i < nArgs; i++) {
                 switch(pArgType[i]) {

@@ -1,111 +1,146 @@
 /**
  * @file ace_test.c
- * @brief AgierCompute 测试框架实现
+ * @brief AgierCompute lightweight test harness implementation
  */
 #include "ace_test.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-void ace_test_print_summary(ace_test_suite_t* suite) {
-    if (!suite) return;
-    int total = suite->passed + suite->failed + suite->skipped;
-    printf("\n========================================\n");
-    printf(" Test Summary: %s\n", suite->name);
-    printf("========================================\n");
-    printf("  Total:   %d\n", total);
-    printf("  PASS:    %d (%.1f%%)\n", suite->passed, total > 0 ? 100.0 * suite->passed / total : 0);
-    printf("  FAIL:    %d\n", suite->failed);
-    printf("  SKIP:    %d\n", suite->skipped);
-    printf("========================================\n");
-    if (suite->failed > 0) printf("RESULT: FAILED\n");
-    else if (suite->passed > 0) printf("RESULT: PASSED\n");
-    else printf("RESULT: SKIPPED\n");
+static char g_failure[1024];
+
+void ace_test_failf(const char* file, int line, const char* fmt, ...) {
+    char detail[768];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(detail, sizeof(detail), fmt, ap);
+    va_end(ap);
+
+    const char* base = strrchr(file, '/');
+    if (!base) base = strrchr(file, '\\');
+    base = base ? base + 1 : file;
+
+    snprintf(g_failure, sizeof(g_failure), "%s:%d: %s", base, line, detail);
 }
 
-void ace_test_suite_run(ace_test_suite_t* suite) {
-    if (!suite || !suite->tests) return;
-    
-    suite->passed = suite->failed = suite->skipped = 0;
-    
-    int device_count = 0;
-    ace_device_count(ACE_DEVICE_ALL, &device_count);
-    
-    if (device_count == 0) {
-        printf("[%s] No devices available\n", suite->name);
-        return;
+const char* ace_test_last_failure(void) {
+    return g_failure;
+}
+
+const char* ace_test_type_name(ace_device_type_t type) {
+    switch (type) {
+        case ACE_DEVICE_CPU:    return "CPU";
+        case ACE_DEVICE_CUDA:   return "CUDA";
+        case ACE_DEVICE_OPENCL: return "OPENCL";
+        case ACE_DEVICE_VULKAN: return "VULKAN";
+        case ACE_DEVICE_HIP:    return "HIP";
+        default:                return "UNKNOWN";
     }
-    
-    printf("\n========================================\n");
-    printf(" Test Suite: %s\n", suite->name);
-    printf(" Devices: %d\n========================================\n\n", device_count);
-    
-    /* 打印设备列表 */
-    printf("Devices:\n");
-    for (int i = 0; i < device_count; i++) {
+}
+
+typedef struct {
+    ace_device_t dev;
+    ace_device_props_t props;
+    ace_device_type_t type;
+    int valid;
+} discovered_device_t;
+
+int ace_test_run_devices(const char* suite, ace_test_case_t* cases, size_t count) {
+    printf("\n=== %s ===\n", suite);
+
+    int total = 0;
+    if (ace_device_count(ACE_DEVICE_ALL, &total) != ACE_OK || total <= 0) {
+        printf("  FAIL device discovery: no devices available\n");
+        return 1;
+    }
+
+    discovered_device_t* devices = (discovered_device_t*)calloc((size_t)total, sizeof(*devices));
+    if (!devices) {
+        printf("  FAIL device discovery: out of memory\n");
+        return 1;
+    }
+
+    int discovered = 0;
+    printf("  Devices:");
+    for (int i = 0; i < total; i++) {
         ace_device_t dev = NULL;
-        if (ace_device_get(ACE_DEVICE_ALL, i, &dev) == ACE_OK && dev) {
-            ace_device_props_t props;
-            ace_device_props(dev, &props);
-            const char* type_str = props.type == ACE_DEVICE_CUDA ? "CUDA" :
-                                   props.type == ACE_DEVICE_OPENCL ? "OpenCL" :
-                                   props.type == ACE_DEVICE_VULKAN ? "Vulkan" : "CPU";
-            printf("  [%d] %s: %s\n", i, type_str, props.name);
-            ace_device_release(dev);
+        if (ace_device_get(ACE_DEVICE_ALL, i, &dev) != ACE_OK || !dev) {
+            printf(" [get failed]");
+            continue;
         }
+        ace_device_props_t props;
+        if (ace_device_props(dev, &props) != ACE_OK) {
+            ace_device_release(dev);
+            printf(" [props failed]");
+            continue;
+        }
+        devices[discovered].dev = dev;
+        devices[discovered].props = props;
+        devices[discovered].type = props.type;
+        devices[discovered].valid = 1;
+        discovered++;
+        printf(" [%s: %s]", ace_test_type_name(props.type), props.name);
     }
     printf("\n");
-    
-    /* 运行测试 */
-    for (int t = 0; t < suite->test_count; t++) {
-        ace_test_case_t* test = &suite->tests[t];
-        int pass = 0, fail = 0, skip = 0;
-        
-        printf("--- Test: %s ---\n", test->name);
-        
-        for (int d = 0; d < device_count; d++) {
-            ace_device_t dev = NULL;
-            if (ace_device_get(ACE_DEVICE_ALL, d, &dev) != ACE_OK || !dev) {
-                skip++; continue;
+
+    int passed = 0, failed = 0, skipped = 0;
+
+    for (size_t c = 0; c < count; c++) {
+        ace_test_case_t* tc = &cases[c];
+        for (int d = 0; d < discovered; d++) {
+            discovered_device_t* dd = &devices[d];
+            const char* type_name = ace_test_type_name(dd->type);
+            g_failure[0] = '\0';
+            int rc = tc->run(dd->dev, tc->user_data);
+            if (rc == ACE_TEST_PASS) {
+                passed++;
+                printf("  PASS %-22s [%s]\n", tc->name, type_name);
+            } else if (rc == ACE_TEST_SKIP) {
+                skipped++;
+                printf("  SKIP %-22s [%s]\n", tc->name, type_name);
+            } else {
+                failed++;
+                printf("  FAIL %-22s [%s]\n", tc->name, type_name);
+                if (g_failure[0]) {
+                    printf("       %s\n", g_failure);
+                }
             }
-            
-            ace_device_props_t props;
-            ace_device_props(dev, &props);
-            const char* type_str = props.type == ACE_DEVICE_CUDA ? "CUDA" :
-                                   props.type == ACE_DEVICE_OPENCL ? "OpenCL" :
-                                   props.type == ACE_DEVICE_VULKAN ? "Vulkan" : "CPU";
-            
-            printf("  [%s:%d] %s ... ", type_str, d, props.name);
-            fflush(stdout);
-            
-            ace_test_result_t r = test->func(dev, test->user_data);
-            if (r == ACE_TEST_PASS) { printf("PASS\n"); pass++; }
-            else if (r == ACE_TEST_FAIL) { printf("FAIL\n"); fail++; }
-            else { printf("SKIP\n"); skip++; }
-            
-            ace_device_release(dev);
         }
-        
-        suite->passed += pass;
-        suite->failed += fail;
-        suite->skipped += skip;
-        printf("  Summary: %d PASS, %d FAIL, %d SKIP\n\n", pass, fail, skip);
     }
-    
-    ace_test_print_summary(suite);
+
+    for (int i = 0; i < discovered; i++) {
+        ace_device_release(devices[i].dev);
+    }
+    free(devices);
+
+    printf("  Results: %d passed, %d failed, %d skipped\n", passed, failed, skipped);
+    return failed > 0 || discovered == 0 ? 1 : 0;
 }
 
-void ace_benchmark_save_csv(ace_benchmark_result_t* results, int count, const char* filename) {
-    if (!results || count <= 0 || !filename) return;
-    FILE* f = fopen(filename, "w");
-    if (!f) return;
-    fprintf(f, "Test,Device,Type,Index,Time(ms),GFLOPS,GB/s,Pass\n");
-    for (int i = 0; i < count; i++) {
-        ace_benchmark_result_t* r = &results[i];
-        const char* ts = r->device_type == ACE_DEVICE_CUDA ? "CUDA" :
-                         r->device_type == ACE_DEVICE_OPENCL ? "OpenCL" :
-                         r->device_type == ACE_DEVICE_VULKAN ? "Vulkan" : "CPU";
-        fprintf(f, "%s,%s,%s,%d,%.4f,%.4f,%.4f,%d\n",
-                r->test_name, r->device_name, ts, r->device_index,
-                r->elapsed_ms, r->gflops, r->bandwidth_gbs, r->passed);
+int ace_test_run_once(const char* suite, ace_test_case_t* cases, size_t count) {
+    printf("\n=== %s ===\n", suite);
+
+    int passed = 0, failed = 0, skipped = 0;
+    for (size_t c = 0; c < count; c++) {
+        ace_test_case_t* tc = &cases[c];
+        g_failure[0] = '\0';
+        int rc = tc->run(NULL, tc->user_data);
+        if (rc == ACE_TEST_PASS) {
+            passed++;
+            printf("  PASS %s\n", tc->name);
+        } else if (rc == ACE_TEST_SKIP) {
+            skipped++;
+            printf("  SKIP %s\n", tc->name);
+        } else {
+            failed++;
+            printf("  FAIL %s\n", tc->name);
+            if (g_failure[0]) {
+                printf("       %s\n", g_failure);
+            }
+        }
     }
-    fclose(f);
-    printf("Results saved to %s\n", filename);
+
+    printf("  Results: %d passed, %d failed, %d skipped\n", passed, failed, skipped);
+    return failed > 0 ? 1 : 0;
 }

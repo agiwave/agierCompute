@@ -13,21 +13,21 @@
  * ============================================================================ */
 
 ACE_KERNEL(kernel_vec_mul,
-    void vec_mul(int n, T* a, T* b, T* c) {
+    void kernel_vec_mul(int n, T* a, T* b, T* c) {
         int i = GID;
         if (i < n) c[i] = a[i] * b[i];
     }
 )
 
 ACE_KERNEL(kernel_sigmoid,
-    void sigmoid(int n, T* in, T* out) {
+    void kernel_sigmoid(int n, T* in, T* out) {
         int i = GID;
         if (i < n) out[i] = 1.0 / (1.0 + exp(-in[i]));
     }
 )
 
 ACE_KERNEL(kernel_fill,
-    void fill(int n, T val, T* out) {
+    void kernel_fill(int n, T val, T* out) {
         int i = GID;
         if (i < n) out[i] = val;
     }

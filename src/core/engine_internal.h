@@ -64,6 +64,7 @@ struct backend_entry_s {
 typedef struct {
     char* name;
     char* src;
+    ace_cpu_launch_fn_t cpu_launch;
 } kernel_template_t;
 
 #define MAX_TEMPLATES 256

@@ -104,12 +104,14 @@ ace_error_t ace_device_props(ace_device_t dev, ace_device_props_t* props);
 **设备类型：**
 ```c
 typedef enum {
-    ACE_DEVICE_CPU    = 0,   /* 未实现 */
+    ACE_DEVICE_CPU    = 0,   /* 统一内核静态执行 */
     ACE_DEVICE_CUDA   = 1,
     ACE_DEVICE_OPENCL = 2,
     ACE_DEVICE_VULKAN = 3,
     ACE_DEVICE_METAL  = 4,   /* 未实现 */
-    ACE_DEVICE_ALL    = 5,   /* 遍历所有可用设备 */
+    ACE_DEVICE_HIP    = 5,
+    ACE_DEVICE_ALL    = 6,   /* 遍历所有可用设备 */
+    ACE_DEVICE_COUNT  = 7,
 } ace_device_type_t;
 ```
 
@@ -408,62 +410,52 @@ ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
 
 ## 测试框架
 
-位于 `examples/lib/ace_test.h`。
+位于 `tests/lib/ace_test.h` 和 `tests/lib/ace_test.c`。
 
 ```c
-/* 测试结果 */
-typedef enum {
-    ACE_TEST_PASS,
-    ACE_TEST_FAIL,
-    ACE_TEST_SKIP
-} ace_test_result_t;
+#define ACE_TEST_PASS 0
+#define ACE_TEST_FAIL 1
+#define ACE_TEST_SKIP 2
 
-/* 测试用例 */
+typedef int (*ace_test_fn_t)(ace_device_t dev, void* user_data);
+
 typedef struct {
     const char* name;
-    ace_test_result_t (*func)(ace_device_t, void*);
+    ace_test_fn_t run;
     void* user_data;
 } ace_test_case_t;
 
-/* 测试套件 */
-typedef struct {
-    const char* name;
-    ace_test_case_t* tests;
-    int test_count;
-    int passed, failed, skipped;
-} ace_test_suite_t;
-
-/* 运行测试（自动遍历所有设备） */
-void ace_test_suite_run(ace_test_suite_t* suite);
+/* 每个用例在所有可用设备上运行 */
+int ace_test_run_devices(const char* suite, ace_test_case_t* cases, size_t count);
+/* 不依赖设备的全局用例 */
+int ace_test_run_once(const char* suite, ace_test_case_t* cases, size_t count);
 ```
+
+断言宏：`ACE_TEST_CHECK`、`ACE_TEST_CHECK_MSG`、`ACE_TEST_NEAR`，失败时输出文件名、行号和期望值。
 
 **示例：**
 ```c
-static ace_test_result_t test_vec_add(ace_device_t dev, void* user_data) {
+#include "ace.h"
+#include "ace_test.h"
+
+static int test_vec_add(ace_device_t dev, void* user_data) {
+    (void)user_data;
     const int N = 1024;
-    float a[N], b[N], c[N];
-    
+    float a[N], b[N];
     // ... 初始化数据、分配缓冲区、执行内核 ...
-    
-    // 验证结果
     for (int i = 0; i < N; i++) {
-        if (fabs(c[i] - (a[i] + b[i])) > 1e-5f) {
-            return ACE_TEST_FAIL;
-        }
+        ACE_TEST_NEAR(out[i], a[i] + b[i], 1e-5f);
     }
     return ACE_TEST_PASS;
 }
 
-ace_test_case_t tests[] = {
-    ACE_TEST_DEFINE("vec_add", test_vec_add, NULL),
-};
-
-ace_test_suite_t suite = { 
-    .name = "Vector Tests", 
-    .tests = tests, 
-    .test_count = 1 
-};
-ace_test_suite_run(&suite);
+int main(void) {
+    ace_test_case_t cases[] = {
+        {"vec_add", test_vec_add, NULL},
+    };
+    return ace_test_run_devices("Vector Tests", cases,
+                                sizeof(cases) / sizeof(cases[0]));
+}
 ```
 
 ---
@@ -510,9 +502,10 @@ ace_test_suite_run(&suite);
 | 后端 | 状态 | 编译方式 |
 |------|------|----------|
 | CUDA | ✅ | NVRTC |
+| HIP | ✅ | hipRTC |
 | OpenCL | ✅ | 运行时 |
 | Vulkan | ✅ | shaderc |
-| CPU | ❌ | - |
+| CPU | ✅ | 静态模板 |
 | Metal | ❌ | - |
 
 > 使用 `ACE_DEVICE_ALL` 可遍历所有可用设备。

@@ -1,15 +1,22 @@
 /**
  * @file cpu_backend.c
- * @brief CPU 后端 - 占位实现
+ * @brief CPU 后端 - 静态内核直接执行
  *
- * 注意：完整的 CPU 后端需要 GCC JIT 编译能力
- * 当前版本仅作为框架示例，实际使用时请启用其他后端
+ * CPU 后端不做动态编译。内核定义时通过 ACE_KERNEL 注册 CPU 静态函数，
+ * 内核启动时按线程 ID 循环调用该函数。
  */
 #include "ace.h"
 #include "../ace_backend_api.h"
+#include "cpu_dispatch.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+#ifdef _WIN32
+    #include <windows.h>
+#else
+    #include <unistd.h>
+#endif
 
 /* ============================================================================
  * 内部结构
@@ -20,37 +27,67 @@ typedef struct {
 } cpu_device_t;
 
 /* ============================================================================
- * 后端操作实现
+ * 设备管理
  * ============================================================================ */
+
+static size_t cpu_total_memory(void) {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) return (size_t)ms.ullTotalPhys;
+    return (size_t)1ULL << 30;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+        return (size_t)pages * (size_t)page_size;
+    }
+    return (size_t)1ULL << 30;
+#endif
+}
+
+static int cpu_compute_units(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+#endif
+}
 
 static ace_error_t cpu_init(ace_backend_info_t* info) {
     (void)info;
-    printf("[CPU] Backend loaded (placeholder - use GPU backends for actual execution)\n");
+    cpu_dispatch_register();
+    printf("[CPU] Backend initialized (static kernel execution)\n");
     return ACE_OK;
 }
 
 static void cpu_shutdown(ace_backend_info_t* info) {
     (void)info;
+    cpu_dispatch_unregister();
 }
 
 static ace_error_t cpu_device_count(int* count) {
-    /* CPU 后端未实现，返回 0 个设备 */
-    *count = 0;
+    if (!count) return ACE_ERROR_INVALID;
+    *count = 1;
     return ACE_OK;
 }
 
 static ace_error_t cpu_device_get(int idx, void** dev) {
+    if (!dev) return ACE_ERROR_INVALID;
     if (idx != 0) return ACE_ERROR_DEVICE;
 
     cpu_device_t* d = (cpu_device_t*)calloc(1, sizeof(*d));
     if (!d) return ACE_ERROR_MEM;
 
-    strcpy(d->props.name, "CPU (placeholder)");
+    strcpy(d->props.name, "CPU");
     strcpy(d->props.vendor, "Generic");
     d->props.type = ACE_DEVICE_CPU;
-    d->props.max_threads = 4;
-    d->props.compute_units = 4;
-    d->props.total_memory = 0;
+    d->props.total_memory = cpu_total_memory();
+    d->props.compute_units = cpu_compute_units();
+    d->props.max_threads = 256;
 
     *dev = d;
     return ACE_OK;
@@ -68,9 +105,14 @@ static ace_error_t cpu_device_props(void* dev, void* props) {
     return ACE_OK;
 }
 
+/* ============================================================================
+ * 内存管理
+ * ============================================================================ */
+
 static ace_error_t cpu_mem_alloc(void* dev, size_t size, void** ptr) {
     (void)dev;
-    *ptr = calloc(1, size);
+    if (!ptr) return ACE_ERROR_INVALID;
+    *ptr = calloc(1, size ? size : 1);
     return *ptr ? ACE_OK : ACE_ERROR_MEM;
 }
 
@@ -81,26 +123,39 @@ static void cpu_mem_free(void* dev, void* ptr) {
 
 static ace_error_t cpu_mem_write(void* dev, void* dst, const void* src, size_t size) {
     (void)dev;
+    if (!dst || !src) return ACE_ERROR_INVALID;
     memcpy(dst, src, size);
     return ACE_OK;
 }
 
 static ace_error_t cpu_mem_read(void* dev, void* dst, const void* src, size_t size) {
     (void)dev;
+    if (!dst || !src) return ACE_ERROR_INVALID;
     memcpy(dst, src, size);
     return ACE_OK;
 }
 
 static ace_error_t cpu_finish(void* dev) {
     (void)dev;
+    /* CPU 执行是同步的 */
     return ACE_OK;
 }
 
+/* ============================================================================
+ * 内核执行
+ * ============================================================================ */
+
 static ace_error_t cpu_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
                                       ace_launch_config_t* cfg, void** args, size_t* sizes, int n) {
-    (void)dev; (void)kernel_def; (void)cfg; (void)args; (void)sizes; (void)n;
-    printf("[CPU] Warning: Kernel execution requires JIT compilation (not implemented)\n");
-    return ACE_ERROR_LAUNCH;
+    if (!dev || !kernel_def || !cfg) return ACE_ERROR_INVALID;
+
+    if (!kernel_def->cpu_launch) {
+        fprintf(stderr, "[CPU] Kernel '%s' has no CPU entry (define it with C++ ACE_KERNEL)\n",
+                kernel_def->name ? kernel_def->name : "(unknown)");
+        return ACE_ERROR_LAUNCH;
+    }
+
+    return kernel_def->cpu_launch((ace_dtype_t)kernel_def->dtype, cfg, args, sizes, n);
 }
 
 /* ============================================================================
@@ -122,4 +177,4 @@ static ace_backend_ops_t cpu_ops = {
     .kernel_launch = cpu_kernel_launch,
 };
 
-ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_CPU, "CPU (placeholder)", &cpu_ops)
+ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_CPU, "CPU", &cpu_ops)

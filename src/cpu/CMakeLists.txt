@@ -5,8 +5,11 @@
 # CPU 后端占位实现 - 不包含 JIT 编译
 # 实际使用时请启用 GPU 后端 (CUDA/OpenCL/Vulkan)
 
+option(ACE_CPU_ENABLE_OPENMP "Enable OpenMP parallel CPU kernel launch when available" ON)
+
 add_library(ace_be_cpu SHARED
     cpu_backend.c
+    cpu_dispatch.c
 )
 
 target_include_directories(ace_be_cpu
@@ -18,6 +21,17 @@ target_include_directories(ace_be_cpu
 target_compile_definitions(ace_be_cpu PRIVATE ACE_BACKEND_EXPORTS)
 
 target_link_libraries(ace_be_cpu PRIVATE ace_core)
+
+if(ACE_CPU_ENABLE_OPENMP)
+    find_package(OpenMP COMPONENTS C)
+    if(OpenMP_C_FOUND)
+        target_compile_definitions(ace_be_cpu PRIVATE ACE_CPU_USE_OPENMP)
+        target_link_libraries(ace_be_cpu PRIVATE OpenMP::OpenMP_C)
+        message(STATUS "CPU backend: OpenMP enabled")
+    else()
+        message(STATUS "CPU backend: OpenMP not found, using serial dispatch")
+    endif()
+endif()
 
 set_target_properties(ace_be_cpu PROPERTIES
     VERSION ${PROJECT_VERSION}

@@ -92,9 +92,9 @@ void cuda_dtype_table_init(cuda_dtype_table_t* table, int compute_major, int com
         .dtype = ACE_DTYPE_FLOAT16, .name = native_fp16 ? "half" : "unsigned short",
         .headers = "#include <cuda_fp16.h>\n",
         .type_def = native_fp16 ? "" : FP16_DEF,
-        .k_zero = native_fp16 ? "#define K_ZERO __float2half(0.0f)" : "#define K_ZERO (unsigned short)0",
-        .k_one = native_fp16 ? "#define K_ONE __float2half(1.0f)" : "#define K_ONE (unsigned short)1",
-        .k_neg_one = native_fp16 ? "#define K_NEG_ONE __float2half(-1.0f)" : "#define K_NEG_ONE (unsigned short)-1",
+        .k_zero = native_fp16 ? "#define K_ZERO __float2half(0.0f)" : "#define K_ZERO (unsigned short)0x0000",
+        .k_one = native_fp16 ? "#define K_ONE __float2half(1.0f)" : "#define K_ONE (unsigned short)0x3C00",
+        .k_neg_one = native_fp16 ? "#define K_NEG_ONE __float2half(-1.0f)" : "#define K_NEG_ONE (unsigned short)0xBC00",
         .fn_to_f32 = "f16_to_f32", .fn_from_f32 = "f32_to_f16",
         .size = 2, .needs_emulation = !native_fp16
     };
@@ -102,9 +102,9 @@ void cuda_dtype_table_init(cuda_dtype_table_t* table, int compute_major, int com
         .dtype = ACE_DTYPE_BFLOAT16, .name = native_bf16 ? "__nv_bfloat16" : "unsigned short",
         .headers = "#include <cuda_bf16.h>\n",
         .type_def = native_bf16 ? "" : BF16_DEF,
-        .k_zero = native_bf16 ? "#define K_ZERO __float2bfloat16(0.0f)" : "#define K_ZERO (unsigned short)0",
-        .k_one = native_bf16 ? "#define K_ONE __float2bfloat16(1.0f)" : "#define K_ONE (unsigned short)1",
-        .k_neg_one = native_bf16 ? "#define K_NEG_ONE __float2bfloat16(-1.0f)" : "#define K_NEG_ONE (unsigned short)-1",
+        .k_zero = native_bf16 ? "#define K_ZERO __float2bfloat16(0.0f)" : "#define K_ZERO (unsigned short)0x0000",
+        .k_one = native_bf16 ? "#define K_ONE __float2bfloat16(1.0f)" : "#define K_ONE (unsigned short)0x3F80",
+        .k_neg_one = native_bf16 ? "#define K_NEG_ONE __float2bfloat16(-1.0f)" : "#define K_NEG_ONE (unsigned short)0xBF80",
         .fn_to_f32 = "bf16_to_f32", .fn_from_f32 = "f32_to_bf16",
         .size = 2, .needs_emulation = !native_bf16
     };

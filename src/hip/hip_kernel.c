@@ -1,0 +1,197 @@
+/**
+ * @file hip_kernel.c
+ * @brief HIP backend kernel compilation and execution
+ */
+#include "hip_backend.h"
+
+#ifdef HIPRTC_AVAILABLE
+#include <hip/hiprtc.h>
+#endif
+
+#ifdef HIP_AVAILABLE
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef HIPRTC_AVAILABLE
+
+static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* kernel_def,
+                                             int kernel_id, int bucket, hip_kernel_t** out_kernel) {
+    ace_dtype_t dtype = (ace_dtype_t)kernel_def->dtype;
+    char* hip_src = hip_translate_code(d, kernel_def->name, kernel_def->src, dtype);
+    if (!hip_src) return ACE_ERROR_MEM;
+
+    hiprtcProgram prog;
+    hiprtcResult res = hiprtcCreateProgram(&prog, hip_src, kernel_def->name, 0, NULL, NULL);
+    if (res != HIPRTC_SUCCESS) {
+        printf("[HIP] hiprtcCreateProgram failed for %s: %s\n",
+               kernel_def->name, hiprtcGetErrorString(res));
+        free(hip_src);
+        return ACE_ERROR_COMPILE;
+    }
+
+    char arch_opt[320];
+    snprintf(arch_opt, sizeof(arch_opt), "--offload-arch=%s",
+             d->gcn_arch[0] ? d->gcn_arch : "native");
+
+    char include_opt[512];
+#ifdef ACE_HIP_INCLUDE_DIR
+    snprintf(include_opt, sizeof(include_opt), "-I%s", ACE_HIP_INCLUDE_DIR);
+#else
+    snprintf(include_opt, sizeof(include_opt), "-I/opt/rocm/include");
+#endif
+
+    const char* opts[8];
+    int opt_count = 0;
+    opts[opt_count++] = arch_opt;
+    opts[opt_count++] = "--std=c++17";
+    opts[opt_count++] = "-O2";
+    opts[opt_count++] = include_opt;
+    opts[opt_count++] = "-D__HIP_PLATFORM_AMD__=1";
+
+    res = hiprtcCompileProgram(prog, opt_count, opts);
+    if (res != HIPRTC_SUCCESS) {
+        size_t log_size = 0;
+        hiprtcGetProgramLogSize(prog, &log_size);
+        if (log_size > 1) {
+            char* log = (char*)malloc(log_size);
+            if (log) {
+                hiprtcGetProgramLog(prog, log);
+                printf("[HIP] Compile error for %s (%s):\n%s\n", kernel_def->name,
+                       hip_get_type_name(d, dtype), log);
+                free(log);
+            }
+        }
+        hiprtcDestroyProgram(&prog);
+        free(hip_src);
+        return ACE_ERROR_COMPILE;
+    }
+
+    size_t code_size = 0;
+    res = hiprtcGetCodeSize(prog, &code_size);
+    if (res != HIPRTC_SUCCESS || code_size == 0) {
+        printf("[HIP] hiprtcGetCodeSize failed for %s: %s\n",
+               kernel_def->name, hiprtcGetErrorString(res));
+        hiprtcDestroyProgram(&prog);
+        free(hip_src);
+        return ACE_ERROR_COMPILE;
+    }
+
+    char* code = (char*)malloc(code_size);
+    if (!code) {
+        hiprtcDestroyProgram(&prog);
+        free(hip_src);
+        return ACE_ERROR_MEM;
+    }
+    res = hiprtcGetCode(prog, code);
+    hiprtcDestroyProgram(&prog);
+    free(hip_src);
+    if (res != HIPRTC_SUCCESS) {
+        printf("[HIP] hiprtcGetCode failed for %s: %s\n",
+               kernel_def->name, hiprtcGetErrorString(res));
+        free(code);
+        return ACE_ERROR_COMPILE;
+    }
+
+    hip_kernel_t* k = (hip_kernel_t*)calloc(1, sizeof(*k));
+    if (!k) {
+        free(code);
+        return ACE_ERROR_MEM;
+    }
+
+    k->id = kernel_id;
+    k->name = strdup(kernel_def->name);
+
+    hipError_t err = hipModuleLoadData(&k->module, code);
+    free(code);
+    if (err != hipSuccess) {
+        printf("[HIP] hipModuleLoadData failed for %s: %s\n",
+               kernel_def->name, hipGetErrorString(err));
+        free(k->name);
+        free(k);
+        return ACE_ERROR_COMPILE;
+    }
+
+    err = hipModuleGetFunction(&k->func, k->module, kernel_def->name);
+    if (err != hipSuccess) {
+        printf("[HIP] hipModuleGetFunction failed for %s: %s\n",
+               kernel_def->name, hipGetErrorString(err));
+        hipModuleUnload(k->module);
+        free(k->name);
+        free(k);
+        return ACE_ERROR_COMPILE;
+    }
+
+    k->next = d->kernel_cache.buckets[bucket];
+    d->kernel_cache.buckets[bucket] = k;
+    *out_kernel = k;
+    return ACE_OK;
+}
+
+#endif /* HIPRTC_AVAILABLE */
+
+ace_error_t hip_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
+                              ace_launch_config_t* cfg, void** args, size_t* sizes, int n) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+
+    hipSetDevice(d->device_id);
+
+    int kernel_id = kernel_def->id * 16 + kernel_def->dtype;
+    int bucket = kernel_id % KERNEL_CACHE_SIZE;
+    hip_kernel_t* cached = d->kernel_cache.buckets[bucket];
+    while (cached) {
+        if (cached->id == kernel_id) {
+            break;
+        }
+        cached = cached->next;
+    }
+
+    if (!cached) {
+#ifdef HIPRTC_AVAILABLE
+        ace_error_t err = compile_and_cache_kernel(d, kernel_def, kernel_id, bucket, &cached);
+        if (err != ACE_OK) {
+            return err;
+        }
+#else
+        return ACE_ERROR_COMPILE;
+#endif
+    }
+
+    void* kernel_args[16];
+    void* ptr_values[16];
+
+    for (int i = 0; i < n && i < 16; i++) {
+        if (sizes[i] <= 0) {
+            hip_buffer_t* buf = (hip_buffer_t*)args[i];
+            ptr_values[i] = buf ? buf->ptr : NULL;
+            kernel_args[i] = &ptr_values[i];
+        } else {
+            kernel_args[i] = args[i];
+        }
+    }
+
+    hipError_t err = hipModuleLaunchKernel(
+        cached->func,
+        (unsigned int)cfg->grid[0], (unsigned int)cfg->grid[1], (unsigned int)cfg->grid[2],
+        (unsigned int)cfg->block[0], (unsigned int)cfg->block[1], (unsigned int)cfg->block[2],
+        (unsigned int)cfg->shared_mem, 0,
+        kernel_args, NULL
+    );
+
+    if (err != hipSuccess) {
+        printf("[HIP] hipModuleLaunchKernel failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+
+    err = hipDeviceSynchronize();
+    if (err != hipSuccess) {
+        printf("[HIP] hipDeviceSynchronize failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+
+    return ACE_OK;
+}
+
+#endif /* HIP_AVAILABLE */

@@ -172,6 +172,11 @@ void engine_auto_init(void) {
     if (last_slash) {
         *last_slash = '\0';
         engine_scan_dir(exe_path);
+        char sibling_lib[MAX_PATH];
+        snprintf(sibling_lib, sizeof(sibling_lib), "%s\\..\\lib", exe_path);
+        engine_scan_dir(sibling_lib);
+        snprintf(sibling_lib, sizeof(sibling_lib), "%s\\..\\bin", exe_path);
+        engine_scan_dir(sibling_lib);
     }
 #else
     char exe_path[1024] = {0};
@@ -181,8 +186,13 @@ void engine_auto_init(void) {
         char* last_slash = strrchr(exe_path, '/');
         if (last_slash) {
             *last_slash = '\0';
-            /* 优先搜索可执行文件所在目录 */
+            /* 优先搜索可执行文件所在目录及其同级 lib/bin（构建树布局） */
             engine_scan_dir(exe_path);
+            char sibling_lib[1200];
+            snprintf(sibling_lib, sizeof(sibling_lib), "%s/../lib", exe_path);
+            engine_scan_dir(sibling_lib);
+            snprintf(sibling_lib, sizeof(sibling_lib), "%s/../bin", exe_path);
+            engine_scan_dir(sibling_lib);
         }
     }
 

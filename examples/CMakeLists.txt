@@ -13,6 +13,9 @@ add_executable(example_device_enum example_device_enum.c)
 target_include_directories(example_device_enum PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(example_device_enum PRIVATE ace_core)
 
+# 使用 ACE_KERNEL，按 C++ 编译以支持 CPU 后端统一内核
+set_source_files_properties(example_user_kernels.c PROPERTIES LANGUAGE CXX)
+
 # 2. 用户自定义内核示例
 add_executable(example_user_kernels example_user_kernels.c)
 target_include_directories(example_user_kernels PRIVATE ${PROJECT_SOURCE_DIR}/include)

@@ -8,6 +8,7 @@
 #define ACE_BACKEND_API_H
 
 #include <stddef.h>
+#include "ace.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,11 +50,18 @@ typedef enum {
     ACE_BACKEND_DEVICE_OPENCL = 2,
     ACE_BACKEND_DEVICE_VULKAN = 3,
     ACE_BACKEND_DEVICE_METAL  = 4,
+    ACE_BACKEND_DEVICE_HIP    = 5,
 } ace_backend_device_type_t;
 
 
 /* 启动配置 - 前向声明（完整定义在 ace.h 中）*/
 typedef struct ace_launch_config_ ace_launch_config_t;
+
+/* CPU 后端向核心注册的分发实现（由 CPU 后端提供循环/并行优化） */
+typedef ace_error_t (*ace_cpu_dispatch_impl_t)(const ace_launch_config_t* cfg,
+                                               void* kernel_ctx, void** args,
+                                               ace_cpu_thread_fn_t thread_fn);
+ACE_API void ace_cpu_set_dispatch(ace_cpu_dispatch_impl_t fn);
 
 /* ============================================================================
  * 后端信息结构
@@ -74,6 +82,7 @@ typedef struct {
     const char* name;    /* 内核名称 */
     const char* src;     /* 内核源代码 */
     int dtype;           /* 数据类型 */
+    ace_cpu_launch_fn_t cpu_launch;  /* CPU 入口（无则为 NULL） */
 } ace_kernel_def_t;
 
 /* ============================================================================

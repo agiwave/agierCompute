@@ -77,9 +77,10 @@ ace_finish(dev);
 | 后端 | 状态 | 编译方式 | 说明 |
 |------|------|----------|------|
 | CUDA | ✅ | NVRTC | 表驱动架构 |
+| HIP | ✅ | hipRTC | AMD ROCm/HIP，表驱动架构 |
 | OpenCL | ✅ | 运行时 | 表驱动架构 |
 | Vulkan | ✅ | shaderc | 表驱动架构 |
-| CPU | ❌ | - | 占位实现 |
+| CPU | ✅ | 静态模板 + 后端分发 | 同一份内核代码自动生成 CPU 实现；分发/OpenMP 位于 CPU 后端（需按 C++ 编译） |
 | Metal | ❌ | - | 未实现 |
 
 > 使用 `ACE_DEVICE_ALL` 可遍历所有可用设备。详见 [API 文档](docs/API.md)
@@ -94,7 +95,11 @@ make -j4
 
 ### 依赖
 
-- **CUDA**: NVIDIA CUDA Toolkit
+- **CUDA**: NVIDIA CUDA Driver + NVRTC/CUDA 开发头文件。推荐安装到标准系统目录，不要使用 `/tmp` 路径。
+  - Ubuntu 26.04 可直接安装 CUDA 13.1：`sudo apt-get update && sudo apt-get install -y cuda-toolkit-13-1`
+  - 也可以安装发行版提供的 CUDA 12.4：`sudo apt-get install -y nvidia-cuda-toolkit`
+  - CMake 会自动搜索 `/usr`、`/usr/local/cuda` 和 `/usr/local/cuda-*`；如安装在其他目录，使用 `-DCUDAToolkit_ROOT=/path/to/cuda` 指定。编译 CUDA 后端不需要 `nvcc`，只需要 `cuda.h`、NVRTC 和驱动库。
+- **HIP**: AMD ROCm/HIP（包含 `hip/hip_runtime.h`、`hip/hiprtc.h`、`libamdhip64`、`libhiprtc`），默认搜索 `/opt/rocm`；也可用 `-DHIP_ROOT_DIR=/path/to/rocm` 指定。
 - **OpenCL**: OpenCL SDK
 - **Vulkan**: Vulkan SDK + shaderc
 
@@ -102,36 +107,40 @@ make -j4
 
 ```bash
 cd build
-ctest --output-on-failure      # 所有测试
-ctest -L Backend               # 后端测试
-ctest -R CUDA_Backend          # 单个测试
+ctest --output-on-failure      # 所有测试（7 项）
+ctest -L Core                  # 仅核心测试（API/内存/内核/数据类型）
+ctest -R Kernel_Test           # 单个测试
+./bin/benchmark                # 性能基准测试（手动运行）
 ```
 
-### 测试状态
+### 测试体系
 
-✅ **所有测试通过 (9/9)**
+测试按职责划分为 4 个核心可执行文件和 3 个示例测试：
 
-- CUDA_Backend
-- OpenCL_Backend
-- Vulkan_Backend
-- All_Kernels
-- Data_Types
-- All_DataTypes
-- Comprehensive_Test (255/255)
-- Example_UserKernels
-- Demo_CPP
+| 测试 | 说明 | 设备覆盖 |
+|------|------|----------|
+| `API_Test` | C API 约定：设备枚举、dtype 辅助函数、错误字符串、内存/内核参数校验 | 全局 |
+| `Memory_Test` | 1B~1MB 读写、部分读写、多 buffer 隔离、分配复用 | 每设备 |
+| `Kernel_Test` | 二元运算、标量参数、fill/copy、激活/数学函数、边界 guard、自定义 launch、缓存重复调用 | 每设备 |
+| `Data_Type_Test` | 9 种 dtype × 15 种操作（算术、比较、SCALE 等）矩阵 | 每设备 |
+| `Example_DeviceEnum` | 设备枚举示例 | 全局 |
+| `Example_UserKernels` | 用户内核示例 | 每设备 |
+| `Demo_CPP` | C++ 示例 | 每设备 |
+
+当前环境（CPU + NVIDIA CUDA + HIP + OpenCL）已验证 **7/7 通过**：
+- `API_Test`：6/6
+- `Memory_Test`：16/16（4 用例 × 4 设备）
+- `Kernel_Test`：32/32（8 用例 × 4 设备）
+- `Data_Type_Test`：36/36（9 dtype × 4 设备，覆盖 540 个 dtype/操作组合）
 
 ## 示例程序
 
 | 示例 | 说明 |
 |------|------|
-| `simple_test` | 基础测试 |
-| `test_cuda` | CUDA 后端测试 |
-| `test_opencl` | OpenCL 后端测试 |
-| `test_vulkan` | Vulkan 后端测试 |
+| `example_device_enum` | 设备遍历示例 |
+| `example_user_kernels` | 用户自定义内核示例 |
+| `demo` | C++ 示例 |
 | `benchmark` | 性能基准测试 |
-| `device_enum` | 设备遍历示例 |
-| `comprehensive_test` | 综合测试 (3 后端×9 类型×9 操作) |
 
 ## 内核内建变量
 
@@ -159,13 +168,13 @@ ctest -R CUDA_Backend          # 单个测试
                           │
 ┌─────────────────────────────────────────────────────┐
 │                   后端实现层                         │
-│  ┌──────────┬──────────┬──────────┬─────────────┐  │
-│  │   CUDA   │  OpenCL  │  Vulkan  │    CPU      │  │
-│  │ dtype_   │ dtype_   │ dtype_   │ (placeholder)│  │
-│  │ table    │ table    │ table    │             │  │
-│  │ ops_     │ ops_     │ ops_     │             │  │
-│  │ table    │ table    │ table    │             │  │
-│  └──────────┴──────────┴──────────┴─────────────┘  │
+│  ┌──────────┬──────────┬──────────┬──────────┬────────────┐  │
+│  │   CUDA   │    HIP   │  OpenCL  │  Vulkan  │    CPU     │  │
+│  │ dtype_   │ dtype_   │ dtype_   │ dtype_   │ templates  │  │
+│  │ table    │ table    │ table    │ table    │ + dispatch │  │
+│  │ ops_     │ ops_     │ ops_     │ ops_     │  loop      │  │
+│  │ table    │ table    │ table    │ table    │            │  │
+│  └──────────┴──────────┴──────────┴──────────┴────────────┘  │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -179,17 +188,17 @@ ctest -R CUDA_Backend          # 单个测试
 
 ## 数据类型支持
 
-| 数据类型 | 大小 | CUDA | OpenCL | Vulkan | 说明 |
-|----------|------|------|--------|--------|------|
-| **FLOAT32** | 4B | ✅ | ✅ | ✅ | 单精度浮点 |
-| **FLOAT64** | 8B | ✅ | ✅ | ✅ | 双精度浮点 |
-| **INT32** | 4B | ✅ | ✅ | ✅ | 32 位整数 |
-| **INT64** | 8B | ✅ | ✅ | ✅ | 64 位整数 |
-| **FLOAT16** | 2B | ✅ | ✅ | ✅ | 半精度浮点 (AI) |
-| **BFLOAT16** | 2B | ✅ | ✅ | ✅ | Brain 浮点 (AI) |
-| **INT8** | 1B | ✅ | ✅ | ✅ | 8 位整数 (量化) |
-| **UINT8** | 1B | ✅ | ✅ | ✅ | 8 位无符号整数 |
-| **INT16** | 2B | ✅ | ✅ | ✅ | 16 位整数 |
+| 数据类型 | 大小 | CUDA | HIP | OpenCL | Vulkan | CPU | 说明 |
+|----------|------|------|-----|--------|--------|-----|------|
+| **FLOAT32** | 4B | ✅ | ✅ | ✅ | ✅ | ✅ | 单精度浮点 |
+| **FLOAT64** | 8B | ✅ | ✅ | ✅ | ✅ | ✅ | 双精度浮点 |
+| **INT32** | 4B | ✅ | ✅ | ✅ | ✅ | ✅ | 32 位整数 |
+| **INT64** | 8B | ✅ | ✅ | ✅ | ✅ | ✅ | 64 位整数 |
+| **FLOAT16** | 2B | ✅ | ✅ | ✅ | ✅ | ✅ | 半精度浮点 (AI) |
+| **BFLOAT16** | 2B | ✅ | ✅ | ✅ | ✅ | ✅ | Brain 浮点 (AI) |
+| **INT8** | 1B | ✅ | ✅ | ✅ | ✅ | ✅ | 8 位整数 (量化) |
+| **UINT8** | 1B | ✅ | ✅ | ✅ | ✅ | ✅ | 8 位无符号整数 |
+| **INT16** | 2B | ✅ | ✅ | ✅ | ✅ | ✅ | 16 位整数 |
 
 ## 文档
 

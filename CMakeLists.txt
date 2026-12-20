@@ -68,6 +68,7 @@ add_subdirectory(src/cpu)
 add_subdirectory(src/cuda)
 add_subdirectory(src/opencl)
 add_subdirectory(src/vulkan)
+add_subdirectory(src/hip)
 
 # 示例
 add_subdirectory(examples)

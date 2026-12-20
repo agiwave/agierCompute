@@ -19,17 +19,25 @@ kernel_template_t g_templates[MAX_TEMPLATES];
 int g_template_count = 0;
 
 ace_kernel_t ace_kernel_register(const char* name, const char* src) {
+    return ace_kernel_register_cpu(name, src, NULL);
+}
+
+ace_kernel_t ace_kernel_register_cpu(const char* name, const char* src,
+                                     ace_cpu_launch_fn_t cpu_launch) {
+    if (!name || !src) return NULL;
     if (g_template_count >= MAX_TEMPLATES) return NULL;
 
     /* 检查是否已注册 */
     for (int i = 0; i < g_template_count; i++) {
         if (strcmp(g_templates[i].name, name) == 0) {
+            if (cpu_launch) g_templates[i].cpu_launch = cpu_launch;
             return (ace_kernel_t)(intptr_t)(i + 1);
         }
     }
 
     g_templates[g_template_count].name = strdup(name);
     g_templates[g_template_count].src = strdup(src);
+    g_templates[g_template_count].cpu_launch = cpu_launch;
     g_template_count++;
 
     return (ace_kernel_t)(intptr_t)g_template_count;
@@ -53,10 +61,11 @@ ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,
     if (!tmpl) return ACE_ERROR_COMPILE;
 
     /* 参数数量检查 */
-    if (nargs > MAX_INVOKE_ARGS) {
-        fprintf(stderr, "[ACE] Too many arguments (%d > %d)\n", nargs, MAX_INVOKE_ARGS);
+    if (nargs < 0 || nargs > MAX_INVOKE_ARGS) {
+        fprintf(stderr, "[ACE] Invalid argument count: %d\n", nargs);
         return ACE_ERROR_INVALID;
     }
+    if (nargs > 0 && (!args || !sizes)) return ACE_ERROR_INVALID;
 
     /* 处理参数，找到第一个 buffer 所属的设备 */
     void* processed_args[MAX_INVOKE_ARGS];
@@ -82,6 +91,7 @@ ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,
     kernel_def.name = tmpl->name;
     kernel_def.src = tmpl->src;
     kernel_def.dtype = (int)dtype;
+    kernel_def.cpu_launch = tmpl->cpu_launch;
 
     ace_launch_config_t cfg = ace_launch_1d(n, 256);
     ace_error_t err = actual_dev->backend->ops.kernel_launch(actual_dev->handle, &kernel_def, &cfg, processed_args, arg_sizes, nargs);
@@ -103,10 +113,11 @@ ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
     if (!tmpl) return ACE_ERROR_COMPILE;
 
     /* 参数数量检查 */
-    if (nargs > MAX_INVOKE_ARGS) {
-        fprintf(stderr, "[ACE] Too many arguments (%d > %d)\n", nargs, MAX_INVOKE_ARGS);
+    if (nargs < 0 || nargs > MAX_INVOKE_ARGS) {
+        fprintf(stderr, "[ACE] Invalid argument count: %d\n", nargs);
         return ACE_ERROR_INVALID;
     }
+    if (nargs > 0 && (!args || !sizes)) return ACE_ERROR_INVALID;
 
     void* processed_args[MAX_INVOKE_ARGS];
     size_t arg_sizes[MAX_INVOKE_ARGS];
@@ -131,6 +142,7 @@ ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
     kernel_def.name = tmpl->name;
     kernel_def.src = tmpl->src;
     kernel_def.dtype = (int)dtype;
+    kernel_def.cpu_launch = tmpl->cpu_launch;
 
     ace_launch_config_t default_cfg = ace_launch_1d(1, 1);
     return actual_dev->backend->ops.kernel_launch(actual_dev->handle, &kernel_def,
@@ -149,6 +161,7 @@ void ace_cleanup(void) {
             free(g_templates[i].src);
             g_templates[i].src = NULL;
         }
+        g_templates[i].cpu_launch = NULL;
     }
     g_template_count = 0;
     

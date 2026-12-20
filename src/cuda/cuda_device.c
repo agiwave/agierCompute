@@ -58,7 +58,13 @@ ace_error_t cuda_device_get(int idx, void** dev) {
     cuDeviceGetAttribute(&d->compute_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, d->device);
     cuDeviceGetAttribute(&d->compute_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, d->device);
 
-    if (cuCtxCreate(&d->context, 0, d->device) != CUDA_SUCCESS) {
+    CUresult ctx_err;
+#if CUDA_VERSION >= 13000
+    ctx_err = cuCtxCreate(&d->context, NULL, 0, d->device);
+#else
+    ctx_err = cuCtxCreate(&d->context, 0, d->device);
+#endif
+    if (ctx_err != CUDA_SUCCESS) {
         free(d);
         return ACE_ERROR_DEVICE;
     }

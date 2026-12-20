@@ -89,7 +89,9 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         }
     }
 
-    /* 扫描并注入内核操作 */
+    /* 扫描并注入内核操作（同名操作只注入一次） */
+    const char* injected_ops[16];
+    int injected_count = 0;
     const char* s = src;
     while (*s) {
         if (islower(*s) && s[1] && islower(s[1]) && s[2] && islower(s[2])) {
@@ -103,7 +105,19 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
                     func_name[len] = '\0';
                     if (func_name[0] == 'k' && func_name[1] && func_name[2]) {
                         const kernel_op_t* op = opencl_find_kernel_op(func_name);
-                        if (op && op->inject) {
+                        int already_injected = 0;
+                        if (op) {
+                            for (int i = 0; i < injected_count; i++) {
+                                if (strcmp(injected_ops[i], op->name) == 0) {
+                                    already_injected = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        if (op && op->inject && !already_injected) {
+                            if (injected_count < (int)(sizeof(injected_ops) / sizeof(injected_ops[0]))) {
+                                injected_ops[injected_count++] = op->name;
+                            }
                             char* insert_pos = strstr(out, "__kernel");
                             if (!insert_pos) insert_pos = out + strlen(out);
                             
