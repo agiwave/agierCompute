@@ -296,7 +296,20 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.6 (最新)
+### v1.8.7 (最新)
+- ✅ 内置 GEMM 内核统一为通用入口：`builtin_gemm` / `builtin_moe_gemm`，
+  权重格式由 `fmt`、激活格式由 `afmt`（`ACE_ACT_FMT_T` / `ACE_ACT_FMT_INT8`）
+  选择；移除 `builtin_gemm_i8`、`builtin_gemm_i8_a8`、`builtin_moe_gemm_i8`
+  三个按格式命名的内核名，后续格式扩展不再新增内核名。
+- ✅ `builtin_moe_gemm` 新增 int8 量化激活分组路径（`afmt=ACE_ACT_FMT_INT8`），
+  CUDA/HIP 用 `__dp4a` / `sdot4` 做 32 元素块 int32 点积，OpenCL/Vulkan/CPU
+  等价实现；五端全部支持。
+- ✅ 公共 API：`ace_builtin_gemm` / `ace_builtin_moe_gemm` 及 `_async` 版本；
+  `ace_llm.h` 与测试同步迁移。
+- ✅ Vulkan 翻译器参数解析上限 16→24（分组 GEMM 17 参数）。
+- ✅ 测试：`MoE_Ops_Test` 336/336、`LLM_Ops_Test` 48/48、全量 `ctest` 24/24。
+
+### v1.8.6
 - ✅ 新增内置内核 `builtin_moe_gemm_i8`（MoE 分组/变长 INT8 GEMM，按 tile 列表
   动态调度，权重按专家分片 `[E,N,kw]`/`[E,N,scw]`），CPU/CUDA/HIP/OpenCL/Vulkan
   五端全部实现；CUDA/HIP 静态编译（BM=4 行复用权重解码）。

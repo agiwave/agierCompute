@@ -7,9 +7,10 @@
  *   - builtin_moe_tile_alloc 专家 tile 动态分配（tile_expert/tile_row0/num_tiles）
  *   - builtin_moe_gather     x/weights -> sorted_x/sorted_weights
  *   - builtin_moe_combine    sorted_y -> out 加权聚合
- *   - builtin_gemm_i8        Q8_PACKED 权重 INT8 GEMM（缩放/反量化加载）
+ *   - builtin_gemm           Q8_PACKED 权重 GEMM（T 激活 / INT8 量化激活）
  *   - 端到端：topk_softmax -> route -> gather -> combine（专家恒等）
- *   - 异步流：route/gather/combine/gemm_i8 在 stream 上提交并校验
+ *   - builtin_moe_gemm       分组/变长 GEMM（T 激活 / INT8 量化激活）
+ *   - 异步流：route/gather/combine/gemm 在 stream 上提交并校验
  */
 #include <math.h>
 #include <stdint.h>
@@ -416,7 +417,8 @@ static int run_gemm_i8_case(ace_device_t dev, void* user_data) {
                                     (size_t)N * kw * sizeof(unsigned int)) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bsc, hsc, (size_t)N * scw * sizeof(float)) == ACE_OK);
 
-    ACE_TEST_CHECK(ace_builtin_gemm_i8(dev, dt->dtype, M, N, K, bx, bw, bsc, by) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_gemm(dev, dt->dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_T,
+                                    M, N, K, bx, NULL, bw, bsc, by) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(by, hy, (size_t)M * N * dt->elem_size) == ACE_OK);
 
     int failed = 0;
@@ -440,7 +442,7 @@ static int run_gemm_i8_case(ace_device_t dev, void* user_data) {
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
-/* ---------------- MoE 分组/变长 INT8 GEMM（builtin_moe_gemm_i8） ---------------- */
+/* ---------------- MoE 分组/变长 GEMM（builtin_moe_gemm, afmt=T） ---------------- */
 
 typedef struct {
     int dt;          /* g_dts 下标 */
@@ -554,8 +556,9 @@ static int run_moe_gemm_case(ace_device_t dev, void* user_data) {
 
     ACE_TEST_CHECK(ace_builtin_moe_route(dev, T, K, E, bidx, boff, bslot) == ACE_OK);
     ACE_TEST_CHECK(ace_builtin_moe_tile_alloc(dev, E, TM, boff, bte, btr, bnt) == ACE_OK);
-    ACE_TEST_CHECK(ace_builtin_moe_gemm_i8(dev, dt->dtype, E, N, KD, TM, cap,
-                                           bte, btr, boff, bnt, bsx, bw, bsc, bsy) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_moe_gemm(dev, dt->dtype, ACE_DTYPE_Q8_PACKED,
+                                        ACE_ACT_FMT_T, E, N, KD, TM, cap,
+                                        bte, btr, boff, bnt, bsx, NULL, bw, bsc, bsy) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bsy, hy, (size_t)total * N * es) == ACE_OK);
 
     int failed = 0;
@@ -582,7 +585,142 @@ static int run_moe_gemm_case(ace_device_t dev, void* user_data) {
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
-/* ---------------- 量化激活 INT8 GEMM（builtin_gemm_i8_a8） ---------------- */
+/* ---------------- MoE 分组/变长量化激活 GEMM（builtin_moe_gemm, afmt=INT8） ---------------- */
+
+static int run_moe_gemm_a8_case(ace_device_t dev, void* user_data) {
+    const mgemm_case_t* c = (const mgemm_case_t*)user_data;
+    const dt_cfg_t* dt = &g_dts[c->dt];
+    int T = c->T, K = c->K, E = c->E, N = c->N, KD = c->KD, TM = c->TM;
+    int total = T * K;
+    int cap = E + total / TM + 4;
+    int kw = (KD + 3) / 4;
+    int scw = (KD + 31) / 32;
+    size_t es = dt->elem_size;
+
+    int* hidx = (int*)malloc((size_t)total * sizeof(int));
+    int* hoff = (int*)calloc((size_t)(E + 1), sizeof(int));
+    int* hslot = (int*)calloc((size_t)total, sizeof(int));
+    int* hte = (int*)calloc((size_t)cap, sizeof(int));
+    int* htr = (int*)calloc((size_t)cap, sizeof(int));
+    signed char* hsxq = (signed char*)calloc((size_t)total * KD, 1);
+    float* hsxsc = (float*)calloc((size_t)total * scw, sizeof(float));
+    unsigned char* hsy = (unsigned char*)calloc((size_t)total * N, es);
+    unsigned char* hy = (unsigned char*)calloc((size_t)total * N, es);
+    unsigned int* hw = (unsigned int*)calloc((size_t)E * N * kw, sizeof(unsigned int));
+    float* hsc = (float*)calloc((size_t)E * N * scw, sizeof(float));
+    float* href = (float*)calloc((size_t)total * N, sizeof(float));
+    if (!hidx || !hoff || !hslot || !hte || !htr || !hsxq || !hsxsc || !hsy ||
+        !hy || !hw || !hsc || !href) {
+        free(hidx); free(hoff); free(hslot); free(hte); free(htr);
+        free(hsxq); free(hsxsc); free(hsy); free(hy); free(hw); free(hsc); free(href);
+        return ACE_TEST_FAIL;
+    }
+
+    for (int i = 0; i < total; i++) hidx[i] = (int)(rng_next() % (uint32_t)E);
+    host_route(T, K, E, hidx, hoff, hslot);
+    int nt = host_tile_alloc(E, TM, hoff, hte, htr);
+
+    for (int r = 0; r < total; r++) {
+        for (int k = 0; k < KD; k++)
+            hsxq[(size_t)r * KD + k] = (signed char)((int)(rng_next() % 17u) - 8);
+        for (int b = 0; b < scw; b++)
+            hsxsc[(size_t)r * scw + b] = 0.25f + (float)((r + b) & 3) * 0.0625f;
+    }
+    for (int e = 0; e < E; e++) {
+        for (int n = 0; n < N; n++) {
+            size_t roww = (size_t)e * N + n;
+            for (int b = 0; b < scw; b++)
+                hsc[roww * scw + b] = 0.25f + (float)((e + n + b) % 4) * 0.0625f;
+            for (int k = 0; k < KD; k++) {
+                int q = (int)(rng_next() % 17u) - 8;
+                hw[roww * kw + (k >> 2)] |= ((unsigned int)(q & 0xFF)) << ((k & 3) * 8);
+            }
+        }
+    }
+
+    for (int t = 0; t < nt; t++) {
+        int e = hte[t];
+        int row0 = htr[t];
+        int row_end = row0 + TM;
+        if (row_end > hoff[e + 1]) row_end = hoff[e + 1];
+        for (int r = row0; r < row_end; r++) {
+            for (int n = 0; n < N; n++) {
+                size_t roww = (size_t)e * N + n;
+                double acc = 0.0;
+                for (int kb = 0; kb < scw; kb++) {
+                    int k0 = kb << 5, k1 = k0 + 32;
+                    if (k1 > KD) k1 = KD;
+                    int isum = 0;
+                    for (int k = k0; k < k1; k++) {
+                        unsigned int word = hw[roww * kw + (k >> 2)];
+                        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                        if (q >= 128) q -= 256;
+                        isum += (int)hsxq[(size_t)r * KD + k] * q;
+                    }
+                    acc += (double)isum * (double)hsxsc[(size_t)r * scw + kb] *
+                           (double)hsc[roww * scw + kb];
+                }
+                href[(size_t)r * N + n] = (float)acc;
+            }
+        }
+    }
+
+    ace_buffer_t bidx = NULL, boff = NULL, bslot = NULL, bte = NULL, btr = NULL;
+    ace_buffer_t bnt = NULL, bsxq = NULL, bsxsc = NULL, bw = NULL, bsc = NULL, bsy = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)total * sizeof(int), &bidx) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)(E + 1) * sizeof(int), &boff) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)total * sizeof(int), &bslot) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)cap * sizeof(int), &bte) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)cap * sizeof(int), &btr) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(int), &bnt) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)total * KD, &bsxq) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)total * scw * sizeof(float), &bsxsc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * N * kw * sizeof(unsigned int), &bw) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * N * scw * sizeof(float), &bsc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)total * N * es, &bsy) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bidx, hidx, (size_t)total * sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bsxq, hsxq, (size_t)total * KD) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bsxsc, hsxsc,
+                                    (size_t)total * scw * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bw, hw,
+                                    (size_t)E * N * kw * sizeof(unsigned int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bsc, hsc,
+                                    (size_t)E * N * scw * sizeof(float)) == ACE_OK);
+
+    ACE_TEST_CHECK(ace_builtin_moe_route(dev, T, K, E, bidx, boff, bslot) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_moe_tile_alloc(dev, E, TM, boff, bte, btr, bnt) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_moe_gemm(dev, dt->dtype, ACE_DTYPE_Q8_PACKED,
+                                        ACE_ACT_FMT_INT8, E, N, KD, TM, cap,
+                                        bte, btr, boff, bnt, bsxq, bsxsc,
+                                        bw, bsc, bsy) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bsy, hy, (size_t)total * N * es) == ACE_OK);
+
+    int failed = 0;
+    for (int r = 0; r < total && !failed; r++) {
+        for (int n = 0; n < N && !failed; n++) {
+            float got = host_read(hy, (size_t)r * N + n, dt);
+            float exp = href[(size_t)r * N + n];
+            float tol = dt->atol + dt->rtol * fabsf(exp);
+            if (!(fabsf(got - exp) <= tol)) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "moe_gemm_a8 mismatch (%s E=%d N=%d K=%d TM=%d) [%d,%d]: "
+                               "got %g expect %g (tol %g)",
+                               dt->name, E, N, KD, TM, r, n, got, exp, tol);
+                failed = 1;
+            }
+        }
+    }
+
+    ace_buffer_free(bidx); ace_buffer_free(boff); ace_buffer_free(bslot);
+    ace_buffer_free(bte); ace_buffer_free(btr); ace_buffer_free(bnt);
+    ace_buffer_free(bsxq); ace_buffer_free(bsxsc); ace_buffer_free(bw);
+    ace_buffer_free(bsc); ace_buffer_free(bsy);
+    free(hidx); free(hoff); free(hslot); free(hte); free(htr);
+    free(hsxq); free(hsxsc); free(hsy); free(hy); free(hw); free(hsc); free(href);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
+/* ---------------- 量化激活 GEMM（builtin_gemm, afmt=INT8） ---------------- */
 
 typedef struct {
     int dt;
@@ -658,8 +796,8 @@ static int run_gemm_i8_a8_case(ace_device_t dev, void* user_data) {
                                     (size_t)N * kw * sizeof(unsigned int)) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bsc, hsc, (size_t)N * scw * sizeof(float)) == ACE_OK);
 
-    ACE_TEST_CHECK(ace_builtin_gemm_i8_a8(dev, dt->dtype, M, N, K,
-                                          bxq, bxsc, bw, bsc, by) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_gemm(dev, dt->dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_INT8,
+                                    M, N, K, bxq, bxsc, bw, bsc, by) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(by, hy, (size_t)M * N * es) == ACE_OK);
 
     int failed = 0;
@@ -825,8 +963,9 @@ static int run_async_moe_ops(ace_device_t dev, void* user_data) {
                                                 bx, bslot, bw, bsx, bsw, stream) == ACE_OK);
     ACE_TEST_CHECK(ace_builtin_moe_combine_async(dev, ACE_DTYPE_FLOAT32, T, K, D,
                                                  bsy, bslot, bw, bout, stream) == ACE_OK);
-    ACE_TEST_CHECK(ace_builtin_gemm_i8_async(dev, ACE_DTYPE_FLOAT32, M, N, K2,
-                                             bgx, bgw, bgsc, bgy, stream) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_gemm_async(dev, ACE_DTYPE_FLOAT32, ACE_DTYPE_Q8_PACKED,
+                                          ACE_ACT_FMT_T, M, N, K2,
+                                          bgx, NULL, bgw, bgsc, bgy, stream) == ACE_OK);
     ACE_TEST_CHECK(ace_stream_sync(stream) == ACE_OK);
 
     ACE_TEST_CHECK(ace_buffer_read(bout, hout, (size_t)T * D * sizeof(float)) == ACE_OK);
@@ -880,7 +1019,7 @@ static int run_async_moe_ops(ace_device_t dev, void* user_data) {
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
-/* ---------------- 异步流：moe_gemm_i8 / gemm_i8_a8 ---------------- */
+/* ---------------- 异步流：moe_gemm / gemm(a8) ---------------- */
 
 static int run_async_moe_gemm(ace_device_t dev, void* user_data) {
     (void)user_data;
@@ -1003,11 +1142,13 @@ static int run_async_moe_gemm(ace_device_t dev, void* user_data) {
                                                stream) == ACE_OK);
     ACE_TEST_CHECK(ace_builtin_moe_tile_alloc_async(dev, E, TM, boff, bte, btr, bnt,
                                                     stream) == ACE_OK);
-    ACE_TEST_CHECK(ace_builtin_moe_gemm_i8_async(dev, ACE_DTYPE_FLOAT32, E, N, KD, TM, cap,
-                                                 bte, btr, boff, bnt, bsx, bw, bsc, bsy,
-                                                 stream) == ACE_OK);
-    ACE_TEST_CHECK(ace_builtin_gemm_i8_a8_async(dev, ACE_DTYPE_FLOAT32, M, N2, K2,
-                                                bxq, bxsc, bw, bsc, bgy, stream) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_moe_gemm_async(dev, ACE_DTYPE_FLOAT32, ACE_DTYPE_Q8_PACKED,
+                                              ACE_ACT_FMT_T, E, N, KD, TM, cap,
+                                              bte, btr, boff, bnt, bsx, NULL, bw, bsc, bsy,
+                                              stream) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_gemm_async(dev, ACE_DTYPE_FLOAT32, ACE_DTYPE_Q8_PACKED,
+                                          ACE_ACT_FMT_INT8, M, N2, K2,
+                                          bxq, bxsc, bw, bsc, bgy, stream) == ACE_OK);
     ACE_TEST_CHECK(ace_stream_sync(stream) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bsy, hy, (size_t)total * N * sizeof(float)) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bgy, hgy, (size_t)M * N2 * sizeof(float)) == ACE_OK);
@@ -1068,7 +1209,7 @@ int main(void) {
         n++;
     }
     for (size_t i = 0; i < sizeof(g_gemm_cases) / sizeof(g_gemm_cases[0]); i++) {
-        snprintf(names[n], sizeof(names[n]), "gemm_i8 %s M=%d N=%d K=%d",
+        snprintf(names[n], sizeof(names[n]), "gemm %s M=%d N=%d K=%d",
                  g_dts[g_gemm_cases[i].dt].name, g_gemm_cases[i].M,
                  g_gemm_cases[i].N, g_gemm_cases[i].K);
         cases[n].name = names[n];
@@ -1079,7 +1220,7 @@ int main(void) {
     for (size_t i = 0; i < sizeof(g_mgemm_cases) / sizeof(g_mgemm_cases[0]); i++) {
         const mgemm_case_t* mc = &g_mgemm_cases[i];
         snprintf(names[n], sizeof(names[n]),
-                 "moe_gemm_i8 %s T=%d K=%d E=%d N=%d KD=%d TM=%d",
+                 "moe_gemm %s T=%d K=%d E=%d N=%d KD=%d TM=%d",
                  g_dts[mc->dt].name, mc->T, mc->K, mc->E, mc->N, mc->KD, mc->TM);
         cases[n].name = names[n];
         cases[n].run = run_moe_gemm_case;
@@ -1088,22 +1229,32 @@ int main(void) {
     }
     for (size_t i = 0; i < sizeof(g_a8_cases) / sizeof(g_a8_cases[0]); i++) {
         const a8_case_t* ac = &g_a8_cases[i];
-        snprintf(names[n], sizeof(names[n]), "gemm_i8_a8 %s M=%d N=%d K=%d",
+        snprintf(names[n], sizeof(names[n]), "gemm_a8 %s M=%d N=%d K=%d",
                  g_dts[ac->dt].name, ac->M, ac->N, ac->K);
         cases[n].name = names[n];
         cases[n].run = run_gemm_i8_a8_case;
         cases[n].user_data = (void*)&g_a8_cases[i];
         n++;
     }
+    for (size_t i = 0; i < sizeof(g_mgemm_cases) / sizeof(g_mgemm_cases[0]); i++) {
+        const mgemm_case_t* mc = &g_mgemm_cases[i];
+        snprintf(names[n], sizeof(names[n]),
+                 "moe_gemm_a8 %s T=%d K=%d E=%d N=%d KD=%d TM=%d",
+                 g_dts[mc->dt].name, mc->T, mc->K, mc->E, mc->N, mc->KD, mc->TM);
+        cases[n].name = names[n];
+        cases[n].run = run_moe_gemm_a8_case;
+        cases[n].user_data = (void*)&g_mgemm_cases[i];
+        n++;
+    }
     cases[n].name = "moe e2e topk->route->gather->combine";
     cases[n].run = run_moe_e2e;
     cases[n].user_data = NULL;
     n++;
-    cases[n].name = "async stream moe_gemm_i8 + gemm_i8_a8";
+    cases[n].name = "async stream moe_gemm + gemm_a8";
     cases[n].run = run_async_moe_gemm;
     cases[n].user_data = NULL;
     n++;
-    cases[n].name = "async stream moe ops + gemm_i8";
+    cases[n].name = "async stream moe ops + gemm";
     cases[n].run = run_async_moe_ops;
     cases[n].user_data = NULL;
     n++;

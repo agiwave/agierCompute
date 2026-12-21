@@ -5,7 +5,7 @@
  * 设计原则：
  *   - 一份源码五端通用：算子内核用可移植 DSL（ACE_KERNEL）编写，CPU/CUDA/HIP/
  *     OpenCL/Vulkan 自动生成各自实现，调用方不需要区分设备。
- *   - 重度计算复用后端内置内核（builtin_gemv / builtin_gemm_i8 / builtin_attention /
+ *   - 重度计算复用后端内置内核（builtin_gemv / builtin_gemm / builtin_attention /
  *     builtin_topk_softmax / builtin_moe_*），这里只提供可组合的 host 侧封装。
  *   - 需要 C++ 编译单元（ACE_KERNEL 的 CPU 参考实现使用 C++ 模板）。
  *
@@ -23,7 +23,7 @@
  *     ace_llm_moe_ffn_i8    MoE 专家 FFN 全链路（topk -> route -> tile_alloc -> gather ->
  *                           gate/up 分组 INT8 GEMM -> SwiGLU -> down 分组 INT8 GEMM -> combine）
  *
- * 量化布局（与 builtin_gemm_i8 / builtin_gemm_i8_a8 / builtin_moe_gemm_i8 一致）：
+ * 量化布局（与 builtin_gemm / builtin_moe_gemm 的 Q8_PACKED 格式一致）：
  *   - Q8_PACKED 权重：每行 kw=(K+3)/4 个 unsigned int，每字 4 个 int8（小端）；
  *   - 缩放 sc：每行 scw=(K+31)/32 个 float，每 32 个 K 元素一个缩放；
  *   - MoE 权重按专家堆叠：w 为 [E, N, kw]，sc 为 [E, N, scw]。
@@ -323,9 +323,9 @@ static inline ace_error_t ace_llm_kv_quantize(ace_device_t dev, ace_dtype_t dtyp
  *   x[T, H] --topk_softmax--> idx[T, K_top], weights[T, K_top]
  *            --route/tile_alloc--> offsets[E+1], slot_map[T*K_top], tile 列表
  *            --gather--> sorted_x[T*K_top, H]
- *            --moe_gemm_i8(gate/up)--> sorted_gate/up[T*K_top, I]
+ *            --moe_gemm(gate/up)--> sorted_gate/up[T*K_top, I]
  *            --swiglu--> sorted_act[T*K_top, I]
- *            --moe_gemm_i8(down)--> sorted_y[T*K_top, H]
+ *            --moe_gemm(down)--> sorted_y[T*K_top, H]
  *            --combine--> out[T, H]
  *
  * 权重布局：
@@ -393,16 +393,19 @@ static inline ace_error_t ace_llm_moe_ffn_i8(
         if (rc != ACE_OK) break;
         rc = ace_builtin_moe_gather(dev, dtype, T, K_top, H, x, bslot, bwt, bsx, bsw);
         if (rc != ACE_OK) break;
-        rc = ace_builtin_moe_gemm_i8(dev, dtype, E, I, H, TM, cap,
-                                     bte, btr, boff, bnt, bsx, gate_w, gate_sc, bsg);
+        rc = ace_builtin_moe_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_T,
+                                  E, I, H, TM, cap,
+                                  bte, btr, boff, bnt, bsx, NULL, gate_w, gate_sc, bsg);
         if (rc != ACE_OK) break;
-        rc = ace_builtin_moe_gemm_i8(dev, dtype, E, I, H, TM, cap,
-                                     bte, btr, boff, bnt, bsx, up_w, up_sc, bsu);
+        rc = ace_builtin_moe_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_T,
+                                  E, I, H, TM, cap,
+                                  bte, btr, boff, bnt, bsx, NULL, up_w, up_sc, bsu);
         if (rc != ACE_OK) break;
         rc = ace_llm_swiglu(dev, dtype, TK * I, bsg, bsu, bsa);
         if (rc != ACE_OK) break;
-        rc = ace_builtin_moe_gemm_i8(dev, dtype, E, H, I, TM, cap,
-                                     bte, btr, boff, bnt, bsa, down_w, down_sc, bsy);
+        rc = ace_builtin_moe_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_T,
+                                  E, H, I, TM, cap,
+                                  bte, btr, boff, bnt, bsa, NULL, down_w, down_sc, bsy);
         if (rc != ACE_OK) break;
         rc = ace_builtin_moe_combine(dev, dtype, T, K_top, H, bsy, bslot, bwt, out);
     } while (0);

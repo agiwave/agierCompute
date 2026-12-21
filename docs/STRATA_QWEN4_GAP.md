@@ -575,10 +575,11 @@ ace_builtin_moe_combine(dev, dtype, T, K, D, sorted_y, slot_map, weights, out);
   `out[t,d] = sum_k weights[t*K+k] * sorted_y[slot_map[t*K+k], d]`；CUDA/HIP 静态编译
   grid-stride 每线程一个输出元素。
 
-**INT8 GEMM `builtin_gemm_i8`**：
+**INT8 GEMM `builtin_gemm_i8`**（v1.8.7 起统一为通用入口 `builtin_gemm`，见 §3.13）：
 
 ```cpp
-ace_builtin_gemm_i8(dev, dtype, M, N, K, x, w, sc, y);
+ace_builtin_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_T,
+                 M, N, K, x, nullptr, w, sc, y);
 ```
 
 - ABI `(int M, int N, int K, T* x, unsigned int* w, float* sc, T* y)`；权重为 Q8_PACKED
@@ -599,14 +600,54 @@ OpenCL/Vulkan 新内核分配唯一 id（-2007..-2011 / -3007..-3011）；Vulkan
 `topk_softmax → route → gather → combine` 端到端（专家恒等时输出等于输入）与异步流
 提交，共 208/208；全量 `ctest` 23/23 通过。
 
-## 3.12 MoE 分组 GEMM、量化激活 GEMM 与可复用 LLM 算子头文件（v1.8.6）
+## 3.13 通用 GEMM 入口与格式参数化（v1.8.7）
 
-**MoE 分组/变长 INT8 GEMM `builtin_moe_gemm_i8`**：
+v1.8.6 的 `builtin_gemm_i8` / `builtin_gemm_i8_a8` / `builtin_moe_gemm_i8` 把
+数据格式写进了内核名，后续每增加一种权重/激活格式就要再派生一个内核名，
+与 `builtin_gemv` 的统一入口原则不一致。v1.8.7 收敛为两个通用入口：
+
+- `builtin_gemm`：权重格式由 `fmt`（`ace_dtype_t`，当前支持
+  `ACE_DTYPE_Q8_PACKED`）选择，激活格式由 `afmt`（`ace_act_fmt_t`）选择：
+  `ACE_ACT_FMT_T`（类型 T 激活，`xsc` 忽略）或 `ACE_ACT_FMT_INT8`（int8
+  量化激活 + 每 32 K 元素 float 缩放 `xsc`）。
+- `builtin_moe_gemm`：在分组/变长 tile 调度上同样支持 `fmt` 与
+  `afmt`（T 激活或 int8 量化激活），权重按专家分片堆叠 `[E,N,kw]`/`[E,N,scw]`。
 
 ```cpp
-ace_builtin_moe_gemm_i8(dev, dtype, E, N, K, TM, cap,
-                        tile_expert, tile_row0, offsets, num_tiles,
-                        sorted_x, w, sc, sorted_y);
+/* T 激活 × Q8_PACKED 权重 */
+ace_builtin_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_T,
+                 M, N, K, x, nullptr, w, sc, y);
+/* int8 量化激活 × Q8_PACKED 权重 */
+ace_builtin_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_INT8,
+                 M, N, K, xq, xsc, w, sc, y);
+/* MoE 分组变长（T 激活 / int8 量化激活） */
+ace_builtin_moe_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_T,
+                     E, N, K, TM, cap, tile_expert, tile_row0, offsets,
+                     num_tiles, sorted_x, nullptr, w, sc, sorted_y);
+ace_builtin_moe_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_INT8,
+                     E, N, K, TM, cap, tile_expert, tile_row0, offsets,
+                     num_tiles, sorted_xq, sorted_xsc, w, sc, sorted_y);
+```
+
+内核 ABI 在标量参数后传入同一激活缓冲的两种视图（`T* x` 与
+`signed char* xq`，按 `afmt` 选用其一），因此各后端无需为不同格式维护
+独立内核入口；CUDA/HIP 静态内核在 `ace_gemm_body` / `ace_moe_gemm_body`
+内部分发，OpenCL/Vulkan/CPU 在自包含源码/模拟实现中按 `fmt`/`afmt` 分支。
+Vulkan 翻译器参数解析上限相应从 16 提升到 24。
+
+**验证**：`MoE_Ops_Test` 336/336（新增 `moe_gemm_a8` 5 组形状覆盖 F32/F16/BF16
+与非对齐 K/N）、`LLM_Ops_Test` 48/48、全量 `ctest` 24/24 通过。
+
+## 3.12 MoE 分组 GEMM、量化激活 GEMM 与可复用 LLM 算子头文件（v1.8.6）
+
+**MoE 分组/变长 INT8 GEMM `builtin_moe_gemm_i8`**（v1.8.7 起统一为
+`builtin_moe_gemm`，见 §3.13）：
+
+```cpp
+ace_builtin_moe_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_T,
+                     E, N, K, TM, cap,
+                     tile_expert, tile_row0, offsets, num_tiles,
+                     sorted_x, nullptr, w, sc, sorted_y);
 ```
 
 - ABI：`(int E, int N, int K, int TM, int cap, int* tile_expert, int* tile_row0,
@@ -620,16 +661,18 @@ ace_builtin_moe_gemm_i8(dev, dtype, E, N, K, TM, cap,
   权重解码，grid=(ceil(N/128), cap)；OpenCL/Vulkan 自包含源码（一工作项一个
   (tile, n)，循环 tile 内行）；CPU 等价模拟。
 
-**量化激活 INT8 GEMM `builtin_gemm_i8_a8`（dp4a / sdot4）**：
+**量化激活 INT8 GEMM `builtin_gemm_i8_a8`（dp4a / sdot4）**（v1.8.7 起统一为
+`builtin_gemm` 的 `afmt=ACE_ACT_FMT_INT8`，见 §3.13）：
 
 ```cpp
-ace_builtin_gemm_i8_a8(dev, dtype, M, N, K, xq, xsc, w, sc, y);
+ace_builtin_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_INT8,
+                 M, N, K, xq, xsc, w, sc, y);
 ```
 
 - ABI：`(int M, int N, int K, const signed char* xq, const float* xsc,
   const unsigned int* w, const float* sc, T* y)`；`xq[M,K]` 为 int8 激活，
-  `xsc[M, scw]` 为每 32 个 K 元素一个 float 缩放；`w`/`sc` 与 `builtin_gemm_i8`
-  布局相同。`y[m,n] = sum_k xq[m,k] * dequant(w[n,k]) * xsc[m,k/32]`。
+  `xsc[M, scw]` 为每 32 个 K 元素一个 float 缩放；`w`/`sc` 与 `afmt=T`
+  路径布局相同。`y[m,n] = sum_k xq[m,k] * dequant(w[n,k]) * xsc[m,k/32]`。
 - 每个 32 元素块内：CUDA sm_61+ 用 `__dp4a`、HIP gfx906/908/90a/90c 用
   `__builtin_amdgcn_sdot4` 一次完成 4 组 int8 点积并累加到 int32，块末统一乘
   `xsc * sc` 转 float；其余架构回退 4 次标量乘加（结果一致）；OpenCL/Vulkan/CPU
@@ -646,7 +689,7 @@ ace_builtin_gemm_i8_a8(dev, dtype, M, N, K, xq, xsc, w, sc, y);
     （mode 0 交错对 / mode 1 半切分，cos/sin 表 `[rows, D/2]`）
   - `ace_llm_embedding(dev, dtype, n_tokens, dim, tokens, table, out)`
   - `ace_llm_quantize_q8(dev, dtype, rows, K, x, xq, xsc)`：每 32 个 K 元素对称
-    int8 量化（`scale = amax/127`），输出可直接送入 `builtin_gemm_i8_a8`
+    int8 量化（`scale = amax/127`），输出可直接送入 `builtin_gemm`（afmt=INT8）
   - `ace_llm_kv_quantize(dev, dtype, N, H, D, K, V, Kq, Vq, Ksc, Vsc)`：按
     `(token, head)` 对称 int8 量化 KV cache，输出布局供 `builtin_attention`
 - 组合封装 `ace_llm_moe_ffn_i8`：一次调用完成一个 MoE 层专家 FFN 前向：

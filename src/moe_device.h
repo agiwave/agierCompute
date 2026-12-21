@@ -11,7 +11,8 @@
  *   - builtin_moe_tile_alloc 专家 tile 动态分配（分组 GEMM 调度）
  *   - builtin_moe_gather    按 slot_map 重排激活与权重
  *   - builtin_moe_combine   专家输出加权聚合回 token
- *   - builtin_gemm_i8       Q8_PACKED 权重 INT8 GEMM（缩放/反量化加载）
+ *   - builtin_gemm          Q8_PACKED 权重 GEMM（T / INT8 量化激活）
+ *   - builtin_moe_gemm      MoE 分组/变长 GEMM（T / INT8 量化激活）
  *
  * topk_softmax 语义（每 token 一行 logits[T, E] -> idx[T, K], weights[T, K]）：
  *   - 对 E 个 logits 做数值稳定 softmax：p_e = exp(x_e - max) / sum
@@ -268,7 +269,7 @@ __device__ __forceinline__ void ace_moe_combine_body(
 }
 
 /* ============================================================================
- * INT8 GEMM（builtin_gemm_i8）：Q8_PACKED 权重，缩放/反量化在加载时完成
+ * GEMM（builtin_gemm, afmt=T）：Q8_PACKED 权重，缩放/反量化在加载时完成
  *
  * 参数 ABI：(int M, int N, int K, const T* x, const unsigned int* w,
  *            const float* sc, T* y)
@@ -321,7 +322,7 @@ __device__ __forceinline__ void ace_gemm_i8_body(
 }
 
 /* ============================================================================
- * MoE 分组/变长 INT8 GEMM（builtin_moe_gemm_i8）
+ * MoE 分组/变长 GEMM（builtin_moe_gemm, afmt=T）
  *
  * 参数 ABI：
  *   (int E, int N, int K, int TM, int cap,
@@ -391,7 +392,7 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
 }
 
 /* ============================================================================
- * INT8 点积辅助（builtin_gemm_i8_a8 / 未来分组变体共用）
+ * INT8 点积辅助（builtin_gemm / builtin_moe_gemm 的 afmt=INT8 共用）
  *   CUDA sm_61+：__dp4a 一次完成 4 组 int8 点积；HIP gfx906/908/90a/90c：
  *   sdot4（v_dot4_i32_i8）；其余架构回退为 4 次标量乘加（结果一致）。
  * ============================================================================ */
@@ -414,13 +415,13 @@ __device__ __forceinline__ int ace_dp4a_i8(int a, int b, int c) {
 }
 
 /* ============================================================================
- * 量化激活 INT8 GEMM（builtin_gemm_i8_a8）：int8 激活 x Q8_PACKED 权重
+ * 量化激活 GEMM（builtin_gemm, afmt=INT8）：int8 激活 x Q8_PACKED 权重
  *
  * 参数 ABI：
  *   (int M, int N, int K, const signed char* xq, const float* xsc,
  *    const unsigned int* w, const float* sc, T* y)
  *   xq[M, K] 为 int8 激活；xsc[M, scw]（scw=(K+31)/32）为每 32 个 K 元素
- *   一个 float 缩放；w/sc 与 builtin_gemm_i8 布局相同（Q8_PACKED + 每 32
+ *   一个 float 缩放；w/sc 与 afmt=T 路径布局相同（Q8_PACKED + 每 32
  *   元素缩放）。y[M,N] = sum_k xq[m,k]*dequant(w[n,k])*xsc[m,k/32]。
  *   每个 32 元素块内用 dp4a/sdot4 做 int32 点积累加，块末统一乘
  *   xsc*sc 转 float 累加，避免逐元素浮点乘。
@@ -486,6 +487,111 @@ __device__ __forceinline__ void ace_gemm_i8_a8_body(
         int m = m0 + r;
         if (m < M) ace_store_f32(&y[(size_t)m * (size_t)N + n], acc[r]);
     }
+}
+
+/* ============================================================================
+ * MoE 分组/变长量化激活 GEMM（builtin_moe_gemm, afmt = ACE_ACT_FMT_INT8）
+ *
+ * 参数与 ace_moe_gemm_i8_body 相同，但激活为 int8 量化形式：
+ *   sorted_xq[T*K, K]（signed char），sorted_xsc[T*K, scw]（float，每 32 个
+ *   K 元素一个缩放）。每个 32 元素块内用 dp4a/sdot4 做 int32 点积，块末
+ *   乘 sorted_xsc * sc 转 float 累加。
+ * ============================================================================ */
+template <typename T>
+__device__ __forceinline__ void ace_moe_gemm_q8_a8_body(
+    int E, int N, int K, int TM, int cap,
+    const int* tile_expert, const int* tile_row0, const int* offsets,
+    const int* num_tiles,
+    const signed char* sorted_xq, const float* sorted_xsc,
+    const unsigned int* w, const float* sc, T* sorted_y) {
+    (void)E; (void)cap;
+    int n = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    int tile = (int)blockIdx.y;
+    if (n >= N) return;
+    if (tile >= num_tiles[0]) return;
+    int e = tile_expert[tile];
+    int row0 = tile_row0[tile];
+    int row_end = row0 + TM;
+    int lim = offsets[e + 1];
+    if (row_end > lim) row_end = lim;
+    if (row0 >= row_end) return;
+
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+    size_t roww = (size_t)e * (size_t)N + (size_t)n;
+    const unsigned int* wrow = w + roww * (size_t)kw;
+    const float* srow = sc + roww * (size_t)scw;
+
+    const int BM = 4;
+    for (int r0 = row0; r0 < row_end; r0 += BM) {
+        int nr = row_end - r0;
+        if (nr > BM) nr = BM;
+        float acc[BM];
+        for (int r = 0; r < BM; r++) acc[r] = 0.0f;
+        for (int kb = 0; kb < scw; kb++) {
+            float sw = srow[kb];
+            int k0 = kb << 5;
+            int k1 = k0 + 32;
+            if (k1 > K) k1 = K;
+            int idot[BM];
+            for (int r = 0; r < BM; r++) idot[r] = 0;
+            int k = k0;
+            for (; k + 4 <= k1; k += 4) {
+                unsigned int ww = wrow[k >> 2];
+                for (int r = 0; r < nr; r++) {
+                    const signed char* xr = sorted_xq + (size_t)(r0 + r) * (size_t)K + k;
+                    unsigned int xw = (unsigned int)(unsigned char)xr[0]
+                        | ((unsigned int)(unsigned char)xr[1] << 8)
+                        | ((unsigned int)(unsigned char)xr[2] << 16)
+                        | ((unsigned int)(unsigned char)xr[3] << 24);
+                    idot[r] = ace_dp4a_i8((int)xw, (int)ww, idot[r]);
+                }
+            }
+            for (; k < k1; k++) {
+                int qw = (int)((wrow[k >> 2] >> ((k & 3) * 8)) & 0xFFu);
+                if (qw >= 128) qw -= 256;
+                for (int r = 0; r < nr; r++)
+                    idot[r] += (int)sorted_xq[(size_t)(r0 + r) * (size_t)K + k] * qw;
+            }
+            for (int r = 0; r < nr; r++)
+                acc[r] += (float)idot[r] * sorted_xsc[(size_t)(r0 + r) * (size_t)scw + kb] * sw;
+        }
+        for (int r = 0; r < nr; r++)
+            ace_store_f32(&sorted_y[(size_t)(r0 + r) * (size_t)N + n], acc[r]);
+    }
+}
+
+/* ============================================================================
+ * 统一入口分发（builtin_gemm / builtin_moe_gemm）
+ *   fmt  : 权重格式（ace_dtype_t；当前 10 = ACE_DTYPE_Q8_PACKED）
+ *   afmt : 激活格式（0 = ACE_ACT_FMT_T，1 = ACE_ACT_FMT_INT8）
+ * 新增格式只需在对应后端扩展分支，不再新增内核名。
+ * ============================================================================ */
+template <typename T>
+__device__ __forceinline__ void ace_gemm_body(
+    int M, int N, int K, int fmt, int afmt,
+    const T* x, const signed char* xq, const float* xsc,
+    const unsigned int* w, const float* sc, T* y) {
+    if (fmt != 10) return;
+    if (afmt == 1) ace_gemm_i8_a8_body<T>(M, N, K, xq, xsc, w, sc, y);
+    else ace_gemm_i8_body<T>(M, N, K, x, w, sc, y);
+}
+
+template <typename T>
+__device__ __forceinline__ void ace_moe_gemm_body(
+    int E, int N, int K, int TM, int cap, int fmt, int afmt,
+    const int* tile_expert, const int* tile_row0, const int* offsets,
+    const int* num_tiles,
+    const T* sorted_x, const signed char* sorted_xq, const float* sorted_xsc,
+    const unsigned int* w, const float* sc, T* sorted_y) {
+    if (fmt != 10) return;
+    if (afmt == 1)
+        ace_moe_gemm_q8_a8_body<T>(E, N, K, TM, cap, tile_expert, tile_row0,
+                                   offsets, num_tiles, sorted_xq, sorted_xsc,
+                                   w, sc, sorted_y);
+    else
+        ace_moe_gemm_i8_body<T>(E, N, K, TM, cap, tile_expert, tile_row0,
+                                offsets, num_tiles, sorted_x, w, sc, sorted_y);
 }
 
 #endif /* ACE_MOE_DEVICE_H */

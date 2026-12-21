@@ -2,6 +2,30 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.7）
+
+- 内置 GEMM 内核命名统一为通用入口（不再把数据格式写进内核名）：
+  - `builtin_gemm_i8` / `builtin_gemm_i8_a8` → `builtin_gemm`；`builtin_moe_gemm_i8`
+    → `builtin_moe_gemm`。权重格式由 `fmt`（`ace_dtype_t`，当前
+    `ACE_DTYPE_Q8_PACKED`）选择，激活格式由 `afmt`（`ace_act_fmt_t`：
+    `ACE_ACT_FMT_T` / `ACE_ACT_FMT_INT8`）选择；后续新增权重或激活格式只需在
+    后端内核内扩展分支，不再新增内核名。
+  - ABI：`builtin_gemm(int M, int N, int K, int fmt, int afmt, T* x,
+    signed char* xq, float* xsc, unsigned int* w, float* sc, T* y)`；
+    `builtin_moe_gemm(int E, int N, int K, int TM, int cap, int fmt, int afmt,
+    int* tile_expert, int* tile_row0, int* offsets, int* num_tiles,
+    T* sorted_x, signed char* sorted_xq, float* sorted_xsc,
+    unsigned int* w, float* sc, T* sorted_y)`。
+  - 公共 API：`ace_builtin_gemm(dev, dtype, fmt, afmt, M, N, K, x, xsc, w, sc, y)`
+    （`xsc` 在 `afmt=T` 时可传 NULL）、`ace_builtin_moe_gemm(dev, dtype, fmt,
+    afmt, E, N, K, TM, cap, tile_expert, tile_row0, offsets, num_tiles,
+    sorted_x, sorted_xsc, w, sc, sorted_y)` 及 `_async` 版本。
+  - `builtin_moe_gemm` 新增 `afmt=ACE_ACT_FMT_INT8` 分组量化激活路径
+    （CUDA/HIP 用 dp4a/sdot4，其余后端等价 int32 块累加），五端全部实现。
+  - Vulkan 翻译器参数解析上限 16→24（`builtin_moe_gemm` 共 17 个参数）。
+- 验证：`MoE_Ops_Test` 336/336（新增 `moe_gemm_a8` 5 组形状）；`LLM_Ops_Test`
+  48/48；全量 `ctest` 24/24 通过。
+
 ## 已完成（v1.8.6）
 
 - 新增 MoE 分组/变长 INT8 GEMM 内置内核 `builtin_moe_gemm_i8`（五端实现）：

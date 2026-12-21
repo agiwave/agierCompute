@@ -5,7 +5,7 @@
  * 覆盖所有后端（CPU/CUDA/HIP/OpenCL/Vulkan）与 FLOAT32/FLOAT16/BFLOAT16：
  *   - ace_llm_rmsnorm / ace_llm_residual_add / ace_llm_swiglu / ace_llm_softmax
  *   - ace_llm_rope（交错/半切分）/ ace_llm_embedding
- *   - ace_llm_quantize_q8（配合 builtin_gemm_i8_a8 校验）
+ *   - ace_llm_quantize_q8（配合 builtin_gemm afmt=INT8 校验）
  *   - ace_llm_kv_quantize（int8 KV cache 量化精度）
  *   - ace_llm_moe_ffn_i8（topk->route->tile_alloc->gather->gate/up->swiglu->down->combine 端到端）
  */
@@ -292,7 +292,7 @@ static int run_basic_ops(ace_device_t dev, void* user_data) {
         free(htab); free(ho);
     }
 
-    /* quantize_q8 + builtin_gemm_i8_a8 一致性：rows=3, K=45, N=9 */
+    /* quantize_q8 + builtin_gemm(afmt=INT8) 一致性：rows=3, K=45, N=9 */
     {
         const int rows = 3, K = 45, N = 9;
         int scw = (K + 31) / 32;
@@ -342,8 +342,9 @@ static int run_basic_ops(ace_device_t dev, void* user_data) {
                 }
             }
         }
-        ACE_TEST_CHECK(ace_builtin_gemm_i8_a8(dev, dt->dtype, rows, N, K,
-                                              bxq, bxsc, bw, bsc, by) == ACE_OK);
+        ACE_TEST_CHECK(ace_builtin_gemm(dev, dt->dtype, ACE_DTYPE_Q8_PACKED,
+                                        ACE_ACT_FMT_INT8, rows, N, K,
+                                        bxq, bxsc, bw, bsc, by) == ACE_OK);
         ACE_TEST_CHECK(ace_buffer_read(by, hy, (size_t)rows * N * es) == ACE_OK);
         for (int r = 0; r < rows && !failed; r++) {
             for (int n = 0; n < N && !failed; n++) {
@@ -363,7 +364,7 @@ static int run_basic_ops(ace_device_t dev, void* user_data) {
                 float exp = (float)acc;
                 float got = host_read(hy, (size_t)r * N + n, dt);
                 if (!(fabsf(got - exp) <= dt->atol + dt->rtol * fabsf(exp))) {
-                    ace_test_failf(__FILE__, __LINE__, "quant+gemm_i8_a8 %s [%d,%d]: got %g exp %g",
+                    ace_test_failf(__FILE__, __LINE__, "quant+gemm_a8 %s [%d,%d]: got %g exp %g",
                                    dt->name, r, n, got, exp);
                     failed = 1;
                 }

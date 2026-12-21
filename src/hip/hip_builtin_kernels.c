@@ -641,10 +641,12 @@ static const char* HIP_BUILTIN_TOPK_SOFTMAX_SRC =
     "    } \n"
     "} \n";
 
-static const char* HIP_BUILTIN_MOE_GEMM_I8_SRC =
-    "void builtin_moe_gemm_i8(int E, int N, int K, int TM, int cap, \n"
+static const char* HIP_BUILTIN_MOE_GEMM_SRC =
+    "void builtin_moe_gemm(int E, int N, int K, int TM, int cap, int fmt, int afmt, \n"
     "    int* tile_expert, int* tile_row0, int* offsets, int* num_tiles, \n"
-    "    T* sorted_x, unsigned int* w, float* sc, T* sorted_y) { \n"
+    "    T* sorted_x, signed char* sorted_xq, float* sorted_xsc, \n"
+    "    unsigned int* w, float* sc, T* sorted_y) { \n"
+    "    if (fmt != 10) return; \n"
     "    int idx = GID; \n"
     "    int total = cap * N; \n"
     "    if (idx >= total) return; \n"
@@ -663,40 +665,29 @@ static const char* HIP_BUILTIN_MOE_GEMM_I8_SRC =
     "    float* srow = sc + roww * (size_t)scw; \n"
     "    for (int r = row0; r < row_end; r++) { \n"
     "        float acc = 0.0f; \n"
-    "        for (int k = 0; k < K; k++) { \n"
-    "            unsigned int word = wrow[k >> 2]; \n"
-    "            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
-    "            if (q >= 128) q -= 256; \n"
-    "            acc += k_to_float(sorted_x[r * K + k]) * (float)q * srow[k >> 5]; \n"
+    "        if (afmt == 1) { \n"
+    "            for (int kb = 0; kb < scw; kb++) { \n"
+    "                int k0 = kb << 5; \n"
+    "                int k1 = k0 + 32; if (k1 > K) k1 = K; \n"
+    "                int isum = 0; \n"
+    "                for (int k = k0; k < k1; k++) { \n"
+    "                    unsigned int word = wrow[k >> 2]; \n"
+    "                    int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "                    if (q >= 128) q -= 256; \n"
+    "                    isum += (int)sorted_xq[r * K + k] * q; \n"
+    "                } \n"
+    "                acc += (float)isum * sorted_xsc[r * scw + kb] * srow[kb]; \n"
+    "            } \n"
+    "        } else { \n"
+    "            for (int k = 0; k < K; k++) { \n"
+    "                unsigned int word = wrow[k >> 2]; \n"
+    "                int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "                if (q >= 128) q -= 256; \n"
+    "                acc += k_to_float(sorted_x[r * K + k]) * (float)q * srow[k >> 5]; \n"
+    "            } \n"
     "        } \n"
     "        sorted_y[r * N + n] = k_from_float(acc); \n"
     "    } \n"
-    "} \n";
-
-static const char* HIP_BUILTIN_GEMM_I8_A8_SRC =
-    "void builtin_gemm_i8_a8(int M, int N, int K, signed char* xq, float* xsc, \n"
-    "                        unsigned int* w, float* sc, T* y) { \n"
-    "    int idx = GID; \n"
-    "    int total = M * N; \n"
-    "    if (idx >= total) return; \n"
-    "    int m = idx / N; \n"
-    "    int n = idx - m * N; \n"
-    "    int kw = (K + 3) >> 2; \n"
-    "    int scw = (K + 31) >> 5; \n"
-    "    float acc = 0.0f; \n"
-    "    for (int kb = 0; kb < scw; kb++) { \n"
-    "        int k0 = kb << 5; \n"
-    "        int k1 = k0 + 32; if (k1 > K) k1 = K; \n"
-    "        int isum = 0; \n"
-    "        for (int k = k0; k < k1; k++) { \n"
-    "            unsigned int word = w[n * kw + (k >> 2)]; \n"
-    "            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
-    "            if (q >= 128) q -= 256; \n"
-    "            isum += (int)xq[m * K + k] * q; \n"
-    "        } \n"
-    "        acc += (float)isum * xsc[m * scw + kb] * sc[n * scw + kb]; \n"
-    "    } \n"
-    "    y[idx] = k_from_float(acc); \n"
     "} \n";
 
 #ifdef ACE_HIP_STATIC_BUILTIN
@@ -710,9 +701,8 @@ typedef struct {
     hipFunction_t tile_alloc;
     hipFunction_t gather[3];
     hipFunction_t combine[3];
-    hipFunction_t gemm_i8[3];
-    hipFunction_t moe_gemm_i8[3];
-    hipFunction_t gemm_i8_a8[3];
+    hipFunction_t gemm[3];
+    hipFunction_t moe_gemm[3];
 } hip_static_moe_t;
 
 #define MAX_HIP_STATIC_MOE_DEVS 16
@@ -740,15 +730,12 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->combine[0], e->module, "builtin_moe_combine_f32");
     hipModuleGetFunction(&e->combine[1], e->module, "builtin_moe_combine_f16");
     hipModuleGetFunction(&e->combine[2], e->module, "builtin_moe_combine_bf16");
-    hipModuleGetFunction(&e->gemm_i8[0], e->module, "builtin_gemm_i8_f32");
-    hipModuleGetFunction(&e->gemm_i8[1], e->module, "builtin_gemm_i8_f16");
-    hipModuleGetFunction(&e->gemm_i8[2], e->module, "builtin_gemm_i8_bf16");
-    hipModuleGetFunction(&e->moe_gemm_i8[0], e->module, "builtin_moe_gemm_i8_f32");
-    hipModuleGetFunction(&e->moe_gemm_i8[1], e->module, "builtin_moe_gemm_i8_f16");
-    hipModuleGetFunction(&e->moe_gemm_i8[2], e->module, "builtin_moe_gemm_i8_bf16");
-    hipModuleGetFunction(&e->gemm_i8_a8[0], e->module, "builtin_gemm_i8_a8_f32");
-    hipModuleGetFunction(&e->gemm_i8_a8[1], e->module, "builtin_gemm_i8_a8_f16");
-    hipModuleGetFunction(&e->gemm_i8_a8[2], e->module, "builtin_gemm_i8_a8_bf16");
+    hipModuleGetFunction(&e->gemm[0], e->module, "builtin_gemm_f32");
+    hipModuleGetFunction(&e->gemm[1], e->module, "builtin_gemm_f16");
+    hipModuleGetFunction(&e->gemm[2], e->module, "builtin_gemm_bf16");
+    hipModuleGetFunction(&e->moe_gemm[0], e->module, "builtin_moe_gemm_f32");
+    hipModuleGetFunction(&e->moe_gemm[1], e->module, "builtin_moe_gemm_f16");
+    hipModuleGetFunction(&e->moe_gemm[2], e->module, "builtin_moe_gemm_bf16");
     e->dev = dev;
     g_hip_static_moe_count++;
     return e;
@@ -901,8 +888,10 @@ static const char* HIP_BUILTIN_MOE_COMBINE_SRC =
     "    out[idx] = k_from_float(acc); \n"
     "} \n";
 
-static const char* HIP_BUILTIN_GEMM_I8_SRC =
-    "void builtin_gemm_i8(int M, int N, int K, T* x, unsigned int* w, float* sc, T* y) { \n"
+static const char* HIP_BUILTIN_GEMM_SRC =
+    "void builtin_gemm(int M, int N, int K, int fmt, int afmt, \n"
+    "    T* x, signed char* xq, float* xsc, unsigned int* w, float* sc, T* y) { \n"
+    "    if (fmt != 10) return; \n"
     "    int idx = GID; \n"
     "    int total = M * N; \n"
     "    if (idx >= total) return; \n"
@@ -911,11 +900,26 @@ static const char* HIP_BUILTIN_GEMM_I8_SRC =
     "    int kw = (K + 3) >> 2; \n"
     "    int scw = (K + 31) >> 5; \n"
     "    float acc = 0.0f; \n"
-    "    for (int k = 0; k < K; k++) { \n"
-    "        unsigned int word = w[n * kw + (k >> 2)]; \n"
-    "        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
-    "        if (q >= 128) q -= 256; \n"
-    "        acc += k_to_float(x[m * K + k]) * (float)q * sc[n * scw + (k >> 5)]; \n"
+    "    if (afmt == 1) { \n"
+    "        for (int kb = 0; kb < scw; kb++) { \n"
+    "            int k0 = kb << 5; \n"
+    "            int k1 = k0 + 32; if (k1 > K) k1 = K; \n"
+    "            int isum = 0; \n"
+    "            for (int k = k0; k < k1; k++) { \n"
+    "                unsigned int word = w[n * kw + (k >> 2)]; \n"
+    "                int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "                if (q >= 128) q -= 256; \n"
+    "                isum += (int)xq[m * K + k] * q; \n"
+    "            } \n"
+    "            acc += (float)isum * xsc[m * scw + kb] * sc[n * scw + kb]; \n"
+    "        } \n"
+    "    } else { \n"
+    "        for (int k = 0; k < K; k++) { \n"
+    "            unsigned int word = w[n * kw + (k >> 2)]; \n"
+    "            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "            if (q >= 128) q -= 256; \n"
+    "            acc += k_to_float(x[m * K + k]) * (float)q * sc[n * scw + (k >> 5)]; \n"
+    "        } \n"
     "    } \n"
     "    y[idx] = k_from_float(acc); \n"
     "} \n";
@@ -1049,111 +1053,96 @@ ace_error_t hip_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
     return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
-ace_error_t hip_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
-                                       const ace_launch_config_t* cfg,
-                                       void** args, int* sizes, int nargs,
-                                       void* stream) {
+ace_error_t hip_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
+                                   const ace_launch_config_t* cfg,
+                                   void** args, int* sizes, int nargs,
+                                   void* stream) {
     (void)cfg;
-    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    if (!dev || nargs != 11 || !args || !sizes) return ACE_ERROR_INVALID;
     int M = *(const int*)args[0];
     int N = *(const int*)args[1];
     int K = *(const int*)args[2];
+    int fmt = *(const int*)args[3];
+    int afmt = *(const int*)args[4];
     if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    if (fmt != (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;
+    if (afmt != (int)ACE_ACT_FMT_T && afmt != (int)ACE_ACT_FMT_INT8)
+        return ACE_ERROR_INVALID;
+    if (afmt == (int)ACE_ACT_FMT_INT8 && !args[7]) return ACE_ERROR_INVALID;
     int slot = hip_dtype_slot(dtype);
     if (slot < 0) return ACE_ERROR_INVALID;
+
+    void* arg_ptrs[32];
+    for (int i = 0; i < nargs; i++) arg_ptrs[i] = args[i];
+    if (afmt == (int)ACE_ACT_FMT_T && !arg_ptrs[7]) arg_ptrs[7] = arg_ptrs[8];
 
     hip_device_t* d = (hip_device_t*)dev;
     hipSetDevice(d->device_id);
 #ifdef ACE_HIP_STATIC_BUILTIN
     hip_static_moe_t* me = hip_static_moe_entry(dev, d);
-    if (me && me->gemm_i8[slot]) {
+    if (me && me->gemm[slot]) {
         unsigned gx = (unsigned)((N + 127) / 128);
         unsigned gy = (unsigned)((M + 3) / 4);
-        return hip_static_launch_moe(me->gemm_i8[slot], gx, gy, 128,
-                                     args, sizes, nargs, stream, "gemm_i8");
+        return hip_static_launch_moe(me->gemm[slot], gx, gy, 128,
+                                     arg_ptrs, sizes, nargs, stream, "gemm");
     }
 #endif
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
     def.id = -1010;
-    def.name = "builtin_gemm_i8";
-    def.src = HIP_BUILTIN_GEMM_I8_SRC;
+    def.name = "builtin_gemm";
+    def.src = HIP_BUILTIN_GEMM_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
     ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)N, 64);
-    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+    return hip_builtin_submit(dev, &def, &c, arg_ptrs, sizes, nargs, stream);
 }
 
-ace_error_t hip_builtin_moe_gemm_i8_launch(void* dev, ace_dtype_t dtype,
+ace_error_t hip_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,
                                         void* stream) {
     (void)cfg;
-    if (!dev || nargs != 13 || !args || !sizes) return ACE_ERROR_INVALID;
+    if (!dev || nargs != 17 || !args || !sizes) return ACE_ERROR_INVALID;
     int E = *(const int*)args[0];
     int N = *(const int*)args[1];
     int K = *(const int*)args[2];
     int TM = *(const int*)args[3];
     int cap = *(const int*)args[4];
+    int fmt = *(const int*)args[5];
+    int afmt = *(const int*)args[6];
     if (E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0) return ACE_ERROR_INVALID;
+    if (fmt != (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;
+    if (afmt != (int)ACE_ACT_FMT_T && afmt != (int)ACE_ACT_FMT_INT8)
+        return ACE_ERROR_INVALID;
+    if (afmt == (int)ACE_ACT_FMT_INT8 && !args[13]) return ACE_ERROR_INVALID;
     int slot = hip_dtype_slot(dtype);
     if (slot < 0) return ACE_ERROR_INVALID;
+
+    void* arg_ptrs[32];
+    for (int i = 0; i < nargs; i++) arg_ptrs[i] = args[i];
+    if (afmt == (int)ACE_ACT_FMT_T && !arg_ptrs[13]) arg_ptrs[13] = arg_ptrs[14];
 
     hip_device_t* d = (hip_device_t*)dev;
     hipSetDevice(d->device_id);
 #ifdef ACE_HIP_STATIC_BUILTIN
     hip_static_moe_t* me = hip_static_moe_entry(dev, d);
-    if (me && me->moe_gemm_i8[slot]) {
+    if (me && me->moe_gemm[slot]) {
         unsigned gx = (unsigned)((N + 127) / 128);
         unsigned gy = (unsigned)cap;
-        return hip_static_launch_moe(me->moe_gemm_i8[slot], gx, gy, 128,
-                                      args, sizes, nargs, stream, "moe_gemm_i8");
+        return hip_static_launch_moe(me->moe_gemm[slot], gx, gy, 128,
+                                     arg_ptrs, sizes, nargs, stream, "moe_gemm");
     }
 #endif
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
     def.id = -1011;
-    def.name = "builtin_moe_gemm_i8";
-    def.src = HIP_BUILTIN_MOE_GEMM_I8_SRC;
+    def.name = "builtin_moe_gemm";
+    def.src = HIP_BUILTIN_MOE_GEMM_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
     ace_launch_config_t c = ace_launch_1d((size_t)cap * (size_t)N, 64);
-    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
-}
-
-ace_error_t hip_builtin_gemm_i8_a8_launch(void* dev, ace_dtype_t dtype,
-                                     const ace_launch_config_t* cfg,
-                                     void** args, int* sizes, int nargs,
-                                     void* stream) {
-    (void)cfg;
-    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
-    int M = *(const int*)args[0];
-    int N = *(const int*)args[1];
-    int K = *(const int*)args[2];
-    if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
-    int slot = hip_dtype_slot(dtype);
-    if (slot < 0) return ACE_ERROR_INVALID;
-
-    hip_device_t* d = (hip_device_t*)dev;
-    hipSetDevice(d->device_id);
-#ifdef ACE_HIP_STATIC_BUILTIN
-    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
-    if (me && me->gemm_i8_a8[slot]) {
-        unsigned gx = (unsigned)((N + 127) / 128);
-        unsigned gy = (unsigned)((M + 3) / 4);
-        return hip_static_launch_moe(me->gemm_i8_a8[slot], gx, gy, 128,
-                                      args, sizes, nargs, stream, "gemm_i8_a8");
-    }
-#endif
-    ace_kernel_def_t def;
-    memset(&def, 0, sizeof(def));
-    def.id = -1012;
-    def.name = "builtin_gemm_i8_a8";
-    def.src = HIP_BUILTIN_GEMM_I8_A8_SRC;
-    def.dtype = (int)dtype;
-    def.config = NULL;
-    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)N, 64);
-    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+    return hip_builtin_submit(dev, &def, &c, arg_ptrs, sizes, nargs, stream);
 }
 
 #endif /* HIP_AVAILABLE */

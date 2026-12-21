@@ -685,7 +685,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     }
 
     /* 解析参数 */
-    vk_param_info_t params[16];
+    vk_param_info_t params[24];
     int n_params = 0;
     *n_buffers = 0;
     *n_scalars = 0;
@@ -696,7 +696,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         while (*p && *p != ')') {
             while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
             if (*p == ')' || *p == '{') break;
-            if (n_params >= 16) break;
+            if (n_params >= 24) break;
 
             char raw[160];
             size_t rlen = 0;

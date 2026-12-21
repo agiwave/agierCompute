@@ -379,7 +379,7 @@ ace_error_t vk_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
  *   builtin_moe_tile_alloc 单工作项串行（专家 tile 列表）
  *   builtin_moe_gather    一工作项一个 (t,k) 行，循环 D 复制
  *   builtin_moe_combine   一工作项一个输出元素 (t,d)，循环 K 加权聚合
- *   builtin_gemm_i8       一工作项一个输出元素 (m,n)，循环 K 反量化累加
+ *   builtin_gemm          一工作项一个输出元素 (m,n)，按 fmt/afmt 反量化累加
  * ---------------------------------------------------------------------------- */
 
 static const char* VK_BUILTIN_MOE_ROUTE_SRC =
@@ -443,8 +443,10 @@ static const char* VK_BUILTIN_MOE_COMBINE_SRC =
     "    out[idx] = k_from_float(acc); \n"
     "} \n";
 
-static const char* VK_BUILTIN_GEMM_I8_SRC =
-    "void builtin_gemm_i8(int M, int N, int K, T* x, unsigned int* w, float* sc, T* y) { \n"
+static const char* VK_BUILTIN_GEMM_SRC =
+    "void builtin_gemm(int M, int N, int K, int fmt, int afmt, \n"
+    "    T* x, signed char* xq, float* xsc, unsigned int* w, float* sc, T* y) { \n"
+    "    if (fmt != 10) return; \n"
     "    int idx = GID; \n"
     "    int total = M * N; \n"
     "    if (idx >= total) return; \n"
@@ -453,19 +455,36 @@ static const char* VK_BUILTIN_GEMM_I8_SRC =
     "    int kw = (K + 3) >> 2; \n"
     "    int scw = (K + 31) >> 5; \n"
     "    float acc = 0.0f; \n"
-    "    for (int k = 0; k < K; k++) { \n"
-    "        uint word = w[n * kw + (k >> 2)]; \n"
-    "        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
-    "        if (q >= 128) q -= 256; \n"
-    "        acc += k_to_float(x[m * K + k]) * (float)q * sc[n * scw + (k >> 5)]; \n"
+    "    if (afmt == 1) { \n"
+    "        for (int kb = 0; kb < scw; kb++) { \n"
+    "            int k0 = kb << 5; \n"
+    "            int k1 = k0 + 32; if (k1 > K) k1 = K; \n"
+    "            int isum = 0; \n"
+    "            for (int k = k0; k < k1; k++) { \n"
+    "                uint word = w[n * kw + (k >> 2)]; \n"
+    "                int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "                if (q >= 128) q -= 256; \n"
+    "                isum += (int)xq[m * K + k] * q; \n"
+    "            } \n"
+    "            acc += (float)isum * xsc[m * scw + kb] * sc[n * scw + kb]; \n"
+    "        } \n"
+    "    } else { \n"
+    "        for (int k = 0; k < K; k++) { \n"
+    "            uint word = w[n * kw + (k >> 2)]; \n"
+    "            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "            if (q >= 128) q -= 256; \n"
+    "            acc += k_to_float(x[m * K + k]) * (float)q * sc[n * scw + (k >> 5)]; \n"
+    "        } \n"
     "    } \n"
     "    y[idx] = k_from_float(acc); \n"
     "} \n";
 
-static const char* VK_BUILTIN_MOE_GEMM_I8_SRC =
-    "void builtin_moe_gemm_i8(int E, int N, int K, int TM, int cap, \n"
+static const char* VK_BUILTIN_MOE_GEMM_SRC =
+    "void builtin_moe_gemm(int E, int N, int K, int TM, int cap, int fmt, int afmt, \n"
     "    int* tile_expert, int* tile_row0, int* offsets, int* num_tiles, \n"
-    "    T* sorted_x, unsigned int* w, float* sc, T* sorted_y) { \n"
+    "    T* sorted_x, signed char* sorted_xq, float* sorted_xsc, \n"
+    "    unsigned int* w, float* sc, T* sorted_y) { \n"
+    "    if (fmt != 10) return; \n"
     "    int idx = GID; \n"
     "    int total = cap * N; \n"
     "    if (idx >= total) return; \n"
@@ -484,40 +503,29 @@ static const char* VK_BUILTIN_MOE_GEMM_I8_SRC =
     "    int sbase = roww * scw; \n"
     "    for (int r = row0; r < row_end; r++) { \n"
     "        float acc = 0.0f; \n"
-    "        for (int k = 0; k < K; k++) { \n"
-    "            uint word = w[wbase + (k >> 2)]; \n"
-    "            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
-    "            if (q >= 128) q -= 256; \n"
-    "            acc += k_to_float(sorted_x[r * K + k]) * (float)q * sc[sbase + (k >> 5)]; \n"
+    "        if (afmt == 1) { \n"
+    "            for (int kb = 0; kb < scw; kb++) { \n"
+    "                int k0 = kb << 5; \n"
+    "                int k1 = k0 + 32; if (k1 > K) k1 = K; \n"
+    "                int isum = 0; \n"
+    "                for (int k = k0; k < k1; k++) { \n"
+    "                    uint word = w[wbase + (k >> 2)]; \n"
+    "                    int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "                    if (q >= 128) q -= 256; \n"
+    "                    isum += (int)sorted_xq[r * K + k] * q; \n"
+    "                } \n"
+    "                acc += (float)isum * sorted_xsc[r * scw + kb] * sc[sbase + kb]; \n"
+    "            } \n"
+    "        } else { \n"
+    "            for (int k = 0; k < K; k++) { \n"
+    "                uint word = w[wbase + (k >> 2)]; \n"
+    "                int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "                if (q >= 128) q -= 256; \n"
+    "                acc += k_to_float(sorted_x[r * K + k]) * (float)q * sc[sbase + (k >> 5)]; \n"
+    "            } \n"
     "        } \n"
     "        sorted_y[r * N + n] = k_from_float(acc); \n"
     "    } \n"
-    "} \n";
-
-static const char* VK_BUILTIN_GEMM_I8_A8_SRC =
-    "void builtin_gemm_i8_a8(int M, int N, int K, signed char* xq, float* xsc, \n"
-    "                        unsigned int* w, float* sc, T* y) { \n"
-    "    int idx = GID; \n"
-    "    int total = M * N; \n"
-    "    if (idx >= total) return; \n"
-    "    int m = idx / N; \n"
-    "    int n = idx - m * N; \n"
-    "    int kw = (K + 3) >> 2; \n"
-    "    int scw = (K + 31) >> 5; \n"
-    "    float acc = 0.0f; \n"
-    "    for (int kb = 0; kb < scw; kb++) { \n"
-    "        int k0 = kb << 5; \n"
-    "        int k1 = k0 + 32; if (k1 > K) k1 = K; \n"
-    "        int isum = 0; \n"
-    "        for (int k = k0; k < k1; k++) { \n"
-    "            uint word = w[n * kw + (k >> 2)]; \n"
-    "            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
-    "            if (q >= 128) q -= 256; \n"
-    "            isum += (int)xq[m * K + k] * q; \n"
-    "        } \n"
-    "        acc += (float)isum * xsc[m * scw + kb] * sc[n * scw + kb]; \n"
-    "    } \n"
-    "    y[idx] = k_from_float(acc); \n"
     "} \n";
 
 ace_error_t vk_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
@@ -607,75 +615,74 @@ ace_error_t vk_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
     return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
-ace_error_t vk_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
-                                               const ace_launch_config_t* cfg,
-                                               void** args, int* sizes, int nargs,
-                                               void* stream) {
+ace_error_t vk_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
+                                  const ace_launch_config_t* cfg,
+                                  void** args, int* sizes, int nargs,
+                                  void* stream) {
     (void)cfg;
-    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    if (!dev || nargs != 11 || !args || !sizes) return ACE_ERROR_INVALID;
     int M = *(const int*)args[0];
     int N = *(const int*)args[1];
     int K = *(const int*)args[2];
+    int fmt = *(const int*)args[3];
+    int afmt = *(const int*)args[4];
     if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    if (fmt != (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;
+    if (afmt != (int)ACE_ACT_FMT_T && afmt != (int)ACE_ACT_FMT_INT8)
+        return ACE_ERROR_INVALID;
+    if (afmt == (int)ACE_ACT_FMT_INT8 && !args[7]) return ACE_ERROR_INVALID;
     if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
         dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
+
+    void* arg_ptrs[32];
+    for (int i = 0; i < nargs; i++) arg_ptrs[i] = args[i];
+    if (afmt == (int)ACE_ACT_FMT_T && !arg_ptrs[7]) arg_ptrs[7] = arg_ptrs[8];
+
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
     def.id = -3011;
-    def.name = "builtin_gemm_i8";
-    def.src = VK_BUILTIN_GEMM_I8_SRC;
+    def.name = "builtin_gemm";
+    def.src = VK_BUILTIN_GEMM_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
     ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)N, 64);
-    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+    return vk_builtin_submit(dev, &def, &c, arg_ptrs, sizes, nargs, stream);
 }
 
-ace_error_t vk_builtin_moe_gemm_i8_launch(void* dev, ace_dtype_t dtype,
-                                        const ace_launch_config_t* cfg,
-                                        void** args, int* sizes, int nargs,
-                                        void* stream) {
+ace_error_t vk_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
+                                       const ace_launch_config_t* cfg,
+                                       void** args, int* sizes, int nargs,
+                                       void* stream) {
     (void)cfg;
-    if (!dev || nargs != 13 || !args || !sizes) return ACE_ERROR_INVALID;
+    if (!dev || nargs != 17 || !args || !sizes) return ACE_ERROR_INVALID;
     int E = *(const int*)args[0];
     int N = *(const int*)args[1];
     int K = *(const int*)args[2];
     int TM = *(const int*)args[3];
     int cap = *(const int*)args[4];
+    int fmt = *(const int*)args[5];
+    int afmt = *(const int*)args[6];
     if (E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0) return ACE_ERROR_INVALID;
+    if (fmt != (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;
+    if (afmt != (int)ACE_ACT_FMT_T && afmt != (int)ACE_ACT_FMT_INT8)
+        return ACE_ERROR_INVALID;
+    if (afmt == (int)ACE_ACT_FMT_INT8 && !args[13]) return ACE_ERROR_INVALID;
     if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
         dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
+
+    void* arg_ptrs[32];
+    for (int i = 0; i < nargs; i++) arg_ptrs[i] = args[i];
+    if (afmt == (int)ACE_ACT_FMT_T && !arg_ptrs[13]) arg_ptrs[13] = arg_ptrs[14];
+
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
     def.id = -3012;
-    def.name = "builtin_moe_gemm_i8";
-    def.src = VK_BUILTIN_MOE_GEMM_I8_SRC;
+    def.name = "builtin_moe_gemm";
+    def.src = VK_BUILTIN_MOE_GEMM_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
     ace_launch_config_t c = ace_launch_1d((size_t)cap * (size_t)N, 64);
-    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
-}
-
-ace_error_t vk_builtin_gemm_i8_a8_launch(void* dev, ace_dtype_t dtype,
-                                   const ace_launch_config_t* cfg,
-                                   void** args, int* sizes, int nargs,
-                                   void* stream) {
-    (void)cfg;
-    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
-    int M = *(const int*)args[0];
-    int N = *(const int*)args[1];
-    int K = *(const int*)args[2];
-    if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
-    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
-        dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
-    ace_kernel_def_t def;
-    memset(&def, 0, sizeof(def));
-    def.id = -3011;
-    def.name = "builtin_gemm_i8_a8";
-    def.src = VK_BUILTIN_GEMM_I8_A8_SRC;
-    def.dtype = (int)dtype;
-    def.config = NULL;
-    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)N, 64);
-    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+    return vk_builtin_submit(dev, &def, &c, arg_ptrs, sizes, nargs, stream);
 }
 
 #endif /* VULKAN_AVAILABLE */

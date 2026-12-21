@@ -8,7 +8,7 @@
  *   builtin_moe_tile_alloc(E, TM, offsets, tile_expert, tile_row0, num_tiles)
  *   builtin_moe_gather_{f32,f16,bf16}
  *   builtin_moe_combine_{f32,f16,bf16}
- *   builtin_gemm_i8_{f32,f16,bf16}
+ *   builtin_gemm_{f32,f16,bf16} / builtin_moe_gemm_{f32,f16,bf16}
  */
 #include "../moe_device.h"
 
@@ -41,24 +41,21 @@ builtin_moe_combine_##SFX(int Tn, int K, int D, const DT* sorted_y, const int* s
     ace_moe_combine_body<DT>(Tn, K, D, sorted_y, slot_map, weights, out); \
 } \
 extern "C" __global__ void __launch_bounds__(128) \
-builtin_gemm_i8_##SFX(int M, int N, int K, const DT* x, const unsigned int* w, \
-                      const float* sc, DT* y) { \
-    ace_gemm_i8_body<DT>(M, N, K, x, w, sc, y); \
+builtin_gemm_##SFX(int M, int N, int K, int fmt, int afmt, \
+                   const DT* x, const signed char* xq, const float* xsc, \
+                   const unsigned int* w, const float* sc, DT* y) { \
+    ace_gemm_body<DT>(M, N, K, fmt, afmt, x, xq, xsc, w, sc, y); \
 } \
 extern "C" __global__ void __launch_bounds__(128) \
-builtin_moe_gemm_i8_##SFX(int E, int N, int K, int TM, int cap, \
-                          const int* tile_expert, const int* tile_row0, \
-                          const int* offsets, const int* num_tiles, \
-                          const DT* sorted_x, const unsigned int* w, \
-                          const float* sc, DT* sorted_y) { \
-    ace_moe_gemm_i8_body<DT>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
-                             num_tiles, sorted_x, w, sc, sorted_y); \
-} \
-extern "C" __global__ void __launch_bounds__(128) \
-builtin_gemm_i8_a8_##SFX(int M, int N, int K, const signed char* xq, \
-                         const float* xsc, const unsigned int* w, \
-                         const float* sc, DT* y) { \
-    ace_gemm_i8_a8_body<DT>(M, N, K, xq, xsc, w, sc, y); \
+builtin_moe_gemm_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afmt, \
+                       const int* tile_expert, const int* tile_row0, \
+                       const int* offsets, const int* num_tiles, \
+                       const DT* sorted_x, const signed char* sorted_xq, \
+                       const float* sorted_xsc, const unsigned int* w, \
+                       const float* sc, DT* sorted_y) { \
+    ace_moe_gemm_body<DT>(E, N, K, TM, cap, fmt, afmt, tile_expert, tile_row0, \
+                          offsets, num_tiles, sorted_x, sorted_xq, sorted_xsc, \
+                          w, sc, sorted_y); \
 }
 
 ACE_MOE_T_ENTRIES(float, f32)
