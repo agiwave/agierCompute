@@ -260,7 +260,7 @@ static void cpu_gemv_q4_0_impl(ace_dtype_t dtype, const void* x, const void* wq,
 ACE_API void ace_cpu_gemv(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
                           const void* x, const unsigned int* w, const float* aux,
                           void* y, int N, int K, int row, int lid, int bsize, float* work) {
-    if (weight_dtype == ACE_DTYPE_Q8_PACKED) {
+    if (weight_dtype == ACE_DTYPE_Q8_PACKED || weight_dtype == ACE_DTYPE_Q8_0) {
         cpu_gemv_q8_impl(act_dtype, x, w, aux, y, N, K, row, lid, bsize, work);
     } else if (weight_dtype == ACE_DTYPE_Q4_K) {
         cpu_gemv_q4k_impl(act_dtype, x, w, y, N, K, row, lid, bsize, work);

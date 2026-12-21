@@ -276,6 +276,7 @@ typedef enum {
     ACE_DTYPE_Q8_PACKED = 10, /* 打包 int8 权重 + 每 32 元素 float 缩放（k_gemv_q8 布局） */
     ACE_DTYPE_Q4_K      = 11, /* GGUF Q4_K 原始块（144 字节 / 256 元素） */
     ACE_DTYPE_Q4_0      = 12, /* GGUF Q4_0 块（18 字节 / 32 元素，4 位无 min） */
+    ACE_DTYPE_Q8_0      = 13, /* GGUF Q8_0 块（34 字节 / 32 元素，int8 + fp16 scale） */
 } ace_dtype_t;
 
 /* 数据类型打包布局：一个打包块由 bytes 字节表示 elems 个逻辑元素。
@@ -303,6 +304,7 @@ static inline ace_dtype_pack_t ace_dtype_pack_info(ace_dtype_t dtype) {
         /* GGUF Q4_K 块：144 字节 / 256 元素（4 位量化 + d/dmin/子块 scale） */
         case ACE_DTYPE_Q4_K:       return (ace_dtype_pack_t){144, 256};
         case ACE_DTYPE_Q4_0:       return (ace_dtype_pack_t){18, 32};
+        case ACE_DTYPE_Q8_0:       return (ace_dtype_pack_t){34, 32};
         default:                   return (ace_dtype_pack_t){4, 1};
     }
 }
@@ -338,6 +340,7 @@ static inline const char* ace_dtype_name(ace_dtype_t dtype) {
         case ACE_DTYPE_Q8_PACKED:  return "q8_packed";
         case ACE_DTYPE_Q4_K:       return "q4_k";
         case ACE_DTYPE_Q4_0:       return "q4_0";
+        case ACE_DTYPE_Q8_0:       return "q8_0";
         default:                   return "float32";
     }
 }
@@ -674,6 +677,11 @@ ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
     void k_gemv_q8(const T* _acegX, const unsigned int* _acegWq, const float* _acegSc, \
                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
         ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q8_PACKED, _acegX, _acegWq, _acegSc, _acegY, \
+                     _acegN, _acegK, BID_X, LID, BSIZE, _acegWork); \
+    } \
+    void k_gemv_q8_0(const T* _acegX, const unsigned int* _acegWq, const float* _acegSc, \
+                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
+        ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q8_0, _acegX, _acegWq, _acegSc, _acegY, \
                      _acegN, _acegK, BID_X, LID, BSIZE, _acegWork); \
     } \
     void k_gemv_q4k(const T* _acegX, const unsigned int* _acegWq, \
