@@ -159,7 +159,7 @@
 ## 测试状态
 
 当前环境（CPU + NVIDIA CUDA 13.1 + AMD HIP/ROCm + OpenCL + Vulkan）运行 `ctest`：
-**18/20 测试通过**（仅剩既有 `LLM_Kernel_Test`、`GEMM_GROUPED_Test` 失败），核心用例按设备统计如下：
+**20/20 测试通过**，核心用例按设备统计如下：
 - `API_Test`：6/6 通过
 - `Memory_Test`：40/40 通过（含拷贝与越界检查）
 - `Kernel_Test`：80/80 通过（2D/3D 索引一致性、共享内存/屏障归约）
@@ -296,7 +296,25 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.2 (最新)
+### v1.8.3 (最新)
+- ✅ 新增内置内核 `builtin_attention`（GQA + int8 KV cache 注意力）：
+  `ace_builtin_attention(dev, dtype, M, N, H, Hkv, D, scale, causal, winsz,
+  Q, Kq, Vq, Ksc, Vsc, O)` 或 `ACE_INVOKE(dev, builtin_attention, ...)`。
+  CUDA/HIP 构建期静态编译 f32/f16/bf16 三入口（共享模板 `src/attention_device.h`，
+  一 block 一 `(m,h)`、block=1024、wave 级 KV 并行 + 寄存器 online softmax + 跨 wave
+  合并）；CPU 等价模拟；OpenCL/Vulkan 自包含源码。`bench_attention HIP` decode
+  92.3→0.270 ms、prefill 118.2→4.50 ms、window 23.1→0.079 ms。
+- ✅ HIP INT8 GEMM `sdot4` 路径（`ACE_GEMM_DSL_HIP_I8`，gfx906/908/90a/90c 用
+  `__builtin_amdgcn_sdot4`，其余标量回退，`ACE_DISABLE_DP4A=1` 可强制回退）；
+  `bench_gemm HIP` I8→F32 tb=0 3956→5978 GFLOPS（+51%）。
+- ✅ Vulkan 翻译器修复：按参数类型补齐 GLSL 扩展（int8/16/64/fp16/double），
+  `if`/`while` 条件中裸数值标量参数改写为 `!= 0` 比较；修复 MoE 分组 GEMM 宏变量
+  `_acege` 遮蔽（GLSL/C/OpenCL 三处改 `_acegExp`/`_acegx`）。
+- ✅ 验证：`ctest` 20/20 通过（原失败的 `LLM_Kernel_Test`、`GEMM_GROUPED_Test` 修复）；
+  `LLM_Kernel_Test` 新增 `builtin_attention` 覆盖（decode/prefill/window、D=64/128、
+  inline 与 `ACE_INVOKE`）；新增 `bench_attention` 基准。
+
+### v1.8.2
 - ✅ 量化 GEMV 原语族整体「去原语、换 builtin」：统一通用入口
   `builtin_gemv(dev, dtype, fmt, x, w, sc, y, N, K)` 与
   `builtin_gemv_batch(dev, dtype, fmt, x, w, y, N, K, M)`，`fmt` 为 `ace_dtype_t`

@@ -213,4 +213,87 @@ ace_error_t ocl_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     return ocl_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
 }
 
+/* ----------------------------------------------------------------------------
+ * 内置 GQA+int8-KV 注意力（builtin_attention）
+ *
+ * OpenCL 后端以自包含源码实现（一个工作项处理一个 (m, h)，流式遍历可见
+ * KV，寄存器 online softmax）。参数 ABI：
+ *   (int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+ *    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc, T* O)
+ * ---------------------------------------------------------------------------- */
+
+static const char* OCL_BUILTIN_ATTENTION_SRC =
+    "void builtin_attention(int M, int N, int H, int Hkv, int D, \n"
+    "                       float scale, int causal, int winsz, \n"
+    "                       T* Q, signed char* Kq, signed char* Vq, \n"
+    "                       float* Ksc, float* Vsc, T* O) { \n"
+    "    int idx = GID; \n"
+    "    if (idx >= M * H) return; \n"
+    "    int m = idx / H; \n"
+    "    int h = idx - m * H; \n"
+    "    int gq = H / Hkv; \n"
+    "    int hk = h / gq; \n"
+    "    float acc[128]; \n"
+    "    float mx = -1e30f; \n"
+    "    float den = 0.0f; \n"
+    "    for (int d = 0; d < 128; d++) acc[d] = 0.0f; \n"
+    "    int qbase = idx * D; \n"
+    "    int cur = N - M + m; \n"
+    "    int lo = 0; \n"
+    "    int hi = N; \n"
+    "    if (causal != 0 && hi > cur + 1) hi = cur + 1; \n"
+    "    if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; } \n"
+    "    if (lo < 0) lo = 0; \n"
+    "    for (int n = lo; n < hi; n++) { \n"
+    "        int kvbase = (n * Hkv + hk) * D; \n"
+    "        float ks = Ksc[n * Hkv + hk]; \n"
+    "        float vs = Vsc[n * Hkv + hk]; \n"
+    "        float score = 0.0f; \n"
+    "        for (int d = 0; d < D; d++) \n"
+    "            score += k_to_float(Q[qbase + d]) * (float)Kq[kvbase + d] * ks; \n"
+    "        score = score * scale; \n"
+    "        float nmx = kmax(score, mx); \n"
+    "        float alpha = kexp(mx - nmx); \n"
+    "        float p = kexp(score - nmx); \n"
+    "        for (int d = 0; d < D; d++) { \n"
+    "            float v = (float)Vq[kvbase + d] * vs; \n"
+    "            acc[d] = acc[d] * alpha + p * v; \n"
+    "        } \n"
+    "        den = den * alpha + p; \n"
+    "        mx = nmx; \n"
+    "    } \n"
+    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n"
+    "    for (int d = 0; d < D; d++) \n"
+    "        O[qbase + d] = k_from_float(acc[d] * inv); \n"
+    "} \n";
+
+ace_error_t ocl_builtin_attention_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 14 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int H = *(const int*)args[2];
+    int Hkv = *(const int*)args[3];
+    int D = *(const int*)args[4];
+    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 128) {
+        return ACE_ERROR_INVALID;
+    }
+    if (Hkv > H || (H % Hkv) != 0) return ACE_ERROR_INVALID;
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2005;
+    def.name = "builtin_attention";
+    def.src = OCL_BUILTIN_ATTENTION_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)H, 64);
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return ocl_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+}
+
 #endif /* OPENCL_AVAILABLE */

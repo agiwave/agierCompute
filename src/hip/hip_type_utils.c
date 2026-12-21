@@ -208,9 +208,14 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         hip_build_ldx(conv_macros + _clen, sizeof(conv_macros) - _clen, dtype, !type->needs_emulation);
     }
 
-    /* 与 CUDA 一致：total_len 与 snprintf 共用同一份 gemm_dsl，避免选择条件漂移 */
-    const char* gemm_dsl = ((dtype == ACE_DTYPE_FLOAT16) && !is_int8_gemm)
-                               ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU;
+    /* 与 CUDA 一致：total_len 与 snprintf 共用同一份 gemm_dsl，避免选择条件漂移。
+     * INT8 GEMM 在 gfx906+ 走 sdot4（v_dot4_i32_i8）路径；ACE_DISABLE_DP4A=1
+     * 可强制回退通用 int8->float 路径用于 A/B 基准。 */
+    int force_generic_i8 = getenv("ACE_DISABLE_DP4A") != NULL;
+    const char* gemm_dsl = is_int8_gemm
+                               ? (force_generic_i8 ? ACE_GEMM_DSL_GPU : ACE_GEMM_DSL_HIP_I8)
+                               : ((dtype == ACE_DTYPE_FLOAT16) ? ACE_GEMM_DSL_HIP_F16
+                                                               : ACE_GEMM_DSL_GPU);
 
     /* 量化 GEMV 已内置化：仅后端内置回退源码仍使用 k_gemv_* 内部 DSL，按需注入。 */
     int need_gemv = (strstr(src, "k_gemv_") != NULL);

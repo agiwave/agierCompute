@@ -159,6 +159,9 @@ ace_error_t vk_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
                                          void** args, int* sizes, int nargs);
+ace_error_t vk_builtin_attention_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs);
 
 /* ============================================================================
  * Global state

@@ -412,15 +412,246 @@ static const char* VK_GEMM_PREFIX =
     /* MoE 分组 GEMM：按 BID_Y 查专家，B 基址加 e*K*N */
     "#define k_gemm_grouped(A_, B_, C_, N_, K_, E_, G_, GS_, lda_, ldb_, ldc_, tb_, dt_) do { \\\n"
     "    int _acegt = BID_Y * 64; \\\n"
-    "    int _acege = 0; \\\n"
-    "    for (int _acegi = 0; _acegi < int(E_); _acegi++) { \\\n"
-    "        if (_acegt >= (G_)[_acegi] && _acegt < (G_)[_acegi] + (GS_)[_acegi]) { _acege = _acegi; break; } \\\n"
+    "    int _acegExp = 0; \\\n"
+    "    for (int _acegx = 0; _acegx < int(E_); _acegx++) { \\\n"
+    "        if (_acegt >= (G_)[_acegx] && _acegt < (G_)[_acegx] + (GS_)[_acegx]) { _acegExp = _acegx; break; } \\\n"
     "    } \\\n"
-    "    int _acegme = (G_)[_acege] + (GS_)[_acege]; \\\n"
+    "    int _acegme = (G_)[_acegExp] + (GS_)[_acegExp]; \\\n"
     "    int _acegmlim = _acegt + 64; if (_acegmlim > _acegme) _acegmlim = _acegme; \\\n"
     "    k_gemm_tile_off((A_), (B_), (C_), _acegmlim, (N_), (K_), (lda_), (ldb_), (ldc_), (tb_), (dt_), \\\n"
-    "                    _acege * int(K_) * int(N_)); \\\n"
+    "                    _acegExp * int(K_) * int(N_)); \\\n"
     "} while(false)\n";
+
+/* 内核参数信息（翻译器与条件重写共用） */
+typedef struct {
+    char name[64];
+    char glsl_type[32];
+    int is_buffer;
+} vk_param_info_t;
+
+/* 按参数类型补齐 GLSL 扩展：输出 dtype 可能只是 float，但内核参数里出现
+ * int8_t/int16_t 等缓冲区类型时，仍需要显式算术类型扩展，否则 GLSL 报
+ * 未知类型（例如 int8 权重的 MoE 分组 GEMM 在 FLOAT32 输出下编译失败）。 */
+static void vk_append_ext_unique(char* dst, size_t cap, const char* base,
+                                 const char* ext, const char* key) {
+    if (!dst || cap == 0 || !ext || !key) return;
+    if ((base && strstr(base, key)) || strstr(dst, key)) return;
+    size_t used = strlen(dst);
+    if (used + 1 >= cap) return;
+    strncat(dst, ext, cap - used - 1);
+}
+
+static void vk_param_extensions(const vk_param_info_t* params, int n_params,
+                                const char* base_ext, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    for (int i = 0; i < n_params; i++) {
+        const char* t = params[i].glsl_type;
+        if (!strcmp(t, "int8_t") || !strcmp(t, "uint8_t")) {
+            vk_append_ext_unique(out, cap, base_ext,
+                "#extension GL_EXT_shader_8bit_storage : require\n"
+                "#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require\n",
+                "GL_EXT_shader_explicit_arithmetic_types_int8");
+        } else if (!strcmp(t, "int16_t") || !strcmp(t, "uint16_t")) {
+            vk_append_ext_unique(out, cap, base_ext,
+                "#extension GL_EXT_shader_16bit_storage : require\n"
+                "#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require\n",
+                "GL_EXT_shader_explicit_arithmetic_types_int16");
+        } else if (!strcmp(t, "int64_t") || !strcmp(t, "uint64_t")) {
+            vk_append_ext_unique(out, cap, base_ext,
+                "#extension GL_EXT_shader_explicit_arithmetic_types : require\n"
+                "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n",
+                "GL_EXT_shader_explicit_arithmetic_types_int64");
+        } else if (!strcmp(t, "float16_t")) {
+            vk_append_ext_unique(out, cap, base_ext,
+                "#extension GL_EXT_shader_16bit_storage : require\n"
+                "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n",
+                "GL_EXT_shader_explicit_arithmetic_types_float16");
+        } else if (!strcmp(t, "double")) {
+            vk_append_ext_unique(out, cap, base_ext,
+                "#extension GL_EXT_shader_explicit_arithmetic_types : require\n"
+                "#extension GL_EXT_shader_explicit_arithmetic_types_float64 : require\n",
+                "GL_EXT_shader_explicit_arithmetic_types_float64");
+        }
+    }
+}
+
+/* 返回标量参数的数值类别：1=int/uint，2=float/double，0=非标量参数 */
+static int vk_scalar_param_kind(const vk_param_info_t* params, int n_params,
+                                const char* name, size_t len) {
+    for (int i = 0; i < n_params; i++) {
+        if (params[i].is_buffer) continue;
+        if (strlen(params[i].name) != len || strncmp(params[i].name, name, len) != 0) continue;
+        const char* t = params[i].glsl_type;
+        if (!strcmp(t, "int") || !strcmp(t, "uint")) return 1;
+        if (!strcmp(t, "float") || !strcmp(t, "double")) return 2;
+        return 0;
+    }
+    return 0;
+}
+
+/* C 允许 int/float 直接作为布尔条件（if (flag)、flag && x），GLSL 要求严格 bool。
+ * 这里把条件表达式里的裸标量参数改写成显式比较，覆盖常见可移植内核写法。 */
+static void vk_rewrite_cond_expr(const char* s, size_t len,
+                                 const vk_param_info_t* params, int n_params,
+                                 char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    while (len > 0 && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) { s++; len--; }
+    while (len > 0 && (s[len-1] == ' ' || s[len-1] == '\t' || s[len-1] == '\n' || s[len-1] == '\r')) len--;
+    if (len == 0) return;
+
+    /* 去掉最外层包裹括号 */
+    if (s[0] == '(' && s[len-1] == ')') {
+        int depth = 0, wraps = 1;
+        for (size_t i = 0; i < len; i++) {
+            if (s[i] == '(') depth++;
+            else if (s[i] == ')') { depth--; if (depth == 0 && i + 1 < len) { wraps = 0; break; } }
+        }
+        if (wraps) {
+            char inner[1024];
+            vk_rewrite_cond_expr(s + 1, len - 2, params, n_params, inner, sizeof(inner));
+            snprintf(out, cap, "(%s)", inner);
+            return;
+        }
+    }
+
+    /* 顶层 || / &&：拆分后递归处理两侧 */
+    int pdepth = 0, bdepth = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const char* op = (pass == 0) ? "||" : "&&";
+        size_t oplen = 2;
+        pdepth = bdepth = 0;
+        for (size_t i = 0; i + 1 < len; i++) {
+            char c = s[i];
+            if (c == '(') pdepth++;
+            else if (c == ')') pdepth--;
+            else if (c == '[') bdepth++;
+            else if (c == ']') bdepth--;
+            if (pdepth == 0 && bdepth == 0 && c == op[0] && s[i+1] == op[1]) {
+                char left[1024], right[1024];
+                vk_rewrite_cond_expr(s, i, params, n_params, left, sizeof(left));
+                vk_rewrite_cond_expr(s + i + oplen, len - i - oplen, params, n_params, right, sizeof(right));
+                snprintf(out, cap, "%s %s %s", left, op, right);
+                return;
+            }
+        }
+    }
+
+    /* 顶层比较运算：已经是布尔表达式，原样保留 */
+    pdepth = bdepth = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '(') pdepth++;
+        else if (c == ')') pdepth--;
+        else if (c == '[') bdepth++;
+        else if (c == ']') bdepth--;
+        if (pdepth != 0 || bdepth != 0) continue;
+        if (c == '=' && i + 1 < len && s[i+1] == '=') {
+            memcpy(out, s, len); out[len] = '\0'; return;
+        }
+        if (c == '!' && i + 1 < len && s[i+1] == '=') {
+            memcpy(out, s, len); out[len] = '\0'; return;
+        }
+        if ((c == '<' || c == '>') && i + 1 < len && s[i+1] == '=') {
+            memcpy(out, s, len); out[len] = '\0'; return;
+        }
+        if (c == '<' || c == '>') {
+            memcpy(out, s, len); out[len] = '\0'; return;
+        }
+    }
+
+    /* 逻辑非：!expr -> !(expr') */
+    if (s[0] == '!' && !(len > 1 && s[1] == '=')) {
+        char inner[1024];
+        vk_rewrite_cond_expr(s + 1, len - 1, params, n_params, inner, sizeof(inner));
+        snprintf(out, cap, "!(%s)", inner);
+        return;
+    }
+
+    /* 裸标识符：若是数值标量参数，转成显式比较 */
+    int ident = 1;
+    for (size_t i = 0; i < len; i++) {
+        if (!(isalnum((unsigned char)s[i]) || s[i] == '_')) { ident = 0; break; }
+    }
+    if (ident) {
+        int kind = vk_scalar_param_kind(params, n_params, s, len);
+        if (kind == 1) {
+            snprintf(out, cap, "((%.*s) != 0)", (int)len, s);
+            return;
+        }
+        if (kind == 2) {
+            snprintf(out, cap, "((%.*s) != 0.0)", (int)len, s);
+            return;
+        }
+    }
+
+    memcpy(out, s, len);
+    out[len] = '\0';
+}
+
+/* 扫描函数体，重写 if/while 的条件表达式 */
+static char* vk_rewrite_bool_conditions(const char* body, const vk_param_info_t* params,
+                                        int n_params) {
+    if (!body) return NULL;
+    size_t cap = strlen(body) * 2 + 256;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    size_t used = 0;
+    size_t n = strlen(body);
+    for (size_t i = 0; i < n; ) {
+        int is_kw = 0;
+        size_t kwlen = 0;
+        if (i + 2 <= n && strncmp(body + i, "if", 2) == 0 &&
+            (i == 0 || !(isalnum((unsigned char)body[i-1]) || body[i-1] == '_')) &&
+            (i + 2 >= n || !(isalnum((unsigned char)body[i+2]) || body[i+2] == '_'))) {
+            is_kw = 1; kwlen = 2;
+        } else if (i + 5 <= n && strncmp(body + i, "while", 5) == 0 &&
+                   (i == 0 || !(isalnum((unsigned char)body[i-1]) || body[i-1] == '_')) &&
+                   (i + 5 >= n || !(isalnum((unsigned char)body[i+5]) || body[i+5] == '_'))) {
+            is_kw = 1; kwlen = 5;
+        }
+        if (!is_kw) {
+            if (used + 2 >= cap) break;
+            out[used++] = body[i++];
+            continue;
+        }
+        size_t j = i + kwlen;
+        while (j < n && (body[j] == ' ' || body[j] == '\t' || body[j] == '\n' || body[j] == '\r')) j++;
+        if (j >= n || body[j] != '(') {
+            if (used + 2 >= cap) break;
+            out[used++] = body[i++];
+            continue;
+        }
+        size_t open = j;
+        int depth = 0;
+        size_t close = open;
+        for (size_t k = open; k < n; k++) {
+            if (body[k] == '(') depth++;
+            else if (body[k] == ')') { depth--; if (depth == 0) { close = k; break; } }
+        }
+        if (depth != 0) {
+            if (used + 2 >= cap) break;
+            out[used++] = body[i++];
+            continue;
+        }
+        size_t cond_len = close - open - 1;
+        char cond[1024];
+        vk_rewrite_cond_expr(body + open + 1, cond_len, params, n_params, cond, sizeof(cond));
+        size_t kw_copy = open - i;
+        size_t clen = strlen(cond);
+        if (used + kw_copy + clen + 4 >= cap) break;
+        memcpy(out + used, body + i, kw_copy);
+        used += kw_copy;
+        out[used++] = '(';
+        memcpy(out + used, cond, clen);
+        used += clen;
+        out[used++] = ')';
+        i = close + 1;
+    }
+    out[used] = '\0';
+    return out;
+}
 
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
                            ace_dtype_t dtype, int* n_buffers, int* n_scalars) {
@@ -437,8 +668,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     }
 
     /* 解析参数 */
-    typedef struct { char name[64]; char glsl_type[32]; int is_buffer; } param_info_t;
-    param_info_t params[16];
+    vk_param_info_t params[16];
     int n_params = 0;
     *n_buffers = 0;
     *n_scalars = 0;
@@ -476,7 +706,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
             while (ns > s && (isalnum((unsigned char)ns[-1]) || ns[-1] == '_')) ns--;
             if (end == ns) continue;
 
-            param_info_t* param = &params[n_params];
+            vk_param_info_t* param = &params[n_params];
             size_t nlen = (size_t)(end - ns);
             if (nlen >= sizeof(param->name)) nlen = sizeof(param->name) - 1;
             memcpy(param->name, ns, nlen);
@@ -579,6 +809,11 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         free(body);
         body = glsl_body;
     }
+    char* cond_body = vk_rewrite_bool_conditions(body, params, n_params);
+    if (cond_body) {
+        free(body);
+        body = cond_body;
+    }
     char shared_decls[4096];
     hoist_shared_decls(body, shared_decls, sizeof(shared_decls));
     if (strstr(body, "k_gemm_tile(") || strstr(body, "k_gemm_grouped(")) {
@@ -642,9 +877,13 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
           strlen(ACE_GEMV_Q8_0_DSL_GLSL) + strlen(ACE_GEMV_Q5K_DSL_GLSL) +
           strlen(ACE_GEMV_Q6K_DSL_GLSL) + strlen(ACE_GEMV_QUANT_DSL_GLSL)
         : 0;
+    /* 参数里出现的 int8_t/int16_t 等类型需要对应 GLSL 扩展（即使输出 dtype 为 float） */
+    char param_ext[2048];
+    vk_param_extensions(params, n_params, type->extensions, param_ext, sizeof(param_ext));
+
     /* 构建基础 GLSL 代码 */
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
-                 strlen(type->extensions) + strlen(type->type_def) + strlen(shared_decls) +
+                 strlen(type->extensions) + strlen(param_ext) + strlen(type->type_def) + strlen(shared_decls) +
                  strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
                  strlen(VK_GEMM_PREFIX) + gemv_len;
     char* out = (char*)malloc(len);
@@ -652,6 +891,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     snprintf(out, len,
         "#version 450\n"
         "%s" /* type->extensions */
+        "%s" /* param_ext */
         "%s" /* atomic_ext */
         "%s" /* atomic_prefix */
         "%s" /* VK_WAVE_PREFIX */
@@ -727,6 +967,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s" /* body */
         "}\n",
         type->extensions,
+        param_ext,
         atomic_ext,
         atomic_prefix,
         VK_WAVE_PREFIX,

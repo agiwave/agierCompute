@@ -46,6 +46,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("CUDA", "builtin_gdn_step", cuda_builtin_gdn_step_launch);
     ace_builtin_register("CUDA", "builtin_gemv", cuda_builtin_gemv_launch);
     ace_builtin_register("CUDA", "builtin_gemv_batch", cuda_builtin_gemv_batch_launch);
+    ace_builtin_register("CUDA", "builtin_attention", cuda_builtin_attention_launch);
 }
 
 #else

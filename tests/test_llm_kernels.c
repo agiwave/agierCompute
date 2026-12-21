@@ -654,9 +654,12 @@ static int run_attention(ace_device_t dev, const llm_cfg_t* cfg, int N) {
     return ACE_TEST_PASS;
 }
 
+/* mode: 0 = 用户 ACE_KERNEL(llm_attention_gqa_i8)，
+ *       1 = 内置内核 builtin_attention 的 inline 封装，
+ *       2 = 内置内核 builtin_attention 的 ACE_INVOKE 写法。 */
 static int run_attention_gqa_i8(ace_device_t dev, const llm_cfg_t* cfg,
                                 int M, int N, int H, int Hkv, int D,
-                                int causal, int winsz) {
+                                int causal, int winsz, int mode) {
     float scale = 1.0f / sqrtf((float)D);
     const size_t qo_elems = (size_t)M * H * D;
     const size_t kv_elems = (size_t)N * Hkv * D;
@@ -700,8 +703,18 @@ static int run_attention_gqa_i8(ace_device_t dev, const llm_cfg_t* cfg,
                     bq, bkq, bvq, bksc, bvsc, bo};
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                    sizeof(float), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
-    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_attention_gqa_i8(), cfg->dtype,
-                                     (size_t)M * H, args, sizes, 14) == ACE_OK);
+    if (mode == 1) {
+        ACE_TEST_CHECK(ace_builtin_attention(dev, cfg->dtype, M, N, H, Hkv, D,
+                                             scale, causal, winsz,
+                                             bq, bkq, bvq, bksc, bvsc, bo) == ACE_OK);
+    } else if (mode == 2) {
+        ACE_TEST_CHECK(ACE_INVOKE(dev, builtin_attention, cfg->dtype, (size_t)M * H,
+                                  M, N, H, Hkv, D, scale, causal, winsz,
+                                  bq, bkq, bvq, bksc, bvsc, bo) == ACE_OK);
+    } else {
+        ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_attention_gqa_i8(), cfg->dtype,
+                                         (size_t)M * H, args, sizes, 14) == ACE_OK);
+    }
     ACE_TEST_CHECK(ace_buffer_read(bo, ho, qo_elems * cfg->elem_size) == ACE_OK);
 
     /* host 参考：同样的 GQA 映射 + int8 反量化 + mask + 两遍 softmax。 */
@@ -740,8 +753,11 @@ static int run_attention_gqa_i8(ace_device_t dev, const llm_cfg_t* cfg,
                 float actual = host_read(ho, (m * H + h) * D + d, cfg);
                 if (fabsf(actual - expect) > cfg->tolerance * 4.0f) {
                     ace_test_failf(__FILE__, __LINE__,
-                                   "%s gqa_i8 att [%d,%d,%d] c=%d w=%d: %g vs %g",
-                                   cfg->name, m, h, d, causal, winsz, actual, expect);
+                                   "%s gqa_i8%s att [%d,%d,%d] c=%d w=%d: %g vs %g",
+                                   cfg->name,
+                                   mode == 1 ? "_builtin" :
+                                   (mode == 2 ? "_builtin_invoke" : ""),
+                                   m, h, d, causal, winsz, actual, expect);
                     failed = 1;
                 }
             }
@@ -1116,11 +1132,25 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     /* QSA-like: H=4 query heads, Hkv=2 KV heads (GQA group=2), D=16,
      * int8 KV + per-head scale。decode(causal,M=1)、prefill(causal,M=N)、
      * sliding-window 三种 mask 场景。 */
-    rc = run_attention_gqa_i8(dev, cfg, 1, 16, 4, 2, 16, 1, 0);   /* decode */
+    rc = run_attention_gqa_i8(dev, cfg, 1, 16, 4, 2, 16, 1, 0, 0);   /* decode */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 8, 8, 4, 2, 16, 1, 0);    /* prefill causal */
+    rc = run_attention_gqa_i8(dev, cfg, 8, 8, 4, 2, 16, 1, 0, 0);    /* prefill causal */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 4, 12, 4, 2, 16, 0, 3); /* sliding window, 非 causal */
+    rc = run_attention_gqa_i8(dev, cfg, 4, 12, 4, 2, 16, 0, 3, 0); /* sliding window, 非 causal */
+    if (rc != ACE_TEST_PASS) return rc;
+
+    /* 内置内核 builtin_attention（所有后端都实现，CPU 为等价模拟）：
+     * decode(M=1)、prefill(causal,M=N)、sliding-window(非 causal) 三种 mask，
+     * 以及 Qwen 常用 head_dim=64 / 128（覆盖 D 维多分量路径）。 */
+    rc = run_attention_gqa_i8(dev, cfg, 1, 16, 4, 2, 16, 1, 0, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 8, 8, 4, 2, 16, 1, 0, 2);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 4, 12, 4, 2, 16, 0, 3, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 1, 24, 4, 2, 64, 1, 0, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 2, 20, 4, 1, 128, 1, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
 
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */

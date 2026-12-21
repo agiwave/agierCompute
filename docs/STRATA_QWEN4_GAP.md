@@ -21,8 +21,8 @@ Strata 的关键手段：量化权重 Q8_0/Q4_K/IQ4_XS/Q6_K/Q3_K、int8 专家 G
 | Strata 热点/需求 | Strata 做法 | AgierCompute 现状 | 差距与优先级 |
 |------------------|-------------|-------------------|--------------|
 | Decode Q8/Q4 专家 GEMV | Q8_0/Q4_K 权重打包、共享内存复用激活、多行/块 | 已覆盖 Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED：同一份 DSL 生成五端内核；8 元素分块、每 wave 4 行共享激活、small-M 每 wave 2 行共享激活；NVIDIA 实测见 §3.2 | **P1**：IQ4_XS/Q3_K/Q2_K；Vulkan GLSL 同步 8 元素分块与子组归约；MoE 分组 GEMM |
-| Prefill MoE `gate/up` GEMM | int8 分块点积（tile 自动选择）、按专家分组 | 稠密 `k_gemm_tile`；CUDA sm_61+ INT8 自动走 `__dp4a`（§3.3）；新增 `k_gemm_grouped` 支持专家偏移/变长 M（§3.4）；HIP 仍走通用标量路径 | **P0**：HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、专家 tile 自动选择 |
-| 注意力 QSA/MLA | 专用 query swizzle、wave64 reduce12、split-K、KV int8 | 已有可移植 attention 家族：在线 softmax、GQA、int8 KV 反量化、causal/sliding mask、RoPE（§4.3、v1.6）；均为单份源码五端 | **P0→P1**：分块/共享内存版（长序列并行、wave64 reduce12 query swizzle）、KV fp8、split-K |
+| Prefill MoE `gate/up` GEMM | int8 分块点积（tile 自动选择）、按专家分组 | 稠密 `k_gemm_tile`；CUDA sm_61+ INT8 自动走 `__dp4a`（§3.3）；HIP gfx906/908/90a/90c 走 `sdot4`（§3.9，tb=0 +51%）；`k_gemm_grouped` 支持专家偏移/变长 M（§3.4） | **P0**：权重/激活缩放与反量化加载、专家 tile 自动选择、大 K 形状 `sdot4` 寄存器/占用率调优 |
+| 注意力 QSA/MLA | 专用 query swizzle、wave64 reduce12、split-K、KV int8 | 已有可移植 attention 家族（§4.3、v1.6）并新增内置内核 `builtin_attention`（§3.9）：GQA + int8 KV + causal/sliding mask + online softmax，CUDA/HIP 静态编译，block=1024 线程 wave 级 KV 并行 | **P1**：decode split-KV（多 block 归约，进一步提升低 head 数场景）、长 prefill 分块/tile、KV fp8、query swizzle |
 | GDN / 状态更新 | 高 VGPR 内核、融合 conv/commit、PP/HEAD 调优 | 已提供 GDN 核心算子示例（§3.5）：delta-rule 递推 step、4-tap conv+SiLU、L2 norm，一份源码五端；列并行免 barrier | **P1→P2**：chunked scan（长 prefill）；每内核 `__launch_bounds__`/maxrregcount 控制寄存器溢出；wave32/wave64 自适应；完整 ab gate / out_norm 融合 |
 | 混合精度与 epilogue | FP16/BF16 输入、FP32 累加、按需融合 bias/SiLU/量化 | `k_gemm_tile`/`builtin_gemv` 输出类型等于输入 `T`；已有 `k_to_float/k_from_float` 可手写融合 | **P1**：混合输入/输出 dtype；bias/SiLU/RMSNorm/RoPE/dequant 等 epilogue 融合辅助 |
 | 大型稠密 GEMM | rocBLAS + 实测 solution 解表；FP16 prompt 路径 | 自研 `k_gemm_tile`（gfx906 3.0~4.3 TFLOPS，CUDA WMMA 4.7~5.6 TFLOPS） | **P1**：外部 BLAS（rocBLAS/hipBLAS/cuBLAS）互操作与传入缓冲区/解表；大 tile/双缓冲继续优化 |
@@ -408,14 +408,74 @@ ACE_INVOKE(dev, builtin_gemv, dtype, (size_t)N,
   151~206 GB/s，`bench_gemv_q8 HIP` 86~101 GB/s；本机 CUDA 单次调用同步开销约 2 ms
   （GDN 旧路径同样如此），不代表内核本身吞吐。
 
+## 3.9 内置注意力 `builtin_attention`、HIP INT8 sdot4 与 Vulkan 翻译器修复（v1.8.3）
+
+**内置注意力 `builtin_attention`**（Qwen4 decode/prefill 热点，语义与 §4.3 的
+`llm_attention_gqa_i8` 完全一致）：
+
+```cpp
+ace_builtin_attention(dev, dtype, M, N, H, Hkv, D, scale, causal, winsz,
+                      Q, Kq, Vq, Ksc, Vsc, O);
+// 或 ACE_INVOKE(dev, builtin_attention, dtype, (size_t)M * H,
+//               M, N, H, Hkv, D, scale, causal, winsz,
+//               Q, Kq, Vq, Ksc, Vsc, O);
+```
+
+- 参数 ABI：`(int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+  T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc, T* O)`；`D <= 128`。
+- CUDA/HIP 静态编译路径（`src/attention_device.h` + `cuda_builtin_attention.cu` /
+  `hip_builtin_attention.cpp`）：一个 block 负责一个 `(m, h)`，block=1024 线程；
+  每个 wave 以 stride=nwarps 遍历可见 KV，lane 负责 D 维 `lane + j*ws`（最多 4 个分量），
+  score 用 `shfl_xor` 归约、寄存器内 online softmax、循环结束后跨 wave 共享内存合并
+  （`sh_acc[4096]`/`sh_mx[32]`/`sh_den[32]`）。nvcc fatbin / hipcc hsaco 嵌入后端库，
+  运行时直接加载，不经过 NVRTC/HIPRTC；无 nvcc/hipcc 时回退后端自有源码（一工作项一
+  `(m,h)`）。
+- CPU：`cpu_builtin_kernels.c` 等价模拟；OpenCL/Vulkan：后端内置自包含源码。
+- 基准 `bench_attention`（H=16 Hkv=4 D=128）：
+
+| 设备 / 场景 | legacy | builtin | 加速 |
+|-------------|--------|---------|------|
+| HIP decode (M=1,N=2048) | 92.3 ms | 0.270 ms | ~342x |
+| HIP prefill (M=128,N=2048) | 118.2 ms | 4.50 ms | ~26x |
+| HIP window (M=1,N=4096,winsz=512) | 23.1 ms | 0.079 ms | ~292x |
+| CUDA decode (M=1,N=2048) | 34.3 ms | ~0.9–1.9 ms* | ~20–35x |
+| CUDA prefill (M=128,N=2048) | 43.5 ms | 8.39 ms | ~5.2x |
+
+\* 本机 CUDA 单次调用同步开销约 2 ms 且波动大（见 §3.8 注），不代表内核吞吐。
+block 从 256 提升到 1024 后 HIP decode 0.99→0.27 ms（3.7x）；decode 仍受 head 数少
+（grid=M*H）限制，下一步可做 split-KV 多 block 归约。
+
+**HIP INT8 GEMM `sdot4`**（`ACE_GEMM_DSL_HIP_I8`，`src/ace_gemm_dsl.h`）：
+gfx906/908/90a/90c 用 `__builtin_amdgcn_sdot4(a, b, c, false)`，其余架构标量 4 字节
+乘加回退；`ACE_DISABLE_DP4A=1` 强制回退通用路径便于 A/B。`bench_gemm HIP` I8→F32：
+512×2048×1024 tb=0 3956→5977.87 GFLOPS（+51%）；512×4096×4096 tb=1
+3738→3514.75 GFLOPS（大 K 略低，寄存器/占用率待调）。
+
+**Vulkan 翻译器修复**（`src/vulkan/vulkan_type_utils.c`）：
+- `vk_param_extensions()` 按参数 glsl_type 补齐 int8/uint8/int16/uint16/int64/uint64/
+  fp16/double 所需 GLSL 扩展，修复 FLOAT32 输出时 `signed char*` 参数编译失败；
+- `vk_rewrite_bool_conditions()` 把 `if`/`while`/`&&`/`||`/`!` 中的裸数值标量参数改写为
+  `!= 0` / `!= 0.0` 比较，修复 `causal && hi > cur + 1` 的 `int && bool` 编译失败。
+
+**MoE 分组 GEMM 变量遮蔽修复**：`k_gemm_grouped` 的专家索引 `_acege` 与
+`k_gemm_tile_off` 装载循环变量 `_acege` 同名，GLSL 宏展开后被遮蔽导致权重偏移错误
+（Vulkan got 38 expected 4）；GLSL / C / OpenCL 三处统一改名为 `_acegExp` / `_acegx`。
+
+**验证**：`ctest` 20/20 全部通过（`LLM_Kernel_Test` 24/24、`GEMM_GROUPED_Test` 24/24
+由失败转通过）；`LLM_Kernel_Test` 新增 `builtin_attention` 覆盖（decode/prefill/window、
+D=16/64/128、inline 封装与 `ACE_INVOKE` × 8 设备 × 3 dtype）；`ACE_DEBUG_KERNEL=1`
+确认 CUDA/HIP 走静态内核。
+
 ## 4. 建议的下一步顺序
 
 1. **量化家族补齐**：IQ4_XS/Q3_K/Q2_K 的反量化点积；Vulkan GLSL 同步 8 元素分块与
    子组归约（当前量化 GEMV 已统一为 `builtin_gemv`，见 §3.8）；MoE 分组 GEMM。
-2. **INT8/MoE 分组 GEMM**：CUDA `dp4a` 与 `k_gemm_grouped`（专家偏移/变长 M）已完成；
-   继续补 HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、tile 按实际专家 token 数动态分配
-   （当前固定 64 对齐），并评估 CUDA INT8 Tensor Core / `mma`。
-3. **注意力模板**：✅ 已提供可移植 attention 家族（v1.5/v1.6），单份 `ACE_KERNEL` 源码：
+2. **INT8/MoE 分组 GEMM**：CUDA `dp4a`、HIP `sdot4`（v1.8.3）与 `k_gemm_grouped`
+   （专家偏移/变长 M）已完成；继续补权重/激活缩放与反量化加载、tile 按实际专家 token 数
+   动态分配（当前固定 64 对齐）、大 K 形状 `sdot4` 调优，并评估 CUDA INT8 Tensor Core / `mma`。
+3. **注意力模板**：✅ 已提供可移植 attention 家族（v1.5/v1.6）与内置内核
+   `builtin_attention`（v1.8.3，§3.9，CUDA/HIP 静态编译、block=1024 wave 级 KV 并行）：
+   单份 `ACE_KERNEL` 源码：
    - `llm_attention`（v1.5）：基础 decode attention，在线（flash-style）softmax 免存
      逐 token score 数组；一个 work-item 处理一个 (query, head)。
    - `llm_attention_gqa_i8`（v1.6，QSA-like）：**GQA**（H 个 query head 共享 Hkv 个 KV
@@ -426,7 +486,7 @@ ACE_INVOKE(dev, builtin_gemv, dtype, (size_t)N,
    - `llm_rope`（v1.6）：Qwen interleaved（mode=0，相邻维度配对）与 LLaMA half-split
      （mode=1）旋转位置编码，cos/sin 表 host 预算。
    三者均 CPU/CUDA/OpenCL × FLOAT32/FLOAT16/BFLOAT16 全通过。
-   待续：分块/共享内存版（长序列并行、wave64 归约 12 KV head）、KV fp8、prefill 多行分块。
+   待续：decode split-KV 多 block 归约、长 prefill 分块、KV fp8、query swizzle。
 4. **运行时**：stream/event 异步 launch、graph、P2P 与外部 BLAS 解表接入。
 5. **GDN 性能深化**：✅ 已提供 delta-rule step / conv / L2 norm（§3.5），重度 step 已
    统一为内置内核 `builtin_gdn_step`（§3.7）。继续做 chunked scan（WY 表示 + cumsum

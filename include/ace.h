@@ -977,6 +977,31 @@ static inline ace_error_t ace_builtin_gemv_batch(ace_device_t dev, ace_dtype_t d
                              (size_t)N * (size_t)M, args, sizes, 7);
 }
 
+/* 内置内核：GQA + int8 KV cache 注意力（decode / prefill 共用，Qwen4 热点）。
+ *   Q/O 形状 (M, H, D)（dtype = T），Kq/Vq 形状 (N, Hkv, D)（signed char），
+ *   Ksc/Vsc 形状 (N, Hkv)（float，逐 (token, head) 缩放）。
+ *   k = Kq * Ksc，v = Vq * Vsc；GQA 映射 hk = h / (H/Hkv)。
+ *   query m 在 KV 序列中的绝对位置 cur = N - M + m（decode M=1 -> N-1，
+ *   prefill M=N -> m）；causal 时 hi = min(N, cur+1)；
+ *   winsz > 0 时 lo = max(0, cur-winsz+1)。online softmax，不物化 score 矩阵。
+ *   D <= 128；所有后端都有实现（CPU 为等价模拟），调用方不区分设备。 */
+#define _ace_get_builtin_attention() ace_builtin_kernel("builtin_attention")
+
+static inline ace_error_t ace_builtin_attention(ace_device_t dev, ace_dtype_t dtype,
+                                                int M, int N, int H, int Hkv, int D,
+                                                float scale, int causal, int winsz,
+                                                ace_buffer_t Q, ace_buffer_t Kq,
+                                                ace_buffer_t Vq, ace_buffer_t Ksc,
+                                                ace_buffer_t Vsc, ace_buffer_t O) {
+    int aM = M, aN = N, aH = H, aHkv = Hkv, aD = D, aCausal = causal, aWin = winsz;
+    void* args[] = {&aM, &aN, &aH, &aHkv, &aD, &scale, &aCausal, &aWin,
+                    Q, Kq, Vq, Ksc, Vsc, O};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   sizeof(float), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_attention(), dtype,
+                             (size_t)M * (size_t)H, args, sizes, 14);
+}
+
 /* ----------------------------------------------------------------------------
  * 同步（可选，buffer_read会自动同步）
  * ---------------------------------------------------------------------------- */

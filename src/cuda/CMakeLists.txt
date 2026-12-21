@@ -155,6 +155,35 @@ if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIBRARY)
             VERBATIM
         )
         target_sources(ace_be_cuda PRIVATE "${CUDA_GEMV_HEADER}")
+
+        # 内置 GQA+int8-KV 注意力（builtin_attention）：静态编译为 fatbin。
+        set(CUDA_ATTN_FATBIN "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_attention.fatbin")
+        set(CUDA_ATTN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_attention_fatbin.h")
+        add_custom_command(
+            OUTPUT "${CUDA_ATTN_HEADER}"
+            COMMAND "${NVCC_EXECUTABLE}" -fatbin -std=c++17
+                -gencode arch=compute_75,code=sm_75
+                -gencode arch=compute_80,code=sm_80
+                -gencode arch=compute_86,code=sm_86
+                -gencode arch=compute_89,code=sm_89
+                -gencode arch=compute_90,code=sm_90
+                -gencode arch=compute_86,code=compute_86
+                -o "${CUDA_ATTN_FATBIN}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_attention.cu"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${CUDA_ATTN_FATBIN}"
+                "-DOUTPUT=${CUDA_ATTN_HEADER}"
+                "-DSYMBOL=g_cuda_builtin_attention_fatbin"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_attention.cu"
+                "${PROJECT_SOURCE_DIR}/src/attention_device.h"
+                "${PROJECT_SOURCE_DIR}/src/gemv_quant_device.h"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling CUDA builtin attention kernel (fatbin)"
+            VERBATIM
+        )
+        target_sources(ace_be_cuda PRIVATE "${CUDA_ATTN_HEADER}")
     else()
         message(STATUS "nvcc not found - CUDA builtin kernels use NVRTC source path")
     endif()

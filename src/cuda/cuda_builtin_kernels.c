@@ -373,4 +373,155 @@ ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
 }
 
+/* ----------------------------------------------------------------------------
+ * 内置 GQA+int8-KV 注意力（builtin_attention）
+ *
+ * 首选路径：构建期 nvcc 静态编译的 fatbin（wave 级 KV 并行 + 寄存器 online
+ * softmax + 跨 warp 合并）；回退路径：后端自有源码走 NVRTC（一个工作项处理
+ * 一个 (m, h)，流式遍历可见 KV）。
+ * 参数 ABI：
+ *   (int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+ *    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc, T* O)
+ * ---------------------------------------------------------------------------- */
+
+static const char* CUDA_BUILTIN_ATTENTION_SRC =
+    "void builtin_attention(int M, int N, int H, int Hkv, int D, \n"
+    "                       float scale, int causal, int winsz, \n"
+    "                       T* Q, signed char* Kq, signed char* Vq, \n"
+    "                       float* Ksc, float* Vsc, T* O) { \n"
+    "    int idx = GID; \n"
+    "    if (idx >= M * H) return; \n"
+    "    int m = idx / H; \n"
+    "    int h = idx - m * H; \n"
+    "    int gq = H / Hkv; \n"
+    "    int hk = h / gq; \n"
+    "    float acc[128]; \n"
+    "    float mx = -1e30f; \n"
+    "    float den = 0.0f; \n"
+    "    for (int d = 0; d < 128; d++) acc[d] = 0.0f; \n"
+    "    int qbase = idx * D; \n"
+    "    int cur = N - M + m; \n"
+    "    int lo = 0; \n"
+    "    int hi = N; \n"
+    "    if (causal != 0 && hi > cur + 1) hi = cur + 1; \n"
+    "    if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; } \n"
+    "    if (lo < 0) lo = 0; \n"
+    "    for (int n = lo; n < hi; n++) { \n"
+    "        int kvbase = (n * Hkv + hk) * D; \n"
+    "        float ks = Ksc[n * Hkv + hk]; \n"
+    "        float vs = Vsc[n * Hkv + hk]; \n"
+    "        float score = 0.0f; \n"
+    "        for (int d = 0; d < D; d++) \n"
+    "            score += k_to_float(Q[qbase + d]) * (float)Kq[kvbase + d] * ks; \n"
+    "        score = score * scale; \n"
+    "        float nmx = kmax(score, mx); \n"
+    "        float alpha = kexp(mx - nmx); \n"
+    "        float p = kexp(score - nmx); \n"
+    "        for (int d = 0; d < D; d++) { \n"
+    "            float v = (float)Vq[kvbase + d] * vs; \n"
+    "            acc[d] = acc[d] * alpha + p * v; \n"
+    "        } \n"
+    "        den = den * alpha + p; \n"
+    "        mx = nmx; \n"
+    "    } \n"
+    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n"
+    "    for (int d = 0; d < D; d++) \n"
+    "        O[qbase + d] = k_from_float(acc[d] * inv); \n"
+    "} \n";
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+#include "cuda_builtin_attention_fatbin.h"
+
+typedef struct {
+    void* dev;
+    CUmodule module;
+    CUfunction fn[3];
+} cuda_static_attn_t;
+
+#define MAX_CUDA_STATIC_ATTN_DEVS 16
+static cuda_static_attn_t g_cuda_static_attn[MAX_CUDA_STATIC_ATTN_DEVS];
+static int g_cuda_static_attn_count = 0;
+
+static CUfunction cuda_static_attn_func(void* dev, ace_dtype_t dtype) {
+    int slot = cuda_dtype_slot(dtype);
+    if (slot < 0) return NULL;
+    cuda_static_attn_t* e = NULL;
+    for (int i = 0; i < g_cuda_static_attn_count; i++) {
+        if (g_cuda_static_attn[i].dev == dev) { e = &g_cuda_static_attn[i]; break; }
+    }
+    if (!e) {
+        if (g_cuda_static_attn_count >= MAX_CUDA_STATIC_ATTN_DEVS) return NULL;
+        e = &g_cuda_static_attn[g_cuda_static_attn_count];
+        memset(e, 0, sizeof(*e));
+        if (cuModuleLoadData(&e->module, g_cuda_builtin_attention_fatbin) != CUDA_SUCCESS) {
+            printf("[CUDA] static builtin attention module load failed\n");
+            return NULL;
+        }
+        cuModuleGetFunction(&e->fn[0], e->module, "builtin_attention_f32");
+        cuModuleGetFunction(&e->fn[1], e->module, "builtin_attention_f16");
+        cuModuleGetFunction(&e->fn[2], e->module, "builtin_attention_bf16");
+        e->dev = dev;
+        g_cuda_static_attn_count++;
+    }
+    return e->fn[slot];
+}
+#endif /* ACE_CUDA_STATIC_BUILTIN */
+
+ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
+                                          const ace_launch_config_t* cfg,
+                                          void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 14 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int H = *(const int*)args[2];
+    int Hkv = *(const int*)args[3];
+    int D = *(const int*)args[4];
+    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 128) {
+        return ACE_ERROR_INVALID;
+    }
+    if (Hkv > H || (H % Hkv) != 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    CUfunction fn = cuda_static_attn_func(dev, dtype);
+    if (fn) {
+        void* kargs[32];
+        CUdeviceptr ptrs[32];
+        for (int i = 0; i < nargs; i++) {
+            if (sizes[i] <= 0) {
+                cuda_buffer_t* buf = (cuda_buffer_t*)args[i];
+                ptrs[i] = buf ? buf->ptr : 0;
+                kargs[i] = &ptrs[i];
+            } else {
+                kargs[i] = args[i];
+            }
+        }
+        CUresult r = cuLaunchKernel(fn,
+            (unsigned int)(M * H), 1, 1,
+            1024, 1, 1, 0, CU_STREAM_LEGACY, kargs, NULL);
+        if (r != CUDA_SUCCESS) {
+            printf("[CUDA] static builtin attention cuLaunchKernel failed: %d\n", r);
+            return ACE_ERROR_LAUNCH;
+        }
+        return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
+    }
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1004;
+    def.name = "builtin_attention";
+    def.src = CUDA_BUILTIN_ATTENTION_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)H, 64);
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+}
+
 #endif /* CUDA_AVAILABLE */

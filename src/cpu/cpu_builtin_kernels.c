@@ -274,8 +274,81 @@ static ace_error_t cpu_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     return ACE_OK;
 }
 
+/* GQA + int8 KV cache 注意力（与 GPU 内置内核语义一致）。
+ * args: (M, N, H, Hkv, D, float scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, O) */
+static ace_error_t cpu_builtin_attention_launch(void* dev, ace_dtype_t dtype,
+                                                const ace_launch_config_t* cfg,
+                                                void** args, int* sizes, int nargs) {
+    (void)dev; (void)cfg; (void)sizes;
+    if (!args || nargs != 14) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int H = *(const int*)args[2];
+    int Hkv = *(const int*)args[3];
+    int D = *(const int*)args[4];
+    float scale = *(const float*)args[5];
+    int causal = *(const int*)args[6];
+    int winsz = *(const int*)args[7];
+    const void* Q = args[8];
+    const signed char* Kq = (const signed char*)args[9];
+    const signed char* Vq = (const signed char*)args[10];
+    const float* Ksc = (const float*)args[11];
+    const float* Vsc = (const float*)args[12];
+    void* O = args[13];
+    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 128) {
+        return ACE_ERROR_INVALID;
+    }
+    if (Hkv > H || (H % Hkv) != 0) return ACE_ERROR_INVALID;
+    int gq = H / Hkv;
+
+    for (int m = 0; m < M; m++) {
+        int cur = N - M + m;
+        int lo = 0;
+        int hi = N;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) {
+            int wl = cur - winsz + 1;
+            if (wl > lo) lo = wl;
+        }
+        if (lo < 0) lo = 0;
+        for (int h = 0; h < H; h++) {
+            int hk = h / gq;
+            size_t qbase = ((size_t)m * H + h) * D;
+            float acc[128];
+            for (int d = 0; d < D; d++) acc[d] = 0.0f;
+            float mx = -3.402823466e+38f;
+            float den = 0.0f;
+            for (int n = lo; n < hi; n++) {
+                size_t kvbase = ((size_t)n * Hkv + hk) * D;
+                float ks = Ksc[(size_t)n * Hkv + hk];
+                float vs = Vsc[(size_t)n * Hkv + hk];
+                float score = 0.0f;
+                for (int d = 0; d < D; d++) {
+                    score += cpu_gdn_load_elem(Q, qbase + (size_t)d, dtype) *
+                             (float)Kq[kvbase + d] * ks;
+                }
+                score *= scale;
+                float nmx = (score > mx) ? score : mx;
+                float alpha = expf(mx - nmx);
+                float p = expf(score - nmx);
+                den = den * alpha + p;
+                for (int d = 0; d < D; d++) {
+                    acc[d] = acc[d] * alpha + p * ((float)Vq[kvbase + d] * vs);
+                }
+                mx = nmx;
+            }
+            float inv = (den > 0.0f) ? (1.0f / den) : 0.0f;
+            for (int d = 0; d < D; d++) {
+                cpu_gdn_store_elem(O, qbase + (size_t)d, dtype, acc[d] * inv);
+            }
+        }
+    }
+    return ACE_OK;
+}
+
 void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gdn_step", cpu_builtin_gdn_step_launch);
     ace_builtin_register("CPU", "builtin_gemv", cpu_builtin_gemv_launch);
     ace_builtin_register("CPU", "builtin_gemv_batch", cpu_builtin_gemv_batch_launch);
+    ace_builtin_register("CPU", "builtin_attention", cpu_builtin_attention_launch);
 }

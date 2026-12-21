@@ -2,6 +2,42 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.3）
+
+- 新增内置内核 `builtin_attention`（GQA + int8 KV cache 注意力，Qwen4 decode/prefill 热点）：
+  - 参数 ABI：`(int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc, T* O)`；语义与
+    `llm_attention_gqa_i8` 一致（GQA `hk=h/(H/Hkv)`、`k=Kq*Ksc`、`v=Vq*Vsc`、
+    `cur=N-M+m`、causal `hi=min(N,cur+1)`、winsz `lo=max(0,cur-winsz+1)`、online softmax）。
+  - 使用端：inline 封装 `ace_builtin_attention(dev, dtype, M, N, H, Hkv, D, scale,
+    causal, winsz, Q, Kq, Vq, Ksc, Vsc, O)` 或 `ACE_INVOKE(dev, builtin_attention, ...)`。
+  - CUDA/HIP：构建期静态编译 3 个入口（f32/f16/bf16），共享设备模板
+    `src/attention_device.h`：一个 block 负责一个 `(m, h)`，block=1024 线程（decode 靠
+    块内多 wave 并行掩盖 KV 延迟），wave 内 `shfl_xor` 归约 score、寄存器内 online
+    softmax、跨 wave 共享内存合并；nvcc fatbin / hipcc hsaco 嵌入后端库，无 nvcc/hipcc
+    时回退后端自有源码走 NVRTC/HIPRTC。
+  - CPU：等价模拟；OpenCL/Vulkan：自包含源码（一个工作项处理一个 `(m,h)`）。
+  - 基准 `bench_attention`（H=16 Hkv=4 D=128，Qwen-like）：
+    - HIP：decode 92.3→0.270 ms（约 342x），prefill 118.2→4.50 ms（约 26x），
+      sliding-window 23.1→0.079 ms；
+    - CUDA：decode 34.3→约 0.9~1.9 ms（本机单次同步开销约 2 ms 且波动大），
+      prefill 43.5→8.39 ms（约 5.2x）；`ACE_DEBUG_KERNEL=1` 确认走静态 fatbin。
+- HIP INT8 GEMM `sdot4` 路径（`ACE_GEMM_DSL_HIP_I8`）：gfx906/908/90a/90c 用
+  `__builtin_amdgcn_sdot4`，其余架构标量 4 字节乘加回退；`ACE_DISABLE_DP4A=1` 可强制
+  回退通用路径做 A/B。`bench_gemm HIP` I8→F32 512×2048×1024 tb=0 3956→5978 GFLOPS（+51%），
+  512×4096×4096 tb=1 3738→3515 GFLOPS（大 K 略低，待继续分析寄存器/占用率）。
+- Vulkan 翻译器修复两处既有缺陷：
+  - 按参数类型补齐 GLSL 扩展（int8/uint8/int16/uint16/int64/uint64/fp16/double），
+    修复 FLOAT32 输出时 `signed char*` 参数缺 `GL_EXT_shader_8bit_storage` 的编译失败；
+  - `if`/`while` 条件中裸数值标量参数自动改写为 `!= 0` / `!= 0.0` 比较，修复
+    `causal && hi > cur + 1` 这类 C 风格布尔条件在 GLSL 下的 `int && bool` 编译失败。
+- 修复 MoE 分组 GEMM 宏变量遮蔽：`k_gemm_grouped` 的专家索引 `_acege` 与
+  `k_gemm_tile_off` 内装载循环变量同名，导致权重偏移错误（Vulkan got 38 expected 4）；
+  GLSL / C / OpenCL 三处统一改名为 `_acegExp` / `_acegx`。
+- 验证：`ctest` 20/20 全部通过（含原失败的 `LLM_Kernel_Test`、`GEMM_GROUPED_Test`）；
+  `LLM_Kernel_Test` 新增 `builtin_attention` 覆盖（decode/prefill/window + D=64/128，
+  inline 封装与 `ACE_INVOKE` 两种写法 × 8 设备 × 3 dtype）。
+
 ## 已完成（v1.8.2）
 
 - 量化 GEMV 原语族整体「去原语、换 builtin」，统一为通用内置内核入口：

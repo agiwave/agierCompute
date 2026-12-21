@@ -37,6 +37,7 @@ set_source_files_properties(
     bench_gemv_q8.c
     bench_gemv_q4k.c
     bench_gdn_step.c
+    bench_attention.c
     benchmark.c
     PROPERTIES LANGUAGE CXX
 )
@@ -191,6 +192,14 @@ if(WIN32)
     target_link_libraries(bench_gdn_step PRIVATE ace_core)
 else()
     target_link_libraries(bench_gdn_step PRIVATE ace_core m)
+endif()
+
+# 9e. Attention throughput benchmark (manual): legacy vs builtin_attention
+add_executable(bench_attention bench_attention.c)
+if(WIN32)
+    target_link_libraries(bench_attention PRIVATE ace_core)
+else()
+    target_link_libraries(bench_attention PRIVATE ace_core m)
 endif()
 
 # 10. Bandwidth benchmark (manual)
