@@ -115,7 +115,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 
 ### 测试体系
 
-测试按职责划分为 6 个核心可执行文件和 3 个示例测试：
+测试按职责划分为 8 个核心可执行文件和 4 个示例测试：
 
 | 测试 | 说明 | 设备覆盖 |
 |------|------|----------|
@@ -124,17 +124,20 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `Kernel_Test` | 二元运算、标量参数、fill/copy、激活/数学函数、边界 guard、自定义 launch、缓存重复调用、2D/3D 索引一致性、共享内存/屏障归约 | 每设备 |
 | `Data_Type_Test` | 9 种 dtype × 15 种操作（算术、比较、SCALE 等）矩阵 | 每设备 |
 | `LLM_Kernel_Test` | RMSNorm、SwiGLU、softmax、行向量线性层；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `GEMM_Test` | 可移植 tiled GEMM（`k_gemm_tile`）：边界块、非整除尺寸、`B[K,N]` 与 `B[N,K]^T`；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `MultiDevice_Test` | 跨设备缓冲区拷贝、各设备内核执行、设备间数据互操作 | 全局（多设备） |
 | `Example_DeviceEnum` | 设备枚举示例 | 全局 |
 | `Example_UserKernels` | 用户内核示例 | 每设备 |
 | `Demo_CPP` | C++ 示例 | 每设备 |
 
-当前环境（CPU + NVIDIA CUDA + HIP + OpenCL + Vulkan）已验证 **9/9 通过**：
+当前环境（CPU + NVIDIA CUDA + HIP + OpenCL + Vulkan）已验证 **12/12 通过**：
 - `API_Test`：6/6
 - `Memory_Test`：40/40
 - `Kernel_Test`：80/80
 - `Data_Type_Test`：72/72
 - `LLM_Kernel_Test`：24/24
+- `Portability_Test`：120/120
+- `GEMM_Test`：24/24（8 设备 × 3 dtype）
 - `MultiDevice_Test`：1/1
 
 ## 示例程序
@@ -144,7 +147,8 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `example_device_enum` | 设备遍历示例 |
 | `example_user_kernels` | 用户自定义内核示例 |
 | `demo` | C++ 示例 |
-| `benchmark` | 性能基准测试 |
+| `benchmark` | 带宽基准测试 |
+| `bench_gemm` | 可移植 tiled GEMM 吞吐基准（按设备类型筛选，如 `./bin/bench_gemm HIP`） |
 
 ## 内核内建变量
 
@@ -163,6 +167,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 
 ### LLM 内核辅助函数
 
+- 可移植 tiled GEMM：`k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, trans_b)`，使用端只写一份内核代码，各后端自动选择实现（HIP FLOAT16 在 gfx906 上使用 `v_dot2_f32_f16`）。启动配置用 `ace_launch_gemm(M, N)` 生成。详见 [GEMM 设计](docs/GEMM_DESIGN.md)。
 - 类型转换：`k_to_float(x)`、`k_from_float(x)`，在 FLOAT16/BFLOAT16/整数上统一转为 FP32 累加后再写回 `T`。
 - 数学函数：`kexp`、`ksqrt`、`krsqrt`、`ktanh`、`klog`、`kpow`、`kabs`、`kmax`、`kmin`。
 - FLOAT32/FLOAT16/BFLOAT16 均可使用同一份 `ACE_KERNEL` 代码，详见 [LLM 内核开发指南](docs/LLM_GUIDE.md)。
@@ -222,6 +227,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 - [LLM 内核开发指南](docs/LLM_GUIDE.md) - LLM 常用内核模式、多设备数据搬运与限制
 - [完善路线图](docs/ROADMAP.md) - 面向 LLM 推理和多设备支持的后续计划
 - [后端状态](docs/BACKEND_STATUS.md) - 各后端实现状态和测试报告
+- [GEMM 设计与 Tensor Core 路线](docs/GEMM_DESIGN.md) - `k_gemm_tile` 接口、各后端实现与性能数据
 
 ## 许可证
 

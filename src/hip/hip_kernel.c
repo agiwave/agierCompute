@@ -22,6 +22,14 @@ static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* k
     char* hip_src = hip_translate_code(d, kernel_def->name, kernel_def->src, dtype);
     if (!hip_src) return ACE_ERROR_MEM;
 
+    /* 可选调试输出：ACE_DEBUG_KERNEL=1 时打印生成的 HIP 代码 */
+    {
+        const char* dbg = getenv("ACE_DEBUG_KERNEL");
+        if (dbg && dbg[0] && dbg[0] != '0') {
+            printf("[HIP] Generated code for %s:\n---\n%s\n---\n", kernel_def->name, hip_src);
+        }
+    }
+
     hiprtcProgram prog;
     hiprtcResult res = hiprtcCreateProgram(&prog, hip_src, kernel_def->name, 0, NULL, NULL);
     if (res != HIPRTC_SUCCESS) {

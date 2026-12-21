@@ -10,6 +10,7 @@
 #include "ace.h"
 #include "opencl_backend.h"
 #include "opencl_kernel_ops_table.h"
+#include "../ace_gemm_dsl.h"
 
 /* 原子操作前缀：OpenCL 2.x/3.0 内建 atomic_*（设备扩展检测决定可用性）。
  * 注意：atomic_add/max/min/xchg/or/and/xor 是 OpenCL 内建函数，名字与 DSL
@@ -87,6 +88,13 @@ static const char* OCL_WAVE_PREFIX_FALLBACK =
         "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:(T)0; barrier(CLK_LOCAL_MEM_FENCE); " \
         "if (LID>=_o) (w)[LID]=(w)[LID]+_t; barrier(CLK_LOCAL_MEM_FENCE); } } while(0)\n";
 
+static const char* OCL_GEMM_PREFIX =
+    "#define ACE_GEMM_SHARED __local\n"
+    "#define ACE_GEMM_SYNC barrier(CLK_LOCAL_MEM_FENCE)\n"
+    "#define ACE_GEMM_OPEN\n"
+    "#define ACE_GEMM_CLOSE\n"
+    "#define ACE_GEMM_UNROLL\n";
+
 char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = ocl_dtype_info(&dev->dtype_table, dtype);
     
@@ -103,7 +111,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
     size_t body_len = body_end - body_start - 1;
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 8192 +
+    size_t total_len = strlen(name) + body_len + 16384 +
                        strlen(type->extension) + strlen(type->k_zero);
     char* out = (char*)malloc(total_len);
 
@@ -155,7 +163,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
         "#define ACE_SHARED(type, name, count) __local type name[count]\n"
-        "%s%s",
+        "%s%s%s%s",
         type->extension,
         type->k_zero,
         type->k_one,
@@ -163,7 +171,9 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         type->name,
         conv_macros,
         OCL_ATOMIC_PREFIX,
-        dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK
+        dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
+        OCL_GEMM_PREFIX,
+        ACE_GEMM_DSL_GPU
     );
 
     /* 处理参数列表，添加 __global 限定符 */

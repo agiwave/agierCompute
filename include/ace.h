@@ -448,6 +448,23 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     return cfg;
 }
 
+/* Tiled GEMM 语义原语 k_gemm_tile 的块几何参数（五端一致）：
+ * 输出块 64x64，K 分块 16，工作组 16x16=256 线程（每线程 4x4 寄存器块）。 */
+#define ACE_GEMM_TILE_M 64
+#define ACE_GEMM_TILE_N 64
+#define ACE_GEMM_TILE_K 16
+
+/* 计算 k_gemm_tile 内核的启动配置：C[M,N] 按 64x64 块切分。 */
+static inline ace_launch_config_t ace_launch_gemm(int M, int N) {
+    ace_launch_config_t cfg = {
+        .grid = {(size_t)((N + ACE_GEMM_TILE_N - 1) / ACE_GEMM_TILE_N),
+                 (size_t)((M + ACE_GEMM_TILE_M - 1) / ACE_GEMM_TILE_M), 1},
+        .block = {16, 16, 1},
+        .shared_mem = 0
+    };
+    return cfg;
+}
+
 /* 简化宏 */
 #define ACE_1D(n) ace_launch_1d(n, 256)
 #define ACE_1D_BLOCK(n, b) ace_launch_1d(n, b)
@@ -583,6 +600,75 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
             if (LID >= _o) work[LID] = work[LID] + _t; \
             BARRIER(); \
         } \
+    } \
+    /* ---- 可移植 tiled GEMM 语义原语（五端统一） ---- \
+     * k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, tb)： \
+     * 工作组整体计算一个 64x64 输出块（grid.x 为 N 块、grid.y 为 M 块）。 \
+     * 块内 256 线程（16x16），每线程 4x4 寄存器块，K 方向 16 宽共享内存分块； \
+     * 线程块内坐标交错布局以降低共享内存 bank 冲突。 \
+     * 内部 FP32 累加，写回时转成 T。tb!=0 时 B 为 [N,K]（即 B^T）。 \
+     * 使用端无需区分后端。 */ \
+    void k_gemm_tile(const T* _acegA, const T* _acegB, T* _acegC, \
+                     int _acegM, int _acegN, int _acegK, \
+                     int _acegLda, int _acegLdb, int _acegLdc, int _acegTb) { \
+        T* _acegAs = static_cast<T*>(_ace_shared_alloc(sizeof(T) * (size_t)(64 * 17))); \
+        T* _acegBs = static_cast<T*>(_ace_shared_alloc(sizeof(T) * (size_t)(16 * 65))); \
+        if (!_acegAs || !_acegBs) return; \
+        int _acegTx = LID & 15, _acegTy = LID >> 4; \
+        int _acegBm = BID_Y * 64, _acegBn = BID_X * 64; \
+        float _acegAcc[4][4]; \
+        for (int _acegi = 0; _acegi < 4; _acegi++) \
+            for (int _acegj = 0; _acegj < 4; _acegj++) _acegAcc[_acegi][_acegj] = 0.0f; \
+        for (int _acegk0 = 0; _acegk0 < _acegK; _acegk0 += 16) { \
+            for (int _acege = 0; _acege < 4; _acege++) { \
+                int _acegix = LID + _acege * 256; \
+                int _acegr = _acegix >> 4, _acegc = _acegix & 15; \
+                int _aceggm = _acegBm + _acegr, _aceggk = _acegk0 + _acegc; \
+                _acegAs[_acegr * 17 + _acegc] = \
+                    (_aceggm < _acegM && _aceggk < _acegK) \
+                        ? _acegA[_aceggm * _acegLda + _aceggk] : K_ZERO; \
+            } \
+            if (_acegTb) { \
+                for (int _acege = 0; _acege < 4; _acege++) { \
+                    int _acegix = LID + _acege * 256; \
+                    int _acegcn = _acegix >> 4, _acegrk = _acegix & 15; \
+                    int _aceggk = _acegk0 + _acegrk, _aceggn = _acegBn + _acegcn; \
+                    T _acegv = K_ZERO; \
+                    if (_aceggk < _acegK && _aceggn < _acegN) \
+                        _acegv = _acegB[_aceggn * _acegLdb + _aceggk]; \
+                    _acegBs[_acegrk * 65 + _acegcn] = _acegv; \
+                } \
+            } else { \
+                for (int _acege = 0; _acege < 4; _acege++) { \
+                    int _acegix = LID + _acege * 256; \
+                    int _acegrk = _acegix >> 6, _acegcn = _acegix & 63; \
+                    int _aceggk = _acegk0 + _acegrk, _aceggn = _acegBn + _acegcn; \
+                    T _acegv = K_ZERO; \
+                    if (_aceggk < _acegK && _aceggn < _acegN) \
+                        _acegv = _acegB[_aceggk * _acegLdb + _aceggn]; \
+                    _acegBs[_acegrk * 65 + _acegcn] = _acegv; \
+                } \
+            } \
+            BARRIER(); \
+            for (int _acegkk = 0; _acegkk < 16; _acegkk++) { \
+                float _acega[4], _acegb[4]; \
+                for (int _acegi = 0; _acegi < 4; _acegi++) \
+                    _acega[_acegi] = k_to_float(_acegAs[(_acegTy * 4 + _acegi) * 17 + _acegkk]); \
+                for (int _acegj = 0; _acegj < 4; _acegj++) \
+                    _acegb[_acegj] = k_to_float(_acegBs[_acegkk * 65 + (_acegTx * 4 + _acegj)]); \
+                for (int _acegi = 0; _acegi < 4; _acegi++) \
+                    for (int _acegj = 0; _acegj < 4; _acegj++) \
+                        _acegAcc[_acegi][_acegj] += _acega[_acegi] * _acegb[_acegj]; \
+            } \
+            BARRIER(); \
+        } \
+        for (int _acegi = 0; _acegi < 4; _acegi++) \
+            for (int _acegj = 0; _acegj < 4; _acegj++) { \
+                int _aceggm = _acegBm + _acegTy * 4 + _acegi; \
+                int _aceggn = _acegBn + _acegTx * 4 + _acegj; \
+                if (_aceggm < _acegM && _aceggn < _acegN) \
+                    _acegC[_aceggm * _acegLdc + _aceggn] = k_from_float(_acegAcc[_acegi][_acegj]); \
+            } \
     }
 
 #define ACE_SHARED(type, name, count) \

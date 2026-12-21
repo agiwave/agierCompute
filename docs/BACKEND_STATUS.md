@@ -99,6 +99,10 @@
   - FLOAT16 使用 `__half`，BFLOAT16 使用 `__hip_bfloat16`
   - 支持标量参数、内存读写和同步，与 CUDA 后端行为一致
 - **已验证**: AMD Radeon gfx906 上全部核心测试通过
+- **GEMM (`k_gemm_tile`)**: 共享内存分块 + 4×4 寄存器块；FLOAT16 自动使用
+  `v_dot2_f32_f16`（`amd_mixed_dot`）；BFLOAT16 使用位搬运转换；gfx906 实测
+  FLOAT32 2.96~3.90 TFLOPS、FLOAT16 3.81~4.32 TFLOPS、BFLOAT16 3.11~3.73 TFLOPS
+  （`bench_gemm HIP`）；`ACE_DEBUG_KERNEL=1` 可打印生成的 HIP 源码
 
 ### OpenCL ✅
 - **编译方式**: 运行时编译
@@ -141,15 +145,17 @@
 
 ## 测试状态
 
-当前环境（CPU + NVIDIA CUDA 13.1 + AMD HIP/ROCm + OpenCL）运行 `ctest`：
-**9/9 测试通过**，核心用例按设备统计如下：
+当前环境（CPU + NVIDIA CUDA 13.1 + AMD HIP/ROCm + OpenCL + Vulkan）运行 `ctest`：
+**12/12 测试通过**，核心用例按设备统计如下：
 - `API_Test`：6/6 通过
-- `Memory_Test`：20/20 通过（5 用例 × 4 设备，含拷贝与越界检查）
-- `Kernel_Test`：40/40 通过（10 用例 × 4 设备，含 2D/3D 索引一致性、共享内存/屏障归约）
-- `Data_Type_Test`：36/36 通过（9 dtype × 4 设备，540 个 dtype/操作组合）
-- `LLM_Kernel_Test`：12/12 通过（RMSNorm/SwiGLU/softmax/matvec × FLOAT32/FLOAT16/BFLOAT16 × 4 设备）
+- `Memory_Test`：40/40 通过（含拷贝与越界检查）
+- `Kernel_Test`：80/80 通过（2D/3D 索引一致性、共享内存/屏障归约）
+- `Data_Type_Test`：72/72 通过（9 dtype × 操作矩阵）
+- `LLM_Kernel_Test`：24/24 通过（RMSNorm/SwiGLU/softmax/matvec × FLOAT32/FLOAT16/BFLOAT16）
+- `Portability_Test`：120/120 通过（warp/atomic/块归约/前缀扫描 × 8 设备）
+- `GEMM_Test`：24/24 通过（`k_gemm_tile` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `MultiDevice_Test`：1/1 通过（CPU/CUDA/OpenCL/HIP 跨设备拷贝与内核执行）
-- 示例测试：`Example_DeviceEnum`、`Example_UserKernels`、`Demo_CPP` 均通过
+- 示例测试：`Example_DeviceEnum`、`Example_UserKernels`、`Demo_CPP`、`Example_RuntimeAdvanced` 均通过
 
 > Vulkan 后端已在当前环境构建并验证：9/9 测试通过（使用本地安装的 `libvulkan-dev` + `libshaderc-dev`；官方 apt 包同样适用）。
 
@@ -230,7 +236,13 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.2.1 (最新)
+### v1.3.0 (最新)
+- ✅ 新增可移植 tiled GEMM 语义原语 `k_gemm_tile` 与 `ace_launch_gemm(M, N)`，五端统一
+- ✅ HIP FLOAT16 路径在 gfx906 使用 `v_dot2_f32_f16`；BFLOAT16 位搬运转换；unroll 2 抑制寄存器溢出
+- ✅ 新增 `GEMM_Test`、`bench_gemm` 性能基准与 `docs/GEMM_DESIGN.md`
+- ✅ HIP 后端支持 `ACE_DEBUG_KERNEL=1` 打印生成代码
+
+### v1.2.1
 - ✅ 新增 `ACE_SHARED` 共享内存与可移植 `BARRIER()`：CUDA/HIP/OpenCL/CPU 全部支持
 - ✅ CPU 检测到共享内存/屏障内核时自动切换块级 OpenMP 调度（调度细节留在 CPU 后端）
 - ✅ GPU 后端参数上限从 16 提升到 32，并检查 OpenCL `clSetKernelArg` 错误

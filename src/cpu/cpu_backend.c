@@ -180,7 +180,8 @@ static ace_error_t cpu_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
     int needs_block = 0;
     if (kernel_def->src) {
         needs_block = (strstr(kernel_def->src, "BARRIER(") != NULL) ||
-                      (strstr(kernel_def->src, "ACE_SHARED(") != NULL);
+                      (strstr(kernel_def->src, "ACE_SHARED(") != NULL) ||
+                      (strstr(kernel_def->src, "k_gemm_tile(") != NULL);
     }
     cpu_dispatch_set_blocked(needs_block);
     ace_error_t err = kernel_def->cpu_launch((ace_dtype_t)kernel_def->dtype, cfg, args, sizes, n);

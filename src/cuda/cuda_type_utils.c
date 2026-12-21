@@ -11,6 +11,7 @@
 #include "ace.h"
 #include "cuda_backend.h"
 #include "cuda_kernel_ops_table.h"
+#include "../ace_gemm_dsl.h"
 
 /* 原子操作前缀：T 为内核 dtype 别名，ATOMIC 为对应的原子内建函数 */
 static const char* CUDA_ATOMIC_PREFIX =
@@ -58,6 +59,13 @@ static const char* CUDA_WAVE_PREFIX =
         "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:(T)0; __syncthreads(); " \
         "if (LID>=_o) (w)[LID]=(w)[LID]+_t; __syncthreads(); } } while(0)\n";
 
+static const char* CUDA_GEMM_PREFIX =
+    "#define ACE_GEMM_SHARED __shared__\n"
+    "#define ACE_GEMM_SYNC __syncthreads()\n"
+    "#define ACE_GEMM_OPEN do {\n"
+    "#define ACE_GEMM_CLOSE } while(0)\n"
+    "#define ACE_GEMM_UNROLL _Pragma(\"unroll 2\")\n";
+
 char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = cuda_dtype_info(&dev->dtype_table, dtype);
     
@@ -73,7 +81,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
     size_t body_len = body_end - body_start - 1;
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 8192 +
+    size_t total_len = strlen(name) + body_len + 16384 +
                        strlen(type->headers) + strlen(type->k_zero);
     char* out = (char*)malloc(total_len);
 
@@ -125,7 +133,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s"
+        "%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -135,6 +143,8 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         conv_macros,
         CUDA_ATOMIC_PREFIX,
         CUDA_WAVE_PREFIX,
+        CUDA_GEMM_PREFIX,
+        ACE_GEMM_DSL_GPU,
         name, strchr(src, '(')
     );
 

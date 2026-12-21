@@ -344,6 +344,30 @@ static const char* VK_WAVE_PREFIX =
         "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:T(0); ace_barrier(); " \
         "if (LID>=_o) (w)[LID]=(w)[LID]+_t; ace_barrier(); } } while(false)\n";
 
+/* 可移植 tiled GEMM 语义原语（GLSL 降级路径）：
+ * 无共享内存分块，直接按 block 输出块从全局缓冲区读取并累加。
+ * 结果正确，性能用于功能验证；高性能路径见 CUDA/HIP/OpenCL 共享内存分块。 */
+static const char* VK_GEMM_PREFIX =
+    "#define k_gemm_tile(A_, B_, C_, M_, N_, K_, lda_, ldb_, ldc_, tb_) do { \\\n"
+    "    int _acegM = int(M_); int _acegN = int(N_); int _acegK = int(K_); \\\n"
+    "    int _acegLda = int(lda_); int _acegLdb = int(ldb_); int _acegLdc = int(ldc_); \\\n"
+    "    int _acegTb = int(tb_); \\\n"
+    "    int _acegBm = BID_Y * 64; int _acegBn = BID_X * 64; \\\n"
+    "    for (int _acege = LID; _acege < 4096; _acege += BSIZE) { \\\n"
+    "        int _acegi = _acege / 64; int _acegj = _acege - _acegi * 64; \\\n"
+    "        int _aceggm = _acegBm + _acegi; int _aceggn = _acegBn + _acegj; \\\n"
+    "        if (_aceggm < _acegM && _aceggn < _acegN) { \\\n"
+    "            float _acegAcc = 0.0; \\\n"
+    "            for (int _acegk = 0; _acegk < _acegK; _acegk++) { \\\n"
+    "                float _acegav = k_to_float(A_[_aceggm * _acegLda + _acegk]); \\\n"
+    "                if (_acegTb != 0) { _acegAcc += _acegav * k_to_float(B_[_aceggn * _acegLdb + _acegk]); } \\\n"
+    "                else { _acegAcc += _acegav * k_to_float(B_[_acegk * _acegLdb + _aceggn]); } \\\n"
+    "            } \\\n"
+    "            C_[_aceggm * _acegLdc + _aceggn] = k_from_float(_acegAcc); \\\n"
+    "        } \\\n"
+    "    } \\\n"
+    "} while(false)\n";
+
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
                            ace_dtype_t dtype, int* n_buffers, int* n_scalars) {
     (void)name;
@@ -554,7 +578,8 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     /* 构建基础 GLSL 代码 */
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(type->extensions) + strlen(type->type_def) + strlen(shared_decls) +
-                 strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext);
+                 strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
+                 strlen(VK_GEMM_PREFIX);
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
@@ -563,6 +588,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s" /* atomic_ext */
         "%s" /* atomic_prefix */
         "%s" /* VK_WAVE_PREFIX */
+        "%s" /* VK_GEMM_PREFIX */
         "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n"
         "#define T %s\n" /* type->name */
         "%s" /* type->type_def */
@@ -629,6 +655,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         atomic_ext,
         atomic_prefix,
         VK_WAVE_PREFIX,
+        VK_GEMM_PREFIX,
         type->name,
         type->type_def,
         buffers,

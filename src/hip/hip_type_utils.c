@@ -10,6 +10,7 @@
 #include "ace.h"
 #include "hip_backend.h"
 #include "hip_kernel_ops_table.h"
+#include "../ace_gemm_dsl.h"
 
 /* 原子操作前缀：HIP 的原子内建与 CUDA 同名（atomicAdd 等） */
 static const char* HIP_ATOMIC_PREFIX =
@@ -57,6 +58,28 @@ static const char* HIP_WAVE_PREFIX =
         "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:(T)0; __syncthreads(); " \
         "if (LID>=_o) (w)[LID]=(w)[LID]+_t; __syncthreads(); } } while(0)\n";
 
+static const char* HIP_GEMM_PREFIX =
+    "#include <hip/hip_bf16.h>\n"
+    /* BF16 <-> FP32 快速路径：gfx906 无原生 BF16，位搬运比库类型转换快数倍 */
+    "static __device__ inline float ace_bf16_to_f32(__hip_bfloat16 v) {\n"
+    "    __hip_bfloat16_raw r = v;\n"
+    "    union { unsigned int u; float f; } c;\n"
+    "    c.u = ((unsigned int)r.x) << 16;\n"
+    "    return c.f;\n"
+    "}\n"
+    "static __device__ inline __hip_bfloat16 ace_f32_to_bf16(float f) {\n"
+    "    union { unsigned int u; float f; } c;\n"
+    "    c.f = f;\n"
+    "    __hip_bfloat16_raw r;\n"
+    "    r.x = (unsigned short)(c.u >> 16);\n"
+    "    return __hip_bfloat16(r);\n"
+    "}\n"
+    "#define ACE_GEMM_SHARED __shared__\n"
+    "#define ACE_GEMM_SYNC __syncthreads()\n"
+    "#define ACE_GEMM_OPEN do {\n"
+    "#define ACE_GEMM_CLOSE } while(0)\n"
+    "#define ACE_GEMM_UNROLL _Pragma(\"unroll 2\")\n";
+
 char* hip_translate_code(const hip_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = hip_dtype_info(&dev->dtype_table, dtype);
 
@@ -71,7 +94,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
 
     size_t body_len = body_end - body_start - 1;
 
-    size_t total_len = strlen(name) + body_len + 8192 +
+    size_t total_len = strlen(name) + body_len + 24576 +
                        strlen(type->headers) + strlen(type->k_zero);
     char* out = (char*)malloc(total_len);
 
@@ -123,7 +146,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s"
+        "%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -133,6 +156,8 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         conv_macros,
         HIP_ATOMIC_PREFIX,
         HIP_WAVE_PREFIX,
+        HIP_GEMM_PREFIX,
+        (dtype == ACE_DTYPE_FLOAT16) ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU,
         name, strchr(src, '(')
     );
 

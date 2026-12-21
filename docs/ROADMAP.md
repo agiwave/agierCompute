@@ -2,6 +2,17 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.3.0）
+
+- 新增可移植 tiled GEMM 语义原语 `k_gemm_tile` 与启动辅助 `ace_launch_gemm(M,N)`：
+  使用端一份 `ACE_KERNEL` 源码，五端自动适配
+  - 块几何 64×64×16、每线程 4×4 寄存器块、FP32 累加、任意边界处理
+  - 支持 `B[K,N]` 与 `B[N,K]^T`（LLM 投影权重布局）
+  - HIP FLOAT16 路径使用 gfx906 `v_dot2_f32_f16`（`amd_mixed_dot`）
+  - HIP BFLOAT16 使用位移转换替代软件库转换，并修正 K 循环展开导致的累加器溢出
+  - 新增 `GEMM_Test`（24/24）与 `bench_gemm` 吞吐基准；gfx906 实测 3.0~4.3 TFLOPS
+  - 设计文档 `docs/GEMM_DESIGN.md`（含 Tensor Core / rocWMMA 接入路线）
+
 ## 已完成（v1.2.1）
 
 - `ACE_SHARED(type, name, count)` 与 `BARRIER()`：CUDA/HIP/OpenCL/CPU 块内共享内存和屏障；CPU 自动切换块级 OpenMP 调度
@@ -19,15 +30,20 @@
 
 ## 下一阶段：高级内核能力与性能优化
 
-1. **块内归约与 GEMM 基础**
-   - 用 `ACE_SHARED`/`BARRIER()` 增加可复用的块内归约写法，并重写 RMSNorm/softmax 的行并行版本。
-   - 在测试中实现 tiled GEMM（FP32/FP16/BF16/INT8 累加），验证多级分块和边界处理。
-   - 为 QKV 投影、SwiGLU、MoE expert 矩阵乘提供可复用内核写法。
-2. **warp/子组与向量化**
-   - 增加可移植的 warp/subgroup shuffle、atomic、向量访存（float4/half2 等）封装。
-   - 增加每核编译选项和特化变体（tile 大小、unroll、fast-math），缓存键包含编译配置。
-   - 为 CUDA/HIP Tensor Core/rocWMMA 以及 OpenCL 向量类型预留后端扩展入口。
-3. **CPU 块级调度性能**
+1. **GEMM 性能深化（按后端自动选择，保持使用端不变）**
+   - 大线程块（8×4/8×8 分块）与寄存器预算控制，配合双缓冲/异步加载（CUDA cp.async、HIP 向量加载）。
+   - CUDA Tensor Core 路径（sm_70+ WMMA/MMA，sm_80+ BF16/TF32）。
+   - AMD MFMA / rocWMMA 路径（gfx908+ 自动启用；gfx906 继续使用 `v_dot2_f32_f16`）。
+   - INT8/INT4 量化 GEMM：HIP `v_dot4_i32_i8` 与反量化加载辅助。
+   - 混合输出 dtype（BF16/FP16 输入 + FP32 输出或反向）与 epilogue 融合（bias/激活/量化）。
+   - 小 M 形状（decode/GEMV）与 split-K/Stream-K 支持。
+2. **块内归约与 LLM 内核**
+   - 用已提供的 `k_reduce_sum`/`k_prefix_scan` 重写 RMSNorm/softmax 的行并行版本。
+   - 为 QKV 投影、SwiGLU、MoE expert 矩阵乘提供基于 `k_gemm_tile` 的可复用内核写法。
+3. **OpenCL/Vulkan 补齐**
+   - Vulkan 共享内存分块 GEMM 路径（替换当前全局内存降级实现）。
+   - OpenCL 动态本地内存与 FP16 向量化优化。
+4. **CPU 块级调度性能**
    - 避免每个 block 重建 OpenMP 线程组；支持持久线程池、线程数与 block 大小匹配策略。
    - CPU 向量化与原生 FP16/BF16 计算路径。
 

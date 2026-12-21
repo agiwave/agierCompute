@@ -46,10 +46,10 @@ void hip_dtype_table_init(hip_dtype_table_t* table) {
         .dtype = ACE_DTYPE_BFLOAT16, .name = "__hip_bfloat16",
         .headers = "#include <hip/hip_bf16.h>\n",
         .type_def = "",
-        .k_zero = "#define K_ZERO __float2bfloat16(0.0f)",
-        .k_one = "#define K_ONE __float2bfloat16(1.0f)",
-        .k_neg_one = "#define K_NEG_ONE __float2bfloat16(-1.0f)",
-        .fn_to_f32 = "__bfloat162float", .fn_from_f32 = "__float2bfloat16",
+        .k_zero = "#define K_ZERO ace_f32_to_bf16(0.0f)",
+        .k_one = "#define K_ONE ace_f32_to_bf16(1.0f)",
+        .k_neg_one = "#define K_NEG_ONE ace_f32_to_bf16(-1.0f)",
+        .fn_to_f32 = "ace_bf16_to_f32", .fn_from_f32 = "ace_f32_to_bf16",
         .size = 2, .needs_emulation = 0
     };
     table->entries[ACE_DTYPE_INT8] = (dtype_info_t){

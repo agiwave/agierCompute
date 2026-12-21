@@ -101,6 +101,39 @@ ACE_KERNEL(matvec_row,
 
 以上内核在 `tests/test_llm_kernels.c` 中覆盖 FLOAT32/FLOAT16/BFLOAT16 × CPU/CUDA/OpenCL/HIP。
 
+## 2.5 可移植 tiled GEMM（`k_gemm_tile`）
+
+GEMM 是 LLM 推理的核心算子。使用端只需在 `ACE_KERNEL` 内核中调用语义化原语，
+不需要区分 CPU/CUDA/HIP/OpenCL/Vulkan，后端会自动选择实现（HIP FLOAT16 使用
+gfx906 的 `v_dot2_f32_f16`）：
+
+```cpp
+ACE_KERNEL(gemm_tiled,
+    void gemm_tiled(int M, int N, int K, T* A, T* B, T* C,
+                    int lda, int ldb, int ldc, int tb) {
+        k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, tb);
+    }
+)
+```
+
+```c
+int aM = M, aN = N, aK = K, lda = K, ldb = tb ? K : N, ldc = N, atb = tb;
+void* args[] = {&aM, &aN, &aK, bA, bB, bC, &lda, &ldb, &ldc, &atb};
+int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0,
+               sizeof(int), sizeof(int), sizeof(int), sizeof(int)};
+ace_launch_config_t cfg = ace_launch_gemm(M, N);
+ace_kernel_launch(dev, _ace_get_gemm_tiled(), dtype, &cfg, args, sizes, 10);
+```
+
+约定：
+
+- 块几何固定为 BM=64、BN=64、BK=16，工作组 (16,16,1)=256 线程；
+  使用 `ace_launch_gemm(M, N)` 即可得到正确配置。
+- `tb=0` 时 `B[K,N]`；`tb!=0` 时 `B[N,K]^T`（LLM 权重 `W[N,K]` 的常用布局）。
+- 内部 FP32 累加，写回时转换为 `T`；支持任意边界（M/N/K 非 64/16 倍数）。
+- 每线程 4×4 寄存器块；K 内层使用 `unroll 2` 控制寄存器压力。
+- 性能数据与 Tensor Core/rocWMMA 接入方案见 [GEMM 设计](GEMM_DESIGN.md)。
+
 ## 3. 1D/2D/3D 索引语义
 
 所有后端现在使用同一套坐标定义：
@@ -147,7 +180,7 @@ ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size);
 ## 5. 当前限制与注意事项
 
 - **共享内存与屏障**：已支持 `ACE_SHARED(type, name, count)` 和 `BARRIER()`，覆盖 CUDA/HIP/OpenCL/CPU。CPU 后端在检测到这两个原语时自动切换为块级调度（每个 block 用 OpenMP 线程组执行，默认共享缓冲区 256KB，可用 `cfg.shared_mem` 调整）；未启用 OpenMP 构建的 CPU 后端会返回错误。OpenCL 动态本地内存和 Vulkan 共享内存仍需后续补齐。
-- **warp/子组原语与 Tensor Core**：尚未提供 `__shfl_*`、WMMA/MMA、subgroup、atomic 等可移植封装；若 strata 内核依赖这些高级指令，需要后续增加跨后端操作表或后端专用内核入口。
+- **warp/子组原语与 Tensor Core**：`k_wave_size/k_shuffle/k_ballot` 等可移植封装与原子操作已提供（见 `test_portability.c`）；GEMM 的 Tensor Core/rocWMMA 路径按“后端自动选择、使用端无感”的原则实现，当前已有 HIP gfx906 的 `v_dot2_f32_f16` 路径，CUDA WMMA 与 AMD MFMA/rocWMMA 见 [GEMM 设计](GEMM_DESIGN.md)。
 - **Vulkan**：当前环境已构建并验证（`libvulkan-dev` + `libshaderc-dev`）；`ACE_SHARED`/`BARRIER()` 仍需后续补齐。
 - **OpenCL FP16**：设备不支持 `cl_khr_fp16` 时使用 `ushort` 模拟转换，性能和精度不同于原生 FP16。
 - **异步/流**：现有多数后端调用后会同步等待；高吞吐流水线需要后续的 stream/event 支持。

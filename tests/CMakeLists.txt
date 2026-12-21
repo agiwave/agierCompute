@@ -24,6 +24,8 @@ set_source_files_properties(
     test_multidevice.c
     test_llm_kernels.c
     test_portability.c
+    test_gemm.c
+    bench_gemm.c
     benchmark.c
     PROPERTIES LANGUAGE CXX
 )
@@ -76,7 +78,23 @@ else()
     target_link_libraries(test_portability PRIVATE ace_core ace_test m)
 endif()
 
-# 8. Bandwidth benchmark (manual)
+# 8. Portable tiled GEMM (compiled as C++)
+add_executable(test_gemm test_gemm.c)
+if(WIN32)
+    target_link_libraries(test_gemm PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_gemm PRIVATE ace_core ace_test m)
+endif()
+
+# 9. GEMM throughput benchmark (manual)
+add_executable(bench_gemm bench_gemm.c)
+if(WIN32)
+    target_link_libraries(bench_gemm PRIVATE ace_core)
+else()
+    target_link_libraries(bench_gemm PRIVATE ace_core m)
+endif()
+
+# 10. Bandwidth benchmark (manual)
 add_executable(benchmark benchmark.c)
 if(WIN32)
     target_link_libraries(benchmark PRIVATE ace_core)
@@ -109,6 +127,9 @@ set_tests_properties(MultiDevice_Test PROPERTIES LABELS "Core;MultiDevice" TIMEO
 add_test(NAME Portability_Test COMMAND test_portability)
 set_tests_properties(Portability_Test PROPERTIES LABELS "Core;Portability" TIMEOUT 300)
 
+add_test(NAME GEMM_Test COMMAND test_gemm)
+set_tests_properties(GEMM_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
+
 # =============================================================================
 # Custom targets
 # =============================================================================
@@ -121,7 +142,7 @@ add_custom_target(test-quick
 
 add_custom_target(test-all
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice test_portability
+    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice test_portability test_gemm
     COMMENT "Running all tests..."
 )
 
