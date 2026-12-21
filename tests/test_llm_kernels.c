@@ -836,7 +836,7 @@ static int run_rope(ace_device_t dev, const llm_cfg_t* cfg, int mode) {
 /* GDN step reference: one value head h, state (S,h_v,S) in (i,h,j) layout,
  * q/k (h_k,S) L2-normalised, v (h_v,S), gate/beta (h_v,).  Mirrors the kernel
  * arithmetic exactly (decay BEFORE rank-1 update, readout from updated state). */
-static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode, int use_prim, int S_val) {
+static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode, int mode, int S_val) {
     const int S = S_val, h_k = 2, h_v = 4;
     const int qk_elems = h_k * S;
     const int v_elems = h_v * S;
@@ -900,10 +900,19 @@ static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode, i
     int aS = S, aHK = h_k, aHV = h_v, aPair = pair_mode;
     void* args[] = {&aS, &aHK, &aHV, &aPair, bq, bk, bv, bg, bb, bst, bo};
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
-    if (use_prim) {
+    if (mode == 1) {
         ace_launch_config_t cfgp = ace_launch_gdn_step(h_v, S);
         ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_llm_gdn_step_prim(), cfg->dtype,
                                          &cfgp, args, sizes, 11) == ACE_OK);
+    } else if (mode == 2) {
+        /* 内置内核：inline 友好封装，使用者无需组 args / 区分设备 */
+        ACE_TEST_CHECK(ace_builtin_gdn_step(dev, cfg->dtype, S, h_k, h_v, pair_mode,
+                                            bq, bk, bv, bg, bb, bst, bo) == ACE_OK);
+    } else if (mode == 3) {
+        /* 内置内核：直接用 ACE_INVOKE 调用，与普通内核写法完全一致 */
+        ACE_TEST_CHECK(ACE_INVOKE(dev, builtin_gdn_step, cfg->dtype, (size_t)v_elems,
+                                  S, h_k, h_v, pair_mode,
+                                  bq, bk, bv, bg, bb, bst, bo) == ACE_OK);
     } else {
         ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_gdn_step(), cfg->dtype,
                                          (size_t)v_elems, args, sizes, 11) == ACE_OK);
@@ -912,10 +921,12 @@ static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode, i
     ACE_TEST_CHECK(ace_buffer_read(bst, hst, st_bytes) == ACE_OK);
 
     /* Host reference: same op order, FP32 throughout. */
-    float qf[256], kf[256], vf[256];  /* h_k*S<=256, h_v*S<=256 */
+    float qf[2048], kf[2048], vf[2048];
     for (int i = 0; i < h_k * S; i++) qf[i] = host_read(hq, i, cfg);
     for (int i = 0; i < h_k * S; i++) kf[i] = host_read(hk, i, cfg);
     for (int i = 0; i < h_v * S; i++) vf[i] = host_read(hv, i, cfg);
+    const char* mode_tag = (mode == 1) ? "_prim" : (mode == 2) ? "_builtin" :
+                           (mode == 3) ? "_builtin_invoke" : "";
     float rsqrtS = 1.0f / sqrtf((float)S);
     int failed = 0;
     for (int h = 0; h < h_v && !failed; h++) {
@@ -941,14 +952,14 @@ static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode, i
             float actual_o = host_read(ho, h * S + j, cfg);
             if (fabsf(actual_o - expect_o) > cfg->tolerance * 6.0f) {
                 ace_test_failf(__FILE__, __LINE__, "%s gdn_step%s o[%d,%d]: %g vs %g",
-                               cfg->name, use_prim ? "_prim" : "", h, j, actual_o, expect_o);
+                               cfg->name, mode_tag, h, j, actual_o, expect_o);
                 failed = 1;
             }
             for (int i = 0; i < S && !failed; i++) {
                 int si = (i * h_v + h) * S + j;
                 if (fabsf(hst[si] - hst_ref[si]) > cfg->tolerance * 6.0f) {
                     ace_test_failf(__FILE__, __LINE__, "%s gdn_step%s state[%d,%d,%d]: %g vs %g",
-                                   cfg->name, use_prim ? "_prim" : "", i, h, j, hst[si], hst_ref[si]);
+                                   cfg->name, mode_tag, i, h, j, hst[si], hst_ref[si]);
                     failed = 1;
                 }
             }
@@ -1102,6 +1113,16 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     rc = run_gdn_step(dev, cfg, 0, 1, 32);   /* prim, Qwen4 grouped pairing */
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gdn_step(dev, cfg, 1, 1, 32);   /* prim, GGUF modulo pairing */
+    if (rc != ACE_TEST_PASS) return rc;
+    /* 内置内核：所有后端都实现（CPU 为等价模拟），调用方不区分设备。
+     * S=128 覆盖 Qwen4 典型形状；S=160 覆盖 S>128 的通用路径。 */
+    rc = run_gdn_step(dev, cfg, 0, 2, 128);  /* builtin inline wrapper, Qwen4 grouped */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_step(dev, cfg, 1, 2, 128);  /* builtin inline wrapper, GGUF modulo */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_step(dev, cfg, 0, 3, 32);   /* builtin via ACE_INVOKE */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_step(dev, cfg, 1, 3, 160);  /* builtin S>128 generic path */
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gdn_conv(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;

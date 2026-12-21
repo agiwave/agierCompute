@@ -104,6 +104,11 @@ ace_error_t ocl_finish(void* dev);
 ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
                                ace_launch_config_t* cfg, void** args, size_t* sizes, int n);
 
+/* 后端内置内核入口（opencl_builtin_kernels.c） */
+ace_error_t ocl_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs);
+
 #endif /* OPENCL_AVAILABLE */
 
 #endif /* OPENCL_BACKEND_H */

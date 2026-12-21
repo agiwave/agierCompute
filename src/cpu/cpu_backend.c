@@ -246,4 +246,11 @@ static ace_backend_ops_t cpu_ops = {
     .events = &cpu_event_ops,
 };
 
+/* 内置内核注册入口（cpu_builtin_kernels.c） */
+void cpu_register_builtin_kernels(void);
+
+ACE_BACKEND_API void ace_backend_init_extra(void) {
+    cpu_register_builtin_kernels();
+}
+
 ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_CPU, "CPU", &cpu_ops)

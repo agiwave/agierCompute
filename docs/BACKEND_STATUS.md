@@ -296,7 +296,24 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.7.1 (最新)
+### v1.8.0 (最新)
+- ✅ 新增后端内置高性能内核（built-in kernels）机制：核心只保留内核名表与
+  `(backend, kernel_name)` 分发（`ace_builtin_kernel`），不持有任何实现源码；
+  各后端在 `ace_backend_init_extra()` 中用内部接口 `ace_builtin_register()` 注册。
+  内置内核缺实现时直接报 `ACE_ERROR_BACKEND`，不隐式回退 JIT；不提供查询设备
+  支持情况的公共 API，使用端无需了解后端差异。
+- ✅ 首个内置内核 `builtin_gdn_step`：使用端可用 `ACE_INVOKE(dev, builtin_gdn_step, ...)`
+  或 inline 封装 `ace_builtin_gdn_step(...)`。五端全部实现：CPU 等价模拟；
+  CUDA/HIP 构建期静态编译（nvcc fatbin / hipcc hsaco 多架构嵌入后端库，
+  运行时 `cuModuleLoadData` / `hipModuleLoadData`，完全绕开 NVRTC/HIPRTC）；
+  OpenCL/Vulkan 复用 row-group DSL（S≤128）与串行源码（S>128）。
+- ✅ 内置内核采用合并访存 row-group 几何（block=(32,8)，`grid=(h_v,ceil(S/32))`），
+  S≤128 寄存器快速路径、S>128 两遍扫描通用路径。`bench_gdn_step` 新增 builtin 对比：
+  CUDA FP32 339 vs 114 GB/s（约 3x），HIP 152 vs 130 GB/s（约 1.17x），OpenCL 持平。
+- ✅ `test_llm_kernels` 扩展 builtin 覆盖（inline 封装 ×2 pairing、`ACE_INVOKE`、
+  S=32/160）：`ACE_LLM_GDN_ONLY=1` 24/24 通过；`ctest` 仍为 15/20，5 项失败与基线一致。
+
+### v1.7.1
 - ✅ 新增 `k_gdn_step` 语义原语（五端统一，使用端一行调用）：row-group 并行
   （CB=32/RG=8，block=256，`grid=(h_v,ceil(S/32))`），每线程 ≤16 个 state 寄存器，
   `work[256]` 共享内存归约；去掉 delta 广播屏障，每 row-group 独立重算 delta。

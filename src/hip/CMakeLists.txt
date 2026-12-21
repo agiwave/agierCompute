@@ -60,6 +60,7 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         hip_type_utils.c
         hip_dtype_table.c
         hip_kernel_ops_table.c
+        hip_builtin_kernels.c
     )
 
     target_include_directories(ace_be_hip
@@ -79,6 +80,53 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
 
     get_filename_component(HIP_LIBRARY_DIR "${HIP_RUNTIME_LIBRARY}" DIRECTORY)
     set(_hip_rpath_dirs "${HIP_LIBRARY_DIR}")
+
+    # 内置内核静态编译：若找到 hipcc，则在构建期把 hip_builtin_gdn_step.cpp
+    # 编译为多架构 hsaco 并嵌入 libace_be_hip.so，运行时直接 hipModuleLoadData，
+    # 不走 HIPRTC。找不到 hipcc 时退回后端自有源码的 HIPRTC 路径（仍为后端实现）。
+    find_program(HIPCC_EXECUTABLE NAMES hipcc
+        HINTS
+            ${HIP_INCLUDE_DIR}/../bin
+            ${HIP_ROOT_DIR}
+            ${HIP_ROOT_DIR}/bin
+            $ENV{ROCM_PATH}
+            $ENV{ROCM_PATH}/bin
+            $ENV{HIP_PATH}
+            $ENV{HIP_PATH}/bin
+            /opt/rocm
+            /opt/rocm/bin
+            /usr/local
+            /usr/local/bin
+    )
+    if(HIPCC_EXECUTABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gdn_step.cpp")
+        set(HIP_BUILTIN_HSACO "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gdn_step.hsaco")
+        set(HIP_BUILTIN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gdn_step_hsaco.h")
+        add_custom_command(
+            OUTPUT "${HIP_BUILTIN_HEADER}"
+            COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
+                --offload-arch=gfx906
+                --offload-arch=gfx908
+                --offload-arch=gfx90a
+                -o "${HIP_BUILTIN_HSACO}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gdn_step.cpp"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${HIP_BUILTIN_HSACO}"
+                "-DOUTPUT=${HIP_BUILTIN_HEADER}"
+                "-DSYMBOL=g_hip_builtin_gdn_step_hsaco"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gdn_step.cpp"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling HIP builtin GDN kernel (hsaco)"
+            VERBATIM
+        )
+        target_sources(ace_be_hip PRIVATE "${HIP_BUILTIN_HEADER}")
+        target_include_directories(ace_be_hip PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+        target_compile_definitions(ace_be_hip PRIVATE ACE_HIP_STATIC_BUILTIN=1)
+        message(STATUS "HIP static builtin kernels: enabled (${HIPCC_EXECUTABLE})")
+    else()
+        message(STATUS "hipcc not found - HIP builtin kernels use HIPRTC source path")
+    endif()
 
     if(HIPRTC_INCLUDE_DIR AND HIPRTC_LIBRARY)
         target_include_directories(ace_be_hip PRIVATE ${HIPRTC_INCLUDE_DIR})

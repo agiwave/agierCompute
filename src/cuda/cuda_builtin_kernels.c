@@ -1,0 +1,197 @@
+/**
+ * @file cuda_builtin_kernels.c
+ * @brief CUDA 后端内置高性能内核
+ *
+ * 内置内核由后端提供实现，调用方仍通过 ACE_INVOKE / ace_kernel_invoke 或
+ * include/ace.h 的 inline 封装使用，不区分设备类型。这里不写"用户内核"：
+ * 源码由后端持有，按 NVIDIA wave32 使用 warp shuffle 归约，避免共享内存与
+ * 块内屏障。
+ */
+#include "cuda_backend.h"
+
+#include <string.h>
+
+#ifdef CUDA_AVAILABLE
+
+/*
+ * GDN step：一个 warp(32 lane) 处理一个 value 列，lane 处理 S/32 个 state 行。
+ * block = (32, 4)：每个 block 的 4 个 warp 分别处理相邻的 4 列，grid.y 覆盖
+ * S/128 个列块。S<=128 时每 lane 持 4 行 state 寄存器（快速路径）；S>128 时
+ * 走两遍扫描的通用路径，保证任意 S 都有实现、无形状例外。
+ *
+ * 参数 ABI 与 ACE_KERNEL(builtin_gdn_step, ...) 完全一致：
+ *   S, h_k, h_v, pair_mode, q, k, v, gate, beta, state, o
+ */
+static const char* CUDA_BUILTIN_GDN_STEP_SRC =
+    "void builtin_gdn_step(int S, int h_k, int h_v, int pair_mode, \n"
+    "                      T* q, T* k, T* v, \n"
+    "                      float* gate, float* beta, \n"
+    "                      float* state, T* o) { \n"
+    "    int head = blockIdx.x; \n"
+    "    int lane = threadIdx.x; \n"
+    "    int warp = threadIdx.y; \n"
+    "    int col = blockIdx.y * 4 + warp; \n"
+    "    if (head >= h_v) return; \n"
+    "    int valid = col < S; \n"
+    "    int qh = (pair_mode == 0) ? (head / (h_v / h_k)) : (head % h_k); \n"
+    "    float g = kexp(gate[head]); \n"
+    "    float b = beta[head]; \n"
+    "    float sk = 0.0f; \n"
+    "    float ov = 0.0f; \n"
+    "    if (S <= 128) { \n"
+    "        float s[4]; \n"
+    "        #pragma unroll \n"
+    "        for (int r = 0; r < 4; r++) { \n"
+    "            int i = lane + r * 32; \n"
+    "            s[r] = (valid && i < S) ? state[((i * h_v) + head) * S + col] : 0.0f; \n"
+    "        } \n"
+    "        #pragma unroll \n"
+    "        for (int r = 0; r < 4; r++) { \n"
+    "            int i = lane + r * 32; \n"
+    "            if (valid && i < S) sk += (s[r] * g) * k_to_float(k[qh * S + i]); \n"
+    "        } \n"
+    "        #pragma unroll \n"
+    "        for (int off = 16; off > 0; off >>= 1) \n"
+    "            sk += __shfl_down_sync(0xffffffffu, sk, off); \n"
+    "        sk = __shfl_sync(0xffffffffu, sk, 0); \n"
+    "        float d = ((valid ? k_to_float(v[head * S + col]) : 0.0f) - sk) * b; \n"
+    "        #pragma unroll \n"
+    "        for (int r = 0; r < 4; r++) { \n"
+    "            int i = lane + r * 32; \n"
+    "            if (valid && i < S) { \n"
+    "                float kk = k_to_float(k[qh * S + i]); \n"
+    "                float si = s[r] * g + kk * d; \n"
+    "                state[((i * h_v) + head) * S + col] = si; \n"
+    "                ov += si * k_to_float(q[qh * S + i]); \n"
+    "            } \n"
+    "        } \n"
+    "    } else { \n"
+    "        for (int i = lane; i < S; i += 32) { \n"
+    "            if (valid) \n"
+    "                sk += (state[((i * h_v) + head) * S + col] * g) \n"
+    "                    * k_to_float(k[qh * S + i]); \n"
+    "        } \n"
+    "        #pragma unroll \n"
+    "        for (int off = 16; off > 0; off >>= 1) \n"
+    "            sk += __shfl_down_sync(0xffffffffu, sk, off); \n"
+    "        sk = __shfl_sync(0xffffffffu, sk, 0); \n"
+    "        float d = ((valid ? k_to_float(v[head * S + col]) : 0.0f) - sk) * b; \n"
+    "        for (int i = lane; i < S; i += 32) { \n"
+    "            if (valid) { \n"
+    "                float kk = k_to_float(k[qh * S + i]); \n"
+    "                int off = ((i * h_v) + head) * S + col; \n"
+    "                float si = state[off] * g + kk * d; \n"
+    "                state[off] = si; \n"
+    "                ov += si * k_to_float(q[qh * S + i]); \n"
+    "            } \n"
+    "        } \n"
+    "    } \n"
+    "    #pragma unroll \n"
+    "    for (int off = 16; off > 0; off >>= 1) \n"
+    "        ov += __shfl_down_sync(0xffffffffu, ov, off); \n"
+    "    if (lane == 0 && valid) \n"
+    "        o[head * S + col] = k_from_float(ov * krsqrt((float)S)); \n"
+    "} \n";
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+#include "cuda_builtin_gdn_step_fatbin.h"
+
+/* 静态编译的 fatbin 按设备缓存模块与函数句柄（CUmodule 属于创建它的 context）。 */
+typedef struct {
+    void* dev;
+    CUmodule module;
+    CUfunction f32, f16, bf16;
+} cuda_static_gdn_t;
+
+#define MAX_CUDA_STATIC_DEVS 16
+static cuda_static_gdn_t g_cuda_static_gdn[MAX_CUDA_STATIC_DEVS];
+static int g_cuda_static_gdn_count = 0;
+
+static CUfunction cuda_static_gdn_func(void* dev, ace_dtype_t dtype) {
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) {
+        return NULL;  /* 其他 dtype 走 NVRTC 源码路径 */
+    }
+    cuda_static_gdn_t* e = NULL;
+    for (int i = 0; i < g_cuda_static_gdn_count; i++) {
+        if (g_cuda_static_gdn[i].dev == dev) { e = &g_cuda_static_gdn[i]; break; }
+    }
+    if (!e) {
+        if (g_cuda_static_gdn_count >= MAX_CUDA_STATIC_DEVS) return NULL;
+        e = &g_cuda_static_gdn[g_cuda_static_gdn_count];
+        memset(e, 0, sizeof(*e));
+        if (cuModuleLoadData(&e->module, g_cuda_builtin_gdn_step_fatbin) != CUDA_SUCCESS) {
+            printf("[CUDA] static builtin GDN module load failed\n");
+            return NULL;
+        }
+        cuModuleGetFunction(&e->f32, e->module, "builtin_gdn_step_f32");
+        cuModuleGetFunction(&e->f16, e->module, "builtin_gdn_step_f16");
+        cuModuleGetFunction(&e->bf16, e->module, "builtin_gdn_step_bf16");
+        e->dev = dev;
+        g_cuda_static_gdn_count++;
+    }
+    if (dtype == ACE_DTYPE_FLOAT32) return e->f32;
+    if (dtype == ACE_DTYPE_FLOAT16) return e->f16;
+    return e->bf16;
+}
+#endif /* ACE_CUDA_STATIC_BUILTIN */
+
+ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 11 || !args || !sizes) return ACE_ERROR_INVALID;
+
+    int S = *(const int*)args[0];
+    int h_v = *(const int*)args[2];
+    if (S <= 0 || h_v <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    /* 首选：构建期 nvcc 静态编译的 fatbin（无 NVRTC 运行时编译开销）。 */
+    CUfunction fn = cuda_static_gdn_func(dev, dtype);
+    if (fn) {
+        void* kargs[32];
+        CUdeviceptr ptrs[32];
+        for (int i = 0; i < nargs; i++) {
+            if (sizes[i] <= 0) {
+                cuda_buffer_t* buf = (cuda_buffer_t*)args[i];
+                ptrs[i] = buf ? buf->ptr : 0;
+                kargs[i] = &ptrs[i];
+            } else {
+                kargs[i] = args[i];
+            }
+        }
+        CUresult r = cuLaunchKernel(fn,
+            (unsigned int)h_v, (unsigned int)((S + 31) / 32), 1,
+            32, 8, 1, 0, CU_STREAM_LEGACY, kargs, NULL);
+        if (r != CUDA_SUCCESS) {
+            printf("[CUDA] static builtin cuLaunchKernel failed: %d\n", r);
+            return ACE_ERROR_LAUNCH;
+        }
+        return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
+    }
+#endif
+
+    /* 回退：无 nvcc 构建或非 FP32/FP16/BF16 dtype 时使用后端自有源码走 NVRTC。 */
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1001;                 /* 后端内置源码固定缓存键 */
+    def.name = "builtin_gdn_step";
+    def.src = CUDA_BUILTIN_GDN_STEP_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {
+        {(size_t)h_v, (size_t)((S + 3) / 4), 1},
+        {32, 4, 1},                 /* 4 warps = 4 columns / block, 32 lanes/col */
+        0
+    };
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+}
+
+#endif /* CUDA_AVAILABLE */

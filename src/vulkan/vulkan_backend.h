@@ -149,6 +149,11 @@ ace_error_t vk_finish(void* dev);
 ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
                               ace_launch_config_t* cfg, void** args, size_t* sizes, int n);
 
+/* 后端内置内核入口（vulkan_builtin_kernels.c） */
+ace_error_t vk_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
+                                       const ace_launch_config_t* cfg,
+                                       void** args, int* sizes, int nargs);
+
 /* ============================================================================
  * Global state
  * ============================================================================ */

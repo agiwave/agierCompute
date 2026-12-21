@@ -14,6 +14,7 @@ if(OpenCL_FOUND)
         opencl_type_utils.c
         opencl_dtype_table.c
         opencl_kernel_ops_table.c
+        opencl_builtin_kernels.c
     )
 
     target_include_directories(ace_be_opencl

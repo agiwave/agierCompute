@@ -92,6 +92,30 @@ typedef struct {
     const void* config;  /* 实际类型 ace_compile_config_t*，避免头文件循环依赖 */
 } ace_kernel_def_t;
 
+/* ============================================================================
+ * 后端内置内核（内部接口；用户只需包含 ace.h，无需了解这些符号）
+ *
+ * 后端在 ace_backend_init_extra() 中为每个内置内核注册一份实现。核心在
+ * ace_kernel_invoke / ace_kernel_launch 时优先分发到内置实现；所有后端都必须
+ * 实现全部内置内核，不存在按设备查询或按设备回退的接口。
+ * ============================================================================ */
+
+typedef ace_error_t (*ace_builtin_launch_fn_t)(void* dev, ace_dtype_t dtype,
+                                               const ace_launch_config_t* cfg,
+                                               void** args, int* sizes, int nargs);
+
+/* 后端注册入口（由核心导出，后端在 ace_backend_init_extra() 中调用）。 */
+ACE_API ace_error_t ace_builtin_register(const char* backend_name,
+                                         const char* kernel_name,
+                                         ace_builtin_launch_fn_t fn);
+
+/* CPU 参考原语：供 CPU 后端的 builtin 模拟实现复用（定义在 engine_cpu_ops.c）。 */
+ACE_API void ace_cpu_gdn_step(ace_dtype_t dtype,
+                              const void* q, const void* k, const void* v,
+                              const float* gate, const float* beta, float* state, void* o,
+                              int S, int h_k, int h_v, int pair_mode, float* work,
+                              int bid_x, int bid_y, int lid_x, int lid_y);
+
 /* 内核缓存键计算：核心 id、dtype 与编译配置共同决定唯一编译产物。
  * 不同编译配置必须产生不同键，避免命中错误特化的缓存。
  * 返回值可直接用于后端缓存桶哈希（% CACHE_SIZE）与条目比较。 */

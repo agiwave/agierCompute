@@ -301,6 +301,55 @@ CUDA 本机多次测量波动大（0.05~2 ms），暂不作稳定加速比结论
 且 `f16_to_f32` 将 FP16 subnormal 一律返回 0；两者已修复，GDN FLOAT16/Vulkan
 由 `-inf` 转为正确值。
 
+## 3.7 后端内置内核 `builtin_gdn_step` 与静态编译（v1.8.0）
+
+`k_gdn_step` 原语仍受限于运行时编译（NVRTC/HIPRTC）与可移植 DSL 的表达能力。按用户
+授权，进一步引入「后端内置高性能内核」机制：核心只定义内核名与分发，实现完全由各后端
+提供，允许后端使用静态编译（nvcc fatbin / hipcc hsaco）做高度优化。
+
+**机制**：
+
+- 核心 `ace_builtin_kernel("builtin_gdn_step")` 返回与普通 `ACE_KERNEL` 等价的句柄；
+  `engine_builtin.c` 仅保存名称表，不包含任何计算源码。
+- 后端在 `ace_backend_init_extra()` 中调用 `ace_builtin_register(backend, name, fn)` 注册；
+  分发按 `(backend_name, kernel_name)` 查找。任一后端缺实现直接报 `ACE_ERROR_BACKEND`，
+  不做隐式 JIT 回退，保证「定义了内置内核 => 所有后端都实现」。
+- 不提供「查询设备是否支持某内置内核」的公共 API；使用者不需要了解设备内核差异。
+
+**使用端**（一份代码五端通用）：
+
+```cpp
+ACE_INVOKE(dev, builtin_gdn_step, dtype, (size_t)h_v * S,
+           S, h_k, h_v, pair_mode, q, k, v, gate, beta, state, o);
+
+/* 或 inline 友好封装 */
+ace_builtin_gdn_step(dev, dtype, S, h_k, h_v, pair_mode,
+                     q, k, v, gate, beta, state, o);
+```
+
+**五端实现**：
+
+- CPU：`cpu_builtin_kernels.c` 按 (head, col) 调用 `ace_cpu_gdn_step` 做等价模拟。
+- CUDA：`cuda_builtin_gdn_step.cu` 构建期由 nvcc `-fatbin` 编译为多架构 fatbin
+  （sm_75/80/86/89/90 + compute_86），`cmake/bin2c.cmake` 转为 C 头嵌入 `libace_be_cuda.so`；
+  运行时 `cuModuleLoadData` + `cuModuleGetFunction` + `cuLaunchKernel`，不经过 NVRTC。
+- HIP：`hip_builtin_gdn_step.cpp` 构建期由 hipcc `--genco` 编译为多架构 hsaco
+  （gfx906/908/90a），同样嵌入 `libace_be_hip.so`，运行时 `hipModuleLoadData` +
+  `hipModuleLaunchKernel`，不经过 HIPRTC。
+- OpenCL / Vulkan：S≤128 复用 row-group `k_gdn_step` DSL，S>128 使用串行源码；
+  Vulkan 软件渲染器自动走无屏障变体。两条源码使用不同缓存键避免冲突。
+
+**内核几何**：与 `k_gdn_step` 一致的合并访存 row-group（block=(32,8)=256，
+`grid=(h_v, ceil(S/32))`，`work[256]` 共享内存归约），S≤128 每线程 16 个 state
+寄存器快速路径；S>128 两遍扫描通用路径，任意 S 都有实现。静态编译让循环展开与
+指令调度在构建期完成，这是内置内核相对运行时编译的主要收益。
+
+**验证**：`ACE_LLM_GDN_ONLY=1 ./bin/test_llm_kernels` 24/24 通过（新增 builtin inline
+封装 ×2 pairing、`ACE_INVOKE`、S=32/160）。`bench_gdn_step`（Qwen4 geometry）：
+CUDA FP32 339 GB/s vs `k_gdn_step` 114 GB/s（约 3x），HIP 152 vs 130 GB/s（约 1.17x），
+OpenCL 与原语持平。`ACE_DEBUG_KERNEL=1` 确认 CUDA/HIP builtin 不再触发 NVRTC/HIPRTC 编译。
+`ctest` 仍为 15/20，5 项失败与既有基线一致。
+
 ## 4. 建议的下一步顺序
 
 1. **量化家族补齐**：IQ4_XS/Q3_K/Q2_K 的反量化点积；Vulkan GLSL 同步 8 元素分块与

@@ -13,6 +13,71 @@
  * ============================================================================ */
 
 #define MAX_INVOKE_ARGS 32
+#define MAX_BUILTIN_KERNELS 64
+
+/* 后端内置内核注册表：按 (后端名, 内核名) 索引。
+ * 内置内核由后端在 ace_backend_init_extra() 中注册；每个内置内核在所有后端
+ * 都有实现，核心只负责分发，调用方不需要也不存在查询设备支持的接口。 */
+typedef struct {
+    char backend[32];
+    char name[64];
+    ace_builtin_launch_fn_t fn;
+} ace_builtin_entry_t;
+
+static ace_builtin_entry_t g_builtins[MAX_BUILTIN_KERNELS];
+static int g_builtin_count = 0;
+
+static ace_builtin_entry_t* find_builtin(const char* backend, const char* kernel_name) {
+    if (!backend || !kernel_name) return NULL;
+    for (int i = 0; i < g_builtin_count; i++) {
+        if (strcmp(g_builtins[i].backend, backend) == 0 &&
+            strcmp(g_builtins[i].name, kernel_name) == 0) {
+            return &g_builtins[i];
+        }
+    }
+    return NULL;
+}
+
+ace_error_t ace_builtin_register(const char* backend_name,
+                                 const char* kernel_name,
+                                 ace_builtin_launch_fn_t fn) {
+    if (!backend_name || !kernel_name || !fn) return ACE_ERROR_INVALID;
+    ace_builtin_entry_t* e = find_builtin(backend_name, kernel_name);
+    if (!e) {
+        if (g_builtin_count >= MAX_BUILTIN_KERNELS) return ACE_ERROR_MEM;
+        e = &g_builtins[g_builtin_count++];
+        snprintf(e->backend, sizeof(e->backend), "%s", backend_name);
+        snprintf(e->name, sizeof(e->name), "%s", kernel_name);
+    }
+    e->fn = fn;
+    return ACE_OK;
+}
+
+/* 返回 ACE_OK 且 handled=1 表示已由后端内置实现执行；handled=0 表示这是普通
+ * 用户内核，继续走原有 JIT / CPU 静态路径。内置内核（is_builtin 模板或
+ * builtin_ 前缀）没有任何核心侧实现：任一后端缺少实现时直接报错，不做隐式
+ * 回退，保证“定义了内置内核 => 所有后端都实现”。 */
+static ace_error_t try_builtin(ace_device_t dev, const char* kernel_name,
+                               int is_builtin,
+                               ace_dtype_t dtype, const ace_launch_config_t* cfg,
+                               void** args, size_t* sizes, int nargs, int* handled) {
+    *handled = 0;
+    if (!dev || !dev->backend || !dev->backend->info) return ACE_OK;
+    ace_builtin_entry_t* e = find_builtin(dev->backend->info->name, kernel_name);
+    if (!e) {
+        if (is_builtin || strncmp(kernel_name, "builtin_", 8) == 0) {
+            fprintf(stderr, "[ACE] builtin kernel '%s' is not implemented by backend '%s'\n",
+                    kernel_name, dev->backend->info->name);
+            *handled = 1;
+            return ACE_ERROR_BACKEND;
+        }
+        return ACE_OK;
+    }
+    int arg_sizes_i[MAX_INVOKE_ARGS];
+    for (int i = 0; i < nargs; i++) arg_sizes_i[i] = (int)sizes[i];
+    *handled = 1;
+    return e->fn(dev->handle, dtype, cfg, args, arg_sizes_i, nargs);
+}
 
 /* Global kernel templates */
 kernel_template_t g_templates[MAX_TEMPLATES];
@@ -43,8 +108,30 @@ ace_kernel_t ace_kernel_register_cpu(const char* name, const char* src,
     g_templates[g_template_count].cpu_launch = cpu_launch;
     g_templates[g_template_count].config = ace_compile_default();
     g_templates[g_template_count].has_config = 0;
+    g_templates[g_template_count].is_builtin = 0;
     g_template_count++;
 
+    return (ace_kernel_t)(intptr_t)g_template_count;
+}
+
+/* 内置内核句柄：只有名字，没有核心侧源码或 CPU 实现。
+ * 执行完全依赖后端通过 ace_builtin_register() 注册的高性能实现。 */
+ace_kernel_t ace_kernel_register_builtin(const char* name) {
+    if (!name) return NULL;
+    for (int i = 0; i < g_template_count; i++) {
+        if (strcmp(g_templates[i].name, name) == 0) {
+            g_templates[i].is_builtin = 1;
+            return (ace_kernel_t)(intptr_t)(i + 1);
+        }
+    }
+    if (g_template_count >= MAX_TEMPLATES) return NULL;
+    g_templates[g_template_count].name = strdup(name);
+    g_templates[g_template_count].src = NULL;
+    g_templates[g_template_count].cpu_launch = NULL;
+    g_templates[g_template_count].config = ace_compile_default();
+    g_templates[g_template_count].has_config = 0;
+    g_templates[g_template_count].is_builtin = 1;
+    g_template_count++;
     return (ace_kernel_t)(intptr_t)g_template_count;
 }
 
@@ -122,6 +209,25 @@ ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,
     kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
 
     ace_launch_config_t cfg = ace_launch_1d(n, 256);
+
+    /* 后端内置实现优先；内置内核（is_builtin）没有核心侧回退实现。 */
+    int handled = 0;
+    ace_error_t builtin_err = try_builtin(actual_dev, tmpl->name, tmpl->is_builtin,
+                                          dtype, &cfg,
+                                          processed_args, arg_sizes, nargs, &handled);
+    if (handled) {
+        if (builtin_err != ACE_OK) {
+            printf("[ACE] builtin kernel failed: err=%d dtype=%d name=%s\n",
+                   builtin_err, dtype, tmpl->name);
+        }
+        return builtin_err;
+    }
+    if (tmpl->is_builtin || !tmpl->src) {
+        fprintf(stderr, "[ACE] builtin kernel '%s' has no backend implementation\n",
+                tmpl->name);
+        return ACE_ERROR_BACKEND;
+    }
+
     ace_error_t err = actual_dev->backend->ops.kernel_launch(actual_dev->handle, &kernel_def, &cfg, processed_args, arg_sizes, nargs);
     if (err != ACE_OK) {
         printf("[ACE] kernel_launch failed: err=%d dtype=%d\n", err, dtype);
@@ -174,8 +280,21 @@ ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
     kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
 
     ace_launch_config_t default_cfg = ace_launch_1d(1, 1);
+    const ace_launch_config_t* use_cfg = config ? config : &default_cfg;
+
+    int handled = 0;
+    ace_error_t builtin_err = try_builtin(actual_dev, tmpl->name, tmpl->is_builtin,
+                                          dtype, use_cfg,
+                                          processed_args, arg_sizes, nargs, &handled);
+    if (handled) return builtin_err;
+    if (tmpl->is_builtin || !tmpl->src) {
+        fprintf(stderr, "[ACE] builtin kernel '%s' has no backend implementation\n",
+                tmpl->name);
+        return ACE_ERROR_BACKEND;
+    }
+
     return actual_dev->backend->ops.kernel_launch(actual_dev->handle, &kernel_def,
-                                            config ? config : &default_cfg,
+                                            use_cfg,
                                             processed_args, arg_sizes, nargs);
 }
 

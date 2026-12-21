@@ -68,6 +68,7 @@ typedef struct {
     ace_cpu_launch_fn_t cpu_launch;
     ace_compile_config_t config;  /* JIT 编译配置（默认全 0） */
     int has_config;               /* 是否显式设置过配置 */
+    int is_builtin;               /* 1=内置内核：只能由后端实现执行，核心不持有源码 */
 } kernel_template_t;
 
 /* 预编译内核模板（直通路径；src 为 NULL） */
@@ -123,5 +124,8 @@ backend_entry_t* engine_find_backend(ace_device_type_t type);
  * ============================================================================ */
 
 kernel_template_t* engine_get_template(ace_kernel_t kernel);
+
+/* 注册内置内核句柄（只有名字，没有源码/CPU 实现；实现由各后端提供）。 */
+ace_kernel_t ace_kernel_register_builtin(const char* name);
 
 #endif /* ENGINE_INTERNAL_H */

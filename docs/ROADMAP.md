@@ -2,6 +2,33 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.0）
+
+- 新增「后端内置高性能内核（built-in kernels）」机制，用于 `k_xxx` 原语仍无法达标的高复杂度计算：
+  - 核心侧只登记内核名并分发：`ace_builtin_kernel("name")` 返回与普通 `ACE_KERNEL`
+    等价的句柄；注册表按 `(backend_name, kernel_name)` 索引，核心不持有任何计算源码
+  - 各后端在 `ace_backend_init_extra()` 中调用内部接口 `ace_builtin_register()` 注册自己的
+    实现；未实现的后端直接报 `ACE_ERROR_BACKEND`，不做隐式 JIT 回退，保证「定义即全端实现」
+  - 不提供「查询某设备是否支持某内置内核」的公共 API；使用者无需了解设备差异
+  - 使用端两种等价写法：`ACE_INVOKE(dev, builtin_gdn_step, ...)` 或 inline 封装
+    `ace_builtin_gdn_step(dev, dtype, S, h_k, h_v, pair_mode, q, k, v, gate, beta, state, o)`，
+    一份代码五端通用
+- 首个内置内核 `builtin_gdn_step`，五端分别实现：
+  - CPU：等价语义模拟（串行每列，无屏障）
+  - CUDA / HIP：构建期静态编译。nvcc `-fatbin` 生成多架构 fatbin（sm_75/80/86/89/90 +
+    compute_86），hipcc `--genco` 生成多架构 hsaco（gfx906/908/90a）；经 `cmake/bin2c.cmake`
+    嵌入后端库，运行时 `cuModuleLoadData` / `hipModuleLoadData` 直接加载，彻底绕开
+    NVRTC / HIPRTC。找不到 nvcc/hipcc 时回退到后端自有源码的运行时编译路径（仍属后端实现）
+  - OpenCL / Vulkan：S≤128 复用 row-group `k_gdn_step` DSL，S>128 使用串行源码；
+    软件 Vulkan 渲染器自动走无屏障变体
+  - 内核几何采用合并访存的 row-group（block=(32,8)=256，`grid=(h_v,ceil(S/32))`），
+    S≤128 每线程 16 个 state 寄存器快速路径，S>128 两遍扫描通用路径，任意 S 均有实现
+- `bench_gdn_step` 新增 builtin 对比（Qwen4 geometry `S=128 h_k=16 h_v=32`）：
+  CUDA FP32 339 GB/s vs `k_gdn_step` 114 GB/s（约 3x）；HIP 152 vs 130 GB/s（约 1.17x）；
+  OpenCL 与原语持平（同一 DSL）
+- `test_llm_kernels` 扩展 builtin 覆盖（inline 封装 ×2 pairing、`ACE_INVOKE`、S=32/160）：
+  `ACE_LLM_GDN_ONLY=1` 24/24 通过；`ctest` 仍为 15/20，5 项失败与既有基线一致
+
 ## 已完成（v1.7.1）
 
 - 新增 GDN step 语义原语 `k_gdn_step`：把示例内核 `llm_gdn_step` 升级为五端统一原语，

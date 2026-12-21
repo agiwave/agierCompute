@@ -1059,6 +1059,42 @@ ACE_API ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
                                        void** args, int* types, int nargs);
 
 /* ----------------------------------------------------------------------------
+ * 内置高性能内核（built-in kernels）
+ *
+ * 复杂运算（例如 Qwen4 的 GDN 状态更新）由各后端内置高性能实现。使用者不需要
+ * 了解后端差异，也不存在“查询某设备是否支持某内置内核”的接口：每个内置内核
+ * 在所有后端都有实现（性能不足的后端以等价语义模拟实现），调用方式与普通内核
+ * 完全相同。使用端写一份 ACE_INVOKE 即可五端通用，例如：
+ *
+ *   ACE_INVOKE(dev, builtin_gdn_step, dtype, (size_t)h_v * S,
+ *              S, h_k, h_v, pair_mode, q, k, v, gate, beta, state, o);
+ *
+ * 也可以直接用下方类型安全的 inline 友好封装。
+ * ---------------------------------------------------------------------------- */
+
+/* 内置内核句柄（按内核名取，返回的句柄与普通 ACE_KERNEL 句柄等价）。 */
+ACE_API ace_kernel_t ace_builtin_kernel(const char* name);
+
+/* 内置内核：GDN (gated delta net) 单 token 状态更新。
+ * 参数语义与 ACE_KERNEL(builtin_gdn_step, ...) 一致：
+ *   q/k 形状 (h_k, S)，v/o 形状 (h_v, S)，gate/beta 形状 (h_v,)，
+ *   state 形状 (S, h_v, S)（i,h,j 布局，float）。
+ * 支持任意 S 与两种 head 配对（pair_mode: 0=Qwen4 grouped, 1=GGUF modulo）。 */
+#define _ace_get_builtin_gdn_step() ace_builtin_kernel("builtin_gdn_step")
+
+static inline ace_error_t ace_builtin_gdn_step(ace_device_t dev, ace_dtype_t dtype,
+                                               int S, int h_k, int h_v, int pair_mode,
+                                               ace_buffer_t q, ace_buffer_t k, ace_buffer_t v,
+                                               ace_buffer_t gate, ace_buffer_t beta,
+                                               ace_buffer_t state, ace_buffer_t o) {
+    int aS = S, aHK = h_k, aHV = h_v, aPair = pair_mode;
+    void* args[] = {&aS, &aHK, &aHV, &aPair, q, k, v, gate, beta, state, o};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_gdn_step(), dtype,
+                             (size_t)h_v * (size_t)S, args, sizes, 11);
+}
+
+/* ----------------------------------------------------------------------------
  * 同步（可选，buffer_read会自动同步）
  * ---------------------------------------------------------------------------- */
 

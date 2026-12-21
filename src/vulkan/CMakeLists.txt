@@ -15,6 +15,7 @@ if(Vulkan_FOUND)
         vulkan_type_utils.c
         vulkan_dtype_table.c
         vulkan_kernel_ops_table.c
+        vulkan_builtin_kernels.c
     )
 
     target_include_directories(ace_be_vulkan

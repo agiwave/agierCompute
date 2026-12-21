@@ -10,6 +10,7 @@ option(ACE_CPU_ENABLE_OPENMP "Enable OpenMP parallel CPU kernel launch when avai
 add_library(ace_be_cpu SHARED
     cpu_backend.c
     cpu_dispatch.c
+    cpu_builtin_kernels.c
 )
 
 target_include_directories(ace_be_cpu

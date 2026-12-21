@@ -42,6 +42,8 @@ ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_CUDA, "CUDA", &cuda_ops)
 
 ACE_BACKEND_API void ace_backend_init_extra(void) {
     cuda_ops_init();
+    /* 后端内置高性能内核：同名内核优先走这里，用户侧 ACE_INVOKE 不变。 */
+    ace_builtin_register("CUDA", "builtin_gdn_step", cuda_builtin_gdn_step_launch);
 }
 
 #else

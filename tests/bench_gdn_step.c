@@ -2,9 +2,10 @@
  * @file bench_gdn_step.c
  * @brief Manual throughput benchmark for the GDN (gated delta net) step.
  *
- * Compares the portable custom-kernel baseline (float s[128] per work-item,
- * one whole state column per thread) against the k_gdn_step semantic primitive
- * (row-group + shared-memory reduction, wave-size-specialized per backend).
+ * Compares three paths at Qwen4 geometry:
+ *   0: portable custom-kernel baseline (float s[128] per work-item)
+ *   1: k_gdn_step semantic primitive (row-group + shared-memory reduction)
+ *   2: backend built-in kernel (static fatbin/hsaco on CUDA/HIP, native per backend)
  *
  * Usage: bench_gdn_step [device_type]   e.g. bench_gdn_step HIP
  * Prints state traffic bandwidth (GB/s) and GFLOPS at Qwen4 geometry.
@@ -74,7 +75,7 @@ static const char* dev_type_name(ace_device_type_t t) {
 
 static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
                     const char* dname, size_t esize, int S, int h_k, int h_v,
-                    int use_prim, int iters) {
+                    int mode, int iters) {
     const int qk = h_k * S, ve = h_v * S, st = S * h_v * S;
     size_t qk_bytes = (size_t)qk * esize, v_bytes = (size_t)ve * esize;
     size_t st_bytes = (size_t)st * sizeof(float);
@@ -119,10 +120,14 @@ static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
     int aS = S, aHK = h_k, aHV = h_v, aPair = 0;
     void* args[] = {&aS, &aHK, &aHV, &aPair, bq, bk, bv, bg, bb, bs, bo};
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
-    ace_kernel_t kern = use_prim ? _ace_get_bench_gdn_step_prim() : _ace_get_bench_gdn_step_legacy();
-    ace_launch_config_t launch = use_prim ? ace_launch_gdn_step(h_v, S) : ace_launch_1d((size_t)ve, 256);
+    const char* label = (mode == 2) ? "builtin" : (mode == 1) ? "k_gdn_step" : "legacy";
+    ace_kernel_t kern = (mode == 2) ? ace_builtin_kernel("builtin_gdn_step")
+                      : (mode == 1) ? _ace_get_bench_gdn_step_prim()
+                                    : _ace_get_bench_gdn_step_legacy();
+    ace_launch_config_t launch = (mode == 1) ? ace_launch_gdn_step(h_v, S)
+                                             : ace_launch_1d((size_t)ve, 256);
     if (ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 11) != ACE_OK) {
-        printf("  %-8s %-4s %-8s S=%d SETUP_FAIL\n", dev_name, dname, use_prim ? "k_gdn_step" : "legacy", S);
+        printf("  %-8s %-4s %-8s S=%d SETUP_FAIL\n", dev_name, dname, label, S);
     } else {
     ace_finish(dev);
     {
@@ -148,7 +153,7 @@ static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
         double gbs = (bytes / 1e9) / (elapsed / 1000.0);
         double gflops = (4.0 * (double)st / 1e9) / (elapsed / 1000.0);
         printf("  %-8s %-8s %-10s S=%-4d %8.2f GB/s  %8.2f GFLOPS  %8.4f ms\n",
-               dev_name, dname, use_prim ? "k_gdn_step" : "legacy", S, gbs, gflops, elapsed);
+               dev_name, dname, label, S, gbs, gflops, elapsed);
     }
     }
     ace_buffer_free(bq); ace_buffer_free(bk); ace_buffer_free(bv); ace_buffer_free(bo);
@@ -176,6 +181,7 @@ int main(int argc, char** argv) {
         for (size_t d = 0; d < sizeof(dts) / sizeof(dts[0]); d++) {
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 128, 16, 32, 0, 10);
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 128, 16, 32, 1, 10);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 128, 16, 32, 2, 10);
         }
         ace_device_release(dev);
     }

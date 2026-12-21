@@ -69,6 +69,7 @@ if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIBRARY)
         cuda_type_utils.c
         cuda_dtype_table.c
         cuda_kernel_ops_table.c
+        cuda_builtin_kernels.c
     )
 
     target_include_directories(ace_be_cuda
@@ -83,6 +84,52 @@ if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIBRARY)
         ACE_BACKEND_EXPORTS
         CUDA_AVAILABLE=1
     )
+
+    # 内置内核静态编译：若找到 nvcc，则在构建期把 cuda_builtin_gdn_step.cu
+    # 编译为多架构 fatbin 并嵌入 libace_be_cuda.so，运行时直接 cuModuleLoadData，
+    # 不走 NVRTC。找不到 nvcc 时退回后端自有源码的 NVRTC 路径（仍为后端实现）。
+    find_program(NVCC_EXECUTABLE NAMES nvcc
+        HINTS
+            ${CUDA_INCLUDE_DIR}/..
+            ${CUDA_INCLUDE_DIR}/../bin
+            ${_cuda_versioned_dirs}
+            /usr/local/cuda
+            /usr/local/cuda/bin
+            $ENV{CUDA_HOME}
+            $ENV{CUDA_PATH}
+    )
+    if(NVCC_EXECUTABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_gdn_step.cu")
+        set(CUDA_BUILTIN_FATBIN "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_gdn_step.fatbin")
+        set(CUDA_BUILTIN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_gdn_step_fatbin.h")
+        add_custom_command(
+            OUTPUT "${CUDA_BUILTIN_HEADER}"
+            COMMAND "${NVCC_EXECUTABLE}" -fatbin -std=c++17
+                -gencode arch=compute_75,code=sm_75
+                -gencode arch=compute_80,code=sm_80
+                -gencode arch=compute_86,code=sm_86
+                -gencode arch=compute_89,code=sm_89
+                -gencode arch=compute_90,code=sm_90
+                -gencode arch=compute_86,code=compute_86
+                -o "${CUDA_BUILTIN_FATBIN}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_gdn_step.cu"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${CUDA_BUILTIN_FATBIN}"
+                "-DOUTPUT=${CUDA_BUILTIN_HEADER}"
+                "-DSYMBOL=g_cuda_builtin_gdn_step_fatbin"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_gdn_step.cu"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling CUDA builtin GDN kernel (fatbin)"
+            VERBATIM
+        )
+        target_sources(ace_be_cuda PRIVATE "${CUDA_BUILTIN_HEADER}")
+        target_include_directories(ace_be_cuda PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+        target_compile_definitions(ace_be_cuda PRIVATE ACE_CUDA_STATIC_BUILTIN=1)
+        message(STATUS "CUDA static builtin kernels: enabled (${NVCC_EXECUTABLE})")
+    else()
+        message(STATUS "nvcc not found - CUDA builtin kernels use NVRTC source path")
+    endif()
 
     if(NVRTC_INCLUDE_DIR AND NVRTC_LIBRARY)
         target_compile_definitions(ace_be_cuda PRIVATE

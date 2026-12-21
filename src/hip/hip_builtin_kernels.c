@@ -1,0 +1,197 @@
+/**
+ * @file hip_builtin_kernels.c
+ * @brief HIP 后端内置高性能内核
+ *
+ * 与 CUDA 同名内置内核走同一调用接口，按 AMD wave 宽度自适应：一个 wave
+ * (gfx906 为 64 lane，其他为 32 lane) 处理一个 value 列，lane 通过
+ * __shfl_down 在 wave 内归约，无共享内存与块内屏障。调用方仍只写一份
+ * ACE_INVOKE / inline 封装，不区分设备。
+ */
+#include "hip_backend.h"
+
+#include <string.h>
+
+#ifdef HIP_AVAILABLE
+
+/*
+ * GDN step：每个 block 处理 128 列（warps * warpSize = 128）。
+ * S<=128 且 wave64 时每 lane 持 2 行 state 寄存器（快速路径）；其余情况
+ * （S>128 或 wave32）走两遍扫描的通用路径，任意 S 都有实现、无形状例外。
+ * 参数 ABI 与 ACE_KERNEL(builtin_gdn_step, ...) 完全一致。
+ */
+static const char* HIP_BUILTIN_GDN_STEP_SRC =
+    "void builtin_gdn_step(int S, int h_k, int h_v, int pair_mode, \n"
+    "                      T* q, T* k, T* v, \n"
+    "                      float* gate, float* beta, \n"
+    "                      float* state, T* o) { \n"
+    "    int head = blockIdx.x; \n"
+    "    int lane = threadIdx.x; \n"
+    "    int warp = threadIdx.y; \n"
+    "    int ws = warpSize; \n"
+    "    int warps = blockDim.y; \n"
+    "    int col = blockIdx.y * warps + warp; \n"
+    "    if (head >= h_v) return; \n"
+    "    int valid = col < S; \n"
+    "    int qh = (pair_mode == 0) ? (head / (h_v / h_k)) : (head % h_k); \n"
+    "    float g = kexp(gate[head]); \n"
+    "    float b = beta[head]; \n"
+    "    float sk = 0.0f; \n"
+    "    float ov = 0.0f; \n"
+    "    if (ws == 64 && S <= 128) { \n"
+    "        float s[2]; \n"
+    "        #pragma unroll \n"
+    "        for (int r = 0; r < 2; r++) { \n"
+    "            int i = lane + r * 64; \n"
+    "            s[r] = (valid && i < S) ? state[((i * h_v) + head) * S + col] : 0.0f; \n"
+    "        } \n"
+    "        #pragma unroll \n"
+    "        for (int r = 0; r < 2; r++) { \n"
+    "            int i = lane + r * 64; \n"
+    "            if (valid && i < S) sk += (s[r] * g) * k_to_float(k[qh * S + i]); \n"
+    "        } \n"
+    "        #pragma unroll \n"
+    "        for (int off = 32; off > 0; off >>= 1) sk += __shfl_down(sk, off); \n"
+    "        sk = __shfl(sk, 0); \n"
+    "        float d = ((valid ? k_to_float(v[head * S + col]) : 0.0f) - sk) * b; \n"
+    "        #pragma unroll \n"
+    "        for (int r = 0; r < 2; r++) { \n"
+    "            int i = lane + r * 64; \n"
+    "            if (valid && i < S) { \n"
+    "                float kk = k_to_float(k[qh * S + i]); \n"
+    "                float si = s[r] * g + kk * d; \n"
+    "                state[((i * h_v) + head) * S + col] = si; \n"
+    "                ov += si * k_to_float(q[qh * S + i]); \n"
+    "            } \n"
+    "        } \n"
+    "    } else { \n"
+    "        for (int i = lane; i < S; i += ws) { \n"
+    "            if (valid) \n"
+    "                sk += (state[((i * h_v) + head) * S + col] * g) \n"
+    "                    * k_to_float(k[qh * S + i]); \n"
+    "        } \n"
+    "        for (int off = ws / 2; off > 0; off >>= 1) sk += __shfl_down(sk, off); \n"
+    "        sk = __shfl(sk, 0); \n"
+    "        float d = ((valid ? k_to_float(v[head * S + col]) : 0.0f) - sk) * b; \n"
+    "        for (int i = lane; i < S; i += ws) { \n"
+    "            if (valid) { \n"
+    "                float kk = k_to_float(k[qh * S + i]); \n"
+    "                int off = ((i * h_v) + head) * S + col; \n"
+    "                float si = state[off] * g + kk * d; \n"
+    "                state[off] = si; \n"
+    "                ov += si * k_to_float(q[qh * S + i]); \n"
+    "            } \n"
+    "        } \n"
+    "    } \n"
+    "    for (int off = ws / 2; off > 0; off >>= 1) ov += __shfl_down(ov, off); \n"
+    "    if (lane == 0 && valid) \n"
+    "        o[head * S + col] = k_from_float(ov * krsqrt((float)S)); \n"
+    "} \n";
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+#include "hip_builtin_gdn_step_hsaco.h"
+
+/* 静态编译的 hsaco 按设备缓存模块与函数句柄（hipModule_t 属于创建它的 context）。 */
+typedef struct {
+    void* dev;
+    hipModule_t module;
+    hipFunction_t f32, f16, bf16;
+} hip_static_gdn_t;
+
+#define MAX_HIP_STATIC_DEVS 16
+static hip_static_gdn_t g_hip_static_gdn[MAX_HIP_STATIC_DEVS];
+static int g_hip_static_gdn_count = 0;
+
+static hipFunction_t hip_static_gdn_func(void* dev, hip_device_t* d, ace_dtype_t dtype) {
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) {
+        return NULL;  /* 其他 dtype 走 HIPRTC 源码路径 */
+    }
+    hip_static_gdn_t* e = NULL;
+    for (int i = 0; i < g_hip_static_gdn_count; i++) {
+        if (g_hip_static_gdn[i].dev == dev) { e = &g_hip_static_gdn[i]; break; }
+    }
+    if (!e) {
+        if (g_hip_static_gdn_count >= MAX_HIP_STATIC_DEVS) return NULL;
+        hipSetDevice(d->device_id);
+        e = &g_hip_static_gdn[g_hip_static_gdn_count];
+        memset(e, 0, sizeof(*e));
+        if (hipModuleLoadData(&e->module, g_hip_builtin_gdn_step_hsaco) != hipSuccess) {
+            printf("[HIP] static builtin GDN module load failed\n");
+            return NULL;
+        }
+        hipModuleGetFunction(&e->f32, e->module, "builtin_gdn_step_f32");
+        hipModuleGetFunction(&e->f16, e->module, "builtin_gdn_step_f16");
+        hipModuleGetFunction(&e->bf16, e->module, "builtin_gdn_step_bf16");
+        e->dev = dev;
+        g_hip_static_gdn_count++;
+    }
+    if (dtype == ACE_DTYPE_FLOAT32) return e->f32;
+    if (dtype == ACE_DTYPE_FLOAT16) return e->f16;
+    return e->bf16;
+}
+#endif /* ACE_HIP_STATIC_BUILTIN */
+
+ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 11 || !args || !sizes) return ACE_ERROR_INVALID;
+
+    int S = *(const int*)args[0];
+    int h_v = *(const int*)args[2];
+    if (S <= 0 || h_v <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    int warps = 128 / ws;
+    if (warps < 1) warps = 1;
+    hipSetDevice(d->device_id);
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+    /* 首选：构建期 hipcc 静态编译的 hsaco（无 HIPRTC 运行时编译开销）。 */
+    hipFunction_t fn = hip_static_gdn_func(dev, d, dtype);
+    if (fn) {
+        void* kargs[32];
+        void* ptrs[32];
+        for (int i = 0; i < nargs; i++) {
+            if (sizes[i] <= 0) {
+                hip_buffer_t* buf = (hip_buffer_t*)args[i];
+                ptrs[i] = buf ? buf->ptr : NULL;
+                kargs[i] = &ptrs[i];
+            } else {
+                kargs[i] = args[i];
+            }
+        }
+        hipError_t r = hipModuleLaunchKernel(fn,
+            (unsigned int)h_v, (unsigned int)((S + 31) / 32), 1,
+            32, 8, 1,
+            0, 0, kargs, NULL);
+        if (r != hipSuccess) {
+            printf("[HIP] static builtin hipModuleLaunchKernel failed: %s\n",
+                   hipGetErrorString(r));
+            return ACE_ERROR_LAUNCH;
+        }
+        return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
+    }
+#endif
+
+    /* 回退：无 hipcc 构建或非 FP32/FP16/BF16 dtype 时使用后端自有源码走 HIPRTC。 */
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1001;
+    def.name = "builtin_gdn_step";
+    def.src = HIP_BUILTIN_GDN_STEP_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {
+        {(size_t)h_v, (size_t)((S + warps - 1) / warps), 1},
+        {(size_t)ws, (size_t)warps, 1},
+        0
+    };
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return hip_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+}
+
+#endif /* HIP_AVAILABLE */
