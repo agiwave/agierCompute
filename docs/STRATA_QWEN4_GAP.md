@@ -56,7 +56,10 @@ ACE_KERNEL(gemv_q8_test,
 - `work`：至少 256 个 `float` 的块内归约工作区（使用端用
   `ACE_SHARED(float, work, 256)` 声明）。
 
-每个 block 计算一行输出；线程沿 K 方向跨步累加后调用 `k_reduce_sum` 块内归约。
+每个 block 计算一行输出。每线程一次读一个打包字（4 个权重）和 4 个连续 `x`，
+减少循环次数并避免 4 个线程重复读同一个字。CUDA/HIP/OpenCL 在 wave/subgroup 大小
+不小于 32 时用 shuffle 做块内归约（只需 1 次块屏障），否则回退到 `k_reduce_sum`；
+Vulkan 统一使用 `k_reduce_sum`。
 Vulkan 翻译器同时改为按参数声明的指针类型生成 buffer 类型（如 `unsigned int*` →
 `uint[]`、`float*` → `float[]`），使不同 dtype 的参数可在同一内核中使用。
 
@@ -64,9 +67,11 @@ Vulkan 翻译器同时改为按参数声明的指针类型生成 buffer 类型�
 
 - `GEMV_Q8_Test`：24/24 通过（3 种 dtype × 8 设备，含 `K=1/33/70/256` 尾部填充形状）。
 - `bench_gemv_q8 HIP`（AMD Radeon Graphics，N=4096/8192，K=4096）：
-  FLOAT16 约 158/165 GB/s（按单次权重+激活读取计）、280/293 GFLOPS。
+  FLOAT32 约 218/251 GB/s（386/445 GFLOPS），FLOAT16 约 185/224 GB/s
+  （329/397 GFLOPS），BFLOAT16 约 205/223 GB/s（365/397 GFLOPS）。按单次权重+激活
+  读取计带宽。相比初版一行一块、逐元素拆包路径（FLOAT32 263/292 GFLOPS）提升约 45%。
 - 局限：缩放为 float（需离线从 fp16 转换）；一行一 block 会重复读取激活 `x`；
-  尚未覆盖 Q4_K/IQ4_XS/Q6_K；未做 warp shuffle 归约和多行共享激活优化。
+  尚未覆盖 Q4_K/IQ4_XS/Q6_K；未做多行共享激活优化；Vulkan 路径尚未启用 shuffle 归约。
 
 ## 4. 建议的下一步顺序
 
