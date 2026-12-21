@@ -2,6 +2,35 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.5）
+
+- 新增 5 个内置内核，五端（CPU/CUDA/HIP/OpenCL/Vulkan）全部实现并注册，core 只保留名称表：
+  - `builtin_moe_route`：ABI `(int T, int K, int E, int* idx, int* offsets, int* slot_map)`；
+    `idx[T*K]` → 专家分组前缀和 `offsets[E+1]` + 槽位映射 `slot_map[T*K]`（组内按 (t,k)
+    扫描顺序，跨后端完全确定）。CUDA/HIP 静态编译（单 block，E≤1024 时共享内存计数 +
+    并行写槽位），OpenCL/Vulkan 自包含源码，CPU 等价模拟。
+  - `builtin_moe_tile_alloc`：ABI `(int E, int TM, int* offsets, int* tile_expert,
+    int* tile_row0, int* num_tiles)`；按专家顺序为每个专家分配 `ceil(n_e/TM)` 个 tile，
+    输出 `tile_expert` / `tile_row0` 与总数 `num_tiles[0]`。
+  - `builtin_moe_gather`：ABI `(int T, int K, int D, T* x, int* slot_map, float* weights,
+    T* sorted_x, float* sorted_weights)`；dtype 支持 FLOAT32/FLOAT16/BFLOAT16，
+    `sorted_x[slot,:] = x[t,:]`，`sorted_weights[slot] = weights[t*K+k]`。
+  - `builtin_moe_combine`：ABI `(int T, int K, int D, T* sorted_y, int* slot_map,
+    float* weights, T* out)`；`out[t,d] = sum_k weights[t*K+k] * sorted_y[slot_map[t*K+k], d]`。
+  - `builtin_gemm_i8`：ABI `(int M, int N, int K, T* x, unsigned int* w, float* sc, T* y)`；
+    Q8_PACKED 权重（每行 `(K+3)/4` 个打包字，每 32 个 K 元素一个 float 缩放），
+    `y[M,N] = x * dequant(w)^T`，dtype 支持 FLOAT32/FLOAT16/BFLOAT16；CUDA/HIP 静态
+    编译按 32 元素缩放块反量化、BM=4 token 复用权重。
+- 公共 API：`ace_builtin_moe_{route,tile_alloc,gather,combine}` / `ace_builtin_gemm_i8`
+  inline 封装（`include/ace.h`）与 `_async` 流版本（`include/ace_runtime.h`）。
+- 后端内核缓存键修复：`ace_kernel_cache_key` 将内核名称哈希并入键，避免不同内置内核
+  误用相同 id 时命中对方已编译产物；OpenCL/Vulkan 新内核 id 分配唯一值
+  （OpenCL -2007..-2011，Vulkan -3007..-3011）；Vulkan `MAX_CACHED_KERNELS` 64→256，
+  GLSL 调试打印改为仅在 `ACE_DEBUG_KERNEL=1` 时输出。
+- 验证：新增 `MoE_Ops_Test`（route+tile_alloc、gather+combine、gemm_i8 多形状与
+  FLOAT32/FLOAT16/BFLOAT16、topk→route→gather→combine 端到端、异步流，共 208/208）；
+  `ctest` 23/23 通过（串行；并行 `-j4` 时多进程争用同一 GPU 会导致个别用例超时/失败）。
+
 ## 已完成（v1.8.4）
 
 - 内置内核异步执行与 stream 支持：

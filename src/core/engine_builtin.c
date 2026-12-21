@@ -20,6 +20,11 @@ static const char* const g_builtin_kernel_names[] = {
     "builtin_gemv_batch",
     "builtin_attention",
     "builtin_topk_softmax",
+    "builtin_moe_route",
+    "builtin_moe_tile_alloc",
+    "builtin_moe_gather",
+    "builtin_moe_combine",
+    "builtin_gemm_i8",
 };
 
 ace_kernel_t ace_builtin_kernel(const char* name) {

@@ -143,9 +143,18 @@ static ace_error_t create_pipeline(vk_device_internal_t* d, ace_kernel_def_t* ke
     k->n_buffers = *n_buffers;
     k->n_scalars = *n_scalars;
 
-    /* 调试输出 - 打印生成的 GLSL 代码 */
-    printf("[Vulkan] Generated GLSL for %s (dtype=%d):\n---\n%s\n---\n", 
-           kernel_def->name, dtype, glsl_src);
+    /* 调试输出（ACE_DEBUG_KERNEL=1 时打印生成的 GLSL 代码） */
+    {
+        static int dbg = -1;
+        if (dbg < 0) {
+            const char* v = getenv("ACE_DEBUG_KERNEL");
+            dbg = (v && v[0] && v[0] != '0') ? 1 : 0;
+        }
+        if (dbg) {
+            printf("[Vulkan] Generated GLSL for %s (dtype=%d):\n---\n%s\n---\n",
+                   kernel_def->name, dtype, glsl_src);
+        }
+    }
 
     /* 编译 SPIR-V */
     uint32_t* spirv = NULL;

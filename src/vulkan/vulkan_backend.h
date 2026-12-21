@@ -81,7 +81,7 @@ typedef struct {
     uint32_t block[3];     /* 当前 pipeline 使用的 specialization 常量（工作组大小） */
 } vk_cached_kernel_t;
 
-#define MAX_CACHED_KERNELS 64
+#define MAX_CACHED_KERNELS 256
 #define MAX_CMD_BUFFERS 16
 
 typedef struct {
@@ -172,6 +172,26 @@ ace_error_t vk_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
                                            const ace_launch_config_t* cfg,
                                            void** args, int* sizes, int nargs,
                                            void* stream);
+ace_error_t vk_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
+                                              const ace_launch_config_t* cfg,
+                                              void** args, int* sizes, int nargs,
+                                              void* stream);
+ace_error_t vk_builtin_moe_tile_alloc_launch(void* dev, ace_dtype_t dtype,
+                                                   const ace_launch_config_t* cfg,
+                                                   void** args, int* sizes, int nargs,
+                                                   void* stream);
+ace_error_t vk_builtin_moe_gather_launch(void* dev, ace_dtype_t dtype,
+                                               const ace_launch_config_t* cfg,
+                                               void** args, int* sizes, int nargs,
+                                               void* stream);
+ace_error_t vk_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
+                                                const ace_launch_config_t* cfg,
+                                                void** args, int* sizes, int nargs,
+                                                void* stream);
+ace_error_t vk_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
+                                            const ace_launch_config_t* cfg,
+                                            void** args, int* sizes, int nargs,
+                                            void* stream);
 
 /* ============================================================================
  * Global state

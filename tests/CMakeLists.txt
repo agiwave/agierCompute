@@ -24,6 +24,7 @@ set_source_files_properties(
     test_multidevice.c
     test_llm_kernels.c
     test_moe.c
+    test_moe_ops.c
     test_async.c
     test_portability.c
     test_gemm.c
@@ -90,6 +91,14 @@ if(WIN32)
     target_link_libraries(test_async PRIVATE ace_core ace_test)
 else()
     target_link_libraries(test_async PRIVATE ace_core ace_test m)
+endif()
+
+# 5d. MoE device ops (route/tile_alloc/gather/combine) and INT8 GEMM
+add_executable(test_moe_ops test_moe_ops.c)
+if(WIN32)
+    target_link_libraries(test_moe_ops PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_moe_ops PRIVATE ace_core ace_test m)
 endif()
 
 # 6. Multi-device copy and launch tests
@@ -250,6 +259,9 @@ set_tests_properties(LLM_Kernel_Test PROPERTIES LABELS "Core;LLM" TIMEOUT 300)
 add_test(NAME MoE_TopK_Test COMMAND test_moe)
 set_tests_properties(MoE_TopK_Test PROPERTIES LABELS "Core;LLM" TIMEOUT 300)
 
+add_test(NAME MoE_Ops_Test COMMAND test_moe_ops)
+set_tests_properties(MoE_Ops_Test PROPERTIES LABELS "Core;LLM" TIMEOUT 300)
+
 add_test(NAME Async_Stream_Test COMMAND test_async)
 set_tests_properties(Async_Stream_Test PROPERTIES LABELS "Core;Runtime" TIMEOUT 300)
 
@@ -296,7 +308,7 @@ add_custom_target(test-quick
 
 add_custom_target(test-all
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_moe test_async test_multidevice test_portability test_gemm test_gemv_q8 test_gemv_q4k
+    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_moe test_moe_ops test_async test_multidevice test_portability test_gemm test_gemv_q8 test_gemv_q4k
     COMMENT "Running all tests..."
 )
 

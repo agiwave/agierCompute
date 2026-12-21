@@ -365,4 +365,205 @@ ace_error_t ocl_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
+/* ----------------------------------------------------------------------------
+ * 内置 MoE 路由重排 / 专家 tile 分配 / gather / combine 与 INT8 GEMM
+ *
+ * 自包含源码（与 CUDA/HIP 语义一致）：
+ *   builtin_moe_route     单工作项串行（offsets + slot_map，组内按 (t,k) 顺序）
+ *   builtin_moe_tile_alloc 单工作项串行（专家 tile 列表）
+ *   builtin_moe_gather    一工作项一个 (t,k) 行，循环 D 复制
+ *   builtin_moe_combine   一工作项一个输出元素 (t,d)，循环 K 加权聚合
+ *   builtin_gemm_i8       一工作项一个输出元素 (m,n)，循环 K 反量化累加
+ * ---------------------------------------------------------------------------- */
+
+static const char* OCL_BUILTIN_MOE_ROUTE_SRC =
+    "void builtin_moe_route(int Tn, int K, int E, int* idx, int* offsets, int* slot_map) { \n"
+    "    if (GID != 0) return; \n"
+    "    int total = Tn * K; \n"
+    "    int cur = 0; \n"
+    "    for (int e = 0; e < E; e++) { \n"
+    "        offsets[e] = cur; \n"
+    "        for (int pos = 0; pos < total; pos++) \n"
+    "            if (idx[pos] == e) slot_map[pos] = cur++; \n"
+    "    } \n"
+    "    offsets[E] = cur; \n"
+    "} \n";
+
+static const char* OCL_BUILTIN_MOE_TILE_ALLOC_SRC =
+    "void builtin_moe_tile_alloc(int E, int TM, int* offsets, \n"
+    "                            int* tile_expert, int* tile_row0, int* num_tiles) { \n"
+    "    if (GID != 0) return; \n"
+    "    int t = 0; \n"
+    "    for (int e = 0; e < E; e++) { \n"
+    "        int row0 = offsets[e]; \n"
+    "        int n = offsets[e + 1] - row0; \n"
+    "        int nt = (n + TM - 1) / TM; \n"
+    "        for (int j = 0; j < nt; j++) { \n"
+    "            tile_expert[t] = e; \n"
+    "            tile_row0[t] = row0 + j * TM; \n"
+    "            t++; \n"
+    "        } \n"
+    "    } \n"
+    "    num_tiles[0] = t; \n"
+    "} \n";
+
+static const char* OCL_BUILTIN_MOE_GATHER_SRC =
+    "void builtin_moe_gather(int Tn, int K, int D, T* x, int* slot_map, float* weights, \n"
+    "                        T* sorted_x, float* sorted_weights) { \n"
+    "    int pos = GID; \n"
+    "    int total = Tn * K; \n"
+    "    if (pos >= total) return; \n"
+    "    int t = pos / K; \n"
+    "    int slot = slot_map[pos]; \n"
+    "    sorted_weights[slot] = weights[pos]; \n"
+    "    for (int d = 0; d < D; d++) \n"
+    "        sorted_x[slot * D + d] = k_from_float(k_to_float(x[t * D + d])); \n"
+    "} \n";
+
+static const char* OCL_BUILTIN_MOE_COMBINE_SRC =
+    "void builtin_moe_combine(int Tn, int K, int D, T* sorted_y, int* slot_map, \n"
+    "                         float* weights, T* out) { \n"
+    "    int idx = GID; \n"
+    "    int total = Tn * D; \n"
+    "    if (idx >= total) return; \n"
+    "    int t = idx / D; \n"
+    "    int d = idx - t * D; \n"
+    "    float acc = 0.0f; \n"
+    "    for (int k = 0; k < K; k++) { \n"
+    "        int pos = t * K + k; \n"
+    "        int slot = slot_map[pos]; \n"
+    "        acc += weights[pos] * k_to_float(sorted_y[slot * D + d]); \n"
+    "    } \n"
+    "    out[idx] = k_from_float(acc); \n"
+    "} \n";
+
+static const char* OCL_BUILTIN_GEMM_I8_SRC =
+    "void builtin_gemm_i8(int M, int N, int K, T* x, unsigned int* w, float* sc, T* y) { \n"
+    "    int idx = GID; \n"
+    "    int total = M * N; \n"
+    "    if (idx >= total) return; \n"
+    "    int m = idx / N; \n"
+    "    int n = idx - m * N; \n"
+    "    int kw = (K + 3) >> 2; \n"
+    "    int scw = (K + 31) >> 5; \n"
+    "    float acc = 0.0f; \n"
+    "    for (int k = 0; k < K; k++) { \n"
+    "        unsigned int word = w[n * kw + (k >> 2)]; \n"
+    "        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "        if (q >= 128) q -= 256; \n"
+    "        acc += k_to_float(x[m * K + k]) * (float)q * sc[n * scw + (k >> 5)]; \n"
+    "    } \n"
+    "    y[idx] = k_from_float(acc); \n"
+    "} \n";
+
+ace_error_t ocl_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
+                                                 const ace_launch_config_t* cfg,
+                                                 void** args, int* sizes, int nargs,
+                                                 void* stream) {
+    (void)cfg; (void)dtype;
+    if (!dev || nargs != 6 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int E = *(const int*)args[2];
+    if (T <= 0 || K <= 0 || E <= 0) return ACE_ERROR_INVALID;
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2007;
+    def.name = "builtin_moe_route";
+    def.src = OCL_BUILTIN_MOE_ROUTE_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d(1, 1);
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t ocl_builtin_moe_tile_alloc_launch(void* dev, ace_dtype_t dtype,
+                                                      const ace_launch_config_t* cfg,
+                                                      void** args, int* sizes, int nargs,
+                                                      void* stream) {
+    (void)cfg; (void)dtype;
+    if (!dev || nargs != 6 || !args || !sizes) return ACE_ERROR_INVALID;
+    int E = *(const int*)args[0];
+    int TM = *(const int*)args[1];
+    if (E <= 0 || TM <= 0) return ACE_ERROR_INVALID;
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2008;
+    def.name = "builtin_moe_tile_alloc";
+    def.src = OCL_BUILTIN_MOE_TILE_ALLOC_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d(1, 1);
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t ocl_builtin_moe_gather_launch(void* dev, ace_dtype_t dtype,
+                                                  const ace_launch_config_t* cfg,
+                                                  void** args, int* sizes, int nargs,
+                                                  void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int D = *(const int*)args[2];
+    if (T <= 0 || K <= 0 || D <= 0) return ACE_ERROR_INVALID;
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2009;
+    def.name = "builtin_moe_gather";
+    def.src = OCL_BUILTIN_MOE_GATHER_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)T * (size_t)K, 64);
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t ocl_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
+                                                   const ace_launch_config_t* cfg,
+                                                   void** args, int* sizes, int nargs,
+                                                   void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int D = *(const int*)args[2];
+    if (T <= 0 || K <= 0 || D <= 0) return ACE_ERROR_INVALID;
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2010;
+    def.name = "builtin_moe_combine";
+    def.src = OCL_BUILTIN_MOE_COMBINE_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)T * (size_t)D, 64);
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t ocl_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
+                                               const ace_launch_config_t* cfg,
+                                               void** args, int* sizes, int nargs,
+                                               void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2011;
+    def.name = "builtin_gemm_i8";
+    def.src = OCL_BUILTIN_GEMM_I8_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)N, 64);
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
 #endif /* OPENCL_AVAILABLE */

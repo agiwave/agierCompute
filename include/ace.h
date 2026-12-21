@@ -1032,6 +1032,97 @@ static inline ace_error_t ace_builtin_topk_softmax(ace_device_t dev,
                              (size_t)T, args, sizes, 7);
 }
 
+/* 内置内核：MoE 路由重排（按专家分组，生成 offsets[E+1] 与 slot_map[T*K]）。
+ *   idx[T*K] 为每 token 选中的专家下标（如 builtin_topk_softmax 的输出 idx）；
+ *   offsets[E+1] 为专家分组前缀和（offsets[0]=0, offsets[E]=T*K）；
+ *   slot_map[T*K] 为每个 (t,k) 在分组缓冲区中的槽位（组内按 (t,k) 扫描顺序，
+ *   跨后端结果完全一致）。所有后端都有实现（CPU 为等价模拟）。 */
+#define _ace_get_builtin_moe_route() ace_builtin_kernel("builtin_moe_route")
+
+static inline ace_error_t ace_builtin_moe_route(ace_device_t dev, int T, int K, int E,
+                                                ace_buffer_t idx, ace_buffer_t offsets,
+                                                ace_buffer_t slot_map) {
+    int aT = T, aK = K, aE = E;
+    void* args[] = {&aT, &aK, &aE, idx, offsets, slot_map};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_moe_route(), ACE_DTYPE_FLOAT32,
+                             (size_t)T * (size_t)K, args, sizes, 6);
+}
+
+/* 内置内核：专家 tile 动态分配（MoE 分组 GEMM 调度）。
+ *   对每个专家 e，n_e = offsets[e+1]-offsets[e]，占用 ceil(n_e/TM) 个 tile；
+ *   按专家顺序输出 tile_expert[t]（专家号）、tile_row0[t]（分组缓冲区起始行）、
+ *   num_tiles[0]（总 tile 数）。输出容量由调用方保证：
+ *   tile_expert/tile_row0 至少 E + T*K/TM 个 int。 */
+#define _ace_get_builtin_moe_tile_alloc() ace_builtin_kernel("builtin_moe_tile_alloc")
+
+static inline ace_error_t ace_builtin_moe_tile_alloc(ace_device_t dev, int E, int TM,
+                                                     ace_buffer_t offsets,
+                                                     ace_buffer_t tile_expert,
+                                                     ace_buffer_t tile_row0,
+                                                     ace_buffer_t num_tiles) {
+    int aE = E, aTM = TM;
+    void* args[] = {&aE, &aTM, offsets, tile_expert, tile_row0, num_tiles};
+    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_moe_tile_alloc(), ACE_DTYPE_FLOAT32,
+                             (size_t)E, args, sizes, 6);
+}
+
+/* 内置内核：MoE 激活/权重重排（token -> 专家分组缓冲区）。
+ *   x[T, D]（类型 T）与 weights[T, K]（float）按 slot_map[T*K] 重排到
+ *   sorted_x[T*K, D] 与 sorted_weights[T*K]：slot = slot_map[t*K+k] 时
+ *   sorted_x[slot,:] = x[t,:]，sorted_weights[slot] = weights[t*K+k]。 */
+#define _ace_get_builtin_moe_gather() ace_builtin_kernel("builtin_moe_gather")
+
+static inline ace_error_t ace_builtin_moe_gather(ace_device_t dev, ace_dtype_t dtype,
+                                                 int T, int K, int D,
+                                                 ace_buffer_t x, ace_buffer_t slot_map,
+                                                 ace_buffer_t weights,
+                                                 ace_buffer_t sorted_x,
+                                                 ace_buffer_t sorted_weights) {
+    int aT = T, aK = K, aD = D;
+    void* args[] = {&aT, &aK, &aD, x, slot_map, weights, sorted_x, sorted_weights};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_moe_gather(), dtype,
+                             (size_t)T * (size_t)K, args, sizes, 8);
+}
+
+/* 内置内核：MoE 专家输出加权聚合（专家分组缓冲区 -> token）。
+ *   out[t, d] = sum_k weights[t*K+k] * sorted_y[slot_map[t*K+k], d]；
+ *   sorted_y[T*K, D] 与 out[T, D] 类型为 T，weights 为 float。 */
+#define _ace_get_builtin_moe_combine() ace_builtin_kernel("builtin_moe_combine")
+
+static inline ace_error_t ace_builtin_moe_combine(ace_device_t dev, ace_dtype_t dtype,
+                                                  int T, int K, int D,
+                                                  ace_buffer_t sorted_y,
+                                                  ace_buffer_t slot_map,
+                                                  ace_buffer_t weights,
+                                                  ace_buffer_t out) {
+    int aT = T, aK = K, aD = D;
+    void* args[] = {&aT, &aK, &aD, sorted_y, slot_map, weights, out};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_moe_combine(), dtype,
+                             (size_t)T * (size_t)D, args, sizes, 7);
+}
+
+/* 内置内核：INT8 GEMM（Q8_PACKED 权重，缩放/反量化加载）。
+ *   x[M, K] 激活（类型 T）；w 为 Q8_PACKED 打包 int8 权重（每行
+ *   kw = (K+3)/4 个 unsigned int，4 个 int8/字）；sc[N, (K+31)/32]（float，
+ *   每 32 个 K 元素一个缩放）；y[M, N]（类型 T）= x * dequant(w)^T。
+ *   M 任意（decode M=1 到 prefill 小批量均支持）；所有后端都有实现。 */
+#define _ace_get_builtin_gemm_i8() ace_builtin_kernel("builtin_gemm_i8")
+
+static inline ace_error_t ace_builtin_gemm_i8(ace_device_t dev, ace_dtype_t dtype,
+                                              int M, int N, int K,
+                                              ace_buffer_t x, ace_buffer_t w,
+                                              ace_buffer_t sc, ace_buffer_t y) {
+    int aM = M, aN = N, aK = K;
+    void* args[] = {&aM, &aN, &aK, x, w, sc, y};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_gemm_i8(), dtype,
+                             (size_t)M * (size_t)N, args, sizes, 7);
+}
+
 /* ----------------------------------------------------------------------------
  * 同步（可选，buffer_read会自动同步）
  * ---------------------------------------------------------------------------- */

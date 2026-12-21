@@ -1,9 +1,8 @@
 /**
  * @file hip_builtin_moe.cpp
- * @brief HIP 后端内置 MoE 路由 top-k softmax 内核（构建期 hipcc 静态编译为 hsaco）
+ * @brief HIP 后端内置 MoE / INT8 GEMM 内核（构建期 hipcc 静态编译为 hsaco）
  *
- * 与 CUDA 版本共用 src/moe_device.h。
- * 参数 ABI：T, E, K, normalize, logits[T,E], idx[T,K], weights[T,K]。
+ * 与 CUDA 版本共用 src/moe_device.h；入口与 CUDA 完全同名同 ABI。
  */
 #include "../moe_device.h"
 
@@ -12,3 +11,35 @@ builtin_topk_softmax(int T, int E, int K, int normalize,
                      const float* logits, int* idx, float* weights) {
     ace_topk_softmax_body(T, E, K, normalize, logits, idx, weights);
 }
+
+extern "C" __global__ void __launch_bounds__(128)
+builtin_moe_route(int T, int K, int E, const int* idx, int* offsets, int* slot_map) {
+    ace_moe_route_body(T, K, E, idx, offsets, slot_map);
+}
+
+extern "C" __global__ void
+builtin_moe_tile_alloc(int E, int TM, const int* offsets,
+                       int* tile_expert, int* tile_row0, int* num_tiles) {
+    ace_moe_tile_alloc_body(E, TM, offsets, tile_expert, tile_row0, num_tiles);
+}
+
+#define ACE_MOE_T_ENTRIES(DT, SFX) \
+extern "C" __global__ void __launch_bounds__(128) \
+builtin_moe_gather_##SFX(int Tn, int K, int D, const DT* x, const int* slot_map, \
+                         const float* weights, DT* sorted_x, float* sorted_weights) { \
+    ace_moe_gather_body<DT>(Tn, K, D, x, slot_map, weights, sorted_x, sorted_weights); \
+} \
+extern "C" __global__ void __launch_bounds__(128) \
+builtin_moe_combine_##SFX(int Tn, int K, int D, const DT* sorted_y, const int* slot_map, \
+                          const float* weights, DT* out) { \
+    ace_moe_combine_body<DT>(Tn, K, D, sorted_y, slot_map, weights, out); \
+} \
+extern "C" __global__ void __launch_bounds__(128) \
+builtin_gemm_i8_##SFX(int M, int N, int K, const DT* x, const unsigned int* w, \
+                      const float* sc, DT* y) { \
+    ace_gemm_i8_body<DT>(M, N, K, x, w, sc, y); \
+}
+
+ACE_MOE_T_ENTRIES(float, f32)
+ACE_MOE_T_ENTRIES(__half, f16)
+ACE_MOE_T_ENTRIES(ace_bf16_t, bf16)

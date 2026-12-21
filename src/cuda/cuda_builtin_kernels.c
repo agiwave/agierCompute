@@ -646,16 +646,21 @@ static const char* CUDA_BUILTIN_TOPK_SOFTMAX_SRC =
 typedef struct {
     void* dev;
     CUmodule module;
-    CUfunction fn;
+    CUfunction topk;
+    CUfunction route;
+    CUfunction tile_alloc;
+    CUfunction gather[3];
+    CUfunction combine[3];
+    CUfunction gemm_i8[3];
 } cuda_static_moe_t;
 
 #define MAX_CUDA_STATIC_MOE_DEVS 16
 static cuda_static_moe_t g_cuda_static_moe[MAX_CUDA_STATIC_MOE_DEVS];
 static int g_cuda_static_moe_count = 0;
 
-static CUfunction cuda_static_moe_func(void* dev) {
+static cuda_static_moe_t* cuda_static_moe_entry(void* dev) {
     for (int i = 0; i < g_cuda_static_moe_count; i++) {
-        if (g_cuda_static_moe[i].dev == dev) return g_cuda_static_moe[i].fn;
+        if (g_cuda_static_moe[i].dev == dev) return &g_cuda_static_moe[i];
     }
     if (g_cuda_static_moe_count >= MAX_CUDA_STATIC_MOE_DEVS) return NULL;
     cuda_static_moe_t* e = &g_cuda_static_moe[g_cuda_static_moe_count];
@@ -664,13 +669,47 @@ static CUfunction cuda_static_moe_func(void* dev) {
         printf("[CUDA] static builtin MoE module load failed\n");
         return NULL;
     }
-    if (cuModuleGetFunction(&e->fn, e->module, "builtin_topk_softmax") != CUDA_SUCCESS) {
-        printf("[CUDA] static builtin MoE symbol not found\n");
-        return NULL;
-    }
+    cuModuleGetFunction(&e->topk, e->module, "builtin_topk_softmax");
+    cuModuleGetFunction(&e->route, e->module, "builtin_moe_route");
+    cuModuleGetFunction(&e->tile_alloc, e->module, "builtin_moe_tile_alloc");
+    cuModuleGetFunction(&e->gather[0], e->module, "builtin_moe_gather_f32");
+    cuModuleGetFunction(&e->gather[1], e->module, "builtin_moe_gather_f16");
+    cuModuleGetFunction(&e->gather[2], e->module, "builtin_moe_gather_bf16");
+    cuModuleGetFunction(&e->combine[0], e->module, "builtin_moe_combine_f32");
+    cuModuleGetFunction(&e->combine[1], e->module, "builtin_moe_combine_f16");
+    cuModuleGetFunction(&e->combine[2], e->module, "builtin_moe_combine_bf16");
+    cuModuleGetFunction(&e->gemm_i8[0], e->module, "builtin_gemm_i8_f32");
+    cuModuleGetFunction(&e->gemm_i8[1], e->module, "builtin_gemm_i8_f16");
+    cuModuleGetFunction(&e->gemm_i8[2], e->module, "builtin_gemm_i8_bf16");
     e->dev = dev;
     g_cuda_static_moe_count++;
-    return e->fn;
+    return e;
+}
+
+/* 静态 MoE/GEMM 内核统一启动：组装参数、按 stream 同步或异步。 */
+static ace_error_t cuda_static_launch_moe(CUfunction fn, unsigned gx, unsigned gy,
+                                          unsigned bx, void** args, int* sizes,
+                                          int nargs, void* stream, const char* tag) {
+    void* kargs[32];
+    CUdeviceptr ptrs[32];
+    for (int i = 0; i < nargs; i++) {
+        if (sizes[i] <= 0) {
+            cuda_buffer_t* buf = (cuda_buffer_t*)args[i];
+            ptrs[i] = buf ? buf->ptr : 0;
+            kargs[i] = &ptrs[i];
+        } else {
+            kargs[i] = args[i];
+        }
+    }
+    CUresult r = cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0,
+                                stream ? (CUstream)stream : CU_STREAM_LEGACY,
+                                kargs, NULL);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] static builtin %s cuLaunchKernel failed: %d\n", tag, r);
+        return ACE_ERROR_LAUNCH;
+    }
+    if (stream) return ACE_OK;
+    return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
 }
 #endif /* ACE_CUDA_STATIC_BUILTIN */
 
@@ -689,7 +728,8 @@ ace_error_t cuda_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     cuCtxSetCurrent(d->context);
 
 #ifdef ACE_CUDA_STATIC_BUILTIN
-    CUfunction fn = cuda_static_moe_func(dev);
+    cuda_static_moe_t* me = cuda_static_moe_entry(dev);
+    CUfunction fn = me ? me->topk : NULL;
     if (fn) {
         void* kargs[16];
         CUdeviceptr ptrs[16];
@@ -724,6 +764,263 @@ ace_error_t cuda_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     def.config = NULL;
 
     ace_launch_config_t c = ace_launch_1d((size_t)T, 128);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
+ * MoE 路由重排 / 专家 tile 分配 / gather / combine 与 INT8 GEMM
+ *
+ * 参数 ABI：
+ *   builtin_moe_route     (int T, int K, int E, int* idx, int* offsets, int* slot_map)
+ *   builtin_moe_tile_alloc(int E, int TM, int* offsets, int* tile_expert,
+ *                          int* tile_row0, int* num_tiles)
+ *   builtin_moe_gather    (int T, int K, int D, T* x, int* slot_map, float* weights,
+ *                          T* sorted_x, float* sorted_weights)
+ *   builtin_moe_combine   (int T, int K, int D, T* sorted_y, int* slot_map,
+ *                          float* weights, T* out)
+ *   builtin_gemm_i8       (int M, int N, int K, T* x, unsigned int* w,
+ *                          float* sc, T* y)
+ * 首选构建期静态 fatbin，回退 NVRTC 源码；全部支持 stream 异步语义。
+ * ---------------------------------------------------------------------------- */
+
+static const char* CUDA_BUILTIN_MOE_ROUTE_SRC =
+    "void builtin_moe_route(int Tn, int K, int E, int* idx, int* offsets, int* slot_map) { \n"
+    "    int total = Tn * K; \n"
+    "    int cur = 0; \n"
+    "    for (int e = 0; e < E; e++) { \n"
+    "        offsets[e] = cur; \n"
+    "        for (int pos = 0; pos < total; pos++) \n"
+    "            if (idx[pos] == e) slot_map[pos] = cur++; \n"
+    "    } \n"
+    "    offsets[E] = cur; \n"
+    "} \n";
+
+static const char* CUDA_BUILTIN_MOE_TILE_ALLOC_SRC =
+    "void builtin_moe_tile_alloc(int E, int TM, int* offsets, \n"
+    "                            int* tile_expert, int* tile_row0, int* num_tiles) { \n"
+    "    int t = 0; \n"
+    "    for (int e = 0; e < E; e++) { \n"
+    "        int row0 = offsets[e]; \n"
+    "        int n = offsets[e + 1] - row0; \n"
+    "        int nt = (n + TM - 1) / TM; \n"
+    "        for (int j = 0; j < nt; j++) { \n"
+    "            tile_expert[t] = e; \n"
+    "            tile_row0[t] = row0 + j * TM; \n"
+    "            t++; \n"
+    "        } \n"
+    "    } \n"
+    "    num_tiles[0] = t; \n"
+    "} \n";
+
+static const char* CUDA_BUILTIN_MOE_GATHER_SRC =
+    "void builtin_moe_gather(int Tn, int K, int D, T* x, int* slot_map, float* weights, \n"
+    "                        T* sorted_x, float* sorted_weights) { \n"
+    "    int pos = GID; \n"
+    "    int total = Tn * K; \n"
+    "    if (pos >= total) return; \n"
+    "    int t = pos / K; \n"
+    "    int slot = slot_map[pos]; \n"
+    "    sorted_weights[slot] = weights[pos]; \n"
+    "    for (int d = 0; d < D; d++) sorted_x[slot * D + d] = x[t * D + d]; \n"
+    "} \n";
+
+static const char* CUDA_BUILTIN_MOE_COMBINE_SRC =
+    "void builtin_moe_combine(int Tn, int K, int D, T* sorted_y, int* slot_map, \n"
+    "                         float* weights, T* out) { \n"
+    "    int idx = GID; \n"
+    "    int total = Tn * D; \n"
+    "    if (idx >= total) return; \n"
+    "    int t = idx / D; \n"
+    "    int d = idx - t * D; \n"
+    "    float acc = 0.0f; \n"
+    "    for (int k = 0; k < K; k++) { \n"
+    "        int pos = t * K + k; \n"
+    "        int slot = slot_map[pos]; \n"
+    "        acc += weights[pos] * k_to_float(sorted_y[slot * D + d]); \n"
+    "    } \n"
+    "    out[idx] = k_from_float(acc); \n"
+    "} \n";
+
+static const char* CUDA_BUILTIN_GEMM_I8_SRC =
+    "void builtin_gemm_i8(int M, int N, int K, T* x, unsigned int* w, float* sc, T* y) { \n"
+    "    int idx = GID; \n"
+    "    int total = M * N; \n"
+    "    if (idx >= total) return; \n"
+    "    int m = idx / N; \n"
+    "    int n = idx - m * N; \n"
+    "    int kw = (K + 3) >> 2; \n"
+    "    int scw = (K + 31) >> 5; \n"
+    "    float acc = 0.0f; \n"
+    "    for (int k = 0; k < K; k++) { \n"
+    "        unsigned int word = w[n * kw + (k >> 2)]; \n"
+    "        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "        if (q >= 128) q -= 256; \n"
+    "        acc += k_to_float(x[m * K + k]) * (float)q * sc[n * scw + (k >> 5)]; \n"
+    "    } \n"
+    "    y[idx] = k_from_float(acc); \n"
+    "} \n";
+
+ace_error_t cuda_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
+                                          const ace_launch_config_t* cfg,
+                                          void** args, int* sizes, int nargs,
+                                          void* stream) {
+    (void)cfg; (void)dtype;
+    if (!dev || nargs != 6 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int E = *(const int*)args[2];
+    if (T <= 0 || K <= 0 || E <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    cuda_static_moe_t* me = cuda_static_moe_entry(dev);
+    if (me && me->route) {
+        return cuda_static_launch_moe(me->route, 1, 1, 128, args, sizes, nargs,
+                                      stream, "moe_route");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1006;
+    def.name = "builtin_moe_route";
+    def.src = CUDA_BUILTIN_MOE_ROUTE_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d(1, 1);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t cuda_builtin_moe_tile_alloc_launch(void* dev, ace_dtype_t dtype,
+                                               const ace_launch_config_t* cfg,
+                                               void** args, int* sizes, int nargs,
+                                               void* stream) {
+    (void)cfg; (void)dtype;
+    if (!dev || nargs != 6 || !args || !sizes) return ACE_ERROR_INVALID;
+    int E = *(const int*)args[0];
+    int TM = *(const int*)args[1];
+    if (E <= 0 || TM <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    cuda_static_moe_t* me = cuda_static_moe_entry(dev);
+    if (me && me->tile_alloc) {
+        return cuda_static_launch_moe(me->tile_alloc, 1, 1, 1, args, sizes, nargs,
+                                      stream, "moe_tile_alloc");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1007;
+    def.name = "builtin_moe_tile_alloc";
+    def.src = CUDA_BUILTIN_MOE_TILE_ALLOC_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d(1, 1);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t cuda_builtin_moe_gather_launch(void* dev, ace_dtype_t dtype,
+                                           const ace_launch_config_t* cfg,
+                                           void** args, int* sizes, int nargs,
+                                           void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int D = *(const int*)args[2];
+    if (T <= 0 || K <= 0 || D <= 0) return ACE_ERROR_INVALID;
+    int slot = cuda_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    cuda_static_moe_t* me = cuda_static_moe_entry(dev);
+    if (me && me->gather[slot]) {
+        return cuda_static_launch_moe(me->gather[slot], (unsigned)(T * K), 1, 128,
+                                      args, sizes, nargs, stream, "moe_gather");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1008;
+    def.name = "builtin_moe_gather";
+    def.src = CUDA_BUILTIN_MOE_GATHER_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)T * (size_t)K, 64);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t cuda_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
+                                            const ace_launch_config_t* cfg,
+                                            void** args, int* sizes, int nargs,
+                                            void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int D = *(const int*)args[2];
+    if (T <= 0 || K <= 0 || D <= 0) return ACE_ERROR_INVALID;
+    int slot = cuda_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    cuda_static_moe_t* me = cuda_static_moe_entry(dev);
+    if (me && me->combine[slot]) {
+        unsigned total = (unsigned)((size_t)T * (size_t)D);
+        unsigned grid = (total + 127u) / 128u;
+        return cuda_static_launch_moe(me->combine[slot], grid, 1, 128,
+                                      args, sizes, nargs, stream, "moe_combine");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1009;
+    def.name = "builtin_moe_combine";
+    def.src = CUDA_BUILTIN_MOE_COMBINE_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)T * (size_t)D, 64);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t cuda_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs,
+                                        void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    int slot = cuda_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    cuda_static_moe_t* me = cuda_static_moe_entry(dev);
+    if (me && me->gemm_i8[slot]) {
+        unsigned gx = (unsigned)((N + 127) / 128);
+        unsigned gy = (unsigned)((M + 3) / 4);
+        return cuda_static_launch_moe(me->gemm_i8[slot], gx, gy, 128,
+                                      args, sizes, nargs, stream, "gemm_i8");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1010;
+    def.name = "builtin_gemm_i8";
+    def.src = CUDA_BUILTIN_GEMM_I8_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)N, 64);
     return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 

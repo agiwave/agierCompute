@@ -296,7 +296,19 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.4 (最新)
+### v1.8.5 (最新)
+- ✅ 新增 5 个内置内核（CPU/CUDA/HIP/OpenCL/Vulkan 五端全部实现）：
+  `builtin_moe_route`、`builtin_moe_tile_alloc`、`builtin_moe_gather`、
+  `builtin_moe_combine`、`builtin_gemm_i8`；核心仅登记名称，各后端分别实现高性能版本
+  （CUDA/HIP 构建期静态编译进 fatbin/hsaco，OpenCL/Vulkan 自包含源码，CPU 等价模拟）。
+- ✅ 新增公共封装 `ace_builtin_moe_{route,tile_alloc,gather,combine}`、
+  `ace_builtin_gemm_i8` 及对应 `_async` 流版本。
+- ✅ 修复后端内核缓存键冲突：`ace_kernel_cache_key` 并入名称哈希；OpenCL/Vulkan 新增
+  内核使用唯一缓存 id；Vulkan 内核缓存上限 64→256，GLSL 调试打印改为
+  `ACE_DEBUG_KERNEL=1` 才输出。
+- ✅ 新增 `MoE_Ops_Test`（208/208 通过）；全量 `ctest` 23/23 通过。
+
+### v1.8.4
 - ✅ 内置内核异步执行与 stream 支持：内置启动回调增加 `void* stream`（`NULL` 同步，
   非空后端原生流）；`ace_kernel_invoke_async` 支持 builtin 分发；新增 `ACE_INVOKE_ASYNC`
   与 `ace_builtin_{gdn_step,gemv,gemv_batch,attention,topk_softmax}_async`。CUDA/HIP

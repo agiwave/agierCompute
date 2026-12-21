@@ -535,3 +535,63 @@ ace_builtin_topk_softmax(dev, T, E, K, normalize, logits, idx, weights);
 
 **Vulkan 流销毁修复**：`vk_stream_destroy` 原先无条件 `vkWaitForFences`，流上从未
 提交过工作时 fence 未触发会永久阻塞；改为仅 `in_use` 时等待。
+
+## 3.11 MoE 辅助内核与 INT8 GEMM 内置化（v1.8.5）
+
+为覆盖 MoE 层除 top-k 路由外的设备侧计算链（重排、专家 tile 分配、gather/combine 与
+INT8 量化矩阵乘），新增 5 个内置内核，均要求**所有后端实现**（core 仅保存名称表，
+缺失实现返回 `ACE_ERROR_BACKEND`，不隐式回退 JIT）。
+
+**MoE 路由重排与 tile 分配**：
+
+```cpp
+ace_builtin_moe_route(dev, T, K, E, idx, offsets, slot_map);
+ace_builtin_moe_tile_alloc(dev, E, TM, offsets, tile_expert, tile_row0, num_tiles);
+```
+
+- `builtin_moe_route` ABI `(int T, int K, int E, int* idx, int* offsets, int* slot_map)`：
+  `idx[T*K]` → `offsets[E+1]`（专家分组前缀和，`offsets[0]=0, offsets[E]=T*K`）与
+  `slot_map[T*K]`（组内按 (t,k) 扫描顺序确定槽位，跨后端结果一致）。CUDA/HIP 静态
+  编译为单 block 实现（E≤1024 用共享内存计数 + 并行写槽位，更大 E 串行回退）。
+- `builtin_moe_tile_alloc` ABI `(int E, int TM, int* offsets, int* tile_expert,
+  int* tile_row0, int* num_tiles)`：对专家 `e` 的 `n_e = offsets[e+1]-offsets[e]` 个
+  槽位分配 `ceil(n_e/TM)` 个 tile，按专家顺序写 `tile_expert`/`tile_row0`，总数写入
+  `num_tiles[0]`（输出容量由调用方保证 ≥ `E + T*K/TM`）。
+
+**gather / combine（支持 FLOAT32/FLOAT16/BFLOAT16）**：
+
+```cpp
+ace_builtin_moe_gather(dev, dtype, T, K, D, x, slot_map, weights, sorted_x, sorted_weights);
+ace_builtin_moe_combine(dev, dtype, T, K, D, sorted_y, slot_map, weights, out);
+```
+
+- `gather` ABI `(T, K, D, x, slot_map, weights, sorted_x, sorted_weights)`：
+  `slot = slot_map[t*K+k]`，`sorted_x[slot,:] = x[t,:]`，`sorted_weights[slot] =
+  weights[t*K+k]`；CUDA/HIP 静态编译 grid=T*K、block=128 按 D 维并行复制。
+- `combine` ABI `(T, K, D, sorted_y, slot_map, weights, out)`：
+  `out[t,d] = sum_k weights[t*K+k] * sorted_y[slot_map[t*K+k], d]`；CUDA/HIP 静态编译
+  grid-stride 每线程一个输出元素。
+
+**INT8 GEMM `builtin_gemm_i8`**：
+
+```cpp
+ace_builtin_gemm_i8(dev, dtype, M, N, K, x, w, sc, y);
+```
+
+- ABI `(int M, int N, int K, T* x, unsigned int* w, float* sc, T* y)`；权重为 Q8_PACKED
+  布局（每行 `kw=(K+3)/4` 个 `unsigned int`，每字 4 个 int8，小端；缩放 `sc[N, scw]`，
+  `scw=(K+31)/32`，每 32 个 K 元素一个 float 缩放）；`y[M,N] = x * dequant(w)^T`。
+- CUDA/HIP 静态编译：BM=4、block=128，每线程负责输出列 `n` 与 4 个 token 行，按 32
+  元素缩放块解码权重 `(float)q * s` 后复用于 4 行（decode/small-batch 友好）。
+- CPU 等价模拟；OpenCL/Vulkan 自包含源码（一工作项一个输出元素，按 K 循环反量化）。
+
+**缓存键修复**：OpenCL/Vulkan 新增内核最初复用了已有内置内核的 `def.id`，导致缓存键
+相同、后续内核命中错误已编译产物（表现为 `tile_alloc` 返回 `ACE_ERROR_LAUNCH` 或
+`num_tiles` 未写入）。修复方式：`ace_kernel_cache_key` 将内核名称哈希并入键；
+OpenCL/Vulkan 新内核分配唯一 id（-2007..-2011 / -3007..-3011）；Vulkan 缓存上限提升
+至 256，GLSL 调试输出改为 `ACE_DEBUG_KERNEL=1` 控制。
+
+**验证**：新增 `MoE_Ops_Test`，覆盖 route+tile_alloc 6 组形状、gather+combine 8 组
+（含 FLOAT16/BFLOAT16 与 D=7 非对齐）、gemm_i8 10 组（M=1..8、N=7..129、K=32..96）、
+`topk_softmax → route → gather → combine` 端到端（专家恒等时输出等于输入）与异步流
+提交，共 208/208；全量 `ctest` 23/23 通过。

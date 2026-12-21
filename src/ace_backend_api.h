@@ -118,6 +118,15 @@ ACE_API ace_error_t ace_builtin_register(const char* backend_name,
  * 返回值可直接用于后端缓存桶哈希（% CACHE_SIZE）与条目比较。 */
 static inline int ace_kernel_cache_key(const ace_kernel_def_t* def) {
     unsigned key = (unsigned)def->id * 1000003u + (unsigned)def->dtype * 9176u;
+    /* 名称哈希并入键：即使两个内核误用相同 id，也不会命中对方缓存 */
+    if (def->name) {
+        unsigned h = 2166136261u;
+        for (const char* p = def->name; *p; p++) {
+            h ^= (unsigned char)*p;
+            h *= 16777619u;
+        }
+        key ^= h * 0x9e3779b1u;
+    }
     if (def->config) {
         const ace_compile_config_t* c = (const ace_compile_config_t*)def->config;
         key ^= (unsigned)c->tile_size * 0x9e3779b1u;

@@ -408,10 +408,175 @@ static ace_error_t cpu_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     return ACE_OK;
 }
 
+/* MoE 路由重排：idx[T*K] -> offsets[E+1] + slot_map[T*K]（组内按 (t,k) 顺序）。 */
+static ace_error_t cpu_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
+                                                const ace_launch_config_t* cfg,
+                                                void** args, int* sizes, int nargs,
+                                                void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream; (void)dtype;
+    if (!args || nargs != 6) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int E = *(const int*)args[2];
+    const int* idx = (const int*)args[3];
+    int* offsets = (int*)args[4];
+    int* slot_map = (int*)args[5];
+    if (T <= 0 || K <= 0 || E <= 0 || !idx || !offsets || !slot_map) {
+        return ACE_ERROR_INVALID;
+    }
+    int total = T * K;
+    int cur = 0;
+    for (int e = 0; e < E; e++) {
+        offsets[e] = cur;
+        for (int pos = 0; pos < total; pos++) {
+            if (idx[pos] == e) slot_map[pos] = cur++;
+        }
+    }
+    offsets[E] = cur;
+    return ACE_OK;
+}
+
+/* 专家 tile 动态分配：按 offsets 为每个专家分配 ceil(n_e/TM) 个 tile。 */
+static ace_error_t cpu_builtin_moe_tile_alloc_launch(void* dev, ace_dtype_t dtype,
+                                                     const ace_launch_config_t* cfg,
+                                                     void** args, int* sizes, int nargs,
+                                                     void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream; (void)dtype;
+    if (!args || nargs != 6) return ACE_ERROR_INVALID;
+    int E = *(const int*)args[0];
+    int TM = *(const int*)args[1];
+    const int* offsets = (const int*)args[2];
+    int* tile_expert = (int*)args[3];
+    int* tile_row0 = (int*)args[4];
+    int* num_tiles = (int*)args[5];
+    if (E <= 0 || TM <= 0 || !offsets || !tile_expert || !tile_row0 || !num_tiles) {
+        return ACE_ERROR_INVALID;
+    }
+    int t = 0;
+    for (int e = 0; e < E; e++) {
+        int row0 = offsets[e];
+        int n = offsets[e + 1] - row0;
+        int nt = (n + TM - 1) / TM;
+        for (int j = 0; j < nt; j++) {
+            tile_expert[t] = e;
+            tile_row0[t] = row0 + j * TM;
+            t++;
+        }
+    }
+    num_tiles[0] = t;
+    return ACE_OK;
+}
+
+/* MoE 激活/权重重排：按 slot_map 把 x[T,D] 与 weights[T,K] 收集到分组缓冲区。 */
+static ace_error_t cpu_builtin_moe_gather_launch(void* dev, ace_dtype_t dtype,
+                                                 const ace_launch_config_t* cfg,
+                                                 void** args, int* sizes, int nargs,
+                                                 void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
+    if (!args || nargs != 8) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int D = *(const int*)args[2];
+    const void* x = args[3];
+    const int* slot_map = (const int*)args[4];
+    const float* weights = (const float*)args[5];
+    void* sorted_x = args[6];
+    float* sorted_weights = (float*)args[7];
+    if (T <= 0 || K <= 0 || D <= 0 || !x || !slot_map || !weights ||
+        !sorted_x || !sorted_weights) {
+        return ACE_ERROR_INVALID;
+    }
+    int total = T * K;
+    for (int pos = 0; pos < total; pos++) {
+        int t = pos / K;
+        int slot = slot_map[pos];
+        sorted_weights[slot] = weights[pos];
+        for (int d = 0; d < D; d++) {
+            float v = cpu_gdn_load_elem(x, (size_t)t * (size_t)D + d, dtype);
+            cpu_gdn_store_elem(sorted_x, (size_t)slot * (size_t)D + d, dtype, v);
+        }
+    }
+    return ACE_OK;
+}
+
+/* MoE 专家输出加权聚合：out[t,d] = sum_k weights[t*K+k] * sorted_y[slot_map[t*K+k], d]。 */
+static ace_error_t cpu_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
+                                                  const ace_launch_config_t* cfg,
+                                                  void** args, int* sizes, int nargs,
+                                                  void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
+    if (!args || nargs != 7) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int D = *(const int*)args[2];
+    const void* sorted_y = args[3];
+    const int* slot_map = (const int*)args[4];
+    const float* weights = (const float*)args[5];
+    void* out = args[6];
+    if (T <= 0 || K <= 0 || D <= 0 || !sorted_y || !slot_map || !weights || !out) {
+        return ACE_ERROR_INVALID;
+    }
+    for (int t = 0; t < T; t++) {
+        for (int d = 0; d < D; d++) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; k++) {
+                int pos = t * K + k;
+                int slot = slot_map[pos];
+                float yv = cpu_gdn_load_elem(sorted_y,
+                                             (size_t)slot * (size_t)D + d, dtype);
+                acc += weights[pos] * yv;
+            }
+            cpu_gdn_store_elem(out, (size_t)t * (size_t)D + d, dtype, acc);
+        }
+    }
+    return ACE_OK;
+}
+
+/* INT8 GEMM（Q8_PACKED 权重，缩放/反量化逐元素等价模拟）。
+ * args: (int M, int N, int K, T* x, unsigned int* w, float* sc, T* y) */
+static ace_error_t cpu_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
+                                              const ace_launch_config_t* cfg,
+                                              void** args, int* sizes, int nargs,
+                                              void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
+    if (!args || nargs != 7) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    const void* x = args[3];
+    const unsigned int* w = (const unsigned int*)args[4];
+    const float* sc = (const float*)args[5];
+    void* y = args[6];
+    if (M <= 0 || N <= 0 || K <= 0 || !x || !w || !sc || !y) {
+        return ACE_ERROR_INVALID;
+    }
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+    for (int m = 0; m < M; m++) {
+        for (int n = 0; n < N; n++) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; k++) {
+                unsigned int word = w[(size_t)n * kw + (k >> 2)];
+                int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                if (q >= 128) q -= 256;
+                float xv = cpu_gdn_load_elem(x, (size_t)m * (size_t)K + k, dtype);
+                acc += xv * (float)q * sc[(size_t)n * scw + (k >> 5)];
+            }
+            cpu_gdn_store_elem(y, (size_t)m * (size_t)N + n, dtype, acc);
+        }
+    }
+    return ACE_OK;
+}
+
 void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gdn_step", cpu_builtin_gdn_step_launch);
     ace_builtin_register("CPU", "builtin_gemv", cpu_builtin_gemv_launch);
     ace_builtin_register("CPU", "builtin_gemv_batch", cpu_builtin_gemv_batch_launch);
     ace_builtin_register("CPU", "builtin_attention", cpu_builtin_attention_launch);
     ace_builtin_register("CPU", "builtin_topk_softmax", cpu_builtin_topk_softmax_launch);
+    ace_builtin_register("CPU", "builtin_moe_route", cpu_builtin_moe_route_launch);
+    ace_builtin_register("CPU", "builtin_moe_tile_alloc", cpu_builtin_moe_tile_alloc_launch);
+    ace_builtin_register("CPU", "builtin_moe_gather", cpu_builtin_moe_gather_launch);
+    ace_builtin_register("CPU", "builtin_moe_combine", cpu_builtin_moe_combine_launch);
+    ace_builtin_register("CPU", "builtin_gemm_i8", cpu_builtin_gemm_i8_launch);
 }

@@ -647,16 +647,21 @@ static const char* HIP_BUILTIN_TOPK_SOFTMAX_SRC =
 typedef struct {
     void* dev;
     hipModule_t module;
-    hipFunction_t fn;
+    hipFunction_t topk;
+    hipFunction_t route;
+    hipFunction_t tile_alloc;
+    hipFunction_t gather[3];
+    hipFunction_t combine[3];
+    hipFunction_t gemm_i8[3];
 } hip_static_moe_t;
 
 #define MAX_HIP_STATIC_MOE_DEVS 16
 static hip_static_moe_t g_hip_static_moe[MAX_HIP_STATIC_MOE_DEVS];
 static int g_hip_static_moe_count = 0;
 
-static hipFunction_t hip_static_moe_func(void* dev, hip_device_t* d) {
+static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     for (int i = 0; i < g_hip_static_moe_count; i++) {
-        if (g_hip_static_moe[i].dev == dev) return g_hip_static_moe[i].fn;
+        if (g_hip_static_moe[i].dev == dev) return &g_hip_static_moe[i];
     }
     if (g_hip_static_moe_count >= MAX_HIP_STATIC_MOE_DEVS) return NULL;
     hipSetDevice(d->device_id);
@@ -666,13 +671,47 @@ static hipFunction_t hip_static_moe_func(void* dev, hip_device_t* d) {
         printf("[HIP] static builtin MoE module load failed\n");
         return NULL;
     }
-    if (hipModuleGetFunction(&e->fn, e->module, "builtin_topk_softmax") != hipSuccess) {
-        printf("[HIP] static builtin MoE symbol not found\n");
-        return NULL;
-    }
+    hipModuleGetFunction(&e->topk, e->module, "builtin_topk_softmax");
+    hipModuleGetFunction(&e->route, e->module, "builtin_moe_route");
+    hipModuleGetFunction(&e->tile_alloc, e->module, "builtin_moe_tile_alloc");
+    hipModuleGetFunction(&e->gather[0], e->module, "builtin_moe_gather_f32");
+    hipModuleGetFunction(&e->gather[1], e->module, "builtin_moe_gather_f16");
+    hipModuleGetFunction(&e->gather[2], e->module, "builtin_moe_gather_bf16");
+    hipModuleGetFunction(&e->combine[0], e->module, "builtin_moe_combine_f32");
+    hipModuleGetFunction(&e->combine[1], e->module, "builtin_moe_combine_f16");
+    hipModuleGetFunction(&e->combine[2], e->module, "builtin_moe_combine_bf16");
+    hipModuleGetFunction(&e->gemm_i8[0], e->module, "builtin_gemm_i8_f32");
+    hipModuleGetFunction(&e->gemm_i8[1], e->module, "builtin_gemm_i8_f16");
+    hipModuleGetFunction(&e->gemm_i8[2], e->module, "builtin_gemm_i8_bf16");
     e->dev = dev;
     g_hip_static_moe_count++;
-    return e->fn;
+    return e;
+}
+
+/* 静态 MoE/GEMM 内核统一启动：组装参数、按 stream 同步或异步。 */
+static ace_error_t hip_static_launch_moe(hipFunction_t fn, unsigned gx, unsigned gy,
+                                         unsigned bx, void** args, int* sizes,
+                                         int nargs, void* stream, const char* tag) {
+    void* kargs[32];
+    void* ptrs[32];
+    for (int i = 0; i < nargs; i++) {
+        if (sizes[i] <= 0) {
+            hip_buffer_t* buf = (hip_buffer_t*)args[i];
+            ptrs[i] = buf ? buf->ptr : NULL;
+            kargs[i] = &ptrs[i];
+        } else {
+            kargs[i] = args[i];
+        }
+    }
+    hipError_t r = hipModuleLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0,
+                                         stream ? (hipStream_t)stream : 0,
+                                         kargs, NULL);
+    if (r != hipSuccess) {
+        printf("[HIP] static builtin %s launch failed: %s\n", tag, hipGetErrorString(r));
+        return ACE_ERROR_LAUNCH;
+    }
+    if (stream) return ACE_OK;
+    return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
 }
 #endif /* ACE_HIP_STATIC_BUILTIN */
 
@@ -691,7 +730,8 @@ ace_error_t hip_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     hipSetDevice(d->device_id);
 
 #ifdef ACE_HIP_STATIC_BUILTIN
-    hipFunction_t fn = hip_static_moe_func(dev, d);
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    hipFunction_t fn = me ? me->topk : NULL;
     if (fn) {
         void* kargs[16];
         void* ptrs[16];
@@ -727,6 +767,254 @@ ace_error_t hip_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     def.config = NULL;
 
     ace_launch_config_t c = ace_launch_1d((size_t)T, 128);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
+ * MoE 路由重排 / 专家 tile 分配 / gather / combine 与 INT8 GEMM
+ *
+ * 与 CUDA 完全同名同 ABI；首选构建期静态 hsaco，回退 HIPRTC 源码；
+ * 全部支持 stream 异步语义。
+ * ---------------------------------------------------------------------------- */
+
+static const char* HIP_BUILTIN_MOE_ROUTE_SRC =
+    "void builtin_moe_route(int Tn, int K, int E, int* idx, int* offsets, int* slot_map) { \n"
+    "    int total = Tn * K; \n"
+    "    int cur = 0; \n"
+    "    for (int e = 0; e < E; e++) { \n"
+    "        offsets[e] = cur; \n"
+    "        for (int pos = 0; pos < total; pos++) \n"
+    "            if (idx[pos] == e) slot_map[pos] = cur++; \n"
+    "    } \n"
+    "    offsets[E] = cur; \n"
+    "} \n";
+
+static const char* HIP_BUILTIN_MOE_TILE_ALLOC_SRC =
+    "void builtin_moe_tile_alloc(int E, int TM, int* offsets, \n"
+    "                            int* tile_expert, int* tile_row0, int* num_tiles) { \n"
+    "    int t = 0; \n"
+    "    for (int e = 0; e < E; e++) { \n"
+    "        int row0 = offsets[e]; \n"
+    "        int n = offsets[e + 1] - row0; \n"
+    "        int nt = (n + TM - 1) / TM; \n"
+    "        for (int j = 0; j < nt; j++) { \n"
+    "            tile_expert[t] = e; \n"
+    "            tile_row0[t] = row0 + j * TM; \n"
+    "            t++; \n"
+    "        } \n"
+    "    } \n"
+    "    num_tiles[0] = t; \n"
+    "} \n";
+
+static const char* HIP_BUILTIN_MOE_GATHER_SRC =
+    "void builtin_moe_gather(int Tn, int K, int D, T* x, int* slot_map, float* weights, \n"
+    "                        T* sorted_x, float* sorted_weights) { \n"
+    "    int pos = GID; \n"
+    "    int total = Tn * K; \n"
+    "    if (pos >= total) return; \n"
+    "    int t = pos / K; \n"
+    "    int slot = slot_map[pos]; \n"
+    "    sorted_weights[slot] = weights[pos]; \n"
+    "    for (int d = 0; d < D; d++) sorted_x[slot * D + d] = x[t * D + d]; \n"
+    "} \n";
+
+static const char* HIP_BUILTIN_MOE_COMBINE_SRC =
+    "void builtin_moe_combine(int Tn, int K, int D, T* sorted_y, int* slot_map, \n"
+    "                         float* weights, T* out) { \n"
+    "    int idx = GID; \n"
+    "    int total = Tn * D; \n"
+    "    if (idx >= total) return; \n"
+    "    int t = idx / D; \n"
+    "    int d = idx - t * D; \n"
+    "    float acc = 0.0f; \n"
+    "    for (int k = 0; k < K; k++) { \n"
+    "        int pos = t * K + k; \n"
+    "        int slot = slot_map[pos]; \n"
+    "        acc += weights[pos] * k_to_float(sorted_y[slot * D + d]); \n"
+    "    } \n"
+    "    out[idx] = k_from_float(acc); \n"
+    "} \n";
+
+static const char* HIP_BUILTIN_GEMM_I8_SRC =
+    "void builtin_gemm_i8(int M, int N, int K, T* x, unsigned int* w, float* sc, T* y) { \n"
+    "    int idx = GID; \n"
+    "    int total = M * N; \n"
+    "    if (idx >= total) return; \n"
+    "    int m = idx / N; \n"
+    "    int n = idx - m * N; \n"
+    "    int kw = (K + 3) >> 2; \n"
+    "    int scw = (K + 31) >> 5; \n"
+    "    float acc = 0.0f; \n"
+    "    for (int k = 0; k < K; k++) { \n"
+    "        unsigned int word = w[n * kw + (k >> 2)]; \n"
+    "        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "        if (q >= 128) q -= 256; \n"
+    "        acc += k_to_float(x[m * K + k]) * (float)q * sc[n * scw + (k >> 5)]; \n"
+    "    } \n"
+    "    y[idx] = k_from_float(acc); \n"
+    "} \n";
+
+ace_error_t hip_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs,
+                                         void* stream) {
+    (void)cfg; (void)dtype;
+    if (!dev || nargs != 6 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int E = *(const int*)args[2];
+    if (T <= 0 || K <= 0 || E <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (me && me->route) {
+        return hip_static_launch_moe(me->route, 1, 1, 128, args, sizes, nargs,
+                                     stream, "moe_route");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1006;
+    def.name = "builtin_moe_route";
+    def.src = HIP_BUILTIN_MOE_ROUTE_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d(1, 1);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t hip_builtin_moe_tile_alloc_launch(void* dev, ace_dtype_t dtype,
+                                              const ace_launch_config_t* cfg,
+                                              void** args, int* sizes, int nargs,
+                                              void* stream) {
+    (void)cfg; (void)dtype;
+    if (!dev || nargs != 6 || !args || !sizes) return ACE_ERROR_INVALID;
+    int E = *(const int*)args[0];
+    int TM = *(const int*)args[1];
+    if (E <= 0 || TM <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (me && me->tile_alloc) {
+        return hip_static_launch_moe(me->tile_alloc, 1, 1, 1, args, sizes, nargs,
+                                     stream, "moe_tile_alloc");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1007;
+    def.name = "builtin_moe_tile_alloc";
+    def.src = HIP_BUILTIN_MOE_TILE_ALLOC_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d(1, 1);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t hip_builtin_moe_gather_launch(void* dev, ace_dtype_t dtype,
+                                          const ace_launch_config_t* cfg,
+                                          void** args, int* sizes, int nargs,
+                                          void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int D = *(const int*)args[2];
+    if (T <= 0 || K <= 0 || D <= 0) return ACE_ERROR_INVALID;
+    int slot = hip_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (me && me->gather[slot]) {
+        return hip_static_launch_moe(me->gather[slot], (unsigned)(T * K), 1, 128,
+                                     args, sizes, nargs, stream, "moe_gather");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1008;
+    def.name = "builtin_moe_gather";
+    def.src = HIP_BUILTIN_MOE_GATHER_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)T * (size_t)K, 64);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t hip_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
+                                           const ace_launch_config_t* cfg,
+                                           void** args, int* sizes, int nargs,
+                                           void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    int D = *(const int*)args[2];
+    if (T <= 0 || K <= 0 || D <= 0) return ACE_ERROR_INVALID;
+    int slot = hip_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (me && me->combine[slot]) {
+        unsigned total = (unsigned)((size_t)T * (size_t)D);
+        unsigned grid = (total + 127u) / 128u;
+        return hip_static_launch_moe(me->combine[slot], grid, 1, 128,
+                                     args, sizes, nargs, stream, "moe_combine");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1009;
+    def.name = "builtin_moe_combine";
+    def.src = HIP_BUILTIN_MOE_COMBINE_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)T * (size_t)D, 64);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t hip_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
+                                       const ace_launch_config_t* cfg,
+                                       void** args, int* sizes, int nargs,
+                                       void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    int slot = hip_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (me && me->gemm_i8[slot]) {
+        unsigned gx = (unsigned)((N + 127) / 128);
+        unsigned gy = (unsigned)((M + 3) / 4);
+        return hip_static_launch_moe(me->gemm_i8[slot], gx, gy, 128,
+                                     args, sizes, nargs, stream, "gemm_i8");
+    }
+#endif
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1010;
+    def.name = "builtin_gemm_i8";
+    def.src = HIP_BUILTIN_GEMM_I8_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)N, 64);
     return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 

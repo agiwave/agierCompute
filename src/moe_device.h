@@ -1,11 +1,19 @@
 /**
  * @file moe_device.h
- * @brief CUDA/HIP 共用的内置 MoE 路由 top-k softmax 设备端实现
+ * @brief CUDA/HIP 共用的内置 MoE 内核设备端实现
  *
  * 由 cuda_builtin_moe.cu / hip_builtin_moe.cpp 在构建期静态编译为
  * fatbin / hsaco 并嵌入后端库，运行时不经过 NVRTC / HIPRTC。
  *
- * 语义（每 token 一行 logits[T, E] -> idx[T, K], weights[T, K]）：
+ * 包含：
+ *   - builtin_topk_softmax  路由 top-k softmax（每 token 一行 logits）
+ *   - builtin_moe_route     路由重排（counts -> offsets[E+1] + slot_map[T*K]）
+ *   - builtin_moe_tile_alloc 专家 tile 动态分配（分组 GEMM 调度）
+ *   - builtin_moe_gather    按 slot_map 重排激活与权重
+ *   - builtin_moe_combine   专家输出加权聚合回 token
+ *   - builtin_gemm_i8       Q8_PACKED 权重 INT8 GEMM（缩放/反量化加载）
+ *
+ * topk_softmax 语义（每 token 一行 logits[T, E] -> idx[T, K], weights[T, K]）：
  *   - 对 E 个 logits 做数值稳定 softmax：p_e = exp(x_e - max) / sum
  *   - 取 top-K（按 score 降序；同分时较小的专家下标优先）
  *   - weights 为选中专家的 softmax 概率；normalize != 0 时在 top-K 内重新
@@ -21,11 +29,9 @@
 #ifndef ACE_MOE_DEVICE_H
 #define ACE_MOE_DEVICE_H
 
-#if defined(__HIP__) || defined(__HIPCC__)
-#include <hip/hip_runtime.h>
-#else
-#include <cuda_runtime.h>
-#endif
+/* 复用 gemv_quant_device.h 的 runtime 头与 float<->T 转换（ace_to_f32 /
+ * ace_store_f32 / ace_bf16_t），与内置 GEMV/注意力保持同一套类型约定。 */
+#include "gemv_quant_device.h"
 
 __device__ __forceinline__ void ace_topk_softmax_body(
     int T, int E, int K, int normalize,
@@ -118,6 +124,199 @@ __device__ __forceinline__ void ace_topk_softmax_body(
         }
         float inv = (sh_val[0] > 0.0f) ? (1.0f / sh_val[0]) : 0.0f;
         for (int k = lid; k < K; k += bdim) wrow[k] *= inv;
+    }
+}
+
+/* ============================================================================
+ * MoE 路由重排（builtin_moe_route）
+ *
+ * 参数 ABI：(int T, int K, int E, const int* idx, int* offsets, int* slot_map)
+ *   idx[T*K] 为每 token 选中的专家下标；输出：
+ *     offsets[E+1]  专家分组前缀和（offsets[0] = 0, offsets[E] = T*K）
+ *     slot_map[T*K] 每个 (t,k) 在分组缓冲区中的槽位（组内按 (t,k) 扫描顺序）
+ *
+ * 单 block 实现：E <= 1024 时共享内存统计各专家计数，lid0 做前缀和，随后
+ * 每个线程负责若干专家、按 (t,k) 顺序写 slot_map（确定性，与 CPU 一致）；
+ * E > 1024 时退化为 lid0 串行完成，保证任意 E 都有实现。
+ * ============================================================================ */
+#define ACE_MOE_SHARED_E 1024
+
+__device__ __forceinline__ void ace_moe_route_body(
+    int T, int K, int E, const int* idx, int* offsets, int* slot_map) {
+    int lid = (int)threadIdx.x;
+    int bdim = (int)blockDim.x;
+    int total = T * K;
+
+    if (E <= ACE_MOE_SHARED_E) {
+        __shared__ int sh_cnt[ACE_MOE_SHARED_E];
+        __shared__ int sh_off[ACE_MOE_SHARED_E];
+        for (int e = lid; e < E; e += bdim) {
+            int c = 0;
+            for (int pos = 0; pos < total; pos++) {
+                if (idx[pos] == e) c++;
+            }
+            sh_cnt[e] = c;
+        }
+        __syncthreads();
+        if (lid == 0) {
+            int acc = 0;
+            for (int e = 0; e < E; e++) {
+                offsets[e] = acc;
+                sh_off[e] = acc;
+                acc += sh_cnt[e];
+            }
+            offsets[E] = acc;
+        }
+        __syncthreads();
+        for (int e = lid; e < E; e += bdim) {
+            int cur = sh_off[e];
+            for (int pos = 0; pos < total; pos++) {
+                if (idx[pos] == e) slot_map[pos] = cur++;
+            }
+        }
+    } else if (lid == 0) {
+        int cur = 0;
+        for (int e = 0; e < E; e++) {
+            offsets[e] = cur;
+            for (int pos = 0; pos < total; pos++) {
+                if (idx[pos] == e) slot_map[pos] = cur++;
+            }
+        }
+        offsets[E] = cur;
+    }
+}
+
+/* ============================================================================
+ * 专家 tile 动态分配（builtin_moe_tile_alloc）
+ *
+ * 参数 ABI：(int E, int TM, const int* offsets,
+ *            int* tile_expert, int* tile_row0, int* num_tiles)
+ *   对每个专家 e，n_e = offsets[e+1]-offsets[e]，占用 ceil(n_e / TM) 个 tile；
+ *   按专家顺序写出每个 tile 的专家号与分组缓冲区的起始行；
+ *   num_tiles[0] = 总 tile 数（输出容量由调用方保证 >= E + (T*K)/TM）。
+ * 单线程执行（E 很小，串行即可；结果与 CPU/OpenCL/Vulkan 完全一致）。
+ * ============================================================================ */
+__device__ __forceinline__ void ace_moe_tile_alloc_body(
+    int E, int TM, const int* offsets,
+    int* tile_expert, int* tile_row0, int* num_tiles) {
+    if ((int)threadIdx.x != 0) return;
+    int t = 0;
+    for (int e = 0; e < E; e++) {
+        int row0 = offsets[e];
+        int n = offsets[e + 1] - row0;
+        int nt = (n + TM - 1) / TM;
+        for (int j = 0; j < nt; j++) {
+            tile_expert[t] = e;
+            tile_row0[t] = row0 + j * TM;
+            t++;
+        }
+    }
+    num_tiles[0] = t;
+}
+
+/* ============================================================================
+ * MoE 激活重排（builtin_moe_gather）
+ *
+ * 参数 ABI：(int T, int K, int D, const T* x, const int* slot_map,
+ *            const float* weights, T* sorted_x, float* sorted_weights)
+ *   对每个 pos = t*K + k：slot = slot_map[pos]；
+ *   sorted_x[slot, :] = x[t, :]，sorted_weights[slot] = weights[pos]。
+ * 并行几何：grid = T*K，一个 block 负责一个 pos，线程按 stride 复制 D 维。
+ * ============================================================================ */
+template <typename T>
+__device__ __forceinline__ void ace_moe_gather_body(
+    int Tn, int K, int D, const T* x, const int* slot_map, const float* weights,
+    T* sorted_x, float* sorted_weights) {
+    int pos = (int)blockIdx.x;
+    if (pos >= Tn * K) return;
+    int t = pos / K;
+    int slot = slot_map[pos];
+    int lid = (int)threadIdx.x;
+    int bdim = (int)blockDim.x;
+    if (lid == 0) sorted_weights[slot] = weights[pos];
+    const T* src = x + (size_t)t * (size_t)D;
+    T* dst = sorted_x + (size_t)slot * (size_t)D;
+    for (int d = lid; d < D; d += bdim) dst[d] = src[d];
+}
+
+/* ============================================================================
+ * MoE 专家输出加权聚合（builtin_moe_combine）
+ *
+ * 参数 ABI：(int T, int K, int D, const T* sorted_y, const int* slot_map,
+ *            const float* weights, T* out)
+ *   out[t, d] = sum_k weights[t*K+k] * sorted_y[slot_map[t*K+k], d]
+ * 并行几何：每线程一个输出元素 (t, d)，按 grid 步进覆盖 T*D。
+ * ============================================================================ */
+template <typename T>
+__device__ __forceinline__ void ace_moe_combine_body(
+    int Tn, int K, int D, const T* sorted_y, const int* slot_map,
+    const float* weights, T* out) {
+    int total = Tn * D;
+    int stride = (int)gridDim.x * (int)blockDim.x;
+    for (int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+         idx < total; idx += stride) {
+        int t = idx / D;
+        int d = idx - t * D;
+        float acc = 0.0f;
+        for (int k = 0; k < K; k++) {
+            int pos = t * K + k;
+            int slot = slot_map[pos];
+            acc += weights[pos] * ace_to_f32(sorted_y[(size_t)slot * (size_t)D + d]);
+        }
+        ace_store_f32(&out[idx], acc);
+    }
+}
+
+/* ============================================================================
+ * INT8 GEMM（builtin_gemm_i8）：Q8_PACKED 权重，缩放/反量化在加载时完成
+ *
+ * 参数 ABI：(int M, int N, int K, const T* x, const unsigned int* w,
+ *            const float* sc, T* y)
+ *   x[M, K] 激活（类型 T）；w 为 Q8_PACKED 打包权重（每 4 个 int8 一个
+ *   unsigned int，每行 kw = (K+3)/4 个字）；sc[N, scw]（scw = (K+31)/32，
+ *   每 32 个 K 元素一个 float 缩放）；y[M, N] = x * dequant(w)^T。
+ *
+ * 几何：block = 128 线程，每线程负责一个输出列 n 与 BM=4 个 token 行
+ * （grid = (ceil(N/128), ceil(M/4))）；K 按 32 元素缩放块循环，权重解码
+ * 一次服务 BM 个 token，激活经 L1 广播。
+ * ============================================================================ */
+template <typename T>
+__device__ __forceinline__ void ace_gemm_i8_body(
+    int M, int N, int K, const T* x, const unsigned int* w, const float* sc, T* y) {
+    const int BM = 4;
+    int n = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (n >= N) return;
+    int m0 = (int)blockIdx.y * BM;
+    if (m0 >= M) return;
+
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+    const unsigned int* wrow = w + (size_t)n * (size_t)kw;
+    const float* srow = sc + (size_t)n * (size_t)scw;
+
+    float acc[BM];
+    for (int r = 0; r < BM; r++) acc[r] = 0.0f;
+
+    for (int kb = 0; kb < scw; kb++) {
+        float s = srow[kb];
+        int k0 = kb << 5;
+        int k1 = k0 + 32;
+        if (k1 > K) k1 = K;
+        for (int k = k0; k < k1; k++) {
+            int q = (int)((wrow[k >> 2] >> ((k & 3) * 8)) & 0xFFu);
+            if (q >= 128) q -= 256;
+            float wv = (float)q * s;
+            for (int r = 0; r < BM; r++) {
+                int m = m0 + r;
+                if (m < M) {
+                    acc[r] += ace_to_f32(x[(size_t)m * (size_t)K + k]) * wv;
+                }
+            }
+        }
+    }
+    for (int r = 0; r < BM; r++) {
+        int m = m0 + r;
+        if (m < M) ace_store_f32(&y[(size_t)m * (size_t)N + n], acc[r]);
     }
 }
 

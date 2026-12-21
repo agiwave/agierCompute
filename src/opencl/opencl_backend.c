@@ -39,6 +39,11 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("OpenCL", "builtin_gemv_batch", ocl_builtin_gemv_batch_launch);
     ace_builtin_register("OpenCL", "builtin_attention", ocl_builtin_attention_launch);
     ace_builtin_register("OpenCL", "builtin_topk_softmax", ocl_builtin_topk_softmax_launch);
+    ace_builtin_register("OpenCL", "builtin_moe_route", ocl_builtin_moe_route_launch);
+    ace_builtin_register("OpenCL", "builtin_moe_tile_alloc", ocl_builtin_moe_tile_alloc_launch);
+    ace_builtin_register("OpenCL", "builtin_moe_gather", ocl_builtin_moe_gather_launch);
+    ace_builtin_register("OpenCL", "builtin_moe_combine", ocl_builtin_moe_combine_launch);
+    ace_builtin_register("OpenCL", "builtin_gemm_i8", ocl_builtin_gemm_i8_launch);
 }
 
 ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_OPENCL, "OpenCL", &ocl_ops)

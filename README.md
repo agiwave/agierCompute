@@ -107,7 +107,7 @@ make -j4
 
 ```bash
 cd build
-ctest --output-on-failure      # 所有测试（9 项）
+ctest --output-on-failure      # 所有测试（23 项）
 ctest -L Core                  # 仅核心测试（API/内存/内核/数据类型/LLM/多设备）
 ctest -R LLM_Kernel_Test       # 单个测试
 ./bin/benchmark                # 性能基准测试（手动运行）
@@ -125,6 +125,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `Data_Type_Test` | 9 种 dtype × 15 种操作（算术、比较、SCALE 等）矩阵 | 每设备 |
 | `LLM_Kernel_Test` | RMSNorm、SwiGLU、softmax、行向量线性层、GDN、GQA-int8 注意力与内置内核 `builtin_attention`（含长序列 split-KV decode）；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `MoE_TopK_Test` | 内置 MoE 路由 `builtin_topk_softmax`：多 (T,E,K) 形状、normalize、同分 tie、`ACE_INVOKE` 路径 | 每设备 |
+| `MoE_Ops_Test` | 内置 MoE 辅助内核 `builtin_moe_route` / `tile_alloc` / `gather` / `combine`、INT8 GEMM `builtin_gemm_i8`、topk→route→gather→combine 端到端与异步流 | 每设备 |
 | `Async_Stream_Test` | 流上异步执行内置内核：`ace_builtin_*_async` / `ACE_INVOKE_ASYNC`（topk_softmax、gemv、attention）与 `ace_stream_sync` | 每设备 |
 | `GEMM_Test` | 可移植 tiled GEMM（`k_gemm_tile`）：边界块、非整除尺寸、`B[K,N]` 与 `B[N,K]^T`；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `GEMV_Q8_Test` | 内置量化 GEMV（`builtin_gemv`，Q8_PACKED）：打包 INT8 权重 + 块缩放，含 K 尾部填充；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
@@ -138,7 +139,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `Example_UserKernels` | 用户内核示例 | 每设备 |
 | `Demo_CPP` | C++ 示例 | 每设备 |
 
-当前环境（CPU + NVIDIA CUDA + HIP + OpenCL + Vulkan）运行 `ctest` 为 **22/22 通过**：
+当前环境（CPU + NVIDIA CUDA + HIP + OpenCL + Vulkan）运行 `ctest` 为 **23/23 通过**：
 - `API_Test`：6/6
 - `Memory_Test`：40/40
 - `Kernel_Test`：80/80
@@ -186,6 +187,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 - 后端内置高性能内核（built-in kernels）：`builtin_gdn_step` 由各后端分别实现，使用端可用 `ACE_INVOKE(dev, builtin_gdn_step, ...)` 或 inline 封装 `ace_builtin_gdn_step(...)`，一份代码五端通用，无需查询设备支持情况。CUDA/HIP 在构建期静态编译为多架构 fatbin/hsaco 嵌入后端库，运行时直接加载、绕开 NVRTC/HIPRTC；CPU 为等价模拟；OpenCL/Vulkan 内置 row-group（S≤128）与串行（S>128）源码。重度 GDN step 不再保留语义原语，统一走 builtin。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md) §3.7。
 - 内置注意力 `builtin_attention`：GQA + int8 KV cache + causal/sliding-window mask + online softmax，`ace_builtin_attention(dev, dtype, M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, O)` 或 `ACE_INVOKE(dev, builtin_attention, ...)`；CUDA/HIP 静态编译（wave 级 KV 并行、block=1024；长序列 decode 自动 split-KV 多 block 归约），CPU 等价模拟，OpenCL/Vulkan 自包含源码。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md) §3.9、§3.10。
 - 内置 MoE 路由 `builtin_topk_softmax`：`ace_builtin_topk_softmax(dev, T, E, K, normalize, logits, idx, weights)` 或 `ACE_INVOKE(dev, builtin_topk_softmax, ...)`；每 token 数值稳定 softmax + top-K（同分小下标优先）+ 可选 top-K 内归一化；CUDA/HIP 静态编译（一 block 一 token、block=128），CPU 等价模拟，OpenCL/Vulkan 自包含源码。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md) §3.10。
+- 内置 MoE 计算链与 INT8 GEMM：`builtin_moe_route`（专家分组前缀和 + 槽位映射）、`builtin_moe_tile_alloc`（专家 tile 列表）、`builtin_moe_gather` / `builtin_moe_combine`（FLOAT32/FLOAT16/BFLOAT16 重排与加权聚合）、`builtin_gemm_i8`（Q8_PACKED 权重按 32 元素缩放块反量化 GEMM）；使用端 `ace_builtin_moe_{route,tile_alloc,gather,combine}` / `ace_builtin_gemm_i8` 及 `_async` 版本，五端全部实现。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md) §3.11。
 - 异步执行：内置内核支持在 stream 上异步提交，`ace_kernel_invoke_async` / `ACE_INVOKE_ASYNC(dev, kernel, dtype, n, stream, ...)` / `ace_builtin_*_async`（`ace_runtime.h`），CUDA/HIP 真正异步入队，OpenCL 入队流队列，Vulkan/CPU 语义一致。
 - 类型转换：`k_to_float(x)`、`k_from_float(x)`，在 FLOAT16/BFLOAT16/整数上统一转为 FP32 累加后再写回 `T`。
 - 数学函数：`kexp`、`ksqrt`、`krsqrt`、`ktanh`、`klog`、`kpow`、`kabs`、`kmax`、`kmin`。
