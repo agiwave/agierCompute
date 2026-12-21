@@ -16,6 +16,8 @@
 
 static const char* const g_builtin_kernel_names[] = {
     "builtin_gdn_step",
+    "builtin_gemv",
+    "builtin_gemv_batch",
 };
 
 ace_kernel_t ace_builtin_kernel(const char* name) {

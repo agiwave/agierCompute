@@ -1,10 +1,11 @@
 /**
  * @file test_gemv_q4k.c
- * @brief Portability test for the Q4_K quantized GEMV primitive (k_gemv_q4k)
+ * @brief Portability test for the built-in Q4_K quantized GEMV (builtin_gemv)
  *
- * One ACE_KERNEL source runs on every backend (CPU/CUDA/HIP/OpenCL/Vulkan)
- * with FLOAT32 / FLOAT16 / BFLOAT16 activations and outputs.
- * Covers K multiple of 256, tail K and tiny shapes.
+ * One source runs on every backend (CPU/CUDA/HIP/OpenCL/Vulkan) with
+ * FLOAT32 / FLOAT16 / BFLOAT16 activations and outputs.
+ * Covers K multiple of 256, tail K, tiny shapes, small-M batch and the
+ * ACE_INVOKE macro path.
  */
 #include <math.h>
 #include <stdint.h>
@@ -13,20 +14,6 @@
 #include <string.h>
 #include "ace.h"
 #include "ace_test.h"
-
-ACE_KERNEL(gemv_q4k_test,
-    void gemv_q4k_test(int N, int K, T* x, unsigned int* wq, T* y) {
-        ACE_SHARED(float, work, 256);
-        k_gemv_quant(x, wq, ACE_DTYPE_Q4_K, y, N, K, work);
-    }
-)
-
-ACE_KERNEL(gemv_q4k_batch_test,
-    void gemv_q4k_batch_test(int N, int K, int M, T* x, unsigned int* wq, T* y) {
-        ACE_SHARED(float, work, 256);
-        k_gemv_q4k_batch(x, wq, y, N, K, M, work);
-    }
-)
 
 typedef struct {
     ace_dtype_t dtype;
@@ -96,7 +83,8 @@ static float host_decode_q4k(const unsigned int* wq, int row, int nb, int k) {
     return d * (float)sc * (float)q - dm * (float)mn;
 }
 
-static int run_gemv_q4k_shape(ace_device_t dev, const gemv_cfg_t* cfg, int N, int K) {
+static int run_gemv_q4k_shape(ace_device_t dev, const gemv_cfg_t* cfg,
+                              int N, int K, int use_invoke) {
     const int nb = (K + 255) / 256;
     const int kw = nb * 36;
     const size_t xbytes = (size_t)K * cfg->elem_size;
@@ -143,12 +131,12 @@ static int run_gemv_q4k_shape(ace_device_t dev, const gemv_cfg_t* cfg, int N, in
     ACE_TEST_CHECK(ace_buffer_write(bx, hx, xbytes) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bw, hw, wbytes) == ACE_OK);
 
-    int aN = N, aK = K;
-    void* args[] = {&aN, &aK, bx, bw, by};
-    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0};
-    ace_launch_config_t launch = ace_launch_gemv_q4k(N);
-    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_gemv_q4k_test(), cfg->dtype,
-                                     &launch, args, sizes, 5) == ACE_OK);
+    ace_error_t kr = use_invoke
+        ? ACE_INVOKE(dev, builtin_gemv, cfg->dtype, (size_t)N,
+                     bx, bw, nullptr, by, N, K, ACE_DTYPE_Q4_K)
+        : ace_builtin_gemv(dev, cfg->dtype, ACE_DTYPE_Q4_K,
+                           bx, bw, nullptr, by, N, K);
+    ACE_TEST_CHECK(kr == ACE_OK);
     ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(by, hy, ybytes) == ACE_OK);
 
@@ -222,12 +210,8 @@ static int run_gemv_q4k_batch_shape(ace_device_t dev, const gemv_cfg_t* cfg,
     ACE_TEST_CHECK(ace_buffer_write(bx, hx, xbytes) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bw, hw, wbytes) == ACE_OK);
 
-    int aN = N, aK = K, aM = M;
-    void* args[] = {&aN, &aK, &aM, bx, bw, by};
-    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
-    ace_launch_config_t launch = ace_launch_gemv_q4k(N);
-    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_gemv_q4k_batch_test(), cfg->dtype,
-                                     &launch, args, sizes, 6) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_gemv_batch(dev, cfg->dtype, ACE_DTYPE_Q4_K,
+                                          bx, bw, by, N, K, M) == ACE_OK);
     ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(by, hy, ybytes) == ACE_OK);
 
@@ -257,13 +241,13 @@ static int run_gemv_q4k_batch_shape(ace_device_t dev, const gemv_cfg_t* cfg,
 
 static int run_gemv_q4k(ace_device_t dev, void* user_data) {
     const gemv_cfg_t* cfg = (const gemv_cfg_t*)user_data;
-    int rc = run_gemv_q4k_shape(dev, cfg, 37, 512);
+    int rc = run_gemv_q4k_shape(dev, cfg, 37, 512, 0);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gemv_q4k_shape(dev, cfg, 1, 256);
+    rc = run_gemv_q4k_shape(dev, cfg, 1, 256, 0);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gemv_q4k_shape(dev, cfg, 9, 300);
+    rc = run_gemv_q4k_shape(dev, cfg, 9, 300, 1); /* ACE_INVOKE 宏路径 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gemv_q4k_shape(dev, cfg, 16, 768);
+    rc = run_gemv_q4k_shape(dev, cfg, 16, 768, 0);
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gemv_q4k_batch_shape(dev, cfg, 5, 512, 1);
     if (rc != ACE_TEST_PASS) return rc;

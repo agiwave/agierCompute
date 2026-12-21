@@ -194,4 +194,182 @@ ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
     return hip_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
 }
 
+/* ----------------------------------------------------------------------------
+ * 内置量化 GEMV（builtin_gemv / builtin_gemv_batch）
+ *
+ * 首选路径：构建期 hipcc 静态编译的 hsaco（gfx906/908/90a 多架构）；
+ * 回退路径：后端自有源码走 HIPRTC。几何按设备 wave 宽度自适应：
+ * 每个 wave 处理 4 行输出（batch 2 行），8 元素分块共享 x，shuffle 归约。
+ * ---------------------------------------------------------------------------- */
+
+static const char* HIP_BUILTIN_GEMV_SRC =
+    "void builtin_gemv(T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt) {\n"
+    "    ACE_SHARED(float, work, 256);\n"
+    "    if (fmt == 10) { k_gemv_q8(x, w, sc, y, N, K, work); }\n"
+    "    else { k_gemv_quant(x, w, fmt, y, N, K, work); }\n"
+    "}\n";
+
+static const char* HIP_BUILTIN_GEMV_BATCH_SRC =
+    "void builtin_gemv_batch(T* x, unsigned int* w, T* y, int N, int K, int M, int fmt) {\n"
+    "    ACE_SHARED(float, work, 256);\n"
+    "    k_gemv_quant_batch(x, w, fmt, y, N, K, M, work);\n"
+    "}\n";
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+#include "hip_builtin_gemv_hsaco.h"
+
+typedef struct {
+    void* dev;
+    hipModule_t module;
+    hipFunction_t gemv[3];
+    hipFunction_t batch[3];
+} hip_static_gemv_t;
+
+#define MAX_HIP_STATIC_GEMV_DEVS 16
+static hip_static_gemv_t g_hip_static_gemv[MAX_HIP_STATIC_GEMV_DEVS];
+static int g_hip_static_gemv_count = 0;
+
+static int hip_dtype_slot(ace_dtype_t dtype) {
+    if (dtype == ACE_DTYPE_FLOAT32) return 0;
+    if (dtype == ACE_DTYPE_FLOAT16) return 1;
+    if (dtype == ACE_DTYPE_BFLOAT16) return 2;
+    return -1;
+}
+
+static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
+                                          ace_dtype_t dtype, int batch) {
+    int slot = hip_dtype_slot(dtype);
+    if (slot < 0) return NULL;
+    hip_static_gemv_t* e = NULL;
+    for (int i = 0; i < g_hip_static_gemv_count; i++) {
+        if (g_hip_static_gemv[i].dev == dev) { e = &g_hip_static_gemv[i]; break; }
+    }
+    if (!e) {
+        if (g_hip_static_gemv_count >= MAX_HIP_STATIC_GEMV_DEVS) return NULL;
+        hipSetDevice(d->device_id);
+        e = &g_hip_static_gemv[g_hip_static_gemv_count];
+        memset(e, 0, sizeof(*e));
+        if (hipModuleLoadData(&e->module, g_hip_builtin_gemv_hsaco) != hipSuccess) {
+            printf("[HIP] static builtin GEMV module load failed\n");
+            return NULL;
+        }
+        hipModuleGetFunction(&e->gemv[0], e->module, "builtin_gemv_f32");
+        hipModuleGetFunction(&e->gemv[1], e->module, "builtin_gemv_f16");
+        hipModuleGetFunction(&e->gemv[2], e->module, "builtin_gemv_bf16");
+        hipModuleGetFunction(&e->batch[0], e->module, "builtin_gemv_batch_f32");
+        hipModuleGetFunction(&e->batch[1], e->module, "builtin_gemv_batch_f16");
+        hipModuleGetFunction(&e->batch[2], e->module, "builtin_gemv_batch_bf16");
+        e->dev = dev;
+        g_hip_static_gemv_count++;
+    }
+    return batch ? e->batch[slot] : e->gemv[slot];
+}
+#endif /* ACE_HIP_STATIC_BUILTIN */
+
+static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int fmt,
+                                          int ws, void** args, int* sizes, int nargs) {
+    void* kargs[32];
+    void* ptrs[32];
+    for (int i = 0; i < nargs; i++) {
+        if (sizes[i] <= 0) {
+            hip_buffer_t* buf = (hip_buffer_t*)args[i];
+            ptrs[i] = buf ? buf->ptr : NULL;
+            kargs[i] = &ptrs[i];
+        } else {
+            kargs[i] = args[i];
+        }
+    }
+    unsigned int grid;
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
+        grid = (unsigned int)N;
+    } else {
+        int rows_per_block = (256 / ws) * 4;
+        grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
+    }
+    hipError_t r = hipModuleLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, 0,
+                                         kargs, NULL);
+    if (r != hipSuccess) {
+        printf("[HIP] static builtin GEMV hipModuleLaunchKernel failed: %s\n",
+               hipGetErrorString(r));
+        return ACE_ERROR_LAUNCH;
+    }
+    return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
+}
+
+ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
+                                    const ace_launch_config_t* cfg,
+                                    void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int fmt = *(const int*)args[6];
+    if (N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    hipSetDevice(d->device_id);
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0);
+    if (fn) return hip_static_launch_gemv(fn, N, fmt, ws, args, sizes, nargs);
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1002;
+    def.name = "builtin_gemv";
+    def.src = HIP_BUILTIN_GEMV_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c;
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
+        c = (ace_launch_config_t){{(size_t)N, 1, 1}, {256, 1, 1}, 0};
+    } else {
+        c = (ace_launch_config_t){{(size_t)((N + 15) / 16), 1, 1}, {256, 1, 1}, 0};
+    }
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return hip_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+}
+
+ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
+                                          const ace_launch_config_t* cfg,
+                                          void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[3];
+    int K = *(const int*)args[4];
+    int M = *(const int*)args[5];
+    int fmt = *(const int*)args[6];
+    if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    hipSetDevice(d->device_id);
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 1);
+    if (fn) return hip_static_launch_gemv(fn, N, fmt, ws, args, sizes, nargs);
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1003;
+    def.name = "builtin_gemv_batch";
+    def.src = HIP_BUILTIN_GEMV_BATCH_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {
+        {(size_t)((N + 15) / 16), 1, 1},
+        {256, 1, 1},
+        0
+    };
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return hip_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+}
+
 #endif /* HIP_AVAILABLE */

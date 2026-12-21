@@ -24,13 +24,17 @@ Strata 的关键手段：量化权重 Q8_0/Q4_K/IQ4_XS/Q6_K/Q3_K、int8 专家 G
 | Prefill MoE `gate/up` GEMM | int8 分块点积（tile 自动选择）、按专家分组 | 稠密 `k_gemm_tile`；CUDA sm_61+ INT8 自动走 `__dp4a`（§3.3）；新增 `k_gemm_grouped` 支持专家偏移/变长 M（§3.4）；HIP 仍走通用标量路径 | **P0**：HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、专家 tile 自动选择 |
 | 注意力 QSA/MLA | 专用 query swizzle、wave64 reduce12、split-K、KV int8 | 已有可移植 attention 家族：在线 softmax、GQA、int8 KV 反量化、causal/sliding mask、RoPE（§4.3、v1.6）；均为单份源码五端 | **P0→P1**：分块/共享内存版（长序列并行、wave64 reduce12 query swizzle）、KV fp8、split-K |
 | GDN / 状态更新 | 高 VGPR 内核、融合 conv/commit、PP/HEAD 调优 | 已提供 GDN 核心算子示例（§3.5）：delta-rule 递推 step、4-tap conv+SiLU、L2 norm，一份源码五端；列并行免 barrier | **P1→P2**：chunked scan（长 prefill）；每内核 `__launch_bounds__`/maxrregcount 控制寄存器溢出；wave32/wave64 自适应；完整 ab gate / out_norm 融合 |
-| 混合精度与 epilogue | FP16/BF16 输入、FP32 累加、按需融合 bias/SiLU/量化 | `k_gemm_tile`/`k_gemv_q8` 输出类型等于输入 `T`；已有 `k_to_float/k_from_float` 可手写融合 | **P1**：混合输入/输出 dtype；bias/SiLU/RMSNorm/RoPE/dequant 等 epilogue 融合辅助 |
+| 混合精度与 epilogue | FP16/BF16 输入、FP32 累加、按需融合 bias/SiLU/量化 | `k_gemm_tile`/`builtin_gemv` 输出类型等于输入 `T`；已有 `k_to_float/k_from_float` 可手写融合 | **P1**：混合输入/输出 dtype；bias/SiLU/RMSNorm/RoPE/dequant 等 epilogue 融合辅助 |
 | 大型稠密 GEMM | rocBLAS + 实测 solution 解表；FP16 prompt 路径 | 自研 `k_gemm_tile`（gfx906 3.0~4.3 TFLOPS，CUDA WMMA 4.7~5.6 TFLOPS） | **P1**：外部 BLAS（rocBLAS/hipBLAS/cuBLAS）互操作与传入缓冲区/解表；大 tile/双缓冲继续优化 |
 | 异步执行与多卡 | stream、event、DFlash2 投机、split hand-over | 启动同步完成为主；多设备经主机暂存拷贝 | **P1**：per-device stream/event、异步 launch/copy、CUDA/HIP graph、P2P 直拷、多设备张量切分 |
 | 运行期与编译器控制 | `-O3`、gfx906 架构检测、环境开关、A/B 基准 | HIP 传 `--offload-arch`；有 `ace_compile_config_t` flags；Vulkan/NVIDIA 路径吞吐异常低 | **P1**：每内核 flags/launch bounds、PTX/ISA 调试输出、Vulkan 性能与子组能力补齐、各后端基准回归 |
 | 量化/路由辅助内核 | MoE 路由、expert gather/scatter/combine、激活量化 | 基础 `atomic_*`、归约、前缀扫描 | **P2**：路由 top-k/softmax、gather/scatter/combine 样例；Q8_1 激活量化原语 |
 
 ## 3. 本次已落地的改进：`k_gemv_q8`
+
+> 注：§3 ~ §3.2 记录的是 v1.4 阶段以 `k_gemv_*` 语义原语提供的 GEMV；自 v1.8.2 起
+> 量化 GEMV 原语族已全部移除并统一为后端内置内核 `builtin_gemv` / `builtin_gemv_batch`，
+> 当前用法见 §3.8。
 
 新增跨后端量化 GEMV 语义原语，使用端一份 `ACE_KERNEL` 代码即可在 CPU/CUDA/HIP/
 OpenCL/Vulkan 运行：
@@ -358,10 +362,56 @@ OpenCL 与原语持平。`ACE_DEBUG_KERNEL=1` 确认 CUDA/HIP builtin 不再触�
 显著更快，`k_gdn_step` 原语（含 `ace_gdn_dsl.h`、`ace_launch_gdn_step`、core 侧
 `ace_cpu_gdn_step`）已全部删除，重度路径只保留 `builtin_gdn_step`。
 
+## 3.8 后端内置量化 GEMV `builtin_gemv` / `builtin_gemv_batch`（v1.8.2）
+
+与 GDN 相同，量化 GEMV 是 decode 权重带宽热点，重度路径统一为后端内置内核，不再保留
+`k_gemv_*` 语义原语：
+
+```cpp
+// 通用入口：fmt 为 ace_dtype_t（Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED）
+ace_builtin_gemv(dev, dtype, ACE_DTYPE_Q4_K, x, w, nullptr, y, N, K);
+
+// small-M 投机解码验证窗口：x (M,K)，y (M,N)
+ace_builtin_gemv_batch(dev, dtype, ACE_DTYPE_Q4_K, x, w, y, N, K, M);
+
+// 或宏路径（可选缓冲区可传 nullptr）
+ACE_INVOKE(dev, builtin_gemv, dtype, (size_t)N,
+           x, w, nullptr, y, N, K, ACE_DTYPE_Q4_K);
+```
+
+- **统一入口**：`builtin_gemv(T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt)`；
+  `ACE_DTYPE_Q8_PACKED` 使用 `sc`（每 32 元素 float 缩放），其余 GGUF 原生块格式忽略
+  `sc`（传 `nullptr` 即可）。不提供 `builtin_gemv_q8` 等按格式拆分的独立内核名。
+- **五端实现**：CPU 在 `cpu_builtin_kernels.c` 等价模拟；CUDA/HIP 在构建期静态编译
+  6 个入口（f32/f16/bf16 × gemv/batch，`src/gemv_quant_device.h` 共享设备模板），
+  nvcc fatbin / hipcc hsaco 嵌入后端库，运行时 `cuModuleLoadData` / `hipModuleLoadData`
+  直接加载；OpenCL/Vulkan 后端内置源码复用内部 GEMV DSL。找不到 nvcc/hipcc 时回退
+  后端自有 DSL 源码的运行时编译路径。
+- **内核几何**：每 wave 处理 4 行输出（batch 为 2 行），lane 负责 K 维 8 元素分块，
+  x 的 8 元素块只加载一次被多行共享；wave 内 shuffle 归约、无共享内存与块屏障；
+  Q8_PACKED 一行一 block（`grid=N`），块内共享内存归约。权重统一线性化
+  `w = A*q + C`，K 末尾不足 8 元素由 lane 0 标量解码补齐。
+- **原语清理**：删除全部 `k_gemv_*` / `*_batch` 公共宏、`ace_launch_gemv_*` 与
+  `ace_cpu_gemv*`；core 不再持有任何内置内核计算源码。`ACE_GEMV_Q8_BLOCK` /
+  `ACE_GEMV_Q4K_BLOCK` 等几何常量一并移除，调用方无需自行配置启动网格。
+- **健壮性修复**：
+  - HIP hipRTC 头文件缺少 `unsigned int*` 的 `__ldcg` 重载，`_ACEG_LDCG` 改为直接
+    解引用，`GEMV_Q4K/Q5K/Q6K_Test` 在 HIP 上转通过；
+  - Q6_K 块长 210 字节，末尾缩放字节按 32 位字读取会越过缓冲区逻辑长度 2 字节，
+    Vulkan robust buffer access 会读成 0（NVIDIA/llvmpipe 失败）；Vulkan/OpenCL
+    缓冲区分配改为 16 字节对齐多分配并清零尾部后五端一致通过；
+  - OpenCL/Vulkan 参数绑定时，非 Q8_PACKED 的空 `sc` 以权重缓冲区占位。
+- **验证**：`test_gemv_q4k/q5k/q6k/q4_0/q8_0/q8` 各 24/24 通过（8 设备 × 3 dtype），
+  Q4_K 测试同时覆盖 `ACE_INVOKE` 路径与 `M=1/2/4/8` batch；`ctest` 18/20，仅剩既有
+  `LLM_Kernel_Test`、`GEMM_GROUPED_Test` 失败。`ACE_DEBUG_KERNEL=1` 确认 CUDA/HIP
+  builtin 不再触发 NVRTC/HIPRTC。`bench_gemv_q4k HIP`（N=4096/8192, K=4096, M=1）
+  151~206 GB/s，`bench_gemv_q8 HIP` 86~101 GB/s；本机 CUDA 单次调用同步开销约 2 ms
+  （GDN 旧路径同样如此），不代表内核本身吞吐。
+
 ## 4. 建议的下一步顺序
 
 1. **量化家族补齐**：IQ4_XS/Q3_K/Q2_K 的反量化点积；Vulkan GLSL 同步 8 元素分块与
-   子组归约；MoE 分组 GEMM。
+   子组归约（当前量化 GEMV 已统一为 `builtin_gemv`，见 §3.8）；MoE 分组 GEMM。
 2. **INT8/MoE 分组 GEMM**：CUDA `dp4a` 与 `k_gemm_grouped`（专家偏移/变长 M）已完成；
    继续补 HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、tile 按实际专家 token 数动态分配
    （当前固定 64 对齐），并评估 CUDA INT8 Tensor Core / `mma`。

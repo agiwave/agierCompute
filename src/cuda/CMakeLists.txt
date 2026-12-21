@@ -127,6 +127,34 @@ if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIBRARY)
         target_include_directories(ace_be_cuda PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_compile_definitions(ace_be_cuda PRIVATE ACE_CUDA_STATIC_BUILTIN=1)
         message(STATUS "CUDA static builtin kernels: enabled (${NVCC_EXECUTABLE})")
+
+        # 内置量化 GEMV（builtin_gemv / builtin_gemv_batch）：同样静态编译为 fatbin。
+        set(CUDA_GEMV_FATBIN "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_gemv.fatbin")
+        set(CUDA_GEMV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_gemv_fatbin.h")
+        add_custom_command(
+            OUTPUT "${CUDA_GEMV_HEADER}"
+            COMMAND "${NVCC_EXECUTABLE}" -fatbin -std=c++17
+                -gencode arch=compute_75,code=sm_75
+                -gencode arch=compute_80,code=sm_80
+                -gencode arch=compute_86,code=sm_86
+                -gencode arch=compute_89,code=sm_89
+                -gencode arch=compute_90,code=sm_90
+                -gencode arch=compute_86,code=compute_86
+                -o "${CUDA_GEMV_FATBIN}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_gemv.cu"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${CUDA_GEMV_FATBIN}"
+                "-DOUTPUT=${CUDA_GEMV_HEADER}"
+                "-DSYMBOL=g_cuda_builtin_gemv_fatbin"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_gemv.cu"
+                "${PROJECT_SOURCE_DIR}/src/gemv_quant_device.h"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling CUDA builtin GEMV kernel (fatbin)"
+            VERBATIM
+        )
+        target_sources(ace_be_cuda PRIVATE "${CUDA_GEMV_HEADER}")
     else()
         message(STATUS "nvcc not found - CUDA builtin kernels use NVRTC source path")
     endif()

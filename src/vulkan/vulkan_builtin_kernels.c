@@ -131,4 +131,89 @@ ace_error_t vk_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
     return vk_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
 }
 
+/* ----------------------------------------------------------------------------
+ * 内置量化 GEMV（builtin_gemv / builtin_gemv_batch）
+ *
+ * Vulkan 后端以自包含源码实现（GLSL 翻译器注入后端内部量化解码 DSL）：
+ *   builtin_gemv      (T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt)
+ *   builtin_gemv_batch(T* x, unsigned int* w, T* y, int N, int K, int M, int fmt)
+ * ---------------------------------------------------------------------------- */
+
+static const char* VK_BUILTIN_GEMV_SRC =
+    "void builtin_gemv(T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt) {\n"
+    "    ACE_SHARED(float, work, 256);\n"
+    "    if (fmt == 10) { k_gemv_q8(x, w, sc, y, N, K, work); }\n"
+    "    else { k_gemv_quant(x, w, fmt, y, N, K, work); }\n"
+    "}\n";
+
+static const char* VK_BUILTIN_GEMV_BATCH_SRC =
+    "void builtin_gemv_batch(T* x, unsigned int* w, T* y, int N, int K, int M, int fmt) {\n"
+    "    ACE_SHARED(float, work, 256);\n"
+    "    k_gemv_quant_batch(x, w, fmt, y, N, K, M, work);\n"
+    "}\n";
+
+ace_error_t vk_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
+                                   const ace_launch_config_t* cfg,
+                                   void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int fmt = *(const int*)args[6];
+    if (N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -3003;
+    def.name = "builtin_gemv";
+    def.src = VK_BUILTIN_GEMV_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c;
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
+        c = (ace_launch_config_t){{(size_t)N, 1, 1}, {256, 1, 1}, 0};
+    } else {
+        c = (ace_launch_config_t){{(size_t)((N + 15) / 16), 1, 1}, {256, 1, 1}, 0};
+    }
+    size_t arg_sizes[32];
+    void* arg_ptrs[32];
+    for (int i = 0; i < nargs; i++) {
+        arg_sizes[i] = (size_t)sizes[i];
+        arg_ptrs[i] = args[i];
+    }
+    /* 非 Q8_PACKED 格式内核不会访问 sc；绑定一个有效缓冲区以通过参数校验。 */
+    if (sizes[2] <= 0 && !arg_ptrs[2]) arg_ptrs[2] = arg_ptrs[1];
+    return vk_kernel_launch(dev, &def, &c, arg_ptrs, arg_sizes, nargs);
+}
+
+ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[3];
+    int K = *(const int*)args[4];
+    int M = *(const int*)args[5];
+    int fmt = *(const int*)args[6];
+    if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -3004;
+    def.name = "builtin_gemv_batch";
+    def.src = VK_BUILTIN_GEMV_BATCH_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {
+        {(size_t)((N + 15) / 16), 1, 1},
+        {256, 1, 1},
+        0
+    };
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return vk_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+}
+
 #endif /* VULKAN_AVAILABLE */

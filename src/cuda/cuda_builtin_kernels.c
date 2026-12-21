@@ -194,4 +194,183 @@ ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
     return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
 }
 
+/* ----------------------------------------------------------------------------
+ * 内置量化 GEMV（builtin_gemv / builtin_gemv_batch）
+ *
+ * 首选路径：构建期 nvcc 静态编译的 fatbin（与 GDN 相同的嵌入方式），
+ * 运行时 cuModuleLoadData + cuLaunchKernel；回退路径：后端自有源码走 NVRTC。
+ * 参数 ABI：
+ *   builtin_gemv      (T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt)
+ *   builtin_gemv_batch(T* x, unsigned int* w, T* y, int N, int K, int M, int fmt)
+ * fmt 为 ace_dtype_t（10=Q8_PACKED，11=Q4_K，12=Q4_0，13=Q8_0，14=Q5_K，15=Q6_K）。
+ * ---------------------------------------------------------------------------- */
+
+static const char* CUDA_BUILTIN_GEMV_SRC =
+    "void builtin_gemv(T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt) {\n"
+    "    ACE_SHARED(float, work, 256);\n"
+    "    if (fmt == 10) { k_gemv_q8(x, w, sc, y, N, K, work); }\n"
+    "    else { k_gemv_quant(x, w, fmt, y, N, K, work); }\n"
+    "}\n";
+
+static const char* CUDA_BUILTIN_GEMV_BATCH_SRC =
+    "void builtin_gemv_batch(T* x, unsigned int* w, T* y, int N, int K, int M, int fmt) {\n"
+    "    ACE_SHARED(float, work, 256);\n"
+    "    k_gemv_quant_batch(x, w, fmt, y, N, K, M, work);\n"
+    "}\n";
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+#include "cuda_builtin_gemv_fatbin.h"
+
+typedef struct {
+    void* dev;
+    CUmodule module;
+    CUfunction gemv[3];
+    CUfunction batch[3];
+} cuda_static_gemv_t;
+
+#define MAX_CUDA_STATIC_GEMV_DEVS 16
+static cuda_static_gemv_t g_cuda_static_gemv[MAX_CUDA_STATIC_GEMV_DEVS];
+static int g_cuda_static_gemv_count = 0;
+
+static int cuda_dtype_slot(ace_dtype_t dtype) {
+    if (dtype == ACE_DTYPE_FLOAT32) return 0;
+    if (dtype == ACE_DTYPE_FLOAT16) return 1;
+    if (dtype == ACE_DTYPE_BFLOAT16) return 2;
+    return -1;
+}
+
+static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch) {
+    int slot = cuda_dtype_slot(dtype);
+    if (slot < 0) return NULL;
+    cuda_static_gemv_t* e = NULL;
+    for (int i = 0; i < g_cuda_static_gemv_count; i++) {
+        if (g_cuda_static_gemv[i].dev == dev) { e = &g_cuda_static_gemv[i]; break; }
+    }
+    if (!e) {
+        if (g_cuda_static_gemv_count >= MAX_CUDA_STATIC_GEMV_DEVS) return NULL;
+        e = &g_cuda_static_gemv[g_cuda_static_gemv_count];
+        memset(e, 0, sizeof(*e));
+        if (cuModuleLoadData(&e->module, g_cuda_builtin_gemv_fatbin) != CUDA_SUCCESS) {
+            printf("[CUDA] static builtin GEMV module load failed\n");
+            return NULL;
+        }
+        cuModuleGetFunction(&e->gemv[0], e->module, "builtin_gemv_f32");
+        cuModuleGetFunction(&e->gemv[1], e->module, "builtin_gemv_f16");
+        cuModuleGetFunction(&e->gemv[2], e->module, "builtin_gemv_bf16");
+        cuModuleGetFunction(&e->batch[0], e->module, "builtin_gemv_batch_f32");
+        cuModuleGetFunction(&e->batch[1], e->module, "builtin_gemv_batch_f16");
+        cuModuleGetFunction(&e->batch[2], e->module, "builtin_gemv_batch_bf16");
+        e->dev = dev;
+        g_cuda_static_gemv_count++;
+    }
+    return batch ? e->batch[slot] : e->gemv[slot];
+}
+#endif /* ACE_CUDA_STATIC_BUILTIN */
+
+static ace_error_t cuda_static_launch_gemv(CUfunction fn, int N, int K, int fmt,
+                                           void** args, int* sizes, int nargs,
+                                           int is_batch) {
+    (void)is_batch;
+    (void)K;
+    void* kargs[32];
+    CUdeviceptr ptrs[32];
+    for (int i = 0; i < nargs; i++) {
+        if (sizes[i] <= 0) {
+            cuda_buffer_t* buf = (cuda_buffer_t*)args[i];
+            ptrs[i] = buf ? buf->ptr : 0;
+            kargs[i] = &ptrs[i];
+        } else {
+            kargs[i] = args[i];
+        }
+    }
+    unsigned int grid;
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
+        grid = (unsigned int)N;          /* 每 block 一行，块内归约 */
+    } else {
+        int rows_per_block = (256 / 32) * 4;  /* CUDA wave32：每 block 32 行 */
+        grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
+    }
+    CUresult r = cuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, CU_STREAM_LEGACY,
+                                kargs, NULL);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] static builtin GEMV cuLaunchKernel failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
+}
+
+ace_error_t cuda_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
+                                     const ace_launch_config_t* cfg,
+                                     void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int fmt = *(const int*)args[6];
+    if (N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    CUfunction fn = cuda_static_gemv_func(dev, dtype, 0);
+    if (fn) return cuda_static_launch_gemv(fn, N, K, fmt, args, sizes, nargs, 0);
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1002;
+    def.name = "builtin_gemv";
+    def.src = CUDA_BUILTIN_GEMV_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c;
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
+        c = (ace_launch_config_t){{(size_t)N, 1, 1}, {256, 1, 1}, 0};
+    } else {
+        c = (ace_launch_config_t){{(size_t)((N + 15) / 16), 1, 1}, {256, 1, 1}, 0};
+    }
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+}
+
+ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
+                                           const ace_launch_config_t* cfg,
+                                           void** args, int* sizes, int nargs) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[3];
+    int K = *(const int*)args[4];
+    int M = *(const int*)args[5];
+    int fmt = *(const int*)args[6];
+    if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    CUfunction fn = cuda_static_gemv_func(dev, dtype, 1);
+    if (fn) return cuda_static_launch_gemv(fn, N, K, fmt, args, sizes, nargs, 1);
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1003;
+    def.name = "builtin_gemv_batch";
+    def.src = CUDA_BUILTIN_GEMV_BATCH_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {
+        {(size_t)((N + 15) / 16), 1, 1},
+        {256, 1, 1},
+        0
+    };
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+}
+
 #endif /* CUDA_AVAILABLE */

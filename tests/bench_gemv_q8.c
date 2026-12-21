@@ -1,6 +1,6 @@
 /**
  * @file bench_gemv_q8.c
- * @brief Manual throughput benchmark for the quantized Q8 GEMV primitive.
+ * @brief Manual throughput benchmark for the built-in packed Q8 GEMV.
  *
  * Usage: bench_gemv_q8 [device_type]   e.g. bench_gemv_q8 HIP
  * Prints effective weight bandwidth (GB/s) and GFLOPS for decode-like shapes.
@@ -12,12 +12,12 @@
 #include "ace.h"
 #include "lib/ace_bench.h"
 
-ACE_KERNEL(bench_gemv_q8_tiled,
-    void bench_gemv_q8_tiled(int N, int K, T* x, unsigned int* wq, float* sc, T* y) {
-        ACE_SHARED(float, work, 256);
-        k_gemv_q8(x, wq, sc, y, N, K, work);
-    }
-)
+static int launch_q8(ace_device_t dev, ace_dtype_t dtype,
+                     ace_buffer_t bx, ace_buffer_t bw, ace_buffer_t bs,
+                     ace_buffer_t by, int N, int K) {
+    return ace_builtin_gemv(dev, dtype, ACE_DTYPE_Q8_PACKED,
+                            bx, bw, bs, by, N, K) == ACE_OK ? 0 : 1;
+}
 
 static const char* dev_type_name(ace_device_type_t t) {
     switch (t) {
@@ -67,12 +67,7 @@ static int run_case(ace_device_t dev, const char* dev_name,
     ace_buffer_write(bw, hw, wbytes);
     ace_buffer_write(bs, hs, sbytes);
 
-    int aN = N, aK = K;
-    void* args[] = {&aN, &aK, bx, bw, bs, by};
-    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
-    ace_launch_config_t launch = ace_launch_gemv_q8(N);
-    ace_kernel_t kern = _ace_get_bench_gemv_q8_tiled();
-    if (ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 6) != ACE_OK) {
+    if (launch_q8(dev, dtype, bx, bw, bs, by, N, K) != 0) {
         printf("  %-8s %-4s N=%d K=%d SETUP_FAIL\n", dev_name, dname, N, K);
         ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bs); ace_buffer_free(by);
         free(hx); free(hw); free(hs);
@@ -80,12 +75,12 @@ static int run_case(ace_device_t dev, const char* dev_name,
     }
     ace_finish(dev);
     for (int i = 0; i < 20; i++)
-        ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 6);
+        launch_q8(dev, dtype, bx, bw, bs, by, N, K);
     ace_finish(dev);
 
     double t0 = ace_bench_ms();
     for (int i = 0; i < iters; i++)
-        ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 6);
+        launch_q8(dev, dtype, bx, bw, bs, by, N, K);
     ace_finish(dev);
     double elapsed = (ace_bench_ms() - t0) / (double)iters;
     double bytes = (double)wbytes + (double)sbytes + (double)xbytes + (double)ybytes;

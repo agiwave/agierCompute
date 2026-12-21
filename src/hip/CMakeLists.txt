@@ -124,6 +124,31 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         target_include_directories(ace_be_hip PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_compile_definitions(ace_be_hip PRIVATE ACE_HIP_STATIC_BUILTIN=1)
         message(STATUS "HIP static builtin kernels: enabled (${HIPCC_EXECUTABLE})")
+
+        # 内置量化 GEMV（builtin_gemv / builtin_gemv_batch）：同样静态编译为 hsaco。
+        set(HIP_GEMV_HSACO "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gemv.hsaco")
+        set(HIP_GEMV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gemv_hsaco.h")
+        add_custom_command(
+            OUTPUT "${HIP_GEMV_HEADER}"
+            COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
+                --offload-arch=gfx906
+                --offload-arch=gfx908
+                --offload-arch=gfx90a
+                -o "${HIP_GEMV_HSACO}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gemv.cpp"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${HIP_GEMV_HSACO}"
+                "-DOUTPUT=${HIP_GEMV_HEADER}"
+                "-DSYMBOL=g_hip_builtin_gemv_hsaco"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gemv.cpp"
+                "${PROJECT_SOURCE_DIR}/src/gemv_quant_device.h"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling HIP builtin GEMV kernel (hsaco)"
+            VERBATIM
+        )
+        target_sources(ace_be_hip PRIVATE "${HIP_GEMV_HEADER}")
     else()
         message(STATUS "hipcc not found - HIP builtin kernels use HIPRTC source path")
     endif()

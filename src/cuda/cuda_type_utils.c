@@ -207,16 +207,20 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
            (dev->compute_major > 8 || (dev->compute_major == 8 && dev->compute_minor >= 0))))
              ? ACE_GEMM_DSL_CUDA_TC : ACE_GEMM_DSL_GPU);
 
+    /* 量化 GEMV 已内置化：仅后端内置回退源码仍使用 k_gemv_* 内部 DSL，按需注入。 */
+    int need_gemv = (strstr(src, "k_gemv_") != NULL);
+    size_t gemv_len = need_gemv
+        ? strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
+          strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
+          strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
+          strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C)
+        : 0;
     size_t total_len = strlen(name) + body_len + 4096 + strlen(conv_macros) +
                        strlen(type->headers) + strlen(type->k_zero) +
                        strlen(type->k_one) + strlen(type->k_neg_one) +
                        strlen(type->name) + strlen(CUDA_ATOMIC_PREFIX) +
                        strlen(CUDA_WAVE_PREFIX) + strlen(CUDA_GEMM_PREFIX) +
-                       strlen(gemm_dsl) + strlen(ACE_GEMM_GROUPED_DSL) +
-                       strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
-                       strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
-                       strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
-                       strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C);
+                       strlen(gemm_dsl) + strlen(ACE_GEMM_GROUPED_DSL) + gemv_len;
     char* out = (char*)malloc(total_len);
 
     snprintf(out, total_len,
@@ -268,14 +272,14 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         CUDA_GEMM_PREFIX,
         gemm_dsl,
         ACE_GEMM_GROUPED_DSL,
-        ACE_GEMV_COMMON_DSL_C,
-        ACE_GEMV_Q8_DSL_C,
-        ACE_GEMV_Q4K_DSL_C,
-        ACE_GEMV_Q4_0_DSL_C,
-        ACE_GEMV_Q8_0_DSL_C,
-        ACE_GEMV_Q5K_DSL_C,
-        ACE_GEMV_Q6K_DSL_C,
-        ACE_GEMV_QUANT_DSL_C,
+        need_gemv ? ACE_GEMV_COMMON_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q8_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q4K_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q4_0_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q8_0_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q5K_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q6K_DSL_C : "",
+        need_gemv ? ACE_GEMV_QUANT_DSL_C : "",
         name, strchr(src, '(')
     );
 

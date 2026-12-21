@@ -1,9 +1,9 @@
 /**
  * @file test_gemv_q8.c
- * @brief Portability test for the quantized GEMV primitive (k_gemv_q8)
+ * @brief Portability test for the built-in packed Q8 GEMV (builtin_gemv)
  *
- * One ACE_KERNEL source runs on every backend (CPU/CUDA/HIP/OpenCL/Vulkan)
- * with FLOAT32 / FLOAT16 / BFLOAT16 activations and outputs.
+ * One source runs on every backend (CPU/CUDA/HIP/OpenCL/Vulkan) with
+ * FLOAT32 / FLOAT16 / BFLOAT16 activations and outputs.
  * Covers K not a multiple of 32/4 (packed tail and scale tail), tiny shapes,
  * and a medium shape.
  */
@@ -14,13 +14,6 @@
 #include <string.h>
 #include "ace.h"
 #include "ace_test.h"
-
-ACE_KERNEL(gemv_q8_test,
-    void gemv_q8_test(int N, int K, T* x, unsigned int* wq, float* sc, T* y) {
-        ACE_SHARED(float, work, 256);
-        k_gemv_q8(x, wq, sc, y, N, K, work);
-    }
-)
 
 typedef struct {
     ace_dtype_t dtype;
@@ -97,12 +90,8 @@ static int run_gemv_q8_shape(ace_device_t dev, const gemv_cfg_t* cfg, int N, int
     ACE_TEST_CHECK(ace_buffer_write(bw, hw, wbytes) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bs, hs, sbytes) == ACE_OK);
 
-    int aN = N, aK = K;
-    void* args[] = {&aN, &aK, bx, bw, bs, by};
-    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
-    ace_launch_config_t launch = ace_launch_gemv_q8(N);
-    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_gemv_q8_test(), cfg->dtype,
-                                     &launch, args, sizes, 6) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_gemv(dev, cfg->dtype, ACE_DTYPE_Q8_PACKED,
+                                    bx, bw, bs, by, N, K) == ACE_OK);
     ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(by, hy, ybytes) == ACE_OK);
 

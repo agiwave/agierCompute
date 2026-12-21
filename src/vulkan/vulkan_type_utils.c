@@ -634,11 +634,19 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         }
     }
 
+    /* 量化 GEMV 已内置化：仅后端内置回退源码仍使用 k_gemv_* 内部 DSL，按需注入。 */
+    int need_gemv = (strstr(body, "k_gemv_") != NULL);
+    size_t gemv_len = need_gemv
+        ? strlen(ACE_GEMV_COMMON_DSL_GLSL) + strlen(ACE_GEMV_Q8_DSL_GLSL) +
+          strlen(ACE_GEMV_Q4K_DSL_GLSL) + strlen(ACE_GEMV_Q4_0_DSL_GLSL) +
+          strlen(ACE_GEMV_Q8_0_DSL_GLSL) + strlen(ACE_GEMV_Q5K_DSL_GLSL) +
+          strlen(ACE_GEMV_Q6K_DSL_GLSL) + strlen(ACE_GEMV_QUANT_DSL_GLSL)
+        : 0;
     /* 构建基础 GLSL 代码 */
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(type->extensions) + strlen(type->type_def) + strlen(shared_decls) +
                  strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
-                 strlen(VK_GEMM_PREFIX) + strlen(ACE_GEMV_COMMON_DSL_GLSL) + strlen(ACE_GEMV_Q8_DSL_GLSL) + strlen(ACE_GEMV_Q4K_DSL_GLSL) + strlen(ACE_GEMV_Q4_0_DSL_GLSL) + strlen(ACE_GEMV_Q8_0_DSL_GLSL) + strlen(ACE_GEMV_Q5K_DSL_GLSL) + strlen(ACE_GEMV_Q6K_DSL_GLSL) + strlen(ACE_GEMV_QUANT_DSL_GLSL);
+                 strlen(VK_GEMM_PREFIX) + gemv_len;
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
@@ -723,14 +731,14 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         atomic_prefix,
         VK_WAVE_PREFIX,
         VK_GEMM_PREFIX,
-        ACE_GEMV_COMMON_DSL_GLSL,
-        ACE_GEMV_Q8_DSL_GLSL,
-        ACE_GEMV_Q4K_DSL_GLSL,
-        ACE_GEMV_Q4_0_DSL_GLSL,
-        ACE_GEMV_Q8_0_DSL_GLSL,
-        ACE_GEMV_Q5K_DSL_GLSL,
-        ACE_GEMV_Q6K_DSL_GLSL,
-        ACE_GEMV_QUANT_DSL_GLSL,
+        need_gemv ? ACE_GEMV_COMMON_DSL_GLSL : "",
+        need_gemv ? ACE_GEMV_Q8_DSL_GLSL : "",
+        need_gemv ? ACE_GEMV_Q4K_DSL_GLSL : "",
+        need_gemv ? ACE_GEMV_Q4_0_DSL_GLSL : "",
+        need_gemv ? ACE_GEMV_Q8_0_DSL_GLSL : "",
+        need_gemv ? ACE_GEMV_Q5K_DSL_GLSL : "",
+        need_gemv ? ACE_GEMV_Q6K_DSL_GLSL : "",
+        need_gemv ? ACE_GEMV_QUANT_DSL_GLSL : "",
         type->name,
         type->type_def,
         buffers,

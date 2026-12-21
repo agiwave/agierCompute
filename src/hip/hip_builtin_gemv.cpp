@@ -1,0 +1,46 @@
+/**
+ * @file hip_builtin_gemv.cpp
+ * @brief HIP 后端内置量化 GEMV 内核（构建期 hipcc 静态编译为 hsaco）
+ *
+ * 与 CUDA 版本共用 src/gemv_quant_device.h 的设备端模板实现：每 wave 处理
+ * 4 行输出（batch 2 行），8 元素分块共享 x，wave 内 shuffle 归约（gfx906
+ * wave64 自动多做一级 32 步归约）。构建期编译为多架构 hsaco 嵌入后端库，
+ * 运行时不经过 HIPRTC。
+ */
+#include "../gemv_quant_device.h"
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_f32(const float* x, const unsigned int* w, const float* sc, float* y,
+                 int N, int K, int fmt) {
+    ace_gemv_dispatch<float>(x, w, sc, y, N, K, fmt);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_f16(const __half* x, const unsigned int* w, const float* sc, __half* y,
+                 int N, int K, int fmt) {
+    ace_gemv_dispatch<__half>(x, w, sc, y, N, K, fmt);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc, ace_bf16_t* y,
+                  int N, int K, int fmt) {
+    ace_gemv_dispatch<ace_bf16_t>(x, w, sc, y, N, K, fmt);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_batch_f32(const float* x, const unsigned int* w, float* y,
+                       int N, int K, int M, int fmt) {
+    ace_gemv_batch_dispatch<float>(x, w, y, N, K, M, fmt);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_batch_f16(const __half* x, const unsigned int* w, __half* y,
+                       int N, int K, int M, int fmt) {
+    ace_gemv_batch_dispatch<__half>(x, w, y, N, K, M, fmt);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_batch_bf16(const ace_bf16_t* x, const unsigned int* w, ace_bf16_t* y,
+                        int N, int K, int M, int fmt) {
+    ace_gemv_batch_dispatch<ace_bf16_t>(x, w, y, N, K, M, fmt);
+}

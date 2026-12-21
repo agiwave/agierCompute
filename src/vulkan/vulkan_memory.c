@@ -20,9 +20,15 @@ uint32_t vk_find_memory_type(vk_device_t* dev, uint32_t filter, VkMemoryProperty
 ace_error_t vk_mem_alloc(void* dev, size_t size, void** ptr) {
     vk_device_internal_t* d = (vk_device_internal_t*)dev;
 
+    /* 尾部对齐填充：量化权重块（如 Q6_K 210 字节）的内核按 32 位字读取末尾
+     * 字节时会越过逻辑长度 2 字节；Vulkan robust buffer access 会把越界字读成
+     * 0。多分配并对齐到 16 字节可保证这类字访问始终落在缓冲区内。 */
+    size_t alloc_size = (size + 15u) & ~(size_t)15u;
+    if (alloc_size == 0) alloc_size = 16u;
+
     VkBufferCreateInfo buf_info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = size,
+        .size = alloc_size,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                  VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -59,8 +65,10 @@ ace_error_t vk_mem_alloc(void* dev, size_t size, void** ptr) {
     /* Map once at allocation: host-visible coherent memory makes mem_write /
      * mem_read / async ext copies plain memcpy, and lets the runtime-ext
      * layer treat every buffer as host-accessible. */
-    if (vkMapMemory(d->dev->device, buf->memory, 0, size, 0, &buf->mapped) != VK_SUCCESS) {
+    if (vkMapMemory(d->dev->device, buf->memory, 0, alloc_size, 0, &buf->mapped) != VK_SUCCESS) {
         buf->mapped = NULL;  /* not fatal: sync write/read still work via map/unmap */
+    } else if (alloc_size > size) {
+        memset((unsigned char*)buf->mapped + size, 0, alloc_size - size);
     }
 
     *ptr = buf;

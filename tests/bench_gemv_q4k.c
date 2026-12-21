@@ -1,6 +1,6 @@
 /**
  * @file bench_gemv_q4k.c
- * @brief Manual throughput benchmark for the quantized Q4_K GEMV primitive.
+ * @brief Manual throughput benchmark for the built-in Q4_K GEMV.
  *
  * Usage: bench_gemv_q4k [device_type]   e.g. bench_gemv_q4k HIP
  * Prints effective weight bandwidth (GB/s) and GFLOPS for decode-like shapes.
@@ -12,19 +12,15 @@
 #include "ace.h"
 #include "lib/ace_bench.h"
 
-ACE_KERNEL(bench_gemv_q4k_tiled,
-    void bench_gemv_q4k_tiled(int N, int K, T* x, unsigned int* wq, T* y) {
-        ACE_SHARED(float, work, 256);
-        k_gemv_q4k(x, wq, y, N, K, work);
-    }
-)
-
-ACE_KERNEL(bench_gemv_q4k_batch_tiled,
-    void bench_gemv_q4k_batch_tiled(int N, int K, int M, T* x, unsigned int* wq, T* y) {
-        ACE_SHARED(float, work, 256);
-        k_gemv_q4k_batch(x, wq, y, N, K, M, work);
-    }
-)
+static int launch_q4k(ace_device_t dev, ace_dtype_t dtype,
+                      ace_buffer_t bx, ace_buffer_t bw, ace_buffer_t by,
+                      int N, int K, int M) {
+    if (M > 1)
+        return ace_builtin_gemv_batch(dev, dtype, ACE_DTYPE_Q4_K,
+                                      bx, bw, by, N, K, M) == ACE_OK ? 0 : 1;
+    return ace_builtin_gemv(dev, dtype, ACE_DTYPE_Q4_K,
+                            bx, bw, nullptr, by, N, K) == ACE_OK ? 0 : 1;
+}
 
 static const char* dev_type_name(ace_device_type_t t) {
     switch (t) {
@@ -69,15 +65,7 @@ static int run_case(ace_device_t dev, const char* dev_name,
     ace_buffer_write(bx, hx, xbytes);
     ace_buffer_write(bw, hw, wbytes);
 
-    int aN = N, aK = K, aM = M;
-    void* args[] = {&aN, &aK, &aM, bx, bw, by};
-    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
-    ace_launch_config_t launch = ace_launch_gemv_q4k(N);
-    ace_kernel_t kern = (M > 1) ? _ace_get_bench_gemv_q4k_batch_tiled() : _ace_get_bench_gemv_q4k_tiled();
-    int nargs = (M > 1) ? 6 : 5;
-    void* args1[] = {&aN, &aK, bx, bw, by};
-    int sizes1[] = {sizeof(int), sizeof(int), 0, 0, 0};
-    if (ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs) != ACE_OK) {
+    if (launch_q4k(dev, dtype, bx, bw, by, N, K, M) != 0) {
         printf("  %-8s %-4s N=%d K=%d SETUP_FAIL\n", dev_name, dname, N, K);
         ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
         free(hx); free(hw);
@@ -89,7 +77,7 @@ static int run_case(ace_device_t dev, const char* dev_name,
         double w0 = ace_bench_ms();
         do {
             for (int i = 0; i < 20; i++)
-                ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs);
+                launch_q4k(dev, dtype, bx, bw, by, N, K, M);
             ace_finish(dev);
         } while (ace_bench_ms() - w0 < 300.0);
     }
@@ -101,7 +89,7 @@ static int run_case(ace_device_t dev, const char* dev_name,
         int done = 0;
         do {
             for (int i = 0; i < iters; i++)
-                ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs);
+                launch_q4k(dev, dtype, bx, bw, by, N, K, M);
             ace_finish(dev);
             done += iters;
             elapsed = (ace_bench_ms() - t0) / (double)done;

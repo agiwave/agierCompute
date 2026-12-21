@@ -34,6 +34,8 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     vk_ops_init();
     /* 后端内置内核：Vulkan 实现（S<=128 row-group DSL，S>128 通用串行）。 */
     ace_builtin_register("Vulkan", "builtin_gdn_step", vk_builtin_gdn_step_launch);
+    ace_builtin_register("Vulkan", "builtin_gemv", vk_builtin_gemv_launch);
+    ace_builtin_register("Vulkan", "builtin_gemv_batch", vk_builtin_gemv_batch_launch);
 }
 
 ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_VULKAN, "Vulkan", &vk_ops)

@@ -1,10 +1,11 @@
 /**
  * @file engine_cpu_ops.c
- * @brief CPU 后端量化 GEMV 原语实现（GGUF 量化家族）
+ * @brief CPU 块级语义原语实现（归约 / 前缀扫描 / 分块 GEMM）
  *
- * 与 GPU DSL（src/ace_gemv_dsl.h）逐元素解码语义完全一致：
- *   Q4_K (144B/256) / Q5_K (176B/256) / Q6_K (210B/256)
- *   Q4_0 (18B/32)   / Q8_0 (34B/32)  / Q8_PACKED（打包 int8 + float 缩放）
+ * 量化 GEMV 与 GDN step 等重度计算已迁移为各后端内置内核
+ * （src/cpu/cpu_builtin_kernels.c 等），core 侧不再持有这些计算源码。
+ * 本文件只保留与通用内核语义原语（k_reduce_* / k_prefix_scan / k_gemm_tile）
+ * 对应的 CPU 参考实现。
  */
 #include "ace.h"
 
@@ -40,171 +41,6 @@ static void ace_cpu_store_elem(void* base, size_t idx, ace_dtype_t dtype, float 
         case ACE_DTYPE_BOOL:    ((uint8_t*)base)[idx] = (uint8_t)v; break;
         case ACE_DTYPE_INT16:   ((int16_t*)base)[idx] = (int16_t)v; break;
         default: break;
-    }
-}
-
-static void ace_cpu_reduce_sum(float* work, int lid, int bsize, float v) {
-    work[lid] = v;
-    ace_cpu_barrier();
-    for (int n = bsize; n > 1; ) {
-        int h = (n + 1) >> 1;
-        if (lid < h && lid + h < n) work[lid] += work[lid + h];
-        ace_cpu_barrier();
-        n = h;
-    }
-}
-
-/* ---- 字节/半精度读取（与 DSL 的 _acegByteAt / _acegHalfAt 一致） ---- */
-static int ace_cpu_byte(const unsigned int* w, int off) {
-    return (int)((w[off >> 2] >> ((off & 3) * 8)) & 255u);
-}
-
-static float ace_cpu_half(const unsigned int* w, int off) {
-    unsigned int h = (unsigned int)(ace_cpu_byte(w, off) | (ace_cpu_byte(w, off + 1) << 8));
-    return float16_to_float((ace_float16_t)h);
-}
-
-/* ---- 各格式单元素权重解码 ---- */
-static float ace_cpu_w_q4k(const unsigned int* wq, int row, int K, int k) {
-    int nb = (K + 255) >> 8;
-    int b = k >> 8, kk = k & 255;
-    int base = (row * nb + b) * 144; /* 字节基址 */
-    int j = kk >> 5;
-    int sc, mn;
-    if (j < 4) {
-        sc = ace_cpu_byte(wq, base + 4 + j) & 63;
-        mn = ace_cpu_byte(wq, base + 8 + j) & 63;
-    } else {
-        sc = (ace_cpu_byte(wq, base + 8 + j) & 15) | ((ace_cpu_byte(wq, base + j) >> 6) << 4);
-        mn = (ace_cpu_byte(wq, base + 8 + j) >> 4) | ((ace_cpu_byte(wq, base + 4 + j) >> 6) << 4);
-    }
-    int g = kk >> 6, l = kk & 31;
-    int q = ace_cpu_byte(wq, base + 16 + 32 * g + l);
-    q = (j & 1) ? (q >> 4) : (q & 15);
-    return ace_cpu_half(wq, base) * (float)sc * (float)q - ace_cpu_half(wq, base + 2) * (float)mn;
-}
-
-static float ace_cpu_w_q5k(const unsigned int* wq, int row, int K, int k) {
-    int nb = (K + 255) >> 8;
-    int b = k >> 8, kk = k & 255;
-    int bb = (row * nb + b) * 176;
-    int j = kk >> 5;
-    int sc, mn;
-    if (j < 4) {
-        sc = ace_cpu_byte(wq, bb + 4 + j) & 63;
-        mn = ace_cpu_byte(wq, bb + 8 + j) & 63;
-    } else {
-        sc = (ace_cpu_byte(wq, bb + 8 + j) & 15) | ((ace_cpu_byte(wq, bb + j) >> 6) << 4);
-        mn = (ace_cpu_byte(wq, bb + 8 + j) >> 4) | ((ace_cpu_byte(wq, bb + 4 + j) >> 6) << 4);
-    }
-    int g = kk >> 6, nib = (kk >> 5) & 1, l = kk & 31;
-    int ql = ace_cpu_byte(wq, bb + 48 + g * 32 + l);
-    int lo = nib ? (ql >> 4) : (ql & 15);
-    int qh = ace_cpu_byte(wq, bb + 16 + l);
-    int bit = (qh >> (2 * g + nib)) & 1;
-    int q = lo + (bit ? 16 : 0);
-    return ace_cpu_half(wq, bb) * (float)sc * (float)q - ace_cpu_half(wq, bb + 2) * (float)mn;
-}
-
-static float ace_cpu_w_q6k(const unsigned int* wq, int row, int K, int k) {
-    int nb = (K + 255) >> 8;
-    int b = k >> 8, kk = k & 255;
-    int bb = (row * nb + b) * 210;
-    int n = kk >> 7, seg = (kk >> 5) & 3, l = kk & 31;
-    int ql = ace_cpu_byte(wq, bb + 2 + n * 64 + (seg & 1) * 32 + l);
-    int lo = (seg >> 1) ? (ql >> 4) : (ql & 15);
-    int qh = ace_cpu_byte(wq, bb + 130 + n * 32 + l);
-    int hi = (qh >> (seg * 2)) & 3;
-    int q = lo | (hi << 4);
-    int si = n * 8 + seg * 2 + (l >> 4);
-    int sb = ace_cpu_byte(wq, bb + 194 + si);
-    int sc = (sb >= 128) ? (sb - 256) : sb;
-    return ace_cpu_half(wq, bb) * (float)sc * (float)(q - 32);
-}
-
-static float ace_cpu_w_q4_0(const unsigned int* wq, int row, int K, int k) {
-    int nb = (K + 31) >> 5;
-    int b = k >> 5, kk = k & 31;
-    int bb = (row * nb + b) * 18;
-    int qb = ace_cpu_byte(wq, bb + 2 + (kk & 15));
-    int q = (kk < 16) ? (qb & 15) : (qb >> 4);
-    return ace_cpu_half(wq, bb) * (float)(q - 8);
-}
-
-static float ace_cpu_w_q8_0(const unsigned int* wq, int row, int K, int k) {
-    int nb = (K + 31) >> 5;
-    int b = k >> 5, kk = k & 31;
-    int bb = (row * nb + b) * 34;
-    int qb = ace_cpu_byte(wq, bb + 2 + kk);
-    int q = (qb >= 128) ? (qb - 256) : qb;
-    return ace_cpu_half(wq, bb) * (float)q;
-}
-
-typedef float (*ace_cpu_wfn_t)(const unsigned int*, int, int, int);
-
-static ace_cpu_wfn_t ace_cpu_wfn_for(ace_dtype_t wd) {
-    switch (wd) {
-        case ACE_DTYPE_Q4_K: return ace_cpu_w_q4k;
-        case ACE_DTYPE_Q5_K: return ace_cpu_w_q5k;
-        case ACE_DTYPE_Q6_K: return ace_cpu_w_q6k;
-        case ACE_DTYPE_Q4_0: return ace_cpu_w_q4_0;
-        case ACE_DTYPE_Q8_0: return ace_cpu_w_q8_0;
-        default: return NULL;
-    }
-}
-
-static void cpu_gemv_q8_packed_impl(ace_dtype_t dtype, const void* x, const unsigned int* wq,
-                                    const float* sc, void* y, int N, int K,
-                                    int row, int lid, int bsize, float* work) {
-    if (row >= N) return;
-    int kw = (K + 3) >> 2;
-    int scw = (K + 31) >> 5;
-    float sum = 0.0f;
-    for (int k = lid; k < K; k += bsize) {
-        unsigned int word = wq[row * kw + (k >> 2)];
-        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
-        if (q >= 128) q -= 256;
-        float xv = ace_cpu_load_elem(x, (size_t)k, dtype);
-        sum += xv * (float)q * sc[row * scw + (k >> 5)];
-    }
-    ace_cpu_reduce_sum(work, lid, bsize, sum);
-    if (lid == 0) ace_cpu_store_elem(y, (size_t)row, dtype, work[0]);
-}
-
-static void cpu_gemv_quant_impl(ace_dtype_t dtype, ace_dtype_t wd, const void* x,
-                                const unsigned int* wq, void* y, int N, int K,
-                                int row, int lid, int bsize, float* work) {
-    if (row >= N) return;
-    ace_cpu_wfn_t wf = ace_cpu_wfn_for(wd);
-    if (!wf) return;
-    float sum = 0.0f;
-    for (int k = lid; k < K; k += bsize) {
-        float xv = ace_cpu_load_elem(x, (size_t)k, dtype);
-        sum += xv * wf(wq, row, K, k);
-    }
-    ace_cpu_reduce_sum(work, lid, bsize, sum);
-    if (lid == 0) ace_cpu_store_elem(y, (size_t)row, dtype, work[0]);
-}
-
-static void cpu_gemv_quant_batch_impl(ace_dtype_t dtype, ace_dtype_t wd, const void* x,
-                                      const unsigned int* wq, void* y, int N, int K, int M,
-                                      int row, int lid, int bsize, float* work) {
-    if (row >= N) return;
-    ace_cpu_wfn_t wf = ace_cpu_wfn_for(wd);
-    if (!wf) return;
-    for (int mb = 0; mb < M; mb += 8) {
-        int mc = M - mb;
-        if (mc > 8) mc = 8;
-        float acc[8] = {0};
-        for (int k = lid; k < K; k += bsize) {
-            float wgt = wf(wq, row, K, k);
-            for (int m = 0; m < mc; m++)
-                acc[m] += ace_cpu_load_elem(x, (size_t)(mb + m) * K + k, dtype) * wgt;
-        }
-        for (int m = 0; m < mc; m++) {
-            ace_cpu_reduce_sum(work, lid, bsize, acc[m]);
-            if (lid == 0) ace_cpu_store_elem(y, (size_t)(mb + m) * N + row, dtype, work[0]);
-        }
     }
 }
 
@@ -295,23 +131,3 @@ ACE_API void ace_cpu_gemm_tile(ace_dtype_t out_dtype, int in_dtype, const void* 
                 ace_cpu_store_elem(C, (size_t)gm * ldc + gn, out_dtype, acc[i][j]);
         }
 }
-
-ACE_API void ace_cpu_gemv(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
-                          const void* x, const unsigned int* w, const float* aux,
-                          void* y, int N, int K, int row, int lid, int bsize, float* work) {
-    if (weight_dtype == ACE_DTYPE_Q8_PACKED) {
-        cpu_gemv_q8_packed_impl(act_dtype, x, w, aux, y, N, K, row, lid, bsize, work);
-    } else {
-        cpu_gemv_quant_impl(act_dtype, weight_dtype, x, w, y, N, K, row, lid, bsize, work);
-    }
-}
-
-ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
-                                const void* x, const unsigned int* w,
-                                void* y, int N, int K, int M,
-                                int row, int lid, int bsize, float* work) {
-    cpu_gemv_quant_batch_impl(act_dtype, weight_dtype, x, w, y, N, K, M, row, lid, bsize, work);
-}
-
-/* GDN builtin_gdn_step 的 CPU 参考模拟实现已移至 src/cpu/cpu_builtin_kernels.c，
- * core 侧不再持有任何内置内核的计算源码。 */

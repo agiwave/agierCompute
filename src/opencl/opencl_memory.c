@@ -12,8 +12,13 @@
 ace_error_t ocl_mem_alloc(void* dev, size_t size, void** ptr) {
     ocl_device_t* d = (ocl_device_t*)dev;
 
+    /* 与 Vulkan 后端一致：按 16 字节对齐多分配，避免量化权重块（如 Q6_K
+     * 210 字节）末尾按 32 位字读取时越过逻辑长度。 */
+    size_t alloc_size = (size + 15u) & ~(size_t)15u;
+    if (alloc_size == 0) alloc_size = 16u;
+
     cl_int err;
-    cl_mem mem = clCreateBuffer(d->context, CL_MEM_READ_WRITE, size, NULL, &err);
+    cl_mem mem = clCreateBuffer(d->context, CL_MEM_READ_WRITE, alloc_size, NULL, &err);
     if (err != CL_SUCCESS) return ACE_ERROR_MEM;
 
     ocl_buffer_t* buf = (ocl_buffer_t*)calloc(1, sizeof(*buf));

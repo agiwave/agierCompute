@@ -159,7 +159,7 @@
 ## 测试状态
 
 当前环境（CPU + NVIDIA CUDA 13.1 + AMD HIP/ROCm + OpenCL + Vulkan）运行 `ctest`：
-**12/12 测试通过**，核心用例按设备统计如下：
+**18/20 测试通过**（仅剩既有 `LLM_Kernel_Test`、`GEMM_GROUPED_Test` 失败），核心用例按设备统计如下：
 - `API_Test`：6/6 通过
 - `Memory_Test`：40/40 通过（含拷贝与越界检查）
 - `Kernel_Test`：80/80 通过（2D/3D 索引一致性、共享内存/屏障归约）
@@ -169,8 +169,8 @@
 - `GEMM_Test`：24/24 通过（`k_gemm_tile` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMM_INT8_Test`：24/24 通过（INT8 输入 × 输出 FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMM_GROUPED_Test`：24/24 通过（`k_gemm_grouped` MoE 分组 GEMM × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
-- `GEMV_Q8_Test`：24/24 通过（`k_gemv_q8` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
-- `GEMV_Q4K_Test`：24/24 通过（`k_gemv_quant` / `k_gemv_q4k` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
+- `GEMV_Q8_Test`：24/24 通过（`builtin_gemv` Q8_PACKED × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
+- `GEMV_Q4K_Test`：24/24 通过（`builtin_gemv` / `builtin_gemv_batch` Q4_K × FLOAT32/FLOAT16/BFLOAT16 × 8 设备，含 `ACE_INVOKE` 路径）
 - `GEMV_Q5K_Test`：24/24 通过（Q5_K 原生 K 量化 GEMV × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMV_Q6K_Test`：24/24 通过（Q6_K 原生 K 量化 GEMV × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMV_Q4_0_Test`：24/24 通过（Q4_0 原生 GEMV × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
@@ -228,7 +228,7 @@ cd build && ./bin/benchmark
 ### Q4_K GEMV（`bench_gemv_q4k CUDA`，CUDA 12.9 / GTX 1050 Ti sm_61）
 
 时间驱动预热至少 300ms、测量累计至少 200ms，规避 GPU 时钟爬升带来的顺序偏差。
-统一量化入口 `k_gemv_quant`，8 元素分块 + 每 wave 4 行共享激活（M=1）/ 每 wave 2 行（M=4/8）：
+统一量化入口 `k_gemv_quant`（v1.8.2 起已统一为内置内核 `builtin_gemv`，见更新日志），8 元素分块 + 每 wave 4 行共享激活（M=1）/ 每 wave 2 行（M=4/8）：
 
 | x dtype | M=1, N=4096 | M=1, N=8192 | M=4, N=4096 | M=8, N=4096 |
 |---------|------------|------------|------------|------------|
@@ -296,7 +296,29 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.1 (最新)
+### v1.8.2 (最新)
+- ✅ 量化 GEMV 原语族整体「去原语、换 builtin」：统一通用入口
+  `builtin_gemv(dev, dtype, fmt, x, w, sc, y, N, K)` 与
+  `builtin_gemv_batch(dev, dtype, fmt, x, w, y, N, K, M)`，`fmt` 为 `ace_dtype_t`
+  （`Q4_K`/`Q5_K`/`Q6_K`/`Q4_0`/`Q8_0`/`Q8_PACKED`，非 `Q8_PACKED` 时 `sc` 传 `nullptr`）。
+  不提供按格式拆分的独立 builtin 名称；使用端可用 inline 封装或
+  `ACE_INVOKE(dev, builtin_gemv, ...)`，`KInvoker` 支持 `nullptr_t` 可选缓冲区。
+- ✅ 移除全部 `k_gemv_*` / `*_batch` 公共宏、`ace_launch_gemv_*` 与 `ace_cpu_gemv*`；
+  core `engine_cpu_ops.c` 只保留 `reduce` / `prefix_scan` / `gemm_tile`，不持有内置
+  内核源码。各端在 `ace_backend_init_extra()` 注册 `builtin_gemv` / `builtin_gemv_batch`。
+- ✅ 五端内置实现：CPU 等价模拟；CUDA/HIP 构建期静态编译 6 个入口（f32/f16/bf16 ×
+  gemv/batch），共享设备模板 `src/gemv_quant_device.h`（8 元素分块、每 wave 4 行共享
+  激活、batch 每 wave 2 行、shuffle 归约无块屏障、Q8_PACKED 块内归约）；OpenCL/Vulkan
+  后端内置源码复用内部 DSL，空 `sc` 以权重缓冲区占位。
+- ✅ 修复 HIP `__ldcg` 缺少 `unsigned int*` 重载（`_ACEG_LDCG` 改直接解引用），
+  HIP 上 `GEMV_Q4K/Q5K/Q6K_Test` 转通过；Vulkan/OpenCL 缓冲区按 16 字节对齐多分配并清零
+  尾部，修复 Q6_K 210 字节块末尾字读取越界（NVIDIA/llvmpipe robust buffer access 读 0）；
+  Q8_PACKED 网格修正为 `grid=N`。
+- ✅ 验证：6 项 GEMV 测试各 24/24 通过；`ctest` 18/20（仅剩既有 `LLM_Kernel_Test`、
+  `GEMM_GROUPED_Test`）；`ACE_DEBUG_KERNEL=1` 确认 CUDA/HIP 不触发运行时编译；
+  `bench_gemv_q4k HIP` M=1 151~206 GB/s，`bench_gemv_q8 HIP` 86~101 GB/s。
+
+### v1.8.1
 - ✅ 重度性能瓶颈路径统一到 builtin：`builtin_gdn_step` 在 CUDA/HIP 上优于原语
   `k_gdn_step`（静态编译），OpenCL/Vulkan 持平，保留 builtin 作为唯一重度实现。
 - ✅ 移除 `k_gdn_step` 语义原语：删除 `include/ace.h` 的 `k_gdn_step` /

@@ -41,7 +41,9 @@ static const char* HIP_WAVE_PREFIX =
     "#define _ACEG_DEVICE __device__\n"
     "#define _ACEG_PTR_Q\n"
     "#define _ACEG_PTR16(p) ((((unsigned long long)(p)) & 15ULL) == 0)\n"
-    "#define _ACEG_LDCG(p) __ldcg(p)\n"
+    /* hipRTC 的 runtime 头文件在部分平台只提供 half 版本的 __ldcg，
+     * 对 unsigned int* 重载缺失；内置 GEMV 的权重流式加载直接解引用即可。 */
+    "#define _ACEG_LDCG(p) (*(p))\n"
     /* 小写别名：与 CPU 后端 k_* 函数命名统一 */
     "#define k_wave_size() K_WAVE_SIZE\n"
     "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
@@ -210,16 +212,20 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
     const char* gemm_dsl = ((dtype == ACE_DTYPE_FLOAT16) && !is_int8_gemm)
                                ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU;
 
+    /* 量化 GEMV 已内置化：仅后端内置回退源码仍使用 k_gemv_* 内部 DSL，按需注入。 */
+    int need_gemv = (strstr(src, "k_gemv_") != NULL);
+    size_t gemv_len = need_gemv
+        ? strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
+          strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
+          strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
+          strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C)
+        : 0;
     size_t total_len = strlen(name) + body_len + 4096 + strlen(conv_macros) +
                        strlen(type->headers) + strlen(type->k_zero) +
                        strlen(type->k_one) + strlen(type->k_neg_one) +
                        strlen(type->name) + strlen(HIP_ATOMIC_PREFIX) +
                        strlen(HIP_WAVE_PREFIX) + strlen(HIP_GEMM_PREFIX) +
-                       strlen(gemm_dsl) + strlen(ACE_GEMM_GROUPED_DSL) +
-                       strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
-                       strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
-                       strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
-                       strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C);
+                       strlen(gemm_dsl) + strlen(ACE_GEMM_GROUPED_DSL) + gemv_len;
     char* out = (char*)malloc(total_len);
 
     snprintf(out, total_len,
@@ -271,14 +277,14 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         HIP_GEMM_PREFIX,
         gemm_dsl,
         ACE_GEMM_GROUPED_DSL,
-        ACE_GEMV_COMMON_DSL_C,
-        ACE_GEMV_Q8_DSL_C,
-        ACE_GEMV_Q4K_DSL_C,
-        ACE_GEMV_Q4_0_DSL_C,
-        ACE_GEMV_Q8_0_DSL_C,
-        ACE_GEMV_Q5K_DSL_C,
-        ACE_GEMV_Q6K_DSL_C,
-        ACE_GEMV_QUANT_DSL_C,
+        need_gemv ? ACE_GEMV_COMMON_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q8_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q4K_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q4_0_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q8_0_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q5K_DSL_C : "",
+        need_gemv ? ACE_GEMV_Q6K_DSL_C : "",
+        need_gemv ? ACE_GEMV_QUANT_DSL_C : "",
         name, strchr(src, '(')
     );
 

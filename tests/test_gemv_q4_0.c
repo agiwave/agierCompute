@@ -1,6 +1,6 @@
 /**
  * @file test_gemv_q4_0.c
- * @brief Portability test for native GGUF Q4_0 GEMV (k_gemv_q4_0)
+ * @brief Portability test for built-in GGUF Q4_0 GEMV (builtin_gemv)
  *
  * Block layout: 18 bytes / 32 elements = fp16 d + 16 nibble bytes.
  * Element j (0..15) = low nibble of byte j, element j+16 = high nibble.
@@ -12,13 +12,6 @@
 #include <string.h>
 #include "ace.h"
 #include "ace_test.h"
-
-ACE_KERNEL(gemv_q4_0_test,
-    void gemv_q4_0_test(int N, int K, T* x, unsigned int* wq, T* y) {
-        ACE_SHARED(float, work, 256);
-        k_gemv_q4_0(x, wq, y, N, K, work);
-    }
-)
 
 typedef struct {
     ace_dtype_t dtype;
@@ -95,16 +88,12 @@ static int run_shape(ace_device_t dev, const gemv_cfg_t* cfg, int N, int K) {
     ACE_TEST_CHECK(ace_buffer_write(bx, hx, xbytes ? xbytes : 1) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bw, hw, wbytes ? wbytes : 1) == ACE_OK);
 
-    int aN = N, aK = K;
-    void* args[] = {&aN, &aK, bx, bw, by};
-    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0};
-    ace_launch_config_t launch = ace_launch_gemv_q4k(N);
-    ace_error_t kr = ace_kernel_launch(dev, _ace_get_gemv_q4_0_test(), cfg->dtype,
-                                       &launch, args, sizes, 5);
+    ace_error_t kr = ace_builtin_gemv(dev, cfg->dtype, ACE_DTYPE_Q4_0,
+                                      bx, bw, nullptr, by, N, K);
     if (kr != ACE_OK) {
         ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
         free(hx); free(hy); free(hw);
-        return ACE_TEST_SKIP;
+        return ACE_TEST_FAIL;
     }
     ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(by, hy, ybytes ? ybytes : 1) == ACE_OK);

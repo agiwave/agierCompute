@@ -35,6 +35,8 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ocl_ops_init();
     /* 后端内置内核：OpenCL 实现（S<=128 row-group DSL，S>128 通用串行）。 */
     ace_builtin_register("OpenCL", "builtin_gdn_step", ocl_builtin_gdn_step_launch);
+    ace_builtin_register("OpenCL", "builtin_gemv", ocl_builtin_gemv_launch);
+    ace_builtin_register("OpenCL", "builtin_gemv_batch", ocl_builtin_gemv_batch_launch);
 }
 
 ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_OPENCL, "OpenCL", &ocl_ops)

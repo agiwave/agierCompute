@@ -90,6 +90,192 @@ static ace_error_t cpu_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
     return ACE_OK;
 }
 
+/* ============================================================================
+ * 量化 GEMV（GGUF 原生量化家族 + Q8_PACKED）
+ * 与 GPU 实现逐元素解码语义一致：
+ *   Q4_K (144B/256) / Q5_K (176B/256) / Q6_K (210B/256)
+ *   Q4_0 (18B/32)   / Q8_0 (34B/32)  / Q8_PACKED（打包 int8 + float 缩放）
+ * ============================================================================ */
+
+static int cpu_byte(const unsigned int* w, int off) {
+    return (int)((w[off >> 2] >> ((off & 3) * 8)) & 255u);
+}
+
+static float cpu_half(const unsigned int* w, int off) {
+    unsigned int h = (unsigned int)(cpu_byte(w, off) | (cpu_byte(w, off + 1) << 8));
+    return float16_to_float((ace_float16_t)h);
+}
+
+static float cpu_w_q4k(const unsigned int* wq, int row, int K, int k) {
+    int nb = (K + 255) >> 8;
+    int b = k >> 8, kk = k & 255;
+    int base = (row * nb + b) * 144;
+    int j = kk >> 5;
+    int sc, mn;
+    if (j < 4) {
+        sc = cpu_byte(wq, base + 4 + j) & 63;
+        mn = cpu_byte(wq, base + 8 + j) & 63;
+    } else {
+        sc = (cpu_byte(wq, base + 8 + j) & 15) | ((cpu_byte(wq, base + j) >> 6) << 4);
+        mn = (cpu_byte(wq, base + 8 + j) >> 4) | ((cpu_byte(wq, base + 4 + j) >> 6) << 4);
+    }
+    int g = kk >> 6, l = kk & 31;
+    int q = cpu_byte(wq, base + 16 + 32 * g + l);
+    q = (j & 1) ? (q >> 4) : (q & 15);
+    return cpu_half(wq, base) * (float)sc * (float)q - cpu_half(wq, base + 2) * (float)mn;
+}
+
+static float cpu_w_q5k(const unsigned int* wq, int row, int K, int k) {
+    int nb = (K + 255) >> 8;
+    int b = k >> 8, kk = k & 255;
+    int bb = (row * nb + b) * 176;
+    int j = kk >> 5;
+    int sc, mn;
+    if (j < 4) {
+        sc = cpu_byte(wq, bb + 4 + j) & 63;
+        mn = cpu_byte(wq, bb + 8 + j) & 63;
+    } else {
+        sc = (cpu_byte(wq, bb + 8 + j) & 15) | ((cpu_byte(wq, bb + j) >> 6) << 4);
+        mn = (cpu_byte(wq, bb + 8 + j) >> 4) | ((cpu_byte(wq, bb + 4 + j) >> 6) << 4);
+    }
+    int g = kk >> 6, nib = (kk >> 5) & 1, l = kk & 31;
+    int ql = cpu_byte(wq, bb + 48 + g * 32 + l);
+    int lo = nib ? (ql >> 4) : (ql & 15);
+    int qh = cpu_byte(wq, bb + 16 + l);
+    int bit = (qh >> (2 * g + nib)) & 1;
+    int q = lo + (bit ? 16 : 0);
+    return cpu_half(wq, bb) * (float)sc * (float)q - cpu_half(wq, bb + 2) * (float)mn;
+}
+
+static float cpu_w_q6k(const unsigned int* wq, int row, int K, int k) {
+    int nb = (K + 255) >> 8;
+    int b = k >> 8, kk = k & 255;
+    int bb = (row * nb + b) * 210;
+    int n = kk >> 7, seg = (kk >> 5) & 3, l = kk & 31;
+    int ql = cpu_byte(wq, bb + 2 + n * 64 + (seg & 1) * 32 + l);
+    int lo = (seg >> 1) ? (ql >> 4) : (ql & 15);
+    int qh = cpu_byte(wq, bb + 130 + n * 32 + l);
+    int hi = (qh >> (seg * 2)) & 3;
+    int q = lo | (hi << 4);
+    int si = n * 8 + seg * 2 + (l >> 4);
+    int sb = cpu_byte(wq, bb + 194 + si);
+    int sc = (sb >= 128) ? (sb - 256) : sb;
+    return cpu_half(wq, bb) * (float)sc * (float)(q - 32);
+}
+
+static float cpu_w_q4_0(const unsigned int* wq, int row, int K, int k) {
+    int nb = (K + 31) >> 5;
+    int b = k >> 5, kk = k & 31;
+    int bb = (row * nb + b) * 18;
+    int qb = cpu_byte(wq, bb + 2 + (kk & 15));
+    int q = (kk < 16) ? (qb & 15) : (qb >> 4);
+    return cpu_half(wq, bb) * (float)(q - 8);
+}
+
+static float cpu_w_q8_0(const unsigned int* wq, int row, int K, int k) {
+    int nb = (K + 31) >> 5;
+    int b = k >> 5, kk = k & 31;
+    int bb = (row * nb + b) * 34;
+    int qb = cpu_byte(wq, bb + 2 + kk);
+    int q = (qb >= 128) ? (qb - 256) : qb;
+    return cpu_half(wq, bb) * (float)q;
+}
+
+typedef float (*cpu_wfn_t)(const unsigned int*, int, int, int);
+
+static cpu_wfn_t cpu_wfn_for(ace_dtype_t fmt) {
+    switch (fmt) {
+        case ACE_DTYPE_Q4_K: return cpu_w_q4k;
+        case ACE_DTYPE_Q5_K: return cpu_w_q5k;
+        case ACE_DTYPE_Q6_K: return cpu_w_q6k;
+        case ACE_DTYPE_Q4_0: return cpu_w_q4_0;
+        case ACE_DTYPE_Q8_0: return cpu_w_q8_0;
+        default: return NULL;
+    }
+}
+
+/* 单向量：x[K] -> y[N]（每个输出行独立）；fmt 选择权重布局，
+ * Q8_PACKED 使用 sc[N][ceil(K/32)]，其余格式忽略 sc。 */
+static ace_error_t cpu_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
+                                           const ace_launch_config_t* cfg,
+                                           void** args, int* sizes, int nargs) {
+    (void)dev; (void)cfg; (void)sizes;
+    if (!args || nargs != 7) return ACE_ERROR_INVALID;
+    const void* x = args[0];
+    const unsigned int* w = (const unsigned int*)args[1];
+    const float* sc = (const float*)args[2];
+    void* y = args[3];
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    ace_dtype_t fmt = (ace_dtype_t)*(const int*)args[6];
+    if (N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+
+    if (fmt == ACE_DTYPE_Q8_PACKED) {
+        if (!sc) return ACE_ERROR_INVALID;
+        int kw = (K + 3) >> 2;
+        int scw = (K + 31) >> 5;
+        for (int row = 0; row < N; row++) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; k++) {
+                unsigned int word = w[row * kw + (k >> 2)];
+                int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                if (q >= 128) q -= 256;
+                float xv = cpu_gdn_load_elem(x, (size_t)k, dtype);
+                sum += xv * (float)q * sc[row * scw + (k >> 5)];
+            }
+            cpu_gdn_store_elem(y, (size_t)row, dtype, sum);
+        }
+        return ACE_OK;
+    }
+
+    cpu_wfn_t wf = cpu_wfn_for(fmt);
+    if (!wf) return ACE_ERROR_INVALID;
+    for (int row = 0; row < N; row++) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; k++) {
+            float xv = cpu_gdn_load_elem(x, (size_t)k, dtype);
+            sum += xv * wf(w, row, K, k);
+        }
+        cpu_gdn_store_elem(y, (size_t)row, dtype, sum);
+    }
+    return ACE_OK;
+}
+
+/* small-M：x[M][K] -> y[M][N]（每行输出共享同一份权重解码）。 */
+static ace_error_t cpu_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
+                                                 const ace_launch_config_t* cfg,
+                                                 void** args, int* sizes, int nargs) {
+    (void)dev; (void)cfg; (void)sizes;
+    if (!args || nargs != 7) return ACE_ERROR_INVALID;
+    const void* x = args[0];
+    const unsigned int* w = (const unsigned int*)args[1];
+    void* y = args[2];
+    int N = *(const int*)args[3];
+    int K = *(const int*)args[4];
+    int M = *(const int*)args[5];
+    ace_dtype_t fmt = (ace_dtype_t)*(const int*)args[6];
+    cpu_wfn_t wf = cpu_wfn_for(fmt);
+    if (!wf || N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+
+    for (int row = 0; row < N; row++) {
+        for (int mb = 0; mb < M; mb += 8) {
+            int mc = M - mb;
+            if (mc > 8) mc = 8;
+            float acc[8] = {0};
+            for (int k = 0; k < K; k++) {
+                float wv = wf(w, row, K, k);
+                for (int m = 0; m < mc; m++)
+                    acc[m] += cpu_gdn_load_elem(x, (size_t)(mb + m) * K + k, dtype) * wv;
+            }
+            for (int m = 0; m < mc; m++)
+                cpu_gdn_store_elem(y, (size_t)(mb + m) * N + row, dtype, acc[m]);
+        }
+    }
+    return ACE_OK;
+}
+
 void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gdn_step", cpu_builtin_gdn_step_launch);
+    ace_builtin_register("CPU", "builtin_gemv", cpu_builtin_gemv_launch);
+    ace_builtin_register("CPU", "builtin_gemv_batch", cpu_builtin_gemv_batch_launch);
 }

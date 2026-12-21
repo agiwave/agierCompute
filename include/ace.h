@@ -273,7 +273,7 @@ typedef enum {
     ACE_DTYPE_INT16   = 8,  /* INT16 - 16 位整数 */
     ACE_DTYPE_BOOL    = 9,  /* BOOL - 布尔值 */
     /* 量化块格式（权重存储类型；元素大小按块计算，后续可扩展为分子/分母描述） */
-    ACE_DTYPE_Q8_PACKED = 10, /* 打包 int8 权重 + 每 32 元素 float 缩放（k_gemv_q8 布局） */
+    ACE_DTYPE_Q8_PACKED = 10, /* 打包 int8 权重 + 每 32 元素 float 缩放（builtin_gemv 布局） */
     ACE_DTYPE_Q4_K      = 11, /* GGUF Q4_K 原始块（144 字节 / 256 元素） */
     ACE_DTYPE_Q4_0      = 12, /* GGUF Q4_0 块（18 字节 / 32 元素：fp16 d + 4 位） */
     ACE_DTYPE_Q8_0      = 13, /* GGUF Q8_0 块（34 字节 / 32 元素：fp16 d + int8） */
@@ -530,36 +530,6 @@ static inline int ace_group_layout(const int* counts, int E, int* starts, int* s
     return acc;
 }
 
-/* 量化 GEMV 语义原语 k_gemv_q8 的块大小与启动配置：每个 block 计算一行输出。 */
-#define ACE_GEMV_Q8_BLOCK 256
-static inline ace_launch_config_t ace_launch_gemv_q8(int N) {
-    ace_launch_config_t cfg = {
-        .grid = {(size_t)N, 1, 1},
-        .block = {ACE_GEMV_Q8_BLOCK, 1, 1},
-        .shared_mem = 0
-    };
-    return cfg;
-}
-
-/* 量化 GEMV 语义原语 k_gemv_q4k / q5k / q6k / q4_0 / q8_0 的块大小与启动配置。
- * 内核按 wave 划分：每个 wave 一次处理 4 行输出（x 的 8 元素块只加载一次、4 行共享，
- * wave>=32 时用 warp shuffle 归约，无块屏障）。256 线程的 block 在 wave64 下覆盖
- * 4*4=16 行、wave32 下覆盖 8*4=32 行；网格按保守的 16 行/block 计算 ceil(N/16)，
- * wave32 下多余 block 会在行号越界时立即退出。
- * Q4_K 每个 256 元素块占 144 字节（36 个 unsigned int），布局与 GGUF Q4_K 一致。 */
-#define ACE_GEMV_Q4K_BLOCK 256
-#define ACE_GEMV_QUANT_ROWS_PER_BLOCK 16
-static inline ace_launch_config_t ace_launch_gemv_q4k(int N) {
-    int g = (N + ACE_GEMV_QUANT_ROWS_PER_BLOCK - 1) / ACE_GEMV_QUANT_ROWS_PER_BLOCK;
-    if (g < 1) g = 1;
-    ace_launch_config_t cfg = {
-        .grid = {(size_t)g, 1, 1},
-        .block = {ACE_GEMV_Q4K_BLOCK, 1, 1},
-        .shared_mem = 0
-    };
-    return cfg;
-}
-
 /* 简化宏 */
 #define ACE_1D(n) ace_launch_1d(n, 256)
 #define ACE_1D_BLOCK(n, b) ace_launch_1d(n, b)
@@ -577,17 +547,6 @@ ACE_API void ace_cpu_gemm_tile(ace_dtype_t out_dtype, int in_dtype, const void* 
                                int M, int N, int K, int lda, int ldb, int ldc, int tb,
                                int bid_x, int bid_y, int lid, int bsize,
                                void* shared_a, void* shared_b);
-/* CPU 量化 GEMV 原语（仅两个入口；act_dtype 为激活/输出类型，weight_dtype 为权重类型，
- * 可以是标量类型或 ACE_DTYPE_Q4_K / ACE_DTYPE_Q8_PACKED 等量化块类型）。 */
-ACE_API void ace_cpu_gemv(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
-                          const void* x, const unsigned int* w, const float* aux,
-                          void* y, int N, int K, int row, int lid, int bsize, float* work);
-ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
-                                const void* x, const unsigned int* w,
-                                void* y, int N, int K, int M,
-                                int row, int lid, int bsize, float* work);
-
-
 /* CPU 内核类模板内的内核符号定义 */
 #define _ACE_CPU_KERNEL_MEMBERS \
     inline static thread_local int GID = 0, GID_X = 0, GID_Y = 0, GID_Z = 0; \
@@ -724,87 +683,9 @@ ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
         k_gemm_tile(_acegA, _bp, _acegC, _lim, _acegN, _acegK, \
                     _acegLda, _acegLdb, _acegLdc, _acegTb, _acegInDtype); \
     } \
-    /* ---- 量化 GEMV 语义原语的 CPU 转发层 ---- \
-     * 具体实现位于 src/core/engine_cpu_ops.c（按 dtype 参数分派）， \
-     * 头文件只保留接口，避免实现膨胀。 */ \
-    void k_gemv_q8(const T* _acegX, const unsigned int* _acegWq, const float* _acegSc, \
-                   T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q8_PACKED, _acegX, _acegWq, _acegSc, _acegY, \
-                         _acegN, _acegK, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q8_0(const T* _acegX, const unsigned int* _acegWq, \
-                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q8_0, _acegX, _acegWq, 0, _acegY, \
-                         _acegN, _acegK, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q4k(const T* _acegX, const unsigned int* _acegWq, \
-                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q4_K, _acegX, _acegWq, 0, _acegY, \
-                         _acegN, _acegK, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q5k(const T* _acegX, const unsigned int* _acegWq, \
-                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q5_K, _acegX, _acegWq, 0, _acegY, \
-                         _acegN, _acegK, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q6k(const T* _acegX, const unsigned int* _acegWq, \
-                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q6_K, _acegX, _acegWq, 0, _acegY, \
-                         _acegN, _acegK, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q4_0(const T* _acegX, const unsigned int* _acegWq, \
-                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q4_0, _acegX, _acegWq, 0, _acegY, \
-                         _acegN, _acegK, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_quant(const T* _acegX, const unsigned int* _acegW, int _acegFmt, \
-                      T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv(_ace_dtype, (ace_dtype_t)_acegFmt, _acegX, _acegW, 0, _acegY, \
-                         _acegN, _acegK, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q4k_batch(const T* _acegX, const unsigned int* _acegWq, \
-                          T* _acegY, int _acegN, int _acegK, int _acegM, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv_batch(_ace_dtype, ACE_DTYPE_Q4_K, _acegX, _acegWq, _acegY, \
-                               _acegN, _acegK, _acegM, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q5k_batch(const T* _acegX, const unsigned int* _acegWq, \
-                          T* _acegY, int _acegN, int _acegK, int _acegM, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv_batch(_ace_dtype, ACE_DTYPE_Q5_K, _acegX, _acegWq, _acegY, \
-                               _acegN, _acegK, _acegM, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q6k_batch(const T* _acegX, const unsigned int* _acegWq, \
-                          T* _acegY, int _acegN, int _acegK, int _acegM, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv_batch(_ace_dtype, ACE_DTYPE_Q6_K, _acegX, _acegWq, _acegY, \
-                               _acegN, _acegK, _acegM, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q8_0_batch(const T* _acegX, const unsigned int* _acegWq, \
-                          T* _acegY, int _acegN, int _acegK, int _acegM, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv_batch(_ace_dtype, ACE_DTYPE_Q8_0, _acegX, _acegWq, _acegY, \
-                               _acegN, _acegK, _acegM, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_q4_0_batch(const T* _acegX, const unsigned int* _acegWq, \
-                          T* _acegY, int _acegN, int _acegK, int _acegM, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv_batch(_ace_dtype, ACE_DTYPE_Q4_0, _acegX, _acegWq, _acegY, \
-                               _acegN, _acegK, _acegM, _acegRow, LID, BSIZE, _acegWork); \
-    } \
-    void k_gemv_quant_batch(const T* _acegX, const unsigned int* _acegW, int _acegFmt, \
-                            T* _acegY, int _acegN, int _acegK, int _acegM, float* _acegWork) { \
-        for (int _acegRow = BID_X; _acegRow < _acegN; _acegRow += GRID_X) \
-            ace_cpu_gemv_batch(_ace_dtype, (ace_dtype_t)_acegFmt, _acegX, _acegW, _acegY, \
-                               _acegN, _acegK, _acegM, _acegRow, LID, BSIZE, _acegWork); \
-    }
+    /* ---- 量化 GEMV 已迁移为后端内置内核（builtin_gemv / builtin_gemv_batch），
+     * 使用端改用 ace_builtin_gemv / ace_builtin_gemv_batch inline 封装或
+     * ACE_INVOKE(dev, builtin_gemv, ...) / ACE_INVOKE(dev, builtin_gemv_batch, ...)。 ---- */
 
 #define ACE_SHARED(type, name, count) \
     type* name = static_cast<type*>(_ace_shared_alloc(sizeof(type) * (size_t)(count)))
@@ -1060,6 +941,42 @@ static inline ace_error_t ace_builtin_gdn_step(ace_device_t dev, ace_dtype_t dty
                              (size_t)h_v * (size_t)S, args, sizes, 11);
 }
 
+/* 内置内核：量化 GEMV（decode 权重带宽热点），统一入口 builtin_gemv。
+ *   x[K] 激活，w 量化权重矩阵，y[N] 输出；布局由 fmt 决定：
+ *   ACE_DTYPE_Q4_K / Q5_K / Q6_K / Q4_0 / Q8_0（GGUF 原生块布局），
+ *   ACE_DTYPE_Q8_PACKED（打包 int8 + 每 32 元素 float 缩放，需额外 sc 缓冲区）。
+ * 非 Q8_PACKED 格式忽略 sc（传 NULL 即可）。N 为输出行数。
+ * 所有后端都有实现（CPU 为等价模拟），调用方不区分设备。 */
+#define _ace_get_builtin_gemv() ace_builtin_kernel("builtin_gemv")
+
+static inline ace_error_t ace_builtin_gemv(ace_device_t dev, ace_dtype_t dtype,
+                                           ace_dtype_t fmt,
+                                           ace_buffer_t x, ace_buffer_t w, ace_buffer_t sc,
+                                           ace_buffer_t y, int N, int K) {
+    int aN = N, aK = K, aFmt = (int)fmt;
+    void* args[] = {x, w, sc, y, &aN, &aK, &aFmt};
+    int sizes[] = {0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int)};
+    return ace_kernel_invoke(dev, _ace_get_builtin_gemv(), dtype,
+                             (size_t)N, args, sizes, 7);
+}
+
+/* 内置内核：small-M 量化 GEMV（投机解码验证窗口）。
+ * x 形状 (M, K)，y 形状 (M, N)，M 行激活共享同一份权重解码；
+ * fmt 为 ACE_DTYPE_Q4_K / Q5_K / Q6_K / Q4_0 / Q8_0。 */
+#define _ace_get_builtin_gemv_batch() ace_builtin_kernel("builtin_gemv_batch")
+
+static inline ace_error_t ace_builtin_gemv_batch(ace_device_t dev, ace_dtype_t dtype,
+                                                 ace_dtype_t fmt,
+                                                 ace_buffer_t x, ace_buffer_t w,
+                                                 ace_buffer_t y,
+                                                 int N, int K, int M) {
+    int aN = N, aK = K, aM = M, aFmt = (int)fmt;
+    void* args[] = {x, w, y, &aN, &aK, &aM, &aFmt};
+    int sizes[] = {0, 0, 0, sizeof(int), sizeof(int), sizeof(int), sizeof(int)};
+    return ace_kernel_invoke(dev, _ace_get_builtin_gemv_batch(), dtype,
+                             (size_t)N * (size_t)M, args, sizes, 7);
+}
+
 /* ----------------------------------------------------------------------------
  * 同步（可选，buffer_read会自动同步）
  * ---------------------------------------------------------------------------- */
@@ -1204,6 +1121,15 @@ inline void cpu_call_member(C* obj, R (C::*fn)(Args...), void** args) {
             pArgSizes[nArgs] = 0;
             pArgType[nArgs] = EBuffer;
             pArgs[nArgs++].ptr = first;
+        }
+
+        /* 允许可选缓冲区传 nullptr（例如 builtin_gemv 的非 Q8_PACKED 格式 sc）。 */
+        template<typename... Args>
+        KInvoker(std::nullptr_t, Args... rest) : KInvoker(rest...) {
+            assert(nArgs < MAX_INVOKE_ARGS);
+            pArgSizes[nArgs] = 0;
+            pArgType[nArgs] = EBuffer;
+            pArgs[nArgs++].ptr = nullptr;
         }
 
         KInvoker() : nArgs(0) {}

@@ -2,6 +2,41 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.2）
+
+- 量化 GEMV 原语族整体「去原语、换 builtin」，统一为通用内置内核入口：
+  - `builtin_gemv(dev, dtype, fmt, x, w, sc, y, N, K)`：`fmt` 为 `ace_dtype_t`
+    （`Q4_K`/`Q5_K`/`Q6_K`/`Q4_0`/`Q8_0`/`Q8_PACKED`），非 `Q8_PACKED` 忽略 `sc`
+    （可传 `nullptr`）；`builtin_gemv_batch(dev, dtype, fmt, x, w, y, N, K, M)`
+    覆盖 small-M 投机解码验证窗口。不提供按格式拆分的独立 builtin 名称。
+  - 使用端两种等价写法：inline 封装 `ace_builtin_gemv` / `ace_builtin_gemv_batch`，
+    或 `ACE_INVOKE(dev, builtin_gemv, dtype, N, x, w, nullptr, y, N, K, fmt)`；
+    `KInvoker` 新增 `nullptr_t` 构造以支持可选缓冲区传空。
+  - 移除全部 `k_gemv_*` / `k_gemv_*_batch` 公共宏、`ace_launch_gemv_*` 与
+    `ace_cpu_gemv*` 声明/实现；core 的 `engine_cpu_ops.c` 只保留 `reduce` /
+    `prefix_scan` / `gemm_tile`，不再持有任何内置内核计算源码。
+- 五端内置实现：
+  - CPU：等价语义模拟（`cpu_builtin_kernels.c` 内解码 Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED）。
+  - CUDA / HIP：构建期静态编译 6 个入口（f32/f16/bf16 × gemv/batch），共享设备模板
+    `src/gemv_quant_device.h`：8 元素分块、每 wave 4 行共享激活（batch 每 wave 2 行）、
+    wave 内 shuffle 归约无块屏障，Q8_PACKED 走块内共享内存归约；nvcc fatbin / hipcc
+    hsaco 多架构嵌入后端库，运行时直接加载，找不到编译器时回退后端自有 DSL 源码。
+  - OpenCL / Vulkan：后端内置源码复用内部 GEMV DSL（不再向用户内核暴露原语）；
+    非 `Q8_PACKED` 的空 `sc` 在参数绑定时以权重缓冲区占位。
+- 修复与健壮性：
+  - HIP `_ACEG_LDCG` 改为直接解引用（hipRTC 头文件缺少 `unsigned int*` 的 `__ldcg`
+    重载），`GEMV_Q4K/Q5K/Q6K_Test` 在 HIP 上由失败转通过。
+  - Vulkan / OpenCL 缓冲区分配按 16 字节对齐多分配并清零尾部：Q6_K 块 210 字节的
+    最后一个缩放字节按 32 位字读取会越过逻辑长度 2 字节，Vulkan robust buffer access
+    会读成 0（NVIDIA / llvmpipe 失败），填充后五端一致通过。
+  - 修正 Q8_PACKED 网格为 `grid=N`（每 block 一行），而非 `ace_launch_1d(N,256)` 的
+    `ceil(N/256)`。
+- 验证：6 项 GEMV 测试各 24/24 通过（8 设备 × 3 dtype，含 Q4_K 的 `ACE_INVOKE` 路径
+  与 small-M batch）；`ctest` 18/20，仅剩既有 `LLM_Kernel_Test` 与 `GEMM_GROUPED_Test`
+  失败；`ACE_DEBUG_KERNEL=1` 确认 CUDA/HIP 走静态路径、不触发 NVRTC/HIPRTC。
+  `bench_gemv_q4k HIP` M=1 151~206 GB/s，`bench_gemv_q8 HIP` 86~101 GB/s；本机 CUDA
+  单次调用同步开销约 2 ms（与 GDN 旧路径一致），不代表内核吞吐。
+
 ## 已完成（v1.8.1）
 
 - 重度性能瓶颈路径统一到 builtin：对比 `builtin_gdn_step` 与原语 `k_gdn_step`，

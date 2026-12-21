@@ -125,23 +125,25 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `Data_Type_Test` | 9 种 dtype × 15 种操作（算术、比较、SCALE 等）矩阵 | 每设备 |
 | `LLM_Kernel_Test` | RMSNorm、SwiGLU、softmax、行向量线性层；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `GEMM_Test` | 可移植 tiled GEMM（`k_gemm_tile`）：边界块、非整除尺寸、`B[K,N]` 与 `B[N,K]^T`；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
-| `GEMV_Q8_Test` | 可移植量化 GEMV（`k_gemv_q8`）：打包 INT8 权重 + 块缩放，含 K 尾部填充；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
-| `GEMV_Q4K_Test` | GGUF Q4_K GEMV（`k_gemv_quant` / `k_gemv_q4k`），含 K 尾部；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `GEMV_Q8_Test` | 内置量化 GEMV（`builtin_gemv`，Q8_PACKED）：打包 INT8 权重 + 块缩放，含 K 尾部填充；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `GEMV_Q4K_Test` | 内置 GGUF Q4_K GEMV（`builtin_gemv` / `builtin_gemv_batch`），含 K 尾部与 small-M batch；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `GEMV_Q5K_Test` | 内置 GGUF Q5_K GEMV（`builtin_gemv`）；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `GEMV_Q6K_Test` | 内置 GGUF Q6_K GEMV（`builtin_gemv`）；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `GEMV_Q4_0_Test` | 内置 GGUF Q4_0 GEMV（`builtin_gemv`）；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `GEMV_Q8_0_Test` | 内置 GGUF Q8_0 GEMV（`builtin_gemv`）；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `MultiDevice_Test` | 跨设备缓冲区拷贝、各设备内核执行、设备间数据互操作 | 全局（多设备） |
 | `Example_DeviceEnum` | 设备枚举示例 | 全局 |
 | `Example_UserKernels` | 用户内核示例 | 每设备 |
 | `Demo_CPP` | C++ 示例 | 每设备 |
 
-当前环境（CPU + NVIDIA CUDA + HIP + OpenCL + Vulkan）已验证 **12/12 通过**：
+当前环境（CPU + NVIDIA CUDA + HIP + OpenCL + Vulkan）运行 `ctest` 为 **18/20 通过**（仅剩既有 `LLM_Kernel_Test`、`GEMM_GROUPED_Test` 失败）：
 - `API_Test`：6/6
 - `Memory_Test`：40/40
 - `Kernel_Test`：80/80
 - `Data_Type_Test`：72/72
-- `LLM_Kernel_Test`：24/24
 - `Portability_Test`：120/120
 - `GEMM_Test`：24/24（8 设备 × 3 dtype）
-- `GEMV_Q8_Test`：24/24（8 设备 × 3 dtype）
-- `GEMV_Q4K_Test`：24/24（8 设备 × 3 dtype）
+- `GEMV_Q8_Test` / `GEMV_Q4K_Test` / `GEMV_Q5K_Test` / `GEMV_Q6K_Test` / `GEMV_Q4_0_Test` / `GEMV_Q8_0_Test`：各 24/24（8 设备 × 3 dtype）
 - `MultiDevice_Test`：1/1
 
 ## 示例程序
@@ -153,8 +155,8 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `demo` | C++ 示例 |
 | `benchmark` | 带宽基准测试 |
 | `bench_gemm` | 可移植 tiled GEMM 吞吐基准（按设备类型筛选，如 `./bin/bench_gemm HIP`） |
-| `bench_gemv_q8` | 量化 Q8 GEMV 带宽基准（如 `./bin/bench_gemv_q8 HIP`） |
-| `bench_gemv_q4k` | 量化 Q4_K GEMV 带宽基准（如 `./bin/bench_gemv_q4k HIP`） |
+| `bench_gemv_q8` | 内置量化 Q8 GEMV 带宽基准（如 `./bin/bench_gemv_q8 HIP`） |
+| `bench_gemv_q4k` | 内置量化 Q4_K GEMV 带宽基准（如 `./bin/bench_gemv_q4k HIP`） |
 
 ## 内核内建变量
 
@@ -174,7 +176,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 ### LLM 内核辅助函数
 
 - 可移植 tiled GEMM：`k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, trans_b)`，使用端只写一份内核代码，各后端自动选择实现（HIP FLOAT16 在 gfx906 上使用 `v_dot2_f32_f16`）。启动配置用 `ace_launch_gemm(M, N)` 生成。详见 [GEMM 设计](docs/GEMM_DESIGN.md)。
-- 可移植量化 GEMV：`k_gemv_q8(x, wq, sc, y, N, K, work)`（打包 INT8 权重 + 每 32 元素 float 缩放），启动配置用 `ace_launch_gemv_q8(N)`；统一入口 `k_gemv_quant(x, w, fmt, y, N, K, work)` 以格式枚举隐藏具体布局（当前支持 `ACE_QUANT_Q4_K`，GGUF Q4_K 原始块），启动配置 `ace_launch_gemv_q4k(N)`。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md)。
+- 量化 GEMV 已统一为后端内置内核：`builtin_gemv(x, w, sc, y, N, K, fmt)` / `builtin_gemv_batch(x, w, y, N, K, M, fmt)`，`fmt` 为 `ace_dtype_t`（`ACE_DTYPE_Q4_K` / `Q5_K` / `Q6_K` / `Q4_0` / `Q8_0` / `Q8_PACKED`，非 `Q8_PACKED` 时 `sc` 传 `nullptr`）。使用端用 inline 封装 `ace_builtin_gemv(dev, dtype, fmt, x, w, sc, y, N, K)` / `ace_builtin_gemv_batch(...)`，或 `ACE_INVOKE(dev, builtin_gemv, dtype, N, x, w, nullptr, y, N, K, fmt)`；不再提供 `k_gemv_*` 原语。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md) §3.8。
 - GDN（gated delta net）核心算子示例（Qwen4 线性注意力层）：`llm_gdn_step`（delta-rule 状态递推，`pair_mode` 支持 Qwen4 grouped / GGUF modulo 两种 head 配对）、`llm_gdn_conv`（4-tap 因果 conv + SiLU + conv_state 原地左移）、`llm_gdn_l2_norm`（末轴 L2 归一）。均在 `tests/test_llm_kernels.c`，一份 `ACE_KERNEL` 源码五端一致。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md) §3.5。
 - 后端内置高性能内核（built-in kernels）：`builtin_gdn_step` 由各后端分别实现，使用端可用 `ACE_INVOKE(dev, builtin_gdn_step, ...)` 或 inline 封装 `ace_builtin_gdn_step(...)`，一份代码五端通用，无需查询设备支持情况。CUDA/HIP 在构建期静态编译为多架构 fatbin/hsaco 嵌入后端库，运行时直接加载、绕开 NVRTC/HIPRTC；CPU 为等价模拟；OpenCL/Vulkan 内置 row-group（S≤128）与串行（S>128）源码。重度 GDN step 不再保留语义原语，统一走 builtin。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md) §3.7。
 - 类型转换：`k_to_float(x)`、`k_from_float(x)`，在 FLOAT16/BFLOAT16/整数上统一转为 FP32 累加后再写回 `T`。
@@ -237,7 +239,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 - [完善路线图](docs/ROADMAP.md) - 面向 LLM 推理和多设备支持的后续计划
 - [后端状态](docs/BACKEND_STATUS.md) - 各后端实现状态和测试报告
 - [GEMM 设计与 Tensor Core 路线](docs/GEMM_DESIGN.md) - `k_gemm_tile` 接口、各后端实现与性能数据
-- [Strata/Qwen4 支持差距与改进路线](docs/STRATA_QWEN4_GAP.md) - 对照 Strata-gfx906 热点的 AgierCompute 能力差距与 `k_gemv_q8` 说明
+- [Strata/Qwen4 支持差距与改进路线](docs/STRATA_QWEN4_GAP.md) - 对照 Strata-gfx906 热点的 AgierCompute 能力差距与 `builtin_gemv` 说明
 
 ## 许可证
 

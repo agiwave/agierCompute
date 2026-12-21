@@ -108,6 +108,12 @@ ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
 ace_error_t ocl_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs);
+ace_error_t ocl_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
+                                    const ace_launch_config_t* cfg,
+                                    void** args, int* sizes, int nargs);
+ace_error_t ocl_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
+                                          const ace_launch_config_t* cfg,
+                                          void** args, int* sizes, int nargs);
 
 #endif /* OPENCL_AVAILABLE */
 
