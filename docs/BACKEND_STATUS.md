@@ -302,11 +302,18 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   块缩放写共享内存），`__syncthreads` 后所有列线程读共享量化激活做
   dp4a/sdot4，量化开销从 O(TM·K)/线程降为 O(TM·K/128)/线程；行组循环
   （`rb += BM`）支持任意 TM；尾块协作缺口修复（N 非 128 倍数时量化单元
-  按有效线程数 `active` 分摊）。
+  按有效线程数 `active` 分摊）。staging 启用条件同时覆盖 CUDA 与 HIP
+  （`__CUDA_ARCH__ >= 300` 或 `__HIP_DEVICE_COMPILE__`）。
 - ✅ 实测（RTX A3000 Laptop, CUDA, `bin/bench_moe_gemm CUDA`）：decode
   形状（K=2048, rows=32）afmt=T 从 ≈148 ms 降至 ≈0.69 ms（≈215×）；
   prefill 形状（K=768, rows=2048）afmt=T 从 ≈148 ms 降至 ≈9.1 ms
   （0.71 TFLOPS，≈16×，与 afmt=I8 持平略优）。
+- ✅ 实测（AMD Radeon Graphics gfx906, HIP, `bin/bench_moe_gemm HIP`）：
+  修复 HIP staging 编译守卫后，decode 形状（K=2048, rows=32）FLOAT32
+  afmt=T 从 60.7 ms（0.01 TFLOPS）降至 ≈3.06 ms（≈20×，0.03 TFLOPS）；
+  prefill 形状（K=768, rows=2048）FLOAT32 afmt=T 从 ≈148 ms（0.04
+  TFLOPS）降至 ≈10.35 ms（0.62 TFLOPS，≈14×），与 afmt=I8 的 0.44
+  TFLOPS 形成明显优势。
 - ✅ CPU 后端内置内核 OpenMP 并行化：`builtin_moe_gemm` / `builtin_gemm` /
   `builtin_topk_softmax` / `builtin_gemv` / `builtin_gemv_batch` /
   `builtin_attention` / `builtin_moe_gather` / `builtin_moe_combine` 的

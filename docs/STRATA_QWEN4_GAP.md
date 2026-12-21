@@ -682,7 +682,8 @@ v1.8.8 的 afmt=T 路径虽然改用了整数点积，但 CUDA/HIP 静态内核�
   `sx_q[BM*32]` / `sx_s[BM]`；`__syncthreads` 后所有 128 个列线程读取
   共享量化激活与自己列的权重字做 dp4a/sdot4 点积。量化开销降为
   O(TM·K/128)/线程。行组循环 `rb += BM` 支持任意 TM；共享内存大小固定，
-  与 TM/scw 无关。
+  与 TM/scw 无关。启用条件同时覆盖 CUDA（`__CUDA_ARCH__ >= 300`）与 HIP
+  （`__HIP_DEVICE_COMPILE__`），HIP gfx906 静态内核实际走 `sdot4` 加速。
   - **尾块协作缺口修复**：N 非 128 倍数时最后一个 block 的有效线程数
     `active = min(128, N - blockIdx.x*128)` 可能小于 BM（极端情况为 1），
     提前 return 的线程不参与 `__syncthreads`，导致协作量化不完整、部分行
@@ -700,6 +701,10 @@ v1.8.8 的 afmt=T 路径虽然改用了整数点积，但 CUDA/HIP 静态内核�
   - CUDA decode 形状（K=2048, rows=32）afmt=T：≈148 ms → ≈0.69 ms
     （**≈215×**，0.15 TFLOPS）；prefill 形状（K=768, rows=2048）afmt=T：
     ≈148 ms → ≈9.1 ms（**≈16×**，0.71 TFLOPS，与 afmt=I8 的 0.60 持平略优）。
+  - HIP（gfx906）decode 形状（K=2048, rows=32）afmt=T：60.7 ms → ≈3.06 ms
+    （**≈20×**，0.03 TFLOPS）；prefill 形状（K=768, rows=2048）afmt=T：
+    ≈148 ms → ≈10.35 ms（**≈14×**，0.62 TFLOPS，优于同形状 afmt=I8 的
+    0.44 TFLOPS）。
   - CPU prefill afmt=T：≈5942 ms → ≈442 ms（≈13×）；decode afmt=T：
     ≈92 ms → ≈10 ms（≈9×）。
 - **Vulkan 翻译器修复**：`rewrite_c_casts` 在类型名与操作数间补空格

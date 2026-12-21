@@ -414,7 +414,8 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
     const float* srow = sc + roww * (size_t)scw;
 
     const int BM = 4;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 300)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 300) || \
+    defined(__HIP_DEVICE_COMPILE__)
     /* v1.8.9 staging 路径（仅 CUDA/HIP 设备编译；blockDim.x == 128 时生效，
      * 即静态模板几何 grid=(ceil(N/128), cap) x 128 线程）。
      * 静态共享内存大小与 TM/scw 无关：BM 个量化单元 x 32 个 int8 + BM 个缩放。
