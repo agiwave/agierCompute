@@ -49,6 +49,7 @@ ace_error_t ocl_prepare_kernel(ocl_device_t* d, ace_kernel_def_t* kernel_def,
         /* 可选调试输出：ACE_DEBUG_KERNEL=1 时打印生成的 OpenCL 代码 */
         if (ocl_kernel_debug_enabled()) {
             printf("[OpenCL] Generated code for %s:\n---\n%s\n---\n", kernel_def->name, translated);
+            fflush(stdout);
         }
 
         cl_int err;

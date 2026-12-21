@@ -316,7 +316,7 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   修复 CPU 后端共享内存检测未识别 `k_gemm_grouped(` 导致结果全 0 的问题；`test_gemm_grouped` 6/6 通过
 - ✅ 修复 OpenCL `k_gemm_tile` 地址空间编译错误：新增 `ACE_GEMM_GLOBAL` 限定符宏，GEMM 三项测试在 OpenCL 上 9/9 通过；
   CUDA INT8 dp4a 吞吐无回归（512×4096×4096 934.43 GFLOPS）
-- 🔧 待办：Vulkan GLSL 量化 GEMV 仍为逐元素 grid-stride，需同步 8 元素分块与子组归约；OpenCL `k_gemm_tile` 地址空间编译错误待修
+- 🔧 待办：Vulkan GLSL 量化 GEMV 仍为逐元素 grid-stride，需同步 8 元素分块与子组归约；OpenCL 量化 GEMV 触发 `common_clang64.dll` 段错误（已定位：生成的 53KB GEMV DSL 无语法错误，崩溃在 `clCreateProgramWithSource`/`clBuildProgram` 阶段，属 Intel 编译器对复杂宏展开的限制；GEMM 路径不受影响）
 
 ### v1.3.0
 - ✅ 新增可移植 tiled GEMM 语义原语 `k_gemm_tile` 与 `ace_launch_gemm(M, N)`，五端统一

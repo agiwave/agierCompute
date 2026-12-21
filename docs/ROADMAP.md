@@ -65,7 +65,7 @@
    - INT8/INT4 量化 GEMM：CUDA `dp4a` 已完成；继续补 HIP `v_dot4_i32_i8` 与反量化加载辅助，并评估 CUDA INT8 Tensor Core 路径。
    - 量化 GEMV 已覆盖 Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED，并实现 8 元素分块与多行共享激活；继续补 IQ4_XS/Q3_K/Q2_K。
    - `k_gemm_grouped` 已支持按 64 对齐的专家偏移/变长 M；继续做 tile 按实际 token 数动态分配与 combine 辅助。
-   - OpenCL `k_gemm_tile` 地址空间错误已修复（`ACE_GEMM_GLOBAL`）；继续排查量化 GEMV 触发的 `common_clang64.dll` 运行时段错误。
+   - OpenCL `k_gemm_tile` 地址空间错误已修复（`ACE_GEMM_GLOBAL`）；量化 GEMV 的 `common_clang64.dll` 段错误已定位在 `clBuildProgram` 阶段（53KB 生成代码无语法错误，属 Intel 编译器对复杂宏展开的限制），需为 OpenCL 提供精简 GEMV DSL 或逐元素回退路径。
    - Vulkan GLSL 量化 GEMV 同步 8 元素分块与子组归约。
    - MoE 分组 GEMM（专家偏移/变长 M）与 attention 模板（在线 softmax、int8 KV、窗口掩码）。
    - 混合输出 dtype（BF16/FP16 输入 + FP32 输出或反向）与 epilogue 融合（bias/激活/量化）。
