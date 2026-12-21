@@ -213,7 +213,10 @@ ACE_KERNEL(gemm_grouped,
 2. **INT8/MoE 分组 GEMM**：CUDA `dp4a` 与 `k_gemm_grouped`（专家偏移/变长 M）已完成；
    继续补 HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、tile 按实际专家 token 数动态分配
    （当前固定 64 对齐），并评估 CUDA INT8 Tensor Core / `mma`。
-3. **注意力模板**：基于已有归约/指数原语提供可移植 flash-attention / QSA 写法，
-   支持 int8 KV 与窗口掩码。
+3. **注意力模板**：✅ 已提供可移植 decode attention 基础版（v1.5）：单份 `ACE_KERNEL`
+   源码的 scaled dot-product attention，采用在线（flash-style）softmax，无需逐 token
+   score 数组；一个 work-item 处理一个 (query, head)，`k_to_float/kexp/kmax` 全部走
+   统一原语，CPU/CUDA/OpenCL × FLOAT32/FLOAT16/BFLOAT16 全通过，含非对齐 KV 长度。
+   待续：分块/共享内存版（长序列并行）、int8 KV、窗口/因果掩码、prefill 多行。
 4. **运行时**：stream/event 异步 launch、graph、P2P 与外部 BLAS 解表接入。
 5. **每内核编译控制**：launch bounds/寄存器上限，避免 GDN 类内核 spill。

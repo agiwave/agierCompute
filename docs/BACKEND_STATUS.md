@@ -296,7 +296,20 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.4.0 (最新)
+### v1.5.0 (最新)
+- ✅ 新增可移植 decode attention 基础版 `llm_attention`：单份 `ACE_KERNEL` 源码的
+  scaled dot-product attention，在线（flash-style）softmax 免存 score 数组、数值稳定；
+  Q/O `[M,H,D]`、K/V `[N,H,D]`；一个 work-item 处理一个 (query, head)。
+  `test_llm_kernels` 覆盖 CPU/CUDA/OpenCL × FLOAT32/FLOAT16/BFLOAT16，含 N=8 与
+  非对齐 N=17 两种 KV 长度，9/9 通过。
+- ✅ 修复 CUDA 异步内核启动段错误：`ace_kernel_invoke_async` 的 `kernel_def.config`
+  未初始化（同步路径有设置），后端读到栈上野指针导致 NVRTC 崩溃；补齐后
+  `example_runtime_advanced` CUDA 多流/graph replay 均通过。修复在 core 转发层，
+  对 HIP/OpenCL/Vulkan 异步路径同样生效。
+- ✅ 三后端覆盖验证：本机 CUDA 12.9（NVRTC 12.9 + GTX 1050 Ti）PATH 正确配置后，
+  `ctest` 20/20 全部通过（CPU/CUDA/OpenCL 真实三端，非隔离降级）。
+
+### v1.4.0
 - ✅ 补齐原生量化家族统一 GEMV：`ACE_DTYPE_Q4_K` / `Q5_K` / `Q6_K` / `Q4_0` / `Q8_0` / `Q8_PACKED`，
   统一入口 `k_gemv_quant` / `k_gemv_quant_batch`，`w = A * q + C` 归一化为不同格式的缩放/零点表达
 - ✅ DSL 从 4 元素分块升级为 8 元素分块：权重一次 64 位加载，元数据解码开销减半；

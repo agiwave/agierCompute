@@ -1,6 +1,7 @@
 /**
  * @file test_llm_kernels.c
- * @brief Representative LLM kernels: RMSNorm, SwiGLU, softmax, linear row
+ * @brief Representative LLM kernels: RMSNorm, SwiGLU, softmax, linear row,
+ *        decode attention (online/flash-style softmax)
  *
  * Compiled as C++. Runs FLOAT32 / FLOAT16 / BFLOAT16 on every device.
  */
@@ -80,6 +81,49 @@ ACE_KERNEL(llm_matvec_row,
                 sum += k_to_float(x[j]) * k_to_float(w[wbase + j]);
             }
             out[row] = k_from_float(sum);
+        }
+    }
+)
+
+/* Decode attention: scaled dot-product attention with online (flash-style)
+ * softmax. One work-item handles one (query row, head) and produces all D
+ * output dims. Online softmax keeps running max/sum so no per-token score
+ * array is needed -> numerically stable and portable. Layout [M,H,D] for
+ * Q/O and [N,H,D] for K/V. MAX_D is a compile-time local array bound. */
+ACE_KERNEL(llm_attention,
+    void llm_attention(int M, int N, int H, int D, float scale,
+                       T* Q, T* K, T* V, T* O) {
+        int m = GID;
+        if (m < M) {
+            for (int h = 0; h < H; h++) {
+                /* 固定上界 128：覆盖 Qwen 常用 head_dim(64/128)；
+                 * 注意这是编译期常量，不能引用 ACE_KERNEL 外的宏。 */
+                float acc[128];
+                float mx = -1e30f;
+                float denom = 0.0f;
+                for (int d = 0; d < 128; d++) acc[d] = 0.0f;
+                int qbase = (m * H + h) * D;
+                for (int n = 0; n < N; n++) {
+                    int kvbase = (n * H + h) * D;
+                    float score = 0.0f;
+                    for (int d = 0; d < D; d++) {
+                        score += k_to_float(Q[qbase + d]) * k_to_float(K[kvbase + d]);
+                    }
+                    score = score * scale;
+                    float nmx = kmax(score, mx);
+                    float alpha = kexp(mx - nmx);
+                    float p = kexp(score - nmx);
+                    for (int d = 0; d < D; d++) {
+                        acc[d] = acc[d] * alpha + p * k_to_float(V[kvbase + d]);
+                    }
+                    denom = denom * alpha + p;
+                    mx = nmx;
+                }
+                float inv = 1.0f / denom;
+                for (int d = 0; d < D; d++) {
+                    O[qbase + d] = k_from_float(acc[d] * inv);
+                }
+            }
         }
     }
 )
@@ -336,6 +380,91 @@ static int run_matvec(ace_device_t dev, const llm_cfg_t* cfg) {
     return ACE_TEST_PASS;
 }
 
+static int run_attention(ace_device_t dev, const llm_cfg_t* cfg, int N) {
+    /* 小规模 decode attention：M 个 query，N 个 KV，H 个头，D 维。
+     * Q/O 布局 [M,H,D]，K/V 布局 [N,H,D]。N 由调用方给定，覆盖不同 KV 长度。 */
+    const int M = 2, H = 2, D = 16;
+    float scale = 1.0f / sqrtf((float)D);
+    const size_t qo_elems = (size_t)M * H * D;
+    const size_t kv_elems = (size_t)N * H * D;
+
+    unsigned char* hq = (unsigned char*)malloc(qo_elems * cfg->elem_size);
+    unsigned char* hk = (unsigned char*)malloc(kv_elems * cfg->elem_size);
+    unsigned char* hv = (unsigned char*)malloc(kv_elems * cfg->elem_size);
+    unsigned char* ho = (unsigned char*)malloc(qo_elems * cfg->elem_size);
+    if (!hq || !hk || !hv || !ho) {
+        free(hq); free(hk); free(hv); free(ho);
+        return ACE_TEST_FAIL;
+    }
+
+    /* 确定性填充：用正弦/余弦产生适中量级的 score，避免 exp 溢出。 */
+    for (size_t i = 0; i < qo_elems; i++) {
+        host_write(hq, (int)i, cfg, 0.05f * sinf((float)i * 0.7f));
+    }
+    for (size_t i = 0; i < kv_elems; i++) {
+        host_write(hk, (int)i, cfg, 0.05f * cosf((float)i * 0.5f));
+        host_write(hv, (int)i, cfg, 0.1f * sinf((float)i * 0.3f + 1.0f));
+    }
+    for (size_t i = 0; i < qo_elems; i++) host_write(ho, (int)i, cfg, -999.0f);
+
+    ace_buffer_t bq = NULL, bk = NULL, bv = NULL, bo = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qo_elems * cfg->elem_size, hq, &bq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, kv_elems * cfg->elem_size, hk, &bk) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, kv_elems * cfg->elem_size, hv, &bv) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qo_elems * cfg->elem_size, ho, &bo) == ACE_TEST_PASS);
+
+    int arg_M = M, arg_N = N, arg_H = H, arg_D = D;
+    void* args[] = {&arg_M, &arg_N, &arg_H, &arg_D, &scale, bq, bk, bv, bo};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(float), 0, 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_attention(), cfg->dtype,
+                                     (size_t)M * H, args, sizes, 9) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, qo_elems * cfg->elem_size) == ACE_OK);
+
+    /* host 参考：两遍 softmax（先求 max，再归一化累加）。 */
+    for (int m = 0; m < M; m++) {
+        for (int h = 0; h < H; h++) {
+            float scores[64]; /* N <= 64 */
+            float mx = -1e30f;
+            for (int n = 0; n < N; n++) {
+                float s = 0.0f;
+                for (int d = 0; d < D; d++) {
+                    int qi = (m * H + h) * D + d;
+                    int ki = (n * H + h) * D + d;
+                    s += host_read(hq, qi, cfg) * host_read(hk, ki, cfg);
+                }
+                s *= scale;
+                scores[n] = s;
+                if (s > mx) mx = s;
+            }
+            float denom = 0.0f;
+            for (int n = 0; n < N; n++) denom += expf(scores[n] - mx);
+            for (int d = 0; d < D; d++) {
+                float num = 0.0f;
+                for (int n = 0; n < N; n++) {
+                    int vi = (n * H + h) * D + d;
+                    num += expf(scores[n] - mx) * host_read(hv, vi, cfg);
+                }
+                float expect = num / denom;
+                float actual = host_read(ho, (m * H + h) * D + d, cfg);
+                if (fabsf(actual - expect) > cfg->tolerance * 3.0f) {
+                    ace_test_failf(__FILE__, __LINE__,
+                                   "%s attention [%d,%d,%d]: %g vs %g",
+                                   cfg->name, m, h, d, actual, expect);
+                    ace_buffer_free(bq); ace_buffer_free(bk);
+                    ace_buffer_free(bv); ace_buffer_free(bo);
+                    free(hq); free(hk); free(hv); free(ho);
+                    return ACE_TEST_FAIL;
+                }
+            }
+        }
+    }
+
+    ace_buffer_free(bq); ace_buffer_free(bk);
+    ace_buffer_free(bv); ace_buffer_free(bo);
+    free(hq); free(hk); free(hv); free(ho);
+    return ACE_TEST_PASS;
+}
+
 static int run_llm_kernels(ace_device_t dev, void* user_data) {
     const llm_cfg_t* cfg = (const llm_cfg_t*)user_data;
     int rc = run_rmsnorm(dev, cfg);
@@ -344,7 +473,11 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_softmax(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;
-    return run_matvec(dev, cfg);
+    rc = run_matvec(dev, cfg);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention(dev, cfg, 8);   /* 短 KV */
+    if (rc != ACE_TEST_PASS) return rc;
+    return run_attention(dev, cfg, 17); /* 非对齐 KV，验证在线 softmax 稳健性 */
 }
 
 int main(void) {
