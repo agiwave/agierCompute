@@ -50,7 +50,7 @@ ace_kernel_launch(dev, _ace_get_my_gemm(), dtype, &cfg, args, sizes, 10);
 | CUDA (FLOAT16, sm_70+) | `nvcuda::wmma` 16×16×16 Tensor Core | 内部 128×128 块、8 warp，每 warp 负责 32×64（2×4 fragment），FP32 累加，经 8KB 共享暂存区边界写回 |
 | CUDA (BFLOAT16, sm_80+) | `nvcuda::wmma` 16×16×16 Tensor Core | 同上；sm_80 以下回退通用分块路径 |
 | OpenCL | 共享内存分块 + 4×4 寄存器块 | `__local` 在 kernel 最外层声明；`barrier(CLK_LOCAL_MEM_FENCE)` |
-| Vulkan (GLSL) | 全局内存直接计算 | 正确性降级路径；GLSL 共享内存与波内原语尚未接入 |
+| Vulkan (GLSL) | 共享内存分块 + 4×4 寄存器块 | 翻译器检测到 `k_gemm_tile(` 时注入 `shared T _acegAs[64*16]` / `_acegBs[16*72]`；`ace_barrier()` 同步 |
 | CPU | 模板成员函数，块级 OpenMP 协同 | 与 GPU 相同的分块语义，仅用于功能验证和小规模使用 |
 
 关键实现细节：
@@ -107,6 +107,19 @@ WMMA 路径在 512×4096×4096 上达到约 4.7~5.6 TFLOPS（此前 64×64 内�
 下一步：继续尝试双缓冲异步加载、向量化共享内存装载与 TF32/PTX MMA 路径提升小形状与
 Tensor Core 利用率。
 
+### 3.2 Vulkan 实测性能（GLSL 共享内存分块路径）
+
+`bench_gemm VULKAN`（同一台机器；NVIDIA Vulkan 驱动在此环境吞吐异常低，仅列出前两项）：
+
+| 设备 | dtype | 512×2048×1024 tb=0 | 512×4096×4096 tb=1 |
+|------|-------|--------------------|--------------------|
+| AMD RADV VEGA20 (gfx906) | FLOAT32 | 1783 GFLOPS | 411 GFLOPS |
+| AMD RADV VEGA20 (gfx906) | FLOAT16 | 479 GFLOPS | 324 GFLOPS |
+| AMD RADV VEGA20 (gfx906) | BFLOAT16 | 474 GFLOPS | 287 GFLOPS |
+| Intel ARL | FLOAT32 | 387 GFLOPS | 374 GFLOPS |
+| Intel ARL | FLOAT16 | 153 GFLOPS | 155 GFLOPS |
+| Intel ARL | BFLOAT16 | 95 GFLOPS | 95 GFLOPS |
+
 ## 4. Tensor Core / rocWMMA 如何接入（保持使用端不变）
 
 原则：**指令选择完全在后端**。`k_gemm_tile` 的签名与语义不变，后端按
@@ -152,8 +165,9 @@ dtype + 架构能力生成不同实现；使用端不需要 `#ifdef`。
    计划在编译配置或参数中增加输出 dtype 描述，后端生成相应写回路径。
 2. **INT8 / INT4 量化 GEMM**：在 HIP 上接入 `v_dot4_i32_i8`，并提供反量化
    加载辅助（`k_dequant_load` 风格的语义原语）。
-3. **大 tile 与双缓冲**：使用动态共享内存/双缓冲隐藏全局访存延迟；用寄存器
+3. **Vulkan 进一步优化**：大 tile、共享内存向量化装载与更好的转置布局；当前 64×64 共享内存路径已替换全局内存降级实现。
+4. **大 tile 与双缓冲**：使用动态共享内存/双缓冲隐藏全局访存延迟；用寄存器
    预算分析避免 spill（`-mllvm` 参数或编译配置逐步调优并用 benchmark 验证）。
-4. **Epilogue 融合**：bias / SiLU / 量化写回通过语义化辅助函数在同一内核完成。
-5. **分块原子/Stream-K**：覆盖 decode 阶段 M 很小的矩阵向量形状（GEMV），
+5. **Epilogue 融合**：bias / SiLU / 量化写回通过语义化辅助函数在同一内核完成。
+6. **分块原子/Stream-K**：覆盖 decode 阶段 M 很小的矩阵向量形状（GEMV），
    避免 64×64 块在 M=1 时浪费计算。

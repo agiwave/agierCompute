@@ -11,6 +11,7 @@
   - HIP FLOAT16 路径使用 gfx906 `v_dot2_f32_f16`（`amd_mixed_dot`）
   - HIP BFLOAT16 使用位移转换替代软件库转换，并修正 K 循环展开导致的累加器溢出
   - CUDA FLOAT16（sm_70+）/ BFLOAT16（sm_80+）在代码生成阶段自动切换 `nvcuda::wmma` Tensor Core 路径（内部 128×128 块，启动时自动把 64×64 网格减半）
+  - Vulkan `k_gemm_tile` 升级为 GLSL 共享内存分块路径（64×64 块，自动注入 shared 声明与屏障）
   - 新增 `GEMM_Test`（24/24）与 `bench_gemm` 吞吐基准；gfx906 实测 3.0~4.3 TFLOPS，CUDA FP16/BF16 WMMA 大形状实测约 4.7~5.6 TFLOPS
   - 设计文档 `docs/GEMM_DESIGN.md`（含 Tensor Core / rocWMMA 接入路线）
 
@@ -42,7 +43,7 @@
    - 用已提供的 `k_reduce_sum`/`k_prefix_scan` 重写 RMSNorm/softmax 的行并行版本。
    - 为 QKV 投影、SwiGLU、MoE expert 矩阵乘提供基于 `k_gemm_tile` 的可复用内核写法。
 3. **OpenCL/Vulkan 补齐**
-   - Vulkan 共享内存分块 GEMM 路径（替换当前全局内存降级实现）。
+   - Vulkan GEMM 已接入共享内存分块路径；继续优化大 tile、向量化装载与转置布局。
    - OpenCL 动态本地内存与 FP16 向量化优化。
 4. **CPU 块级调度性能**
    - 避免每个 block 重建 OpenMP 线程组；支持持久线程池、线程数与 block 大小匹配策略。

@@ -138,6 +138,8 @@
   - FLOAT16: `GL_EXT_shader_explicit_arithmetic_types_float16`
   - INT64: `GL_EXT_shader_explicit_arithmetic_types_int64`
 
+- **GEMM (`k_gemm_tile`)**: GLSL 共享内存分块路径（64×64 块、B 行步长 72、`ace_barrier()`）；翻译器自动注入 shared 声明；实测 RADV VEGA20 FLOAT32 约 1.78 TFLOPS（小形状），Intel ARL FLOAT32 约 0.39 TFLOPS
+
 ### CPU ✅
 - **状态**: 完整实现，无需运行时动态编译
 - **设备数量**: 1（本机 CPU）
@@ -246,6 +248,7 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ 新增可移植 tiled GEMM 语义原语 `k_gemm_tile` 与 `ace_launch_gemm(M, N)`，五端统一
 - ✅ CUDA FLOAT16（sm_70+）/ BFLOAT16（sm_80+）自动选择 `nvcuda::wmma` Tensor Core 路径，内部 128×128 块、启动自动适配网格，使用端代码不变
 - ✅ 修复 CUDA 后端手动定义 `__CUDA_ARCH__` 的错误；消除 Tensor Core B 共享内存转置 bank 冲突
+- ✅ Vulkan `k_gemm_tile` 从全局内存降级路径升级为 GLSL 共享内存分块路径（64×64 块，自动注入 shared 声明）
 - ✅ HIP FLOAT16 路径在 gfx906 使用 `v_dot2_f32_f16`；BFLOAT16 位搬运转换；unroll 2 抑制寄存器溢出
 - ✅ 新增 `GEMM_Test`、`bench_gemm` 性能基准与 `docs/GEMM_DESIGN.md`
 - ✅ HIP 后端支持 `ACE_DEBUG_KERNEL=1` 打印生成代码

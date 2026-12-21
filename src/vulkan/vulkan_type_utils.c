@@ -344,28 +344,64 @@ static const char* VK_WAVE_PREFIX =
         "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:T(0); ace_barrier(); " \
         "if (LID>=_o) (w)[LID]=(w)[LID]+_t; ace_barrier(); } } while(false)\n";
 
-/* 可移植 tiled GEMM 语义原语（GLSL 降级路径）：
- * 无共享内存分块，直接按 block 输出块从全局缓冲区读取并累加。
- * 结果正确，性能用于功能验证；高性能路径见 CUDA/HIP/OpenCL 共享内存分块。 */
+/* 可移植 tiled GEMM 语义原语（GLSL 共享内存分块路径）：
+ * 64x64 输出块，256 线程，4x4 寄存器块；A/B 分块装入 shared 内存（B 行步长 72 减少 bank 冲突），
+ * 屏障使用 ace_barrier()。shared 声明由翻译器在检测到 k_gemm_tile( 时注入。 */
 static const char* VK_GEMM_PREFIX =
     "#define k_gemm_tile(A_, B_, C_, M_, N_, K_, lda_, ldb_, ldc_, tb_) do { \\\n"
     "    int _acegM = int(M_); int _acegN = int(N_); int _acegK = int(K_); \\\n"
     "    int _acegLda = int(lda_); int _acegLdb = int(ldb_); int _acegLdc = int(ldc_); \\\n"
     "    int _acegTb = int(tb_); \\\n"
+    "    int _acegX = LID & 15; int _acegY = LID >> 4; \\\n"
     "    int _acegBm = BID_Y * 64; int _acegBn = BID_X * 64; \\\n"
-    "    for (int _acege = LID; _acege < 4096; _acege += BSIZE) { \\\n"
-    "        int _acegi = _acege / 64; int _acegj = _acege - _acegi * 64; \\\n"
-    "        int _aceggm = _acegBm + _acegi; int _aceggn = _acegBn + _acegj; \\\n"
-    "        if (_aceggm < _acegM && _aceggn < _acegN) { \\\n"
-    "            float _acegAcc = 0.0; \\\n"
-    "            for (int _acegk = 0; _acegk < _acegK; _acegk++) { \\\n"
-    "                float _acegav = k_to_float(A_[_aceggm * _acegLda + _acegk]); \\\n"
-    "                if (_acegTb != 0) { _acegAcc += _acegav * k_to_float(B_[_aceggn * _acegLdb + _acegk]); } \\\n"
-    "                else { _acegAcc += _acegav * k_to_float(B_[_acegk * _acegLdb + _aceggn]); } \\\n"
-    "            } \\\n"
-    "            C_[_aceggm * _acegLdc + _aceggn] = k_from_float(_acegAcc); \\\n"
+    "    float _acegAcc[4][4]; \\\n"
+    "    for (int _acegi = 0; _acegi < 4; _acegi++) \\\n"
+    "        for (int _acegj = 0; _acegj < 4; _acegj++) _acegAcc[_acegi][_acegj] = 0.0; \\\n"
+    "    for (int _acegk0 = 0; _acegk0 < _acegK; _acegk0 += 16) { \\\n"
+    "        for (int _acege = 0; _acege < 4; _acege++) { \\\n"
+    "            int _acegix = LID + _acege * BSIZE; \\\n"
+    "            int _acegr = _acegix >> 4; int _acegc = _acegix & 15; \\\n"
+    "            int _aceggm = _acegBm + _acegr; int _aceggk = _acegk0 + _acegc; \\\n"
+    "            _acegAs[_acegr * 16 + _acegc] = (_aceggm < _acegM && _aceggk < _acegK) ? (A_)[_aceggm * _acegLda + _aceggk] : K_ZERO; \\\n"
     "        } \\\n"
+    "        if (_acegTb != 0) { \\\n"
+    "            for (int _acege = 0; _acege < 4; _acege++) { \\\n"
+    "                int _acegix = LID + _acege * BSIZE; \\\n"
+    "                int _acegcn = _acegix >> 4; int _acegrk = _acegix & 15; \\\n"
+    "                int _aceggk = _acegk0 + _acegrk; int _aceggn = _acegBn + _acegcn; \\\n"
+    "                T _acegv = K_ZERO; \\\n"
+    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (B_)[_aceggn * _acegLdb + _aceggk]; \\\n"
+    "                _acegBs[_acegrk * 72 + _acegcn] = _acegv; \\\n"
+    "            } \\\n"
+    "        } else { \\\n"
+    "            for (int _acege = 0; _acege < 4; _acege++) { \\\n"
+    "                int _acegix = LID + _acege * BSIZE; \\\n"
+    "                int _acegrk = _acegix >> 6; int _acegcn = _acegix & 63; \\\n"
+    "                int _aceggk = _acegk0 + _acegrk; int _aceggn = _acegBn + _acegcn; \\\n"
+    "                T _acegv = K_ZERO; \\\n"
+    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (B_)[_aceggk * _acegLdb + _aceggn]; \\\n"
+    "                _acegBs[_acegrk * 72 + _acegcn] = _acegv; \\\n"
+    "            } \\\n"
+    "        } \\\n"
+    "        ace_barrier(); \\\n"
+    "        for (int _acegkk = 0; _acegkk < 16; _acegkk++) { \\\n"
+    "            for (int _acegi = 0; _acegi < 4; _acegi++) { \\\n"
+    "                float _acega = k_to_float(_acegAs[(_acegY * 4 + _acegi) * 16 + _acegkk]); \\\n"
+    "                for (int _acegj = 0; _acegj < 4; _acegj++) { \\\n"
+    "                    float _acegb = k_to_float(_acegBs[_acegkk * 72 + (_acegX * 4 + _acegj)]); \\\n"
+    "                    _acegAcc[_acegi][_acegj] += _acega * _acegb; \\\n"
+    "                } \\\n"
+    "            } \\\n"
+    "        } \\\n"
+    "        ace_barrier(); \\\n"
     "    } \\\n"
+    "    for (int _acegi = 0; _acegi < 4; _acegi++) \\\n"
+    "        for (int _acegj = 0; _acegj < 4; _acegj++) { \\\n"
+    "            int _aceggm = _acegBm + _acegY * 4 + _acegi; \\\n"
+    "            int _aceggn = _acegBn + _acegX * 4 + _acegj; \\\n"
+    "            if (_aceggm < _acegM && _aceggn < _acegN) \\\n"
+    "                (C_)[_aceggm * _acegLdc + _aceggn] = k_from_float(_acegAcc[_acegi][_acegj]); \\\n"
+    "        } \\\n"
     "} while(false)\n";
 
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
@@ -527,6 +563,11 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     }
     char shared_decls[4096];
     hoist_shared_decls(body, shared_decls, sizeof(shared_decls));
+    if (strstr(body, "k_gemm_tile(")) {
+        size_t sd_len = strlen(shared_decls);
+        snprintf(shared_decls + sd_len, sizeof(shared_decls) - sd_len,
+                 "shared T _acegAs[64 * 16];\nshared T _acegBs[16 * 72];\n");
+    }
 
     /* 模拟类型使用位转换函数，原生类型使用构造函数 */
     char conversion_macros[512];
