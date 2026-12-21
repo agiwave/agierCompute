@@ -189,6 +189,39 @@ static ace_error_t cpu_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
     return err;
 }
 
+static ace_error_t cpu_stream_create(void* dev, void** stream) {
+    (void)dev;
+    if (!stream) return ACE_ERROR_INVALID;
+    *stream = calloc(1, 1);
+    return *stream ? ACE_OK : ACE_ERROR_MEM;
+}
+static void cpu_stream_destroy(void* stream) { free(stream); }
+static ace_error_t cpu_stream_sync(void* stream) { (void)stream; return ACE_OK; }
+
+static ace_error_t cpu_event_create(void* dev, int flags, void** event) {
+    (void)dev; (void)flags;
+    if (!event) return ACE_ERROR_INVALID;
+    *event = calloc(1, 1);
+    return *event ? ACE_OK : ACE_ERROR_MEM;
+}
+static void cpu_event_destroy(void* event) { free(event); }
+static ace_error_t cpu_event_record(void* stream, void* event) {
+    (void)stream; (void)event; return ACE_OK;
+}
+static ace_error_t cpu_event_sync(void* event) { (void)event; return ACE_OK; }
+
+static const ace_stream_ops_t cpu_stream_ops = {
+    .create = cpu_stream_create,
+    .destroy = cpu_stream_destroy,
+    .sync = cpu_stream_sync,
+};
+static const ace_event_ops_t cpu_event_ops = {
+    .create = cpu_event_create,
+    .destroy = cpu_event_destroy,
+    .record = cpu_event_record,
+    .sync = cpu_event_sync,
+};
+
 /* ============================================================================
  * 后端注册
  * ============================================================================ */
@@ -207,6 +240,8 @@ static ace_backend_ops_t cpu_ops = {
     .mem_copy = cpu_mem_copy,
     .finish = cpu_finish,
     .kernel_launch = cpu_kernel_launch,
+    .streams = &cpu_stream_ops,
+    .events = &cpu_event_ops,
 };
 
 ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_CPU, "CPU", &cpu_ops)
