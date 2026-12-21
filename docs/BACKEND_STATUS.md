@@ -320,6 +320,10 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   1. `snprintf` 格式串 `%s` 数量与参数数量不匹配（注入 DSL 从 8 个改为 1 个时未同步格式串），读取野指针导致崩溃；现改为单一 `%s` 动态拼装 DSL，从结构上消除这类不匹配。
   2. Intel UHD 630 声明支持 `cl_khr_subgroups`，但其 `sub_group_*`（如 `sub_group_get_size`）内建在 `clBuildProgram` 触发驱动段错误；现默认走可移植 workgroup fallback（wave=1，语义正确），`ACE_OCL_SUBGROUPS=1` 可显式启用原生 subgroup。
   同时改为按需注入 DSL（只注入内核实际引用的语义原语）。`ctest` 20/20 全部通过，`test_portability` 30/30、`test_gemm*` 9/9、六个 GEMV 用例全通过。
+- ✅ 修复 CUDA 异步内核启动段错误：`ace_kernel_invoke_async`（`engine_runtime.c`）构造的
+  `kernel_def` 未初始化 `config` 字段（同步 `ace_kernel_invoke` 有设置），后端读到栈上野指针
+  导致 NVRTC 编译时崩溃。补齐 `kernel_def.config` 后，`example_runtime_advanced` 的 CUDA
+  多流并发与 graph replay 均通过；修复位于 core 转发层，对 HIP/OpenCL/Vulkan 异步路径同样生效。
 - 🔧 待办：Vulkan GLSL 量化 GEMV 仍为逐元素 grid-stride，需同步 8 元素分块与子组归约。
 
 ### v1.3.0
