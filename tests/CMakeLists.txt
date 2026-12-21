@@ -25,6 +25,7 @@ set_source_files_properties(
     test_llm_kernels.c
     test_portability.c
     test_gemm.c
+    test_gemm_int8.c
     test_gemv_q8.c
     test_gemv_q4k.c
     bench_gemm.c
@@ -88,6 +89,14 @@ if(WIN32)
     target_link_libraries(test_gemm PRIVATE ace_core ace_test)
 else()
     target_link_libraries(test_gemm PRIVATE ace_core ace_test m)
+endif()
+
+# 8c. Portable INT8-input GEMM (compiled as C++)
+add_executable(test_gemm_int8 test_gemm_int8.c)
+if(WIN32)
+    target_link_libraries(test_gemm_int8 PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_gemm_int8 PRIVATE ace_core ace_test m)
 endif()
 
 # 8b. Portable quantized Q8 GEMV (compiled as C++)
@@ -164,6 +173,7 @@ add_test(NAME Portability_Test COMMAND test_portability)
 set_tests_properties(Portability_Test PROPERTIES LABELS "Core;Portability" TIMEOUT 300)
 
 add_test(NAME GEMM_Test COMMAND test_gemm)
+add_test(NAME GEMM_INT8_Test COMMAND test_gemm_int8)
 set_tests_properties(GEMM_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 
 add_test(NAME GEMV_Q8_Test COMMAND test_gemv_q8)

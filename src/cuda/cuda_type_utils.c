@@ -82,6 +82,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
     }
 
     size_t body_len = body_end - body_start - 1;
+    int is_int8_gemm = strstr(src, ", 1)") != NULL;
 
     /* 构建基础代码框架 */
     size_t total_len = strlen(name) + body_len + 4096 +
@@ -93,7 +94,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
                                (dtype == ACE_DTYPE_BFLOAT16 &&
                                 (dev->compute_major > 8 || (dev->compute_major == 8 && dev->compute_minor >= 0))))
                                    ? ACE_GEMM_DSL_CUDA_TC : ACE_GEMM_DSL_GPU) +
-                       strlen(ACE_GEMV_Q8_DSL_C) + strlen(ACE_GEMV_Q4K_DSL_C) +
+                       strlen(ACE_GEMV_Q8_DSL_C) + strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
                        strlen(ACE_GEMV_QUANT_DSL_C);
     char* out = (char*)malloc(total_len);
 
@@ -145,7 +146,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s%s%s%s"
+        "%s%s%s%s%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -156,12 +157,13 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         CUDA_ATOMIC_PREFIX,
         CUDA_WAVE_PREFIX,
         CUDA_GEMM_PREFIX,
-        ((dtype == ACE_DTYPE_FLOAT16 && dev->compute_major >= 7) ||
-         (dtype == ACE_DTYPE_BFLOAT16 &&
-          (dev->compute_major > 8 || (dev->compute_major == 8 && dev->compute_minor >= 0))))
-            ? ACE_GEMM_DSL_CUDA_TC : ACE_GEMM_DSL_GPU,
+        ((((dtype == ACE_DTYPE_FLOAT16 && dev->compute_major >= 7) ||
+           (dtype == ACE_DTYPE_BFLOAT16 &&
+            (dev->compute_major > 8 || (dev->compute_major == 8 && dev->compute_minor >= 0)))) &&
+          !is_int8_gemm)) ? ACE_GEMM_DSL_CUDA_TC : ACE_GEMM_DSL_GPU,
         ACE_GEMV_Q8_DSL_C,
         ACE_GEMV_Q4K_DSL_C,
+        ACE_GEMV_Q4_0_DSL_C,
         ACE_GEMV_QUANT_DSL_C,
         name, strchr(src, '(')
     );

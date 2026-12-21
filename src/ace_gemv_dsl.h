@@ -449,4 +449,42 @@ static const char* ACE_GEMV_QUANT_DSL_GLSL =
     "} "
     "} while(false)\n";
 
+static const char* ACE_GEMV_Q4_0_DSL_C =
+    "#define k_gemv_q4_0(x, wq, sc, y, N, K, work) do { \\\n"
+    "    int _q4N = (int)(N); int _q4K = (int)(K); \\\n"
+    "    int _q4Row = BID_X; \\\n"
+    "    if (_q4Row < _q4N) { \\\n"
+    "        int _q4Nb = (_q4K + 31) >> 5; \\\n"
+    "        float _q4Sum = 0.0f; \\\n"
+    "        for (int _q4k = LID; _q4k < _q4K; _q4k += BSIZE) { \\\n"
+    "            int _q4b = _q4k >> 5; \\\n"
+    "            int _q4q = ((const unsigned char*)(wq))[_q4Row * _q4Nb * 16 + (_q4k >> 1)] >> ((_q4k & 1) * 4); \\\n"
+    "            _q4q &= 15; \\\n"
+    "            float _q4xv = k_to_float((x)[_q4k]); \\\n"
+    "            _q4Sum += _q4xv * (float)(_q4q - 8) * (sc)[_q4Row * _q4Nb + _q4b]; \\\n"
+    "        } \\\n"
+    "        k_reduce_sum(_q4Sum, work); \\\n"
+    "        if (LID == 0) (y)[_q4Row] = k_from_float(work[0]); \\\n"
+    "    } \\\n"
+    "} while(0)\n";
+
+static const char* ACE_GEMV_Q4_0_DSL_GLSL =
+    "#define k_gemv_q4_0(x, wq, sc, y, N, K, work) do { \\\n"
+    "    int _q4N = int(N); int _q4K = int(K); \\\n"
+    "    int _q4Row = BID_X; \\\n"
+    "    if (_q4Row < _q4N) { \\\n"
+    "        int _q4Nb = (_q4K + 31) >> 5; \\\n"
+    "        float _q4Sum = 0.0; \\\n"
+    "        for (int _q4k = LID; _q4k < _q4K; _q4k += BSIZE) { \\\n"
+    "            int _q4b = _q4k >> 5; \\\n"
+    "            int _q4q = int(((const uint8_t*)(wq))[_q4Row * _q4Nb * 16 + (_q4k >> 1)]) >> ((_q4k & 1) * 4); \\\n"
+    "            _q4q &= 15; \\\n"
+    "            float _q4xv = k_to_float((x)[_q4k]); \\\n"
+    "            _q4Sum += _q4xv * float(_q4q - 8) * (sc)[_q4Row * _q4Nb + _q4b]; \\\n"
+    "        } \\\n"
+    "        k_reduce_sum(_q4Sum, work); \\\n"
+    "        if (LID == 0) (y)[_q4Row] = k_from_float(work[0]); \\\n"
+    "    } \\\n"
+    "} while(false)\n";
+
 #endif /* ACE_GEMV_DSL_H */

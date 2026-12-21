@@ -275,6 +275,7 @@ typedef enum {
     /* 量化块格式（权重存储类型；元素大小按块计算，后续可扩展为分子/分母描述） */
     ACE_DTYPE_Q8_PACKED = 10, /* 打包 int8 权重 + 每 32 元素 float 缩放（k_gemv_q8 布局） */
     ACE_DTYPE_Q4_K      = 11, /* GGUF Q4_K 原始块（144 字节 / 256 元素） */
+    ACE_DTYPE_Q4_0      = 12, /* GGUF Q4_0 块（18 字节 / 32 元素，4 位无 min） */
 } ace_dtype_t;
 
 /* 数据类型打包布局：一个打包块由 bytes 字节表示 elems 个逻辑元素。
@@ -301,6 +302,7 @@ static inline ace_dtype_pack_t ace_dtype_pack_info(ace_dtype_t dtype) {
         case ACE_DTYPE_Q8_PACKED:  return (ace_dtype_pack_t){36, 32};
         /* GGUF Q4_K 块：144 字节 / 256 元素（4 位量化 + d/dmin/子块 scale） */
         case ACE_DTYPE_Q4_K:       return (ace_dtype_pack_t){144, 256};
+        case ACE_DTYPE_Q4_0:       return (ace_dtype_pack_t){18, 32};
         default:                   return (ace_dtype_pack_t){4, 1};
     }
 }
@@ -335,6 +337,7 @@ static inline const char* ace_dtype_name(ace_dtype_t dtype) {
         case ACE_DTYPE_BOOL:       return "bool";
         case ACE_DTYPE_Q8_PACKED:  return "q8_packed";
         case ACE_DTYPE_Q4_K:       return "q4_k";
+        case ACE_DTYPE_Q4_0:       return "q4_0";
         default:                   return "float32";
     }
 }
@@ -532,7 +535,7 @@ static inline ace_launch_config_t ace_launch_gemv_q4k(int N) {
 /* CPU 块级原语实现（位于 src/core/engine_cpu_ops.c；头文件只保留转发层） */
 ACE_API void ace_cpu_reduce(ace_dtype_t dtype, void* work, int op, int bsize, int lid);
 ACE_API void ace_cpu_prefix_scan(ace_dtype_t dtype, void* work, int bsize, int lid);
-ACE_API void ace_cpu_gemm_tile(ace_dtype_t dtype, const void* A, const void* B, void* C,
+ACE_API void ace_cpu_gemm_tile(ace_dtype_t out_dtype, int in_dtype, const void* A, const void* B, void* C,
                                int M, int N, int K, int lda, int ldb, int ldc, int tb,
                                int bid_x, int bid_y, int lid, int bsize,
                                void* shared_a, void* shared_b);
@@ -654,13 +657,14 @@ ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
         work[LID] = v; ace_cpu_prefix_scan(_ace_dtype, work, BSIZE, LID); \
     } \
     /* ---- 可移植 tiled GEMM 语义原语（五端统一）；实现位于 engine_cpu_ops.c ---- */ \
-    void k_gemm_tile(const T* _acegA, const T* _acegB, T* _acegC, \
+    void k_gemm_tile(const void* _acegA, const void* _acegB, T* _acegC, \
                      int _acegM, int _acegN, int _acegK, \
-                     int _acegLda, int _acegLdb, int _acegLdc, int _acegTb) { \
-        T* _acegAs = static_cast<T*>(_ace_shared_alloc(sizeof(T) * (size_t)(64 * 17))); \
-        T* _acegBs = static_cast<T*>(_ace_shared_alloc(sizeof(T) * (size_t)(16 * 65))); \
+                     int _acegLda, int _acegLdb, int _acegLdc, int _acegTb, \
+                     int _acegInDtype) { \
+        float* _acegAs = static_cast<float*>(_ace_shared_alloc(sizeof(float) * (size_t)(64 * 17))); \
+        float* _acegBs = static_cast<float*>(_ace_shared_alloc(sizeof(float) * (size_t)(16 * 65))); \
         if (!_acegAs || !_acegBs) return; \
-        ace_cpu_gemm_tile(_ace_dtype, _acegA, _acegB, _acegC, _acegM, _acegN, _acegK, \
+        ace_cpu_gemm_tile(_ace_dtype, _acegInDtype, _acegA, _acegB, _acegC, _acegM, _acegN, _acegK, \
                           _acegLda, _acegLdb, _acegLdc, _acegTb, \
                           BID_X, BID_Y, LID, BSIZE, _acegAs, _acegBs); \
     } \
@@ -675,6 +679,11 @@ ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
     void k_gemv_q4k(const T* _acegX, const unsigned int* _acegWq, \
                     T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
         ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q4_K, _acegX, _acegWq, 0, _acegY, \
+                     _acegN, _acegK, BID_X, LID, BSIZE, _acegWork); \
+    } \
+    void k_gemv_q4_0(const T* _acegX, const unsigned int* _acegWq, const float* _acegSc, \
+                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
+        ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q4_0, _acegX, _acegWq, _acegSc, _acegY, \
                      _acegN, _acegK, BID_X, LID, BSIZE, _acegWork); \
     } \
     void k_gemv_quant(const T* _acegX, const unsigned int* _acegW, int _acegFmt, \

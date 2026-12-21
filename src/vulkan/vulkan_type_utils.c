@@ -351,7 +351,7 @@ static const char* VK_WAVE_PREFIX =
  * 64x64 输出块，256 线程，4x4 寄存器块；A/B 分块装入 shared 内存（B 行步长 72 减少 bank 冲突），
  * 屏障使用 ace_barrier()。shared 声明由翻译器在检测到 k_gemm_tile( 时注入。 */
 static const char* VK_GEMM_PREFIX =
-    "#define k_gemm_tile(A_, B_, C_, M_, N_, K_, lda_, ldb_, ldc_, tb_) do { \\\n"
+    "#define k_gemm_tile(A_, B_, C_, M_, N_, K_, lda_, ldb_, ldc_, tb_, in_dtype_) do { \\\n"
     "    int _acegM = int(M_); int _acegN = int(N_); int _acegK = int(K_); \\\n"
     "    int _acegLda = int(lda_); int _acegLdb = int(ldb_); int _acegLdc = int(ldc_); \\\n"
     "    int _acegTb = int(tb_); \\\n"
@@ -365,7 +365,7 @@ static const char* VK_GEMM_PREFIX =
     "            int _acegix = LID + _acege * BSIZE; \\\n"
     "            int _acegr = _acegix >> 4; int _acegc = _acegix & 15; \\\n"
     "            int _aceggm = _acegBm + _acegr; int _aceggk = _acegk0 + _acegc; \\\n"
-    "            _acegAs[_acegr * 16 + _acegc] = (_aceggm < _acegM && _aceggk < _acegK) ? (A_)[_aceggm * _acegLda + _aceggk] : K_ZERO; \\\n"
+    "            _acegAs[_acegr * 16 + _acegc] = (_aceggm < _acegM && _aceggk < _acegK) ? ((in_dtype_ == 0) ? (A_)[_aceggm * _acegLda + _aceggk] : k_from_float(float((A_)[_aceggm * _acegLda + _aceggk]))) : K_ZERO; \\\n"
     "        } \\\n"
     "        if (_acegTb != 0) { \\\n"
     "            for (int _acege = 0; _acege < 4; _acege++) { \\\n"
@@ -373,7 +373,7 @@ static const char* VK_GEMM_PREFIX =
     "                int _acegcn = _acegix >> 4; int _acegrk = _acegix & 15; \\\n"
     "                int _aceggk = _acegk0 + _acegrk; int _aceggn = _acegBn + _acegcn; \\\n"
     "                T _acegv = K_ZERO; \\\n"
-    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (B_)[_aceggn * _acegLdb + _aceggk]; \\\n"
+    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (in_dtype_ == 0) ? (B_)[_aceggn * _acegLdb + _aceggk] : k_from_float(float((B_)[_aceggn * _acegLdb + _aceggk])); \\\n"
     "                _acegBs[_acegrk * 72 + _acegcn] = _acegv; \\\n"
     "            } \\\n"
     "        } else { \\\n"
@@ -382,7 +382,7 @@ static const char* VK_GEMM_PREFIX =
     "                int _acegrk = _acegix >> 6; int _acegcn = _acegix & 63; \\\n"
     "                int _aceggk = _acegk0 + _acegrk; int _aceggn = _acegBn + _acegcn; \\\n"
     "                T _acegv = K_ZERO; \\\n"
-    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (B_)[_aceggk * _acegLdb + _aceggn]; \\\n"
+    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (in_dtype_ == 0) ? (B_)[_aceggk * _acegLdb + _aceggn] : k_from_float(float((B_)[_aceggk * _acegLdb + _aceggn])); \\\n"
     "                _acegBs[_acegrk * 72 + _acegcn] = _acegv; \\\n"
     "            } \\\n"
     "        } \\\n"
@@ -486,8 +486,8 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
             else if (!strcmp(typ, "uint64_t") || !strcmp(typ, "uint64")) snprintf(param->glsl_type, sizeof(param->glsl_type), "uint64_t");
             else if (!strcmp(typ, "int16_t") || !strcmp(typ, "int16")) snprintf(param->glsl_type, sizeof(param->glsl_type), "int16_t");
             else if (!strcmp(typ, "uint16_t") || !strcmp(typ, "uint16")) snprintf(param->glsl_type, sizeof(param->glsl_type), "uint16_t");
-            else if (!strcmp(typ, "int8_t") || !strcmp(typ, "int8")) snprintf(param->glsl_type, sizeof(param->glsl_type), "int8_t");
-            else if (!strcmp(typ, "uint8_t") || !strcmp(typ, "uint8")) snprintf(param->glsl_type, sizeof(param->glsl_type), "uint8_t");
+            else if (!strcmp(typ, "int8_t") || !strcmp(typ, "int8") || !strcmp(typ, "signedchar") || !strcmp(typ, "char")) snprintf(param->glsl_type, sizeof(param->glsl_type), "int8_t");
+            else if (!strcmp(typ, "uint8_t") || !strcmp(typ, "uint8") || !strcmp(typ, "unsignedchar")) snprintf(param->glsl_type, sizeof(param->glsl_type), "uint8_t");
             else snprintf(param->glsl_type, sizeof(param->glsl_type), "T");
 
             param->is_buffer = is_ptr;
@@ -623,7 +623,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(type->extensions) + strlen(type->type_def) + strlen(shared_decls) +
                  strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
-                 strlen(VK_GEMM_PREFIX) + strlen(ACE_GEMV_Q8_DSL_GLSL) + strlen(ACE_GEMV_Q4K_DSL_GLSL) + strlen(ACE_GEMV_QUANT_DSL_GLSL);
+                 strlen(VK_GEMM_PREFIX) + strlen(ACE_GEMV_Q8_DSL_GLSL) + strlen(ACE_GEMV_Q4K_DSL_GLSL) + strlen(ACE_GEMV_Q4_0_DSL_GLSL) + strlen(ACE_GEMV_QUANT_DSL_GLSL);
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
@@ -635,6 +635,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s" /* VK_GEMM_PREFIX */
         "%s" /* ACE_GEMV_Q8_DSL_GLSL */
         "%s" /* ACE_GEMV_Q4K_DSL_GLSL */
+        "%s" /* ACE_GEMV_Q4_0_DSL_GLSL */
         "%s" /* ACE_GEMV_QUANT_DSL_GLSL */
         "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n"
         "#define T %s\n" /* type->name */
@@ -705,6 +706,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         VK_GEMM_PREFIX,
         ACE_GEMV_Q8_DSL_GLSL,
         ACE_GEMV_Q4K_DSL_GLSL,
+        ACE_GEMV_Q4_0_DSL_GLSL,
         ACE_GEMV_QUANT_DSL_GLSL,
         type->name,
         type->type_def,

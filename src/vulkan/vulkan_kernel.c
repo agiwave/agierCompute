@@ -63,7 +63,7 @@ static ace_error_t compile_spirv(const char* glsl_src, uint32_t** spirv_out,
     shaderc_compiler_release(compiler);
 
     if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
-        printf("[Vulkan] Shader compilation error:\n%s\n", shaderc_result_get_error_message(result));
+            printf("[Vulkan] Shader compilation error:\n%s\n", shaderc_result_get_error_message(result));
         shaderc_result_release(result);
         return ACE_ERROR_COMPILE;
     }

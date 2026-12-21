@@ -16,7 +16,7 @@
 ACE_KERNEL(bench_gemm_tiled,
     void bench_gemm_tiled(int M, int N, int K, T* A, T* B, T* C,
                           int lda, int ldb, int ldc, int tb) {
-        k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, tb);
+        k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, tb, 0);
     }
 )
 

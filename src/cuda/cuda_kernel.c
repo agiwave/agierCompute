@@ -198,6 +198,7 @@ ace_error_t cuda_kernel_launch_async(void* dev, ace_kernel_def_t* kernel_def,
     unsigned int gx = (unsigned int)cfg->grid[0];
     unsigned int gy = (unsigned int)cfg->grid[1];
     if (kernel_def->src && strstr(kernel_def->src, "k_gemm_tile(") &&
+        strstr(kernel_def->src, ", 1)") == NULL &&
         cfg->block[0] == 16 && cfg->block[1] == 16 && cfg->block[2] == 1 &&
         cfg->grid[2] == 1 &&
         ((kernel_def->dtype == ACE_DTYPE_FLOAT16 && d->compute_major >= 7) ||
