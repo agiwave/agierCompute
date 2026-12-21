@@ -258,6 +258,7 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ 新增 `docs/STRATA_QWEN4_GAP.md`：对照 Strata-gfx906/Qwen4 热点的能力差距与优先级
 - ✅ GGUF Q4_K GEMV 与统一量化入口 `k_gemv_quant(x, w, fmt, y, N, K, work)`：`fmt` 为 `ace_dtype_t`（`ACE_DTYPE_Q4_K` / `ACE_DTYPE_Q8_PACKED`）；`k_gemv_q4k` / `k_gemv_q4k_batch` 作为低级实现；`bench_gemv_q4k` HIP FLOAT16 约 520/570 GFLOPS（M=1）、M=4 约 264 GFLOPS、M=8 约 173 GFLOPS
 - ✅ 打包尺寸查询：`ace_dtype_pack_info` / `ace_dtype_packed_size` / `ace_dtype_packed_count`（Q4_K=144/256，Q8=36/32）
+- ✅ Vulkan GLSL Q4_K batch 重写为 shuffle 归约（RADV wave64：M=8 约 0.76 ms，较之前 8.5 ms 提升约 11x）
 - ✅ CPU 重型原语迁出头文件；仅 `ace_cpu_gemv` / `ace_cpu_gemv_batch` 等 API 转发
 - ✅ HIP 后端支持 `ACE_DEBUG_KERNEL=1` 打印生成代码
 
