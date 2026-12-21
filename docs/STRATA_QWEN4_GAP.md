@@ -22,7 +22,7 @@ Strata 的关键手段：量化权重 Q8_0/Q4_K/IQ4_XS/Q6_K/Q3_K、int8 专家 G
 |------------------|-------------|-------------------|--------------|
 | Decode Q8/Q4 专家 GEMV | Q8_0/Q4_K 权重打包、共享内存复用激活、多行/块 | 已覆盖 Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED：同一份 DSL 生成五端内核；8 元素分块、每 wave 4 行共享激活、small-M 每 wave 2 行共享激活；NVIDIA 实测见 §3.2 | **P1**：IQ4_XS/Q3_K/Q2_K；Vulkan GLSL 同步 8 元素分块与子组归约；MoE 分组 GEMM |
 | Prefill MoE `gate/up` GEMM | int8 分块点积（tile 自动选择）、按专家分组 | 稠密 `k_gemm_tile`；CUDA sm_61+ INT8 自动走 `__dp4a`（§3.3）；新增 `k_gemm_grouped` 支持专家偏移/变长 M（§3.4）；HIP 仍走通用标量路径 | **P0**：HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、专家 tile 自动选择 |
-| 注意力 QSA/MLA | 专用 query swizzle、wave64 reduce12、split-K、KV int8 | 有 `k_reduce_sum/max/min`、warp 原语、`kexp`，无注意力模板/在线 softmax 原语 | **P0**：在线 softmax/行最大值与归一化原语、KV int8/fp8 读取与反量化、causal/sliding-window mask、flash-attention 可移植内核模板 |
+| 注意力 QSA/MLA | 专用 query swizzle、wave64 reduce12、split-K、KV int8 | 已有可移植 attention 家族：在线 softmax、GQA、int8 KV 反量化、causal/sliding mask、RoPE（§4.3、v1.6）；均为单份源码五端 | **P0→P1**：分块/共享内存版（长序列并行、wave64 reduce12 query swizzle）、KV fp8、split-K |
 | GDN / 状态更新 | 高 VGPR 内核、融合 conv/commit、PP/HEAD 调优 | 通用内核写法；无每内核寄存器/occupancy 控制 | **P1**：每内核编译配置支持 `__launch_bounds__`/maxrregcount；GDN/conv 相关融合原语或示例；wave32/wave64 自适应 |
 | 混合精度与 epilogue | FP16/BF16 输入、FP32 累加、按需融合 bias/SiLU/量化 | `k_gemm_tile`/`k_gemv_q8` 输出类型等于输入 `T`；已有 `k_to_float/k_from_float` 可手写融合 | **P1**：混合输入/输出 dtype；bias/SiLU/RMSNorm/RoPE/dequant 等 epilogue 融合辅助 |
 | 大型稠密 GEMM | rocBLAS + 实测 solution 解表；FP16 prompt 路径 | 自研 `k_gemm_tile`（gfx906 3.0~4.3 TFLOPS，CUDA WMMA 4.7~5.6 TFLOPS） | **P1**：外部 BLAS（rocBLAS/hipBLAS/cuBLAS）互操作与传入缓冲区/解表；大 tile/双缓冲继续优化 |
@@ -213,10 +213,17 @@ ACE_KERNEL(gemm_grouped,
 2. **INT8/MoE 分组 GEMM**：CUDA `dp4a` 与 `k_gemm_grouped`（专家偏移/变长 M）已完成；
    继续补 HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、tile 按实际专家 token 数动态分配
    （当前固定 64 对齐），并评估 CUDA INT8 Tensor Core / `mma`。
-3. **注意力模板**：✅ 已提供可移植 decode attention 基础版（v1.5）：单份 `ACE_KERNEL`
-   源码的 scaled dot-product attention，采用在线（flash-style）softmax，无需逐 token
-   score 数组；一个 work-item 处理一个 (query, head)，`k_to_float/kexp/kmax` 全部走
-   统一原语，CPU/CUDA/OpenCL × FLOAT32/FLOAT16/BFLOAT16 全通过，含非对齐 KV 长度。
-   待续：分块/共享内存版（长序列并行）、int8 KV、窗口/因果掩码、prefill 多行。
+3. **注意力模板**：✅ 已提供可移植 attention 家族（v1.5/v1.6），单份 `ACE_KERNEL` 源码：
+   - `llm_attention`（v1.5）：基础 decode attention，在线（flash-style）softmax 免存
+     逐 token score 数组；一个 work-item 处理一个 (query, head)。
+   - `llm_attention_gqa_i8`（v1.6，QSA-like）：**GQA**（H 个 query head 共享 Hkv 个 KV
+     head，组映射 `h/(H/Hkv)`）+ **int8 K/V cache**（`signed char` 权重 + per-(token,head)
+     float scale，内核内反量化 `k=Kq*Ksc`）+ **causal / sliding-window mask**。
+     一个 work-item 流式遍历可见 KV，在线 softmax 数值稳定。覆盖 decode(M=1)、
+     prefill(M=N,causal)、sliding-window 三种场景。
+   - `llm_rope`（v1.6）：Qwen interleaved（mode=0，相邻维度配对）与 LLaMA half-split
+     （mode=1）旋转位置编码，cos/sin 表 host 预算。
+   三者均 CPU/CUDA/OpenCL × FLOAT32/FLOAT16/BFLOAT16 全通过。
+   待续：分块/共享内存版（长序列并行、wave64 归约 12 KV head）、KV fp8、prefill 多行分块。
 4. **运行时**：stream/event 异步 launch、graph、P2P 与外部 BLAS 解表接入。
 5. **每内核编译控制**：launch bounds/寄存器上限，避免 GDN 类内核 spill。

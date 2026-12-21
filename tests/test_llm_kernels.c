@@ -1,7 +1,8 @@
 /**
  * @file test_llm_kernels.c
  * @brief Representative LLM kernels: RMSNorm, SwiGLU, softmax, linear row,
- *        decode attention (online/flash-style softmax)
+ *        decode attention (online softmax), QSA-like GQA+int8-KV attention
+ *        with causal/sliding-window mask, and RoPE (interleaved/half-split)
  *
  * Compiled as C++. Runs FLOAT32 / FLOAT16 / BFLOAT16 on every device.
  */
@@ -124,6 +125,89 @@ ACE_KERNEL(llm_attention,
                     O[qbase + d] = k_from_float(acc[d] * inv);
                 }
             }
+        }
+    }
+)
+
+/* QSA-like decode/prefill attention: GQA (H query heads share Hkv KV heads),
+ * int8 K/V cache with per-(token,head) float scale, and causal/sliding-window
+ * masking. One work-item handles one (query, head) and streams all visible KV
+ * tokens with online softmax. Weights Kq/Vq are signed char; dequant is
+ * k = Kq * Ksc, v = Vq * Vsc. One ACE_KERNEL source, all backends. */
+ACE_KERNEL(llm_attention_gqa_i8,
+    void llm_attention_gqa_i8(int M, int N, int H, int Hkv, int D,
+                              float scale, int causal, int winsz,
+                              T* Q, signed char* Kq, signed char* Vq,
+                              float* Ksc, float* Vsc, T* O) {
+        int m = GID;
+        if (m < M) {
+            int gq = H / Hkv;
+            for (int h = 0; h < H; h++) {
+                int hk = h / gq;
+                /* 固定上界 128：覆盖 Qwen 常用 head_dim(64/128)。 */
+                float acc[128];
+                float mx = -1e30f;
+                float denom = 0.0f;
+                for (int d = 0; d < 128; d++) acc[d] = 0.0f;
+                int qbase = (m * H + h) * D;
+                /* query m 在 KV 序列中的绝对位置（decode M=1 -> N-1；
+                 * prefill M=N -> m）。 */
+                int cur = N - M + m;
+                int lo = 0;
+                int hi = N;
+                if (causal && hi > cur + 1) hi = cur + 1;
+                if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
+                for (int n = lo; n < hi; n++) {
+                    int kvbase = (n * Hkv + hk) * D;
+                    float ks = Ksc[n * Hkv + hk];
+                    float vs = Vsc[n * Hkv + hk];
+                    float score = 0.0f;
+                    for (int d = 0; d < D; d++) {
+                        float k = (float)Kq[kvbase + d] * ks;
+                        score += k_to_float(Q[qbase + d]) * k;
+                    }
+                    score = score * scale;
+                    float nmx = kmax(score, mx);
+                    float alpha = kexp(mx - nmx);
+                    float p = kexp(score - nmx);
+                    for (int d = 0; d < D; d++) {
+                        float v = (float)Vq[kvbase + d] * vs;
+                        acc[d] = acc[d] * alpha + p * v;
+                    }
+                    denom = denom * alpha + p;
+                    mx = nmx;
+                }
+                float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                for (int d = 0; d < D; d++) {
+                    O[qbase + d] = k_from_float(acc[d] * inv);
+                }
+            }
+        }
+    }
+)
+
+/* RoPE: rotate-half / interleaved rotary position embedding. cos/sin tables
+ * are precomputed on host [pos*D/2 + pair]; mode 0 = interleaved (Qwen/HF:
+ * pairs (2i, 2i+1)), mode 1 = half-split (LLaMA: (i, i+D/2)). One work-item
+ * per (row, pair) handles two dims; one ACE_KERNEL source, all backends. */
+ACE_KERNEL(llm_rope,
+    void llm_rope(int rows, int D, int mode, T* X, float* costab, float* sintab, T* Y) {
+        int idx = GID;
+        int halfd = D / 2;
+        int total = rows * halfd;
+        if (idx < total) {
+            int row = idx / halfd;
+            int i = idx - row * halfd;
+            float c = costab[idx];
+            float s = sintab[idx];
+            int a = 0;
+            int b = 0;
+            if (mode == 0) { a = row * D + 2 * i; b = a + 1; }
+            else { a = row * D + i; b = row * D + halfd + i; }
+            float va = k_to_float(X[a]);
+            float vb = k_to_float(X[b]);
+            Y[a] = k_from_float(va * c - vb * s);
+            Y[b] = k_from_float(va * s + vb * c);
         }
     }
 )
@@ -465,6 +549,172 @@ static int run_attention(ace_device_t dev, const llm_cfg_t* cfg, int N) {
     return ACE_TEST_PASS;
 }
 
+static int run_attention_gqa_i8(ace_device_t dev, const llm_cfg_t* cfg,
+                                int M, int N, int H, int Hkv, int D,
+                                int causal, int winsz) {
+    float scale = 1.0f / sqrtf((float)D);
+    const size_t qo_elems = (size_t)M * H * D;
+    const size_t kv_elems = (size_t)N * Hkv * D;
+    const size_t sc_elems = (size_t)N * Hkv;
+
+    unsigned char* hq = (unsigned char*)malloc(qo_elems * cfg->elem_size);
+    unsigned char* ho = (unsigned char*)malloc(qo_elems * cfg->elem_size);
+    signed char* hkq = (signed char*)malloc(kv_elems);
+    signed char* hvq = (signed char*)malloc(kv_elems);
+    float* hksc = (float*)malloc(sc_elems * sizeof(float));
+    float* hvsc = (float*)malloc(sc_elems * sizeof(float));
+    if (!hq || !ho || !hkq || !hvq || !hksc || !hvsc) {
+        free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+        return ACE_TEST_FAIL;
+    }
+
+    /* Q 用适中量级；K/V 用 int8 + per-head float scale 表达，
+     * 反量化值 k=Kq*Ksc、v=Vq*Vsc 落在 ~[-1,1]。 */
+    for (size_t i = 0; i < qo_elems; i++)
+        host_write(hq, (int)i, cfg, 0.5f * sinf((float)i * 0.37f));
+    for (size_t i = 0; i < kv_elems; i++) {
+        hkq[i] = (signed char)(80.0f * sinf((float)i * 0.29f + 0.5f));
+        hvq[i] = (signed char)(90.0f * cosf((float)i * 0.23f));
+    }
+    for (size_t i = 0; i < sc_elems; i++) {
+        hksc[i] = 0.012f + 0.004f * sinf((float)i * 0.11f);
+        hvsc[i] = 0.010f + 0.003f * cosf((float)i * 0.13f);
+    }
+    for (size_t i = 0; i < qo_elems; i++) host_write(ho, (int)i, cfg, -999.0f);
+
+    ace_buffer_t bq = NULL, bo = NULL, bkq = NULL, bvq = NULL, bksc = NULL, bvsc = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qo_elems * cfg->elem_size, hq, &bq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qo_elems * cfg->elem_size, ho, &bo) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, kv_elems, hkq, &bkq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, kv_elems, hvq, &bvq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, sc_elems * sizeof(float), hksc, &bksc) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, sc_elems * sizeof(float), hvsc, &bvsc) == ACE_TEST_PASS);
+
+    int aM = M, aN = N, aH = H, aHkv = Hkv, aD = D, aCausal = causal, aWin = winsz;
+    void* args[] = {&aM, &aN, &aH, &aHkv, &aD, &scale, &aCausal, &aWin,
+                    bq, bkq, bvq, bksc, bvsc, bo};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   sizeof(float), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_attention_gqa_i8(), cfg->dtype,
+                                     (size_t)M * H, args, sizes, 14) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, qo_elems * cfg->elem_size) == ACE_OK);
+
+    /* host 参考：同样的 GQA 映射 + int8 反量化 + mask + 两遍 softmax。 */
+    int gq = H / Hkv;
+    int failed = 0;
+    for (int m = 0; m < M && !failed; m++) {
+        int cur = N - M + m;
+        int lo = 0, hi = N;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
+        for (int h = 0; h < H && !failed; h++) {
+            int hk = h / gq;
+            float scores[64]; /* N <= 64 */
+            float mx = -1e30f;
+            for (int n = lo; n < hi; n++) {
+                float s = 0.0f;
+                for (int d = 0; d < D; d++) {
+                    int qi = (m * H + h) * D + d;
+                    int ki = (n * Hkv + hk) * D + d;
+                    float k = (float)hkq[ki] * hksc[n * Hkv + hk];
+                    s += host_read(hq, qi, cfg) * k;
+                }
+                scores[n] = s * scale;
+                if (scores[n] > mx) mx = scores[n];
+            }
+            float denom = 0.0f;
+            for (int n = lo; n < hi; n++) denom += expf(scores[n] - mx);
+            for (int d = 0; d < D && !failed; d++) {
+                float num = 0.0f;
+                for (int n = lo; n < hi; n++) {
+                    int vi = (n * Hkv + hk) * D + d;
+                    float v = (float)hvq[vi] * hvsc[n * Hkv + hk];
+                    num += expf(scores[n] - mx) * v;
+                }
+                float expect = (denom > 0.0f) ? (num / denom) : 0.0f;
+                float actual = host_read(ho, (m * H + h) * D + d, cfg);
+                if (fabsf(actual - expect) > cfg->tolerance * 4.0f) {
+                    ace_test_failf(__FILE__, __LINE__,
+                                   "%s gqa_i8 att [%d,%d,%d] c=%d w=%d: %g vs %g",
+                                   cfg->name, m, h, d, causal, winsz, actual, expect);
+                    failed = 1;
+                }
+            }
+        }
+    }
+
+    ace_buffer_free(bq); ace_buffer_free(bo); ace_buffer_free(bkq);
+    ace_buffer_free(bvq); ace_buffer_free(bksc); ace_buffer_free(bvsc);
+    free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
+static int run_rope(ace_device_t dev, const llm_cfg_t* cfg, int mode) {
+    const int rows = 3, D = 16, half = D / 2;
+    const int total = rows * half;
+    const size_t elems = (size_t)rows * D;
+
+    unsigned char* hx = (unsigned char*)malloc(elems * cfg->elem_size);
+    unsigned char* hy = (unsigned char*)malloc(elems * cfg->elem_size);
+    float* hcos = (float*)malloc(total * sizeof(float));
+    float* hsin = (float*)malloc(total * sizeof(float));
+    if (!hx || !hy || !hcos || !hsin) {
+        free(hx); free(hy); free(hcos); free(hsin);
+        return ACE_TEST_FAIL;
+    }
+
+    int seed = mode + 1;
+    for (size_t i = 0; i < elems; i++)
+        host_write(hx, (int)i, cfg, 0.8f * sinf((float)(i + seed) * 0.43f));
+    for (int i = 0; i < total; i++) {
+        float ang = 0.1f * (float)(i + seed * 37) + 0.02f * (float)(i % 5);
+        hcos[i] = cosf(ang);
+        hsin[i] = sinf(ang);
+    }
+    for (size_t i = 0; i < elems; i++) host_write(hy, (int)i, cfg, -999.0f);
+
+    ace_buffer_t bx = NULL, by = NULL, bcos = NULL, bsin = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, elems * cfg->elem_size, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, elems * cfg->elem_size, hy, &by) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, total * sizeof(float), hcos, &bcos) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, total * sizeof(float), hsin, &bsin) == ACE_TEST_PASS);
+
+    int arows = rows, aD = D, amode = mode;
+    void* args[] = {&arows, &aD, &amode, bx, bcos, bsin, by};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_rope(), cfg->dtype,
+                                     (size_t)total, args, sizes, 7) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(by, hy, elems * cfg->elem_size) == ACE_OK);
+
+    for (int row = 0; row < rows; row++) {
+        for (int i = 0; i < half; i++) {
+            int a, b;
+            if (mode == 0) { a = row * D + 2 * i; b = a + 1; }
+            else { a = row * D + i; b = row * D + half + i; }
+            int t = row * half + i;
+            float va = host_read(hx, a, cfg), vb = host_read(hx, b, cfg);
+            float ea = va * hcos[t] - vb * hsin[t];
+            float eb = va * hsin[t] + vb * hcos[t];
+            float aa = host_read(hy, a, cfg), ab = host_read(hy, b, cfg);
+            if (fabsf(aa - ea) > cfg->tolerance * 4.0f ||
+                fabsf(ab - eb) > cfg->tolerance * 4.0f) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "%s rope(mode=%d) [%d,%d]: (%g,%g) vs (%g,%g)",
+                               cfg->name, mode, row, i, aa, ab, ea, eb);
+                ace_buffer_free(bx); ace_buffer_free(by);
+                ace_buffer_free(bcos); ace_buffer_free(bsin);
+                free(hx); free(hy); free(hcos); free(hsin);
+                return ACE_TEST_FAIL;
+            }
+        }
+    }
+
+    ace_buffer_free(bx); ace_buffer_free(by);
+    ace_buffer_free(bcos); ace_buffer_free(bsin);
+    free(hx); free(hy); free(hcos); free(hsin);
+    return ACE_TEST_PASS;
+}
+
 static int run_llm_kernels(ace_device_t dev, void* user_data) {
     const llm_cfg_t* cfg = (const llm_cfg_t*)user_data;
     int rc = run_rmsnorm(dev, cfg);
@@ -477,7 +727,23 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention(dev, cfg, 8);   /* 短 KV */
     if (rc != ACE_TEST_PASS) return rc;
-    return run_attention(dev, cfg, 17); /* 非对齐 KV，验证在线 softmax 稳健性 */
+    rc = run_attention(dev, cfg, 17);  /* 非对齐 KV，验证在线 softmax 稳健性 */
+    if (rc != ACE_TEST_PASS) return rc;
+
+    /* QSA-like: H=4 query heads, Hkv=2 KV heads (GQA group=2), D=16,
+     * int8 KV + per-head scale。decode(causal,M=1)、prefill(causal,M=N)、
+     * sliding-window 三种 mask 场景。 */
+    rc = run_attention_gqa_i8(dev, cfg, 1, 16, 4, 2, 16, 1, 0);   /* decode */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 8, 8, 4, 2, 16, 1, 0);    /* prefill causal */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 4, 12, 4, 2, 16, 0, 3); /* sliding window, 非 causal */
+    if (rc != ACE_TEST_PASS) return rc;
+
+    /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */
+    rc = run_rope(dev, cfg, 0);
+    if (rc != ACE_TEST_PASS) return rc;
+    return run_rope(dev, cfg, 1);
 }
 
 int main(void) {

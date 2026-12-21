@@ -296,7 +296,19 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.5.0 (最新)
+### v1.6.0 (最新)
+- ✅ 新增 QSA-like 可移植注意力 `llm_attention_gqa_i8`（单份 `ACE_KERNEL` 源码五端）：
+  GQA（H query head 共享 Hkv KV head，组映射 `h/(H/Hkv)`）、int8 K/V cache
+  （`signed char` + per-(token,head) float scale，内核内反量化）、causal 与
+  sliding-window mask、在线 flash-style softmax。`test_llm_kernels` 覆盖
+  decode(M=1)/prefill(M=N)/sliding-window 三种场景 × 三种 dtype × CPU/CUDA/OpenCL。
+- ✅ 新增可移植 RoPE 内核 `llm_rope`：Qwen interleaved（相邻维度配对）与 LLaMA
+  half-split 两种布局，cos/sin 表 host 预算；三后端 × 三 dtype 全通过。
+- ✅ 记录两条五端内核编写陷阱：内核体内顶层逗号（如 `int a, b;`）会被 `ACE_KERNEL`
+  宏当成参数分隔符而编译失败，须拆成单变量声明；`half`/`cos`/`sin` 在 OpenCL 是
+  保留字/内建名，不能作变量或参数名。
+
+### v1.5.0
 - ✅ 新增可移植 decode attention 基础版 `llm_attention`：单份 `ACE_KERNEL` 源码的
   scaled dot-product attention，在线（flash-style）softmax 免存 score 数组、数值稳定；
   Q/O `[M,H,D]`、K/V `[N,H,D]`；一个 work-item 处理一个 (query, head)。
