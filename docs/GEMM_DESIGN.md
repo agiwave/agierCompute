@@ -46,7 +46,9 @@ ace_kernel_launch(dev, _ace_get_my_gemm(), dtype, &cfg, args, sizes, 10);
 | HIP | 共享内存分块 + 4×4 寄存器块 | 普通 dtype 用 FP32 累加 |
 | HIP (FLOAT16) | 共享内存分块 + `amd_mixed_dot` | 生成 gfx906 `v_dot2_f32_f16` 指令，FP32 累加 |
 | HIP (BFLOAT16) | 位搬运转换 | gfx906 无原生 BF16，用移位转换避免软件库转换 |
-| CUDA | 共享内存分块 + 4×4 寄存器块 | `_Pragma("unroll 2")` 控制寄存器压力，避免 spill |
+| CUDA | 共享内存分块 + 4×4 寄存器块 | `_Pragma("unroll 2")` 控制寄存器压力，避免 spill；FLOAT32 及旧架构走此路径 |
+| CUDA (FLOAT16, sm_70+) | `nvcuda::wmma` 16×16×16 Tensor Core | 8 warp 每块，每 warp 2 个输出 fragment，FP32 累加，经共享内存边界写回 |
+| CUDA (BFLOAT16, sm_80+) | `nvcuda::wmma` 16×16×16 Tensor Core | 同上；sm_80 以下回退通用分块路径 |
 | OpenCL | 共享内存分块 + 4×4 寄存器块 | `__local` 在 kernel 最外层声明；`barrier(CLK_LOCAL_MEM_FENCE)` |
 | Vulkan (GLSL) | 全局内存直接计算 | 正确性降级路径；GLSL 共享内存与波内原语尚未接入 |
 | CPU | 模板成员函数，块级 OpenMP 协同 | 与 GPU 相同的分块语义，仅用于功能验证和小规模使用 |
@@ -80,21 +82,40 @@ ace_kernel_launch(dev, _ace_get_my_gemm(), dtype, &cfg, args, sizes, 10);
 进一步目标：通过更大线程块（如 8×4 / 8×8 分块配合寄存器预算控制）、双缓冲异步
 加载、向量化全局访存把 FP16 推到 6~8 TFLOPS 以上。
 
+### 3.1 CUDA 实测性能（RTX A3000 Laptop，sm_86，CUDA 13.1 / NVRTC 13.1）
+
+`bench_gemm CUDA`，相同形状（512×2048×1024 `tb=0` / 512×4096×4096 `tb=1`）：
+
+| dtype | 512×2048×1024 | 512×4096×4096 | 路径 |
+|-------|---------------|----------------|------|
+| FLOAT32 | 745 GFLOPS | 1533 GFLOPS | 通用共享内存分块 |
+| FLOAT16 | 769 GFLOPS | 1756 GFLOPS | WMMA Tensor Core（sm_70+ 自动选择） |
+| BFLOAT16 | 1569 GFLOPS | 1387 GFLOPS | WMMA Tensor Core（sm_80+ 自动选择） |
+
+注：笔记本 GPU 时钟波动较大，重复测量会有约 ±20% 变化；WMMA 路径在
+512×4096×4096 FP16 上从通用路径约 1.3 TFLOPS 提升到 1.76~2.25 TFLOPS，
+小形状因块内同步与共享内存写回开销略低于通用路径。当前仍为 64×64 小块，
+下一步通过更大块 tile、双缓冲与更高效的共享内存装载继续提升 Tensor Core 利用率。
+
 ## 4. Tensor Core / rocWMMA 如何接入（保持使用端不变）
 
 原则：**指令选择完全在后端**。`k_gemm_tile` 的签名与语义不变，后端按
 dtype + 架构能力生成不同实现；使用端不需要 `#ifdef`。
 
-### 4.1 CUDA Tensor Core
+### 4.1 CUDA Tensor Core（已实现基础 WMMA 路径）
 
-- sm_70+：FP16 累加 FP32 使用 `wmma::mma_sync` / PTX `mma.sync`（`m16n8k16`），
-  或 `ldmatrix` 从共享内存加载 fragment。
-- sm_80+：BF16/TF32 使用 `mma.sync.aligned.m16n8k16`（BF16）与 TF32 路径。
-- 接入方式：`cuda_type_utils.c` 在翻译时根据 `d->compute_major/minor` 和 dtype
-  选择 GEMM 宏体；宏内部用 `__shared__` 装载 + `wmma` fragment + FP32 累加，
-  输出写回 `T`。设备不支持时回退到当前 FMA 分块路径。
-- 布局要求：WMMA 要求共享内存 A/B 满足 fragment 对齐（通常 16×16 块、行对齐），
-  因此可以在共享内存装载阶段按 fragment 布局重排，使用端无感。
+- 实现：`src/ace_gemm_dsl.h` 新增 `ACE_GEMM_DSL_CUDA_TC`，`src/cuda/cuda_type_utils.c`
+  在翻译时根据后端设备 `dev->compute_major/minor` 与 dtype 自动选择：
+  - FLOAT16 且 `compute_major >= 7`（sm_70+）使用 `nvcuda::wmma`（16×16×16）。
+  - BFLOAT16 且 `compute_major >= 8`（sm_80+）使用 `nvcuda::wmma`（16×16×16）。
+  - 其余情况回退到通用共享内存分块 + 4×4 寄存器块路径。
+- 块内结构：仍为 64×64 输出块、256 线程（8 warp）；A 共享内存按 `[64][16]`、
+  B 按 `[16][64]` 装载（同时支持 `tb=0/1` 与边界补零）；每 warp 负责一个
+  16 行 × 32 列区域的两个 accumulator fragment；累加器为 FP32，结束后经
+  共享内存 `float Cs[64][64]` 做边界检查并转换为 `T` 写回。
+- 布局：共享内存装载阶段按 fragment 布局重排，使用端完全无感；生成代码会
+  自动包含 `#include <mma.h>`，NVRTC 已通过 `--include-path` 找到 CUDA 头文件。
+- 后续可继续使用 PTX `mma.sync`、`ldmatrix`、更大 tile 与双缓冲优化。
 
 ### 4.2 AMD MFMA / rocWMMA（gfx908+）
 

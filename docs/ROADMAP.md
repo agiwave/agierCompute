@@ -10,7 +10,8 @@
   - 支持 `B[K,N]` 与 `B[N,K]^T`（LLM 投影权重布局）
   - HIP FLOAT16 路径使用 gfx906 `v_dot2_f32_f16`（`amd_mixed_dot`）
   - HIP BFLOAT16 使用位移转换替代软件库转换，并修正 K 循环展开导致的累加器溢出
-  - 新增 `GEMM_Test`（24/24）与 `bench_gemm` 吞吐基准；gfx906 实测 3.0~4.3 TFLOPS
+  - CUDA FLOAT16（sm_70+）/ BFLOAT16（sm_80+）在代码生成阶段自动切换 `nvcuda::wmma` Tensor Core 路径
+  - 新增 `GEMM_Test`（24/24）与 `bench_gemm` 吞吐基准；gfx906 实测 3.0~4.3 TFLOPS，CUDA FP16 WMMA 实测约 1.8~2.2 TFLOPS
   - 设计文档 `docs/GEMM_DESIGN.md`（含 Tensor Core / rocWMMA 接入路线）
 
 ## 已完成（v1.2.1）
@@ -32,7 +33,7 @@
 
 1. **GEMM 性能深化（按后端自动选择，保持使用端不变）**
    - 大线程块（8×4/8×8 分块）与寄存器预算控制，配合双缓冲/异步加载（CUDA cp.async、HIP 向量加载）。
-   - CUDA Tensor Core 路径（sm_70+ WMMA/MMA，sm_80+ BF16/TF32）。
+   - CUDA Tensor Core 路径已接入基础 WMMA（FP16/BF16）；继续优化大 tile、双缓冲与 TF32/PTX MMA。
    - AMD MFMA / rocWMMA 路径（gfx908+ 自动启用；gfx906 继续使用 `v_dot2_f32_f16`）。
    - INT8/INT4 量化 GEMM：HIP `v_dot4_i32_i8` 与反量化加载辅助。
    - 混合输出 dtype（BF16/FP16 输入 + FP32 输出或反向）与 epilogue 融合（bias/激活/量化）。
