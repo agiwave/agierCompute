@@ -47,7 +47,7 @@ ace_kernel_launch(dev, _ace_get_my_gemm(), dtype, &cfg, args, sizes, 10);
 | HIP (FLOAT16) | 共享内存分块 + `amd_mixed_dot` | 生成 gfx906 `v_dot2_f32_f16` 指令，FP32 累加 |
 | HIP (BFLOAT16) | 位搬运转换 | gfx906 无原生 BF16，用移位转换避免软件库转换 |
 | CUDA | 共享内存分块 + 4×4 寄存器块 | `_Pragma("unroll 2")` 控制寄存器压力，避免 spill；FLOAT32 及旧架构走此路径 |
-| CUDA (FLOAT16, sm_70+) | `nvcuda::wmma` 16×16×16 Tensor Core | 8 warp 每块，每 warp 2 个输出 fragment，FP32 累加，经共享内存边界写回 |
+| CUDA (FLOAT16, sm_70+) | `nvcuda::wmma` 16×16×16 Tensor Core | 内部 128×128 块、8 warp，每 warp 负责 32×64（2×4 fragment），FP32 累加，经 8KB 共享暂存区边界写回 |
 | CUDA (BFLOAT16, sm_80+) | `nvcuda::wmma` 16×16×16 Tensor Core | 同上；sm_80 以下回退通用分块路径 |
 | OpenCL | 共享内存分块 + 4×4 寄存器块 | `__local` 在 kernel 最外层声明；`barrier(CLK_LOCAL_MEM_FENCE)` |
 | Vulkan (GLSL) | 全局内存直接计算 | 正确性降级路径；GLSL 共享内存与波内原语尚未接入 |
@@ -88,14 +88,24 @@ ace_kernel_launch(dev, _ace_get_my_gemm(), dtype, &cfg, args, sizes, 10);
 
 | dtype | 512×2048×1024 | 512×4096×4096 | 路径 |
 |-------|---------------|----------------|------|
-| FLOAT32 | 745 GFLOPS | 1533 GFLOPS | 通用共享内存分块 |
-| FLOAT16 | 769 GFLOPS | 1756 GFLOPS | WMMA Tensor Core（sm_70+ 自动选择） |
-| BFLOAT16 | 1569 GFLOPS | 1387 GFLOPS | WMMA Tensor Core（sm_80+ 自动选择） |
+| FLOAT32 | 715~914 GFLOPS | 1316~1533 GFLOPS | 通用共享内存分块 |
+| FLOAT16 | 974~1415 GFLOPS | 4888~5610 GFLOPS | WMMA Tensor Core（128×128 内部块） |
+| BFLOAT16 | 990~1773 GFLOPS | 4684~5612 GFLOPS | WMMA Tensor Core（128×128 内部块） |
 
-注：笔记本 GPU 时钟波动较大，重复测量会有约 ±20% 变化；WMMA 路径在
-512×4096×4096 FP16 上从通用路径约 1.3 TFLOPS 提升到 1.76~2.25 TFLOPS，
-小形状因块内同步与共享内存写回开销略低于通用路径。当前仍为 64×64 小块，
-下一步通过更大块 tile、双缓冲与更高效的共享内存装载继续提升 Tensor Core 利用率。
+注：测量时机器上另有 GPU 进程占用，数值会随 GPU 时钟和竞争波动，以上为多次采集范围。
+WMMA 路径在 512×4096×4096 上达到约 4.7~5.6 TFLOPS（此前 64×64 内部块约 1.8~2.2）。
+关键修复与优化：
+
+1. 删除后端手动 `-D__CUDA_ARCH__=86`（应为 860，且 NVRTC 会按 `-arch=compute_86`
+   自动定义正确值）；错误的宏值让 CUDA 头文件走入 sm_70 之前的模拟分支。
+2. B 共享内存按 `stride=136` 填充（64×64 路径为 72），消除 `tb=1` 转置写共享内存时的
+   16 路 bank 冲突。
+3. 内部块扩大到 128×128：CUDA 后端启动 `k_gemm_tile` 内核时把 `ace_launch_gemm`
+   给出的 64×64 网格 X/Y 各减半，使用端代码和启动代码都不变。
+4. 每 warp 计算 2×4 个 fragment（8 个 FP32 累加 fragment），计算/访存比提高一倍。
+
+下一步：继续尝试双缓冲异步加载、向量化共享内存装载与 TF32/PTX MMA 路径提升小形状与
+Tensor Core 利用率。
 
 ## 4. Tensor Core / rocWMMA 如何接入（保持使用端不变）
 
@@ -109,10 +119,12 @@ dtype + 架构能力生成不同实现；使用端不需要 `#ifdef`。
   - FLOAT16 且 `compute_major >= 7`（sm_70+）使用 `nvcuda::wmma`（16×16×16）。
   - BFLOAT16 且 `compute_major >= 8`（sm_80+）使用 `nvcuda::wmma`（16×16×16）。
   - 其余情况回退到通用共享内存分块 + 4×4 寄存器块路径。
-- 块内结构：仍为 64×64 输出块、256 线程（8 warp）；A 共享内存按 `[64][16]`、
-  B 按 `[16][64]` 装载（同时支持 `tb=0/1` 与边界补零）；每 warp 负责一个
-  16 行 × 32 列区域的两个 accumulator fragment；累加器为 FP32，结束后经
-  共享内存 `float Cs[64][64]` 做边界检查并转换为 `T` 写回。
+- 块内结构：内部使用 128×128 输出块、256 线程（8 warp）；A 共享内存按 `[128][16]`、
+  B 按 `[16][136]`（行填充避免转置写 bank 冲突）装载，同时支持 `tb=0/1` 与边界补零；
+  每 warp 负责 32 行 × 64 列区域（2×4 个 accumulator fragment）；累加器为 FP32，
+  结束后逐个 fragment 写入每 warp 私有的 16×16 共享暂存区，做边界检查并转换为 `T` 写回。
+  由于 `ace_launch_gemm(M,N)` 仍按 64×64 块给出网格，CUDA 后端在启动 Tensor Core
+  内核时自动把网格 X/Y 各减半（`(g+1)/2`），用户无需修改启动代码。
 - 布局：共享内存装载阶段按 fragment 布局重排，使用端完全无感；生成代码会
   自动包含 `#include <mma.h>`，NVRTC 已通过 `--include-path` 找到 CUDA 头文件。
 - 后续可继续使用 PTX `mma.sync`、`ldmatrix`、更大 tile 与双缓冲优化。

@@ -82,6 +82,9 @@ static int run_case(ace_device_t dev, const char* dev_name,
         free(hA); free(hB);
         return 1;
     }
+    /* 预热：让 GPU 时钟进入稳定状态，避免首次测量的低频偏差 */
+    for (int i = 0; i < 20; i++)
+        ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 10);
     ace_finish(dev);
 
     double t0 = now_ms();
@@ -123,8 +126,8 @@ int main(int argc, char** argv) {
         }
         printf("\n[%s] %s\n", dn, props.name);
         for (size_t d = 0; d < sizeof(dts) / sizeof(dts[0]); d++) {
-            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 512, 2048, 1024, 0, 10);
-            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 512, 4096, 4096, 1, 5);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 512, 2048, 1024, 0, 50);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 512, 4096, 4096, 1, 10);
         }
         ace_device_release(dev);
     }

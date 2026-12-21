@@ -80,17 +80,6 @@ static ace_error_t compile_and_cache_kernel(cuda_device_t* d, ace_kernel_def_t* 
     if (dtype == ACE_DTYPE_FLOAT16 || dtype == ACE_DTYPE_BFLOAT16) {
         opts[opt_count++] = "--fmad=true";
         opts[opt_count++] = "--use_fast_math";
-
-        int arch_version = d->compute_major * 10 + d->compute_minor;
-        if (arch_version >= 60) {
-            char arch_def[64];
-            snprintf(arch_def, sizeof(arch_def), "-D__CUDA_ARCH__=%d%d", d->compute_major, d->compute_minor);
-            opts[opt_count++] = arch_def;
-        } else if (arch_version >= 50) {
-            char arch_def[64];
-            snprintf(arch_def, sizeof(arch_def), "-D__CUDA_ARCH__=%d0", d->compute_major);
-            opts[opt_count++] = arch_def;
-        }
     }
 
     res = nvrtcCompileProgram(prog, opt_count, opts);
@@ -204,10 +193,23 @@ ace_error_t cuda_kernel_launch_async(void* dev, ace_kernel_def_t* kernel_def,
         }
     }
 
+    /* Tensor Core 路径内部使用 128x128 块（仍由 ace_launch_gemm 的 64x64 网格描述），
+     * 启动时把 X/Y 网格各减半以匹配内部块几何；使用端 k_gemm_tile 代码不变。 */
+    unsigned int gx = (unsigned int)cfg->grid[0];
+    unsigned int gy = (unsigned int)cfg->grid[1];
+    if (kernel_def->src && strstr(kernel_def->src, "k_gemm_tile(") &&
+        cfg->block[0] == 16 && cfg->block[1] == 16 && cfg->block[2] == 1 &&
+        cfg->grid[2] == 1 &&
+        ((kernel_def->dtype == ACE_DTYPE_FLOAT16 && d->compute_major >= 7) ||
+         (kernel_def->dtype == ACE_DTYPE_BFLOAT16 && d->compute_major >= 8))) {
+        gx = (gx + 1) / 2;
+        gy = (gy + 1) / 2;
+    }
+
     CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
     CUresult err = cuLaunchKernel(
         cached->func,
-        (unsigned int)cfg->grid[0], (unsigned int)cfg->grid[1], (unsigned int)cfg->grid[2],
+        gx, gy, (unsigned int)cfg->grid[2],
         (unsigned int)cfg->block[0], (unsigned int)cfg->block[1], (unsigned int)cfg->block[2],
         (unsigned int)cfg->shared_mem, s,
         kernel_args, NULL

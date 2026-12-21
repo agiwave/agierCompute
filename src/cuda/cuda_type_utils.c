@@ -81,7 +81,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
     size_t body_len = body_end - body_start - 1;
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 24576 +
+    size_t total_len = strlen(name) + body_len + 49152 +
                        strlen(type->headers) + strlen(type->k_zero);
     char* out = (char*)malloc(total_len);
 

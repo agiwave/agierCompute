@@ -88,8 +88,10 @@
   - 自动启用 `-use_fast_math` 优化性能
   - `k_gemm_tile`：FLOAT32 / 旧架构走共享内存分块 + 4×4 寄存器块；FLOAT16（sm_70+）与
     BFLOAT16（sm_80+）自动使用 `nvcuda::wmma` Tensor Core 路径（16×16×16，FP32 累加）
-  - 实测（RTX A3000 Laptop，sm_86，`bench_gemm CUDA`）：FLOAT16 512×4096×4096
-    约 1.76~2.25 TFLOPS，BFLOAT16 约 1.39~1.57 TFLOPS；`ACE_DEBUG_KERNEL=1` 可打印生成的 CUDA 源码
+  - Tensor Core 路径内部使用 128×128 块，启动时自动把 64×64 网格 X/Y 减半，使用端不变
+  - 修复了后端重复定义 `__CUDA_ARCH__` 导致 CUDA 头文件走入旧架构分支的问题
+  - 实测（RTX A3000 Laptop，sm_86，`bench_gemm CUDA`，机器另有 GPU 负载）：512×4096×4096
+    FLOAT16 约 4.9~5.6 TFLOPS，BFLOAT16 约 4.7~5.6 TFLOPS；`ACE_DEBUG_KERNEL=1` 可打印生成的 CUDA 源码
 - **最低要求**: CUDA Compute Capability 6.0+ (推荐 FP16 支持)
 
 ### HIP ✅
@@ -242,7 +244,8 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ### v1.3.0 (最新)
 - ✅ 新增可移植 tiled GEMM 语义原语 `k_gemm_tile` 与 `ace_launch_gemm(M, N)`，五端统一
-- ✅ CUDA FLOAT16（sm_70+）/ BFLOAT16（sm_80+）自动选择 `nvcuda::wmma` Tensor Core 路径，使用端代码不变
+- ✅ CUDA FLOAT16（sm_70+）/ BFLOAT16（sm_80+）自动选择 `nvcuda::wmma` Tensor Core 路径，内部 128×128 块、启动自动适配网格，使用端代码不变
+- ✅ 修复 CUDA 后端手动定义 `__CUDA_ARCH__` 的错误；消除 Tensor Core B 共享内存转置 bank 冲突
 - ✅ HIP FLOAT16 路径在 gfx906 使用 `v_dot2_f32_f16`；BFLOAT16 位搬运转换；unroll 2 抑制寄存器溢出
 - ✅ 新增 `GEMM_Test`、`bench_gemm` 性能基准与 `docs/GEMM_DESIGN.md`
 - ✅ HIP 后端支持 `ACE_DEBUG_KERNEL=1` 打印生成代码
