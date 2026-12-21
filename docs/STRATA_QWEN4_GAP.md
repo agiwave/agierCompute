@@ -670,6 +670,45 @@ float 后与解包权重逐元素相乘），而权重本身即 int8 量化。v1
 **验证**：`MoE_Ops_Test` 336/336、`LLM_Ops_Test` 48/48、全量 `ctest`
 24/24 通过（五端）。
 
+## 3.15 MoE GEMM afmt=T 共享内存 staging 与 CPU OpenMP 并行（v1.8.9）
+
+v1.8.8 的 afmt=T 路径虽然改用了整数点积，但 CUDA/HIP 静态内核中 128 个
+列线程仍各自冗余量化同一批 TM 行（量化开销 O(TM·K)/线程），decode 形状
+实测仅 0.04 TFLOPS。v1.8.9 做两项优化：
+
+- **共享内存分块 staging（CUDA/HIP 静态内核，`moe_device.h`）**：
+  每个 32 元素缩放块由 block 内前 BM=4 个线程分摊量化——线程 `rr` 负责
+  行 `rr` 的 amax/127 对称量化，int8 值与块缩放写入共享内存
+  `sx_q[BM*32]` / `sx_s[BM]`；`__syncthreads` 后所有 128 个列线程读取
+  共享量化激活与自己列的权重字做 dp4a/sdot4 点积。量化开销降为
+  O(TM·K/128)/线程。行组循环 `rb += BM` 支持任意 TM；共享内存大小固定，
+  与 TM/scw 无关。
+  - **尾块协作缺口修复**：N 非 128 倍数时最后一个 block 的有效线程数
+    `active = min(128, N - blockIdx.x*128)` 可能小于 BM（极端情况为 1），
+    提前 return 的线程不参与 `__syncthreads`，导致协作量化不完整、部分行
+    输出为 0。修复：量化单元按 `active` 分摊（`for (rr = tid; rr < BM;
+    rr += active)`），确保任意启动几何下结果正确。该 bug 由
+    `MoE_Ops_Test` 的 N=129 非对齐用例捕获。
+- **CPU 后端内置内核 OpenMP 并行化（`cpu_builtin_kernels.c`）**：
+  v1.8.8 及之前 CPU 内置内核全部为纯串行循环，绕过了 `cpu_dispatch.c`
+  已有的 OpenMP 路径。为 `builtin_moe_gemm`（tile）、`builtin_gemm`（M）、
+  `builtin_topk_softmax`（T）、`builtin_gemv` / `builtin_gemv_batch`（N）、
+  `builtin_attention`（M）、`builtin_moe_gather`（pos）、`builtin_moe_combine`
+  （T）的外层无竞争循环加 `#pragma omp parallel for schedule(static)`
+  （受 `ACE_CPU_USE_OPENMP` 守卫）。
+- **实测**（`bin/bench_moe_gemm`）：
+  - CUDA decode 形状（K=2048, rows=32）afmt=T：≈148 ms → ≈0.69 ms
+    （**≈215×**，0.15 TFLOPS）；prefill 形状（K=768, rows=2048）afmt=T：
+    ≈148 ms → ≈9.1 ms（**≈16×**，0.71 TFLOPS，与 afmt=I8 的 0.60 持平略优）。
+  - CPU prefill afmt=T：≈5942 ms → ≈442 ms（≈13×）；decode afmt=T：
+    ≈92 ms → ≈10 ms（≈9×）。
+- **Vulkan 翻译器修复**：`rewrite_c_casts` 在类型名与操作数间补空格
+  （`(int)expr` → `int (expr)`，避免 `intexpr` 被解析为标识符）；记录
+  shaderc/spirv-cross 不支持 main 内 `shared` 声明的工具链限制。
+
+**验证**：`MoE_Ops_Test` 336/336、`LLM_Ops_Test` 48/48、全量 `ctest`
+24/24 通过（五端）。
+
 ## 3.12 MoE 分组 GEMM、量化激活 GEMM 与可复用 LLM 算子头文件（v1.8.6）
 
 **MoE 分组/变长 INT8 GEMM `builtin_moe_gemm_i8`**（v1.8.7 起统一为

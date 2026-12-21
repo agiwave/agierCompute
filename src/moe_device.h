@@ -370,6 +370,16 @@ __device__ __forceinline__ int ace_dp4a_i8(int a, int b, int c) {
  * int32 点积，块末统一乘 (块缩放 x 权重缩放)。权重本身即 int8 量化，
  * 激活量化引入的误差与 MoE int8 推理一致，因此结果与逐元素浮点参考在
  * int8 量化容差内等价（见测试容差说明）。
+ *
+ * 实现说明（v1.8.9，仅 blockDim.x == 128 的静态模板路径）：量化按
+ * (行, 32 元素块) 分摊——block 内 128 个线程协作覆盖 TM x scw 个量化
+ * 单元（线程 tid 负责单元 tid, tid+128, ...），量化结果（int8 值 + 块
+ * 缩放）写入共享内存，__syncthreads 后每线程读取自己列 n 所需的全部
+ * 量化激活做 dp4a/sdot4 点积。量化开销从每线程 O(TM*K) 降为 O(TM*K/128)，
+ * 消除 v1.8.8 中 128 个列线程冗余量化同一批行的浪费。量化语义与
+ * v1.8.8 逐位一致（同一 amax/127 量化、同一 int32 点积顺序）。
+ * blockDim.x != 128 时（如四端回退的 64 线程扁平几何）自动退回 v1.8.8
+ * 的每线程独立量化路径，保证任意启动几何下结果一致。
  * ============================================================================ */
 __device__ __forceinline__ int ace_q8_from_scaled(float v, float inv) {
     float s = v * inv;
@@ -404,6 +414,98 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
     const float* srow = sc + roww * (size_t)scw;
 
     const int BM = 4;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 300)
+    /* v1.8.9 staging 路径（仅 CUDA/HIP 设备编译；blockDim.x == 128 时生效，
+     * 即静态模板几何 grid=(ceil(N/128), cap) x 128 线程）。
+     * 静态共享内存大小与 TM/scw 无关：BM 个量化单元 x 32 个 int8 + BM 个缩放。
+     * 行组循环：每次 staging BM 行，支持任意 TM（修复 v1.8.9 初版 TM>BM 行丢弃）。 */
+    if ((int)blockDim.x == 128) {
+        __shared__ signed char sx_q[BM * 32];    /* 量化激活 int8 值（BM 个单元） */
+        __shared__ float sx_s[BM];               /* 对应 (行, 32 块) 的缩放 */
+        for (int rb = 0; rb < TM; rb += BM) {
+            int nr = row_end - (row0 + rb);
+            if (nr > BM) nr = BM;
+            float acc[BM];
+            for (int r = 0; r < BM; r++) acc[r] = 0.0f;
+            for (int kb = 0; kb < scw; kb++) {
+                /* 阶段 1：协作量化。每次 kb 迭代只 staging 当前 32 元素块的
+                 * BM 个行单元。128 线程中前 BM 个线程各负责一个行单元
+                 * （rr = threadIdx.x < BM 时），其余线程空闲。
+                 * 每单元 = 一次 amax/127 对称量化（与 ace_llm_quantize_q8 /
+                 * v1.8.8 逐位一致）。共享内存布局：sx_q[rr*32 .. rr*32+31]，
+                 * sx_s[rr]。 */
+                /* 有效线程数：N 不是 128 倍数时最后一个 block 只有部分
+                 * 线程有效（n < N）。量化单元按有效线程数分摊，确保
+                 * 任意几何下 BM 行都被量化（修复 v1.8.9 尾块协作缺口）。 */
+                int active = N - (int)blockIdx.x * 128;
+                if (active > 128) active = 128;
+                for (int rr = (int)threadIdx.x; rr < BM; rr += active) {
+                    int gr = row0 + rb + rr;
+                    int k0 = kb << 5;
+                    int k1 = k0 + 32;
+                    if (k1 > K) k1 = K;
+                    int base = rr << 5;
+                    if (gr < row_end) {
+                        float amax = 0.0f;
+                        for (int k = k0; k < k1; k++) {
+                            float v = ace_to_f32(sorted_x[(size_t)gr * (size_t)K + k]);
+                            float av = v < 0.0f ? -v : v;
+                            if (av > amax) amax = av;
+                        }
+                        float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                        float inv = 1.0f / scale;
+                        sx_s[rr] = scale;
+                        for (int k = k0; k < k1; k++)
+                            sx_q[base + (k - k0)] = (signed char)ace_q8_from_scaled(
+                                ace_to_f32(sorted_x[(size_t)gr * (size_t)K + k]),
+                                inv);
+                    } else {
+                        sx_s[rr] = 1.0f;
+                    }
+                }
+                __syncthreads();
+                /* 阶段 2：dp4a/sdot4 点积。每线程读自己列 n 的权重字与共享
+                 * 量化激活，int32 累加顺序与 v1.8.8 回退路径一致。
+                 * 共享内存索引：sx_q[r*32 + (k-k0)]，sx_s[r]。 */
+                float s = srow[kb];
+                int k0 = kb << 5;
+                int k1 = k0 + 32;
+                if (k1 > K) k1 = K;
+                int idot[BM];
+                for (int r = 0; r < BM; r++) idot[r] = 0;
+                int k = k0;
+                for (; k + 4 <= k1; k += 4) {
+                    unsigned int ww = wrow[k >> 2];
+                    for (int r = 0; r < nr; r++) {
+                        int bb = r << 5;
+                        unsigned int xw = (unsigned int)((unsigned char)sx_q[bb + (k - k0)] & 0xFFu)
+                            | ((unsigned int)((unsigned char)sx_q[bb + (k - k0) + 1] & 0xFFu) << 8)
+                            | ((unsigned int)((unsigned char)sx_q[bb + (k - k0) + 2] & 0xFFu) << 16)
+                            | ((unsigned int)((unsigned char)sx_q[bb + (k - k0) + 3] & 0xFFu) << 24);
+                        idot[r] = ace_dp4a_i8((int)xw, (int)ww, idot[r]);
+                    }
+                }
+                for (; k < k1; k++) {
+                    int qw = (int)((wrow[k >> 2] >> ((k & 3) * 8)) & 0xFFu);
+                    if (qw >= 128) qw -= 256;
+                    for (int r = 0; r < nr; r++) {
+                        int bb = r << 5;
+                        idot[r] += (int)sx_q[bb + (k - k0)] * qw;
+                    }
+                }
+                __syncthreads();   /* 下一 chunk 覆盖共享内存前等待本块读完 */
+                for (int r = 0; r < nr; r++)
+                    acc[r] += (float)idot[r] * sx_s[r] * s;
+            }
+            for (int r = 0; r < nr; r++) {
+                ace_store_f32(&sorted_y[(size_t)(row0 + rb + r) * (size_t)N + n], acc[r]);
+            }
+        }
+        return;
+    }
+#endif
+    /* 回退路径：任意 blockDim（如四端回退的 64 线程扁平几何），
+     * 每线程独立量化，语义与 staging 路径逐位一致。 */
     for (int r0 = row0; r0 < row_end; r0 += BM) {
         int nr = row_end - r0;
         if (nr > BM) nr = BM;

@@ -296,7 +296,30 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.8 (最新)
+### v1.8.9 (最新)
+- ✅ `builtin_moe_gemm` afmt=T 路径共享内存分块 staging 优化（CUDA/HIP
+  静态内核）：block 内协作量化（每 32 元素块由前 BM 个线程分摊，int8 值 +
+  块缩放写共享内存），`__syncthreads` 后所有列线程读共享量化激活做
+  dp4a/sdot4，量化开销从 O(TM·K)/线程降为 O(TM·K/128)/线程；行组循环
+  （`rb += BM`）支持任意 TM；尾块协作缺口修复（N 非 128 倍数时量化单元
+  按有效线程数 `active` 分摊）。
+- ✅ 实测（RTX A3000 Laptop, CUDA, `bin/bench_moe_gemm CUDA`）：decode
+  形状（K=2048, rows=32）afmt=T 从 ≈148 ms 降至 ≈0.69 ms（≈215×）；
+  prefill 形状（K=768, rows=2048）afmt=T 从 ≈148 ms 降至 ≈9.1 ms
+  （0.71 TFLOPS，≈16×，与 afmt=I8 持平略优）。
+- ✅ CPU 后端内置内核 OpenMP 并行化：`builtin_moe_gemm` / `builtin_gemm` /
+  `builtin_topk_softmax` / `builtin_gemv` / `builtin_gemv_batch` /
+  `builtin_attention` / `builtin_moe_gather` / `builtin_moe_combine` 的
+  外层无竞争循环加 `#pragma omp parallel for schedule(static)`（受
+  `ACE_CPU_USE_OPENMP` 守卫）。实测 prefill afmt=T 从 ≈5942 ms 降至
+  ≈442 ms（≈13×），decode afmt=T 从 ≈92 ms 降至 ≈10 ms（≈9×）。
+- ✅ Vulkan 翻译器：`rewrite_c_casts` 类型名与操作数间补空格（避免
+  `int(expr)` 被重写为 `intexpr` 标识符）；记录 shaderc/spirv-cross 不
+  支持 main 内 `shared` 声明的工具链限制。
+- ✅ 测试：`MoE_Ops_Test` 336/336、`LLM_Ops_Test` 48/48、全量 `ctest`
+  24/24（五端）。
+
+### v1.8.8
 - ✅ `builtin_moe_gemm` afmt=T 路径性能深化：T 激活在每 32 元素缩放块内做
   对称 int8 量化（amax/127，round-to-nearest，饱和 [-127,127]，与
   `ace_llm_quantize_q8` 同语义），与解包权重 int8 用 dp4a/sdot4 做 int32

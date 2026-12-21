@@ -11,6 +11,10 @@
 
 #include <math.h>
 
+#ifdef ACE_CPU_USE_OPENMP
+#include <omp.h>
+#endif
+
 static float cpu_gdn_load_elem(const void* base, size_t idx, ace_dtype_t dtype) {
     switch (dtype) {
         case ACE_DTYPE_FLOAT32: return ((const float*)base)[idx];
@@ -217,6 +221,10 @@ static ace_error_t cpu_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
         if (!sc) return ACE_ERROR_INVALID;
         int kw = (K + 3) >> 2;
         int scw = (K + 31) >> 5;
+        /* 输出行 row 间无数据竞争，可并行。 */
+#ifdef ACE_CPU_USE_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
         for (int row = 0; row < N; row++) {
             float sum = 0.0f;
             for (int k = 0; k < K; k++) {
@@ -233,6 +241,10 @@ static ace_error_t cpu_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 
     cpu_wfn_t wf = cpu_wfn_for(fmt);
     if (!wf) return ACE_ERROR_INVALID;
+    /* 输出行 row 间无数据竞争，可并行。 */
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int row = 0; row < N; row++) {
         float sum = 0.0f;
         for (int k = 0; k < K; k++) {
@@ -261,6 +273,10 @@ static ace_error_t cpu_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     cpu_wfn_t wf = cpu_wfn_for(fmt);
     if (!wf || N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
 
+    /* 输出行 row 间无数据竞争，可并行。 */
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int row = 0; row < N; row++) {
         for (int mb = 0; mb < M; mb += 8) {
             int mc = M - mb;
@@ -306,6 +322,10 @@ static ace_error_t cpu_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     if (Hkv > H || (H % Hkv) != 0) return ACE_ERROR_INVALID;
     int gq = H / Hkv;
 
+    /* (m, h) 输出间无数据竞争；并行外层 m、内层 h 保持展开顺序。 */
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int m = 0; m < M; m++) {
         int cur = N - M + m;
         int lo = 0;
@@ -369,6 +389,10 @@ static ace_error_t cpu_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     if (T <= 0 || E <= 0 || K <= 0 || K > E) return ACE_ERROR_INVALID;
     if (!logits || !idx || !weights) return ACE_ERROR_INVALID;
 
+    /* token t 间无数据竞争，可并行。 */
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int t = 0; t < T; t++) {
         const float* row = logits + (size_t)t * (size_t)E;
         int* irow = idx + (size_t)t * (size_t)K;
@@ -487,6 +511,11 @@ static ace_error_t cpu_builtin_moe_gather_launch(void* dev, ace_dtype_t dtype,
         return ACE_ERROR_INVALID;
     }
     int total = T * K;
+    /* slot_map 是由 route 生成的双射（每个 pos 写入唯一 slot），
+     * pos 间无写竞争，可并行。 */
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int pos = 0; pos < total; pos++) {
         int t = pos / K;
         int slot = slot_map[pos];
@@ -516,6 +545,10 @@ static ace_error_t cpu_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
     if (T <= 0 || K <= 0 || D <= 0 || !sorted_y || !slot_map || !weights || !out) {
         return ACE_ERROR_INVALID;
     }
+    /* token t 间无数据竞争，可并行。 */
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int t = 0; t < T; t++) {
         for (int d = 0; d < D; d++) {
             float acc = 0.0f;
@@ -564,6 +597,10 @@ static ace_error_t cpu_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
         const signed char* xq = (const signed char*)args[6];
         const float* xsc = (const float*)args[7];
         if (!xq || !xsc) return ACE_ERROR_INVALID;
+        /* 行 m 间无数据竞争，可并行。 */
+#ifdef ACE_CPU_USE_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
         for (int m = 0; m < M; m++) {
             for (int n = 0; n < N; n++) {
                 float acc = 0.0f;
@@ -588,6 +625,10 @@ static ace_error_t cpu_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
 
     const void* x = args[5];
     if (!x) return ACE_ERROR_INVALID;
+    /* 行 m 间无数据竞争，可并行。 */
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int m = 0; m < M; m++) {
         for (int n = 0; n < N; n++) {
             float acc = 0.0f;
@@ -650,6 +691,11 @@ static ace_error_t cpu_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
     int scw = (K + 31) >> 5;
     int nt = num_tiles[0];
     if (nt > cap) nt = cap;
+    /* tile 间无数据竞争（各 tile 写不相交的行区间），可并行。
+     * 串行循环变量 t 移入并行区域；无 OpenMP 时退化为普通 for。 */
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int t = 0; t < nt; t++) {
         int e = tile_expert[t];
         int row0 = tile_row0[t];

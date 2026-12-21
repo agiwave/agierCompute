@@ -115,8 +115,12 @@ static char* rewrite_c_casts(const char* src) {
                 const char* op = after + 1;
                 size_t oplen = scan_glsl_operand(op);
                 if (oplen > 0 && used + cast_len + oplen + 3 < cap) {
+                    /* 保留类型与操作数之间的空格：GLSL 构造器 int(expr) 与
+                     * C 转换 (int)expr 语义相同，但若输出 intexpr 会被解析为
+                     * 一个标识符（如 int(sx_q[...]) -> intsx_q[...]）。 */
                     memcpy(out + used, cast_t, cast_len);
                     used += cast_len;
+                    out[used++] = ' ';
                     out[used++] = '(';
                     memcpy(out + used, op, oplen);
                     used += oplen;
@@ -833,6 +837,9 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     }
     char shared_decls[4096];
     hoist_shared_decls(body, shared_decls, sizeof(shared_decls));
+    /* 注意：本机 shaderc/spirv-cross 工具链不支持 main 内 shared 声明
+     * （"shared not allowed in nested scope"），shared 必须 hoist 到
+     * main 外的全局作用域（与既有 k_gemm_tile 注入方式一致）。 */
     if (strstr(body, "k_gemm_tile(") || strstr(body, "k_gemm_grouped(")) {
         size_t sd_len = strlen(shared_decls);
         snprintf(shared_decls + sd_len, sizeof(shared_decls) - sd_len,
@@ -974,7 +981,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "#define rsqrtf(x) inversesqrt(x)\n"
         "#define ACE_SHARED(type, name, size) shared type name[size]\n"
         "#define BARRIER() ace_barrier()\n"
-        "%s\n" /* shared_decls */
+        "%s\n" /* shared_decls（hoist 到 main 外全局作用域） */
         "%s\n" /* k_zero */
         "%s\n" /* k_one */
         "%s\n" /* k_neg_one */

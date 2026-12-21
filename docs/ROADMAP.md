@@ -2,6 +2,43 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.9）
+
+- `builtin_moe_gemm` afmt=T 路径共享内存分块 staging 优化（CUDA/HIP 静态
+  内核，`moe_device.h`）：
+  - v1.8.8 中 128 个列线程各自冗余量化同一批 TM 行（量化开销 O(TM·K)/线程）。
+    v1.8.9 改为 block 内协作 staging：每个 32 元素块由前 BM 个线程分摊量化
+    （int8 值 + 块缩放写共享内存），`__syncthreads` 后所有列线程读取共享
+    量化激活做 dp4a/sdot4 点积，量化开销降为 O(TM·K/128)/线程。
+  - 行组循环（`rb += BM`）支持任意 TM，修复初版 TM>BM 行丢弃；共享内存
+    大小固定为 BM×32 int8 + BM float，与 TM/scw 无关。
+  - 尾块协作缺口修复：N 非 128 倍数时最后一个 block 有效线程数
+    `active = min(128, N - blockIdx.x*128)` 可能小于 BM，量化单元按
+    `active` 分摊（`rr += active` 循环），确保任意启动几何下结果正确。
+  - 实测（RTX A3000，`bin/bench_moe_gemm CUDA`）：decode 形状（K=2048,
+    rows=32）afmt=T 从 v1.8.8 的 ≈148 ms 降至 ≈0.69 ms（**≈215×**）；
+    prefill 形状（K=768, rows=2048）afmt=T 从 ≈148 ms 降至 ≈9.1 ms
+    （0.71 TFLOPS，**≈16×**，与 afmt=I8 的 0.60 TFLOPS 持平略优）。
+- CPU 后端内置内核 OpenMP 并行化（`cpu_builtin_kernels.c`）：
+  - v1.8.8 及之前 CPU 内置内核全部为纯串行循环，绕过了 `cpu_dispatch.c`
+    中已有的 OpenMP 并行路径（该路径只加速通用 kernel 注册路径）。
+  - 为 `builtin_moe_gemm`（tile 循环）、`builtin_gemm`（M 循环）、
+    `builtin_topk_softmax`（T 循环）、`builtin_gemv` / `builtin_gemv_batch`
+    （N 循环）、`builtin_attention`（M 循环）、`builtin_moe_gather`
+    （pos 循环）、`builtin_moe_combine`（T 循环）添加
+    `#pragma omp parallel for schedule(static)`（受 `ACE_CPU_USE_OPENMP`
+    守卫，无 OpenMP 时退化为普通 for）。所有并行循环的外层迭代间无写竞争。
+  - 实测（本机 CPU，`bin/bench_moe_gemm CPU`）：prefill 形状 afmt=T 从
+    ≈5942 ms 降至 ≈442 ms（**≈13×**）；decode 形状 afmt=T 从 ≈92 ms 降至
+    ≈10 ms（**≈9×**）；afmt=I8 同步提速 ≈3-9×。
+- Vulkan 翻译器修复（`vulkan_type_utils.c`）：
+  - `rewrite_c_casts` 在类型名与操作数之间补空格：C 转换 `(int)expr` 重写
+    为 GLSL 构造器 `int (expr)` 时，若丢空格会输出 `intexpr` 被解析为标识符。
+  - 记录工具链限制：本机 shaderc/spirv-cross 不支持 main 内 `shared` 声明
+    （"shared not allowed in nested scope"），`ACE_SHARED` 必须 hoist 到
+    main 外全局作用域。
+- 验证：`MoE_Ops_Test` 336/336、`LLM_Ops_Test` 48/48、全量 `ctest` 24/24。
+
 ## 已完成（v1.8.8）
 
 - `builtin_moe_gemm` afmt=T 路径性能深化：T 激活在每个 32 元素缩放块内做
