@@ -154,6 +154,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `benchmark` | 带宽基准测试 |
 | `bench_gemm` | 可移植 tiled GEMM 吞吐基准（按设备类型筛选，如 `./bin/bench_gemm HIP`） |
 | `bench_gemv_q8` | 量化 Q8 GEMV 带宽基准（如 `./bin/bench_gemv_q8 HIP`） |
+| `bench_gemv_q4k` | 量化 Q4_K GEMV 带宽基准（如 `./bin/bench_gemv_q4k HIP`） |
 
 ## 内核内建变量
 

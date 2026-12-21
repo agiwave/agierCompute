@@ -256,7 +256,7 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ 新增量化 GEMV 语义原语 `k_gemv_q8`（五端统一，打包 INT8 权重 + 块缩放）与 `GEMV_Q8_Test`、`bench_gemv_q8`
 - ✅ Vulkan buffer 声明改为按参数指针类型生成（支持同内核混用 `T*`、`unsigned int*`、`float*`）
 - ✅ 新增 `docs/STRATA_QWEN4_GAP.md`：对照 Strata-gfx906/Qwen4 热点的能力差距与优先级
-- ✅ 新增 GGUF Q4_K GEMV 与统一量化入口 `k_gemv_quant(x, w, fmt, y, N, K, work)`（`ACE_QUANT_Q4_K`）；`k_gemv_q4k` 作为低级实现
+- ✅ 新增 GGUF Q4_K GEMV 与统一量化入口 `k_gemv_quant(x, w, fmt, y, N, K, work)`（`ACE_QUANT_Q4_K`）；`k_gemv_q4k` 作为低级实现；`bench_gemv_q4k` HIP FLOAT16 约 530/587 GFLOPS
 - ✅ HIP 后端支持 `ACE_DEBUG_KERNEL=1` 打印生成代码
 
 ### v1.2.1

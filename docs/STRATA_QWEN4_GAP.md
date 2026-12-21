@@ -79,7 +79,9 @@ Vulkan 翻译器同时改为按参数声明的指针类型生成 buffer 类型�
 为覆盖 UD-Q4_K_M 权重，新增 `k_gemv_q4k(x, wq, y, N, K, work)`：`wq` 为 GGUF
 Q4_K 原始权重块（每 256 元素 144 字节 = 36 个 unsigned int，小端），行块数
 `nb=(K+255)/256`；支持 FLOAT32/FLOAT16/BFLOAT16 激活与输出，`K` 非 256 倍数时末尾
-元素忽略。
+元素忽略。实现按每 16 个元素一组：每线程一次取子块缩放/最小值并处理 4 个连续打包字，
+先累加 `sum(x*q)` 与 `sum(x)` 再做块缩放，`bench_gemv_q4k HIP`（N=4096/8192，K=4096）
+实测 FLOAT32 332/356 GFLOPS、FLOAT16 530/587 GFLOPS、BFLOAT16 456/495 GFLOPS。
 
 为避免使用端直接接触具体格式布局，对外统一入口为：
 

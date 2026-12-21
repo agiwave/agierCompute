@@ -29,6 +29,7 @@ set_source_files_properties(
     test_gemv_q4k.c
     bench_gemm.c
     bench_gemv_q8.c
+    bench_gemv_q4k.c
     benchmark.c
     PROPERTIES LANGUAGE CXX
 )
@@ -119,6 +120,14 @@ if(WIN32)
     target_link_libraries(bench_gemv_q8 PRIVATE ace_core)
 else()
     target_link_libraries(bench_gemv_q8 PRIVATE ace_core m)
+endif()
+
+# 9c. Q4_K GEMV throughput benchmark (manual)
+add_executable(bench_gemv_q4k bench_gemv_q4k.c)
+if(WIN32)
+    target_link_libraries(bench_gemv_q4k PRIVATE ace_core)
+else()
+    target_link_libraries(bench_gemv_q4k PRIVATE ace_core m)
 endif()
 
 # 10. Bandwidth benchmark (manual)
