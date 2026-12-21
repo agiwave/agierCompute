@@ -2,6 +2,29 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.7.1）
+
+- 新增 GDN step 语义原语 `k_gdn_step`：把示例内核 `llm_gdn_step` 升级为五端统一原语，
+  使用端仍是一行 `k_gdn_step(q,k,v,gate,beta,state,o,S,h_k,h_v,pair_mode,work)`：
+  - 采用 row-group 并行（CB=32 列/block、RG=8 行组/block、block=(32,8)=256 线程，
+    `grid=(h_v, ceil(S/32))`），每线程只持 `S/RG ≤ 16` 个 state 寄存器，
+    避免 Qwen4 `S=128` 时 `float s[128]` 在 CUDA/HIP 上 spill
+  - `sk`/`o` 经 `work[256]` 共享内存归约；每 row-group 独立重算 delta，去掉一次屏障
+  - `ace_launch_gdn_step(h_v, S)` 生成 2D 启动配置；CPU 参考后端改为无屏障的
+    「每列一个 work-item 串行完成」实现，消除 OpenMP 共享内存竞态
+  - Vulkan 软件渲染器（llvmpipe/softpipe/SwiftShader/lavapipe）改用无屏障串行 DSL 变体，
+    硬件 Vulkan 设备继续走 row-group 快路径
+  - 修复 Vulkan GLSL DSL 的 `while(0)`（GLSL 要求 bool 条件，改为 `while(false)`）
+  - 修复 Vulkan `f32_to_f16` 与 OpenCL 同类的无符号指数下溢回绕 bug，并补齐
+    `f16_to_f32` 的 subnormal 处理；GDN FLOAT16/Vulkan 由 `-inf` 转为正确值
+  - 新增 `bench_gdn_step` 对比 legacy 自定义内核与 `k_gdn_step`；HIP(gfx906) 实测
+    FP32 约 4x、Vulkan 硬件设备约 1.3~1.5x（CUDA 本机测量波动大，不作稳定结论）
+  - `test_llm_kernels` 的 GDN 用例前移，避免既有 Vulkan attention 编译失败掩盖 GDN 覆盖；
+    新增 `ACE_LLM_GDN_ONLY=1` 只跑 GDN：24/24 全通过（CPU/CUDA/OpenCL/4×Vulkan/HIP × 3 dtype）
+  - `ctest` 仍为 15/20，5 项失败与 v1.7.0 基线一致（既有 Vulkan attention / GEMM_GROUPED /
+    GEMV_Q4K/Q5K/Q6K），未引入新回归
+- 剩余：GDN chunked scan、ab gate / out_norm 融合、每内核 launch bounds、wave32/64 自适应
+
 ## 已完成（v1.7.0）
 
 - 新增 GDN（gated delta net）可移植核心算子，对齐 Qwen4-35B-A3B 的线性注意力层

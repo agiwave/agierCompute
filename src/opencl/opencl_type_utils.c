@@ -12,6 +12,7 @@
 #include "opencl_kernel_ops_table.h"
 #include "../ace_gemm_dsl.h"
 #include "../ace_gemv_dsl.h"
+#include "../ace_gdn_dsl.h"
 
 /* 原子操作前缀：OpenCL 2.x/3.0 内建 atomic_*（设备扩展检测决定可用性）。
  * 注意：atomic_add/max/min/xchg/or/and/xor 是 OpenCL 内建函数，名字与 DSL
@@ -238,6 +239,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
     int need_gemm = (strstr(src, "k_gemm_tile(") != NULL) ||
                     (strstr(src, "k_gemm_grouped(") != NULL);
     int need_gemv = (strstr(src, "k_gemv_") != NULL);
+    int need_gdn = (strstr(src, "k_gdn_step(") != NULL);
     size_t dsl_cap = 1;
     if (need_gemm) {
         dsl_cap += strlen(ACE_GEMM_DSL_GPU) + strlen(ACE_GEMM_GROUPED_DSL_OCL);
@@ -248,6 +250,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
                    strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
                    strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C);
     }
+    if (need_gdn) dsl_cap += strlen(ACE_GDN_STEP_DSL);
     char* dsl = (char*)malloc(dsl_cap);
     dsl[0] = '\0';
     if (need_gemm) {
@@ -264,6 +267,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         strcat(dsl, ACE_GEMV_Q6K_DSL_C);
         strcat(dsl, ACE_GEMV_QUANT_DSL_C);
     }
+    if (need_gdn) strcat(dsl, ACE_GDN_STEP_DSL);
 
     size_t total_len = strlen(name) + body_len + 8192 + strlen(conv_macros) +
                        strlen(type->extension) + strlen(type->k_zero) +

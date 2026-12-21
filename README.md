@@ -176,6 +176,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 - 可移植 tiled GEMM：`k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, trans_b)`，使用端只写一份内核代码，各后端自动选择实现（HIP FLOAT16 在 gfx906 上使用 `v_dot2_f32_f16`）。启动配置用 `ace_launch_gemm(M, N)` 生成。详见 [GEMM 设计](docs/GEMM_DESIGN.md)。
 - 可移植量化 GEMV：`k_gemv_q8(x, wq, sc, y, N, K, work)`（打包 INT8 权重 + 每 32 元素 float 缩放），启动配置用 `ace_launch_gemv_q8(N)`；统一入口 `k_gemv_quant(x, w, fmt, y, N, K, work)` 以格式枚举隐藏具体布局（当前支持 `ACE_QUANT_Q4_K`，GGUF Q4_K 原始块），启动配置 `ace_launch_gemv_q4k(N)`。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md)。
 - GDN（gated delta net）核心算子示例（Qwen4 线性注意力层）：`llm_gdn_step`（delta-rule 状态递推，`pair_mode` 支持 Qwen4 grouped / GGUF modulo 两种 head 配对）、`llm_gdn_conv`（4-tap 因果 conv + SiLU + conv_state 原地左移）、`llm_gdn_l2_norm`（末轴 L2 归一）。均在 `tests/test_llm_kernels.c`，一份 `ACE_KERNEL` 源码五端一致。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md) §3.5。
+- GDN step 高速语义原语：`k_gdn_step(q, k, v, gate, beta, state, o, S, h_k, h_v, pair_mode, work)`，row-group 并行 + 共享内存归约，避免 `float s[128]` 在 CUDA/HIP 上 spill；启动配置用 `ace_launch_gdn_step(h_v, S)`。使用端一份源码，五端自动选择实现（Vulkan 软件渲染器自动降级为无屏障串行版）。基准 `bench_gdn_step` 对比自定义内核与原语。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md) §3.6。
 - 类型转换：`k_to_float(x)`、`k_from_float(x)`，在 FLOAT16/BFLOAT16/整数上统一转为 FP32 累加后再写回 `T`。
 - 数学函数：`kexp`、`ksqrt`、`krsqrt`、`ktanh`、`klog`、`kpow`、`kabs`、`kmax`、`kmin`。
 - FLOAT32/FLOAT16/BFLOAT16 均可使用同一份 `ACE_KERNEL` 代码，详见 [LLM 内核开发指南](docs/LLM_GUIDE.md)。

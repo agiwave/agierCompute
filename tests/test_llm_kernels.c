@@ -212,6 +212,19 @@ ACE_KERNEL(llm_rope,
     }
 )
 
+/* GDN step via the k_gdn_step semantic primitive (row-group + shared-memory
+ * reduction, backend-specialized).  Use-side source stays one line, identical
+ * on all five backends; correctness is checked against the same host reference
+ * as llm_gdn_step. */
+ACE_KERNEL(llm_gdn_step_prim,
+    void llm_gdn_step_prim(int S, int h_k, int h_v, int pair_mode,
+                           T* q, T* k, T* v, float* gate, float* beta,
+                           float* state, T* o) {
+        ACE_SHARED(float, work, 256);
+        k_gdn_step(q, k, v, gate, beta, state, o, S, h_k, h_v, pair_mode, work);
+    }
+)
+
 /* GDN (gated delta net) single-token recurrence, transcribed from Strata's
  * gdn_step / gdn_rec (strata/kernels/gdn.hpp, src/prefill/kernels.cu).
  * This is the state-update core of Qwen4's linear-attention layers (36 of 48
@@ -823,8 +836,8 @@ static int run_rope(ace_device_t dev, const llm_cfg_t* cfg, int mode) {
 /* GDN step reference: one value head h, state (S,h_v,S) in (i,h,j) layout,
  * q/k (h_k,S) L2-normalised, v (h_v,S), gate/beta (h_v,).  Mirrors the kernel
  * arithmetic exactly (decay BEFORE rank-1 update, readout from updated state). */
-static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode) {
-    const int S = 16, h_k = 2, h_v = 4;
+static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode, int use_prim, int S_val) {
+    const int S = S_val, h_k = 2, h_v = 4;
     const int qk_elems = h_k * S;
     const int v_elems = h_v * S;
     const int st_elems = S * h_v * S;
@@ -887,8 +900,14 @@ static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode) {
     int aS = S, aHK = h_k, aHV = h_v, aPair = pair_mode;
     void* args[] = {&aS, &aHK, &aHV, &aPair, bq, bk, bv, bg, bb, bst, bo};
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
-    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_gdn_step(), cfg->dtype,
-                                     (size_t)v_elems, args, sizes, 11) == ACE_OK);
+    if (use_prim) {
+        ace_launch_config_t cfgp = ace_launch_gdn_step(h_v, S);
+        ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_llm_gdn_step_prim(), cfg->dtype,
+                                         &cfgp, args, sizes, 11) == ACE_OK);
+    } else {
+        ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_gdn_step(), cfg->dtype,
+                                         (size_t)v_elems, args, sizes, 11) == ACE_OK);
+    }
     ACE_TEST_CHECK(ace_buffer_read(bo, ho, v_bytes) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bst, hst, st_bytes) == ACE_OK);
 
@@ -921,15 +940,15 @@ static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode) {
             float expect_o = ov * rsqrtS;
             float actual_o = host_read(ho, h * S + j, cfg);
             if (fabsf(actual_o - expect_o) > cfg->tolerance * 6.0f) {
-                ace_test_failf(__FILE__, __LINE__, "%s gdn_step o[%d,%d]: %g vs %g",
-                               cfg->name, h, j, actual_o, expect_o);
+                ace_test_failf(__FILE__, __LINE__, "%s gdn_step%s o[%d,%d]: %g vs %g",
+                               cfg->name, use_prim ? "_prim" : "", h, j, actual_o, expect_o);
                 failed = 1;
             }
             for (int i = 0; i < S && !failed; i++) {
                 int si = (i * h_v + h) * S + j;
                 if (fabsf(hst[si] - hst_ref[si]) > cfg->tolerance * 6.0f) {
-                    ace_test_failf(__FILE__, __LINE__, "%s gdn_step state[%d,%d,%d]: %g vs %g",
-                                   cfg->name, i, h, j, hst[si], hst_ref[si]);
+                    ace_test_failf(__FILE__, __LINE__, "%s gdn_step%s state[%d,%d,%d]: %g vs %g",
+                                   cfg->name, use_prim ? "_prim" : "", i, h, j, hst[si], hst_ref[si]);
                     failed = 1;
                 }
             }
@@ -1068,6 +1087,29 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_matvec(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;
+
+    /* GDN (gated delta net): Qwen4 线性注意力状态更新核心。
+     * 放在 attention 之前：attention 的既有 Vulkan/shaderc 编译问题会让设备
+     * 提前退出，GDN 的覆盖不应被无关失败掩盖。
+     * step 覆盖两种 head 配对：0=Qwen4 grouped、1=GGUF modulo；
+     * conv（4-tap causal + SiLU + in-place shift）与 L2 norm 为前后处理。 */
+    rc = run_gdn_step(dev, cfg, 0, 0, 16);   /* legacy, Qwen4 grouped pairing */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_step(dev, cfg, 1, 0, 16);   /* legacy, GGUF modulo pairing */
+    if (rc != ACE_TEST_PASS) return rc;
+    /* k_gdn_step prim uses S=32 (a multiple of CB=32) so every block column
+     * is valid; real Qwen4 S=128 is likewise a multiple. */
+    rc = run_gdn_step(dev, cfg, 0, 1, 32);   /* prim, Qwen4 grouped pairing */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_step(dev, cfg, 1, 1, 32);   /* prim, GGUF modulo pairing */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_conv(dev, cfg);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_l2_norm(dev, cfg);
+    if (rc != ACE_TEST_PASS) return rc;
+    /* 便于只跑 GDN 覆盖：ACE_LLM_GDN_ONLY=1 ./bin/test_llm_kernels */
+    if (getenv("ACE_LLM_GDN_ONLY")) return ACE_TEST_PASS;
+
     rc = run_attention(dev, cfg, 8);   /* 短 KV */
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention(dev, cfg, 17);  /* 非对齐 KV，验证在线 softmax 稳健性 */
@@ -1089,16 +1131,7 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     rc = run_rope(dev, cfg, 1);
     if (rc != ACE_TEST_PASS) return rc;
 
-    /* GDN (gated delta net): Qwen4 线性注意力状态更新核心。
-     * step 覆盖两种 head 配对：0=Qwen4 grouped、1=GGUF modulo；
-     * conv（4-tap causal + SiLU + in-place shift）与 L2 norm 为前后处理。 */
-    rc = run_gdn_step(dev, cfg, 0);   /* Qwen4 grouped pairing */
-    if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_step(dev, cfg, 1);   /* GGUF modulo pairing */
-    if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_conv(dev, cfg);
-    if (rc != ACE_TEST_PASS) return rc;
-    return run_gdn_l2_norm(dev, cfg);
+    return ACE_TEST_PASS;
 }
 
 int main(void) {

@@ -530,6 +530,24 @@ static inline int ace_group_layout(const int* counts, int E, int* starts, int* s
     return acc;
 }
 
+/* GDN (gated delta net) step 语义原语 k_gdn_step 的块几何（五端一致）：
+ * 一个 block 处理一个 value head 的 CB=32 个连续列，S 行分 RG=8 行组，
+ * block=(RG,CB)=(8,32)=256 线程，每线程持 S/RG<=16 个 FP32 state 寄存器。
+ * grid=(h_v, ceil(S/CB))：BID_X=head，BID_Y=列块。使用端用
+ * ACE_SHARED(float, work, ACE_GDN_WORK) 声明 256 float 归约工作区。 */
+#define ACE_GDN_CB 32
+#define ACE_GDN_RG 8
+#define ACE_GDN_WORK (ACE_GDN_CB * ACE_GDN_RG)
+static inline ace_launch_config_t ace_launch_gdn_step(int h_v, int S) {
+    ace_launch_config_t cfg = {
+        .grid = {(size_t)h_v,
+                 (size_t)((S + ACE_GDN_CB - 1) / ACE_GDN_CB), 1},
+        .block = {ACE_GDN_CB, ACE_GDN_RG, 1},
+        .shared_mem = 0
+    };
+    return cfg;
+}
+
 /* 量化 GEMV 语义原语 k_gemv_q8 的块大小与启动配置：每个 block 计算一行输出。 */
 #define ACE_GEMV_Q8_BLOCK 256
 static inline ace_launch_config_t ace_launch_gemv_q8(int N) {
@@ -577,6 +595,14 @@ ACE_API void ace_cpu_gemm_tile(ace_dtype_t out_dtype, int in_dtype, const void* 
                                int M, int N, int K, int lda, int ldb, int ldc, int tb,
                                int bid_x, int bid_y, int lid, int bsize,
                                void* shared_a, void* shared_b);
+/* GDN step 语义原语：一个 block 处理一个 (head, 列块)，行组并行归约。
+ * 每次调用完成一个 (head, col) 的 sk 归约 + state 更新 + o 归约；
+ * 使用端按 BID_X=head、BID_Y=列块、LID_X=列内、LID_Y=行组 组织 block。 */
+ACE_API void ace_cpu_gdn_step(ace_dtype_t dtype,
+                              const void* q, const void* k, const void* v,
+                              const float* gate, const float* beta, float* state, void* o,
+                              int S, int h_k, int h_v, int pair_mode, float* work,
+                              int bid_x, int bid_y, int lid_x, int lid_y);
 
 /* CPU 量化 GEMV 原语（仅两个入口；act_dtype 为激活/输出类型，weight_dtype 为权重类型，
  * 可以是标量类型或 ACE_DTYPE_Q4_K / ACE_DTYPE_Q8_PACKED 等量化块类型）。 */
@@ -724,6 +750,13 @@ ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
         const char* _bp = (const char*)_acegB + (size_t)_e * (size_t)_acegK * (size_t)_acegN * _es; \
         k_gemm_tile(_acegA, _bp, _acegC, _lim, _acegN, _acegK, \
                     _acegLda, _acegLdb, _acegLdc, _acegTb, _acegInDtype); \
+    } \
+    /* ---- GDN step 语义原语：row-group 并行递推，实现位于 engine_cpu_ops.c ---- */ \
+    void k_gdn_step(const T* _q, const T* _k, const T* _v, \
+                    const float* _gate, const float* _beta, float* _state, T* _o, \
+                    int _S, int _hk, int _hv, int _pm, float* _work) { \
+        ace_cpu_gdn_step(_ace_dtype, _q, _k, _v, _gate, _beta, _state, _o, \
+                         _S, _hk, _hv, _pm, _work, BID_X, BID_Y, LID_X, LID_Y); \
     } \
     /* ---- 量化 GEMV 语义原语的 CPU 转发层 ---- \
      * 具体实现位于 src/core/engine_cpu_ops.c（按 dtype 参数分派）， \

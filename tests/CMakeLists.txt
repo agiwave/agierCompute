@@ -36,6 +36,7 @@ set_source_files_properties(
     bench_gemm.c
     bench_gemv_q8.c
     bench_gemv_q4k.c
+    bench_gdn_step.c
     benchmark.c
     PROPERTIES LANGUAGE CXX
 )
@@ -182,6 +183,14 @@ if(WIN32)
     target_link_libraries(bench_gemv_q4k PRIVATE ace_core)
 else()
     target_link_libraries(bench_gemv_q4k PRIVATE ace_core m)
+endif()
+
+# 9d. GDN step throughput benchmark (manual): legacy vs k_gdn_step primitive
+add_executable(bench_gdn_step bench_gdn_step.c)
+if(WIN32)
+    target_link_libraries(bench_gdn_step PRIVATE ace_core)
+else()
+    target_link_libraries(bench_gdn_step PRIVATE ace_core m)
 endif()
 
 # 10. Bandwidth benchmark (manual)

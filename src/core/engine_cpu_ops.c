@@ -9,6 +9,7 @@
 #include "ace.h"
 
 #include <stddef.h>
+#include <math.h>
 
 static float ace_cpu_load_elem(const void* base, size_t idx, ace_dtype_t dtype) {
     switch (dtype) {
@@ -310,4 +311,51 @@ ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
                                 void* y, int N, int K, int M,
                                 int row, int lid, int bsize, float* work) {
     cpu_gemv_quant_batch_impl(act_dtype, weight_dtype, x, w, y, N, K, M, row, lid, bsize, work);
+}
+
+/* ============================================================================
+ * GDN step 语义原语（CPU 参考实现，与 src/ace_gdn_dsl.h 数学语义一致）
+ *
+ * GPU DSL 用 row-group + 共享内存归约来降低每线程寄存器占用；CPU 参考后端
+ * 不追求该路径性能，改为「每列一个线程串行完成」：
+ *   - 只有 lid_y == 0 的线程工作，其余 row-group 线程直接返回；
+ *   - 不使用 work[] 与块内屏障，避免 OpenMP 跨 work-item 的共享内存竞态；
+ *   - 两遍扫描 state：先算 sk，再原地更新 state 并累加 readout。
+ *     第二遍写 state[i] 不会影响后续 i 的读取，因此无需本地副本。
+ * 这样的语义与 GPU DSL / 既有 llm_gdn_step 完全一致，且对任意 S 都成立。
+ * ============================================================================ */
+ACE_API void ace_cpu_gdn_step(ace_dtype_t dtype,
+                              const void* q, const void* k, const void* v,
+                              const float* gate, const float* beta, float* state, void* o,
+                              int S, int h_k, int h_v, int pair_mode, float* work,
+                              int bid_x, int bid_y, int lid_x, int lid_y) {
+    (void)work;
+    const int CB = 32;
+    int head = bid_x;
+    int col = bid_y * CB + lid_x;
+    if (head >= h_v || col >= S || lid_y != 0) return;
+
+    int qh = (pair_mode == 0) ? (head / (h_v / h_k)) : (head % h_k);
+    float g = expf(gate[head]);
+    float b = beta[head];
+
+    /* 第一遍：decay 后的 k·state 投影 */
+    float sk = 0.0f;
+    for (int i = 0; i < S; i++) {
+        float si = state[((size_t)i * h_v + head) * S + col];
+        sk += (si * g) * ace_cpu_load_elem(k, (size_t)qh * S + i, dtype);
+    }
+    float delta = (ace_cpu_load_elem(v, (size_t)head * S + col, dtype) - sk) * b;
+
+    /* 第二遍：rank-1 更新（原地在 state 中），并用更新后的 state 做 readout */
+    float ov = 0.0f;
+    for (int i = 0; i < S; i++) {
+        float kk = ace_cpu_load_elem(k, (size_t)qh * S + i, dtype);
+        size_t off = ((size_t)i * h_v + head) * S + col;
+        float si = state[off] * g + kk * delta;
+        state[off] = si;
+        ov += si * ace_cpu_load_elem(q, (size_t)qh * S + i, dtype);
+    }
+    ace_cpu_store_elem(o, (size_t)head * S + col, dtype,
+                       ov * (1.0f / sqrtf((float)S)));
 }

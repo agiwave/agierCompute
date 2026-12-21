@@ -254,6 +254,53 @@ GDN FLOAT16/OpenCL 由 `-inf` 变为正确值；`test_llm_kernels` FLOAT16/OpenC
 与 out_norm（rmsnorm*gamma*sigmoid/silu(z)）融合、每内核 launch bounds/寄存器上限、
 wave32/wave64 自适应。这些是 GDN 性能优化的下一层，当前算子提供正确的五端语义基线。
 
+## 3.6 GDN step 语义原语 `k_gdn_step`（v1.7.1）
+
+§3.5 的 `llm_gdn_step` 是自定义内核基线：每 work-item 持有 `float s[128]` 独占一整列。
+在 Qwen4 真实 `S=128` 下，CUDA/HIP 每线程 128 个 FP32 state 寄存器容易 spill，
+无法达到高速推理目标；而「一份源码五端」的自定义内核又无法为 gfx906 wave64 /
+CUDA wave32 / Vulkan subgroup 分别选择最优块几何。按用户授权，这类「自定义内核或
+扩展 AgierCompute 始终无法达标」的计算封装为 `k_xxx` 原语。
+
+使用端仍然是后端无关的一行：
+
+```cpp
+ACE_KERNEL(llm_gdn_step_prim,
+    void llm_gdn_step_prim(int S, int h_k, int h_v, int pair_mode,
+                           T* q, T* k, T* v, float* gate, float* beta,
+                           float* state, T* o) {
+        ACE_SHARED(float, work, 256);
+        k_gdn_step(q, k, v, gate, beta, state, o, S, h_k, h_v, pair_mode, work);
+    }
+)
+ace_launch_config_t cfg = ace_launch_gdn_step(h_v, S);   // grid=(h_v,ceil(S/CB)), block=(CB,RG)
+```
+
+实现要点：
+
+- **row-group 并行**：对齐 Strata `gdn_rec_cols_kernel`，`CB=32` 列/block、
+  `RG=8` 行组/block、`work[256]` 共享内存；每线程仅持 `S/RG ≤ 16` 个 state 寄存器。
+- **归约顺序**：各 row-group 写 `sk` 到 `work[rg*32+lx]` → 屏障 → 每 row-group
+  各自求和得到同一个 `delta`（去掉原「slot 0 广播 + 第二次屏障」）→ 更新 state 并
+  累加 `o` → 写 `work[rg*32+lx]` → 屏障 → rg=0 求和写出 `o * rsqrt(S)`。
+- **五端注入**：`src/ace_gdn_dsl.h` 定义 C 宏（CUDA/HIP/OpenCL）与 GLSL 宏（Vulkan），
+  由各 `*_type_utils.c` 注入生成代码前部；CPU 参考后端在 `engine_cpu_ops.c` 中改为
+  「每列一个 work-item 串行两遍扫描」，无屏障、无 `work[]`，消除 OpenMP 竞态。
+- **Vulkan 特化**：GLSL 宏必须用 `while(false)`（C 的 `while(0)` 在 GLSL 中不是 bool 条件）；
+  llvmpipe/softpipe/SwiftShader/lavapipe 等软件渲染器的共享内存归约在本机出现错误
+  state，自动切换为无屏障串行 DSL；硬件 Vulkan 设备继续使用 row-group 快路径。
+  使用端源码不变。
+
+**验证**：`ACE_LLM_GDN_ONLY=1 ./bin/test_llm_kernels` 24/24 通过，覆盖
+CPU/CUDA/OpenCL/4×Vulkan/HIP × FLOAT32/FLOAT16/BFLOAT16 × 两种 pairing + conv + l2。
+`bench_gdn_step` 在 Qwen4 geometry（`S=128 h_k=16 h_v=32`）下：
+HIP(gfx906) FP32 29.75→123.32 GB/s（约 4x）；Vulkan 硬件设备约 1.3~1.5x；
+CUDA 本机多次测量波动大（0.05~2 ms），暂不作稳定加速比结论。
+
+**附带修复**：Vulkan `f32_to_f16` 存在与 OpenCL 相同的无符号指数下溢回绕 bug，
+且 `f16_to_f32` 将 FP16 subnormal 一律返回 0；两者已修复，GDN FLOAT16/Vulkan
+由 `-inf` 转为正确值。
+
 ## 4. 建议的下一步顺序
 
 1. **量化家族补齐**：IQ4_XS/Q3_K/Q2_K 的反量化点积；Vulkan GLSL 同步 8 元素分块与
@@ -274,7 +321,8 @@ wave32/wave64 自适应。这些是 GDN 性能优化的下一层，当前算子�
    三者均 CPU/CUDA/OpenCL × FLOAT32/FLOAT16/BFLOAT16 全通过。
    待续：分块/共享内存版（长序列并行、wave64 归约 12 KV head）、KV fp8、prefill 多行分块。
 4. **运行时**：stream/event 异步 launch、graph、P2P 与外部 BLAS 解表接入。
-5. **GDN 性能深化**：✅ 已提供 delta-rule step / conv / L2 norm（§3.5）。继续做 chunked
-   scan（WY 表示 + cumsum 分块递推，切碎长 prefill 的 token 串行链）、ab gate 与 out_norm
-   融合、列块/共享内存版与 wave64 归约。
+5. **GDN 性能深化**：✅ 已提供 delta-rule step / conv / L2 norm（§3.5）与 row-group
+   共享内存版语义原语 `k_gdn_step`（§3.6）。继续做 chunked scan（WY 表示 + cumsum
+   分块递推，切碎长 prefill 的 token 串行链）、ab gate 与 out_norm 融合、
+   launch bounds/寄存器上限与 wave32/64 自适应。
 6. **每内核编译控制**：launch bounds/寄存器上限，避免 GDN 类内核 spill。

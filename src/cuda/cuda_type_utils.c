@@ -13,6 +13,7 @@
 #include "cuda_kernel_ops_table.h"
 #include "../ace_gemm_dsl.h"
 #include "../ace_gemv_dsl.h"
+#include "../ace_gdn_dsl.h"
 
 /* 原子操作前缀：T 为内核 dtype 别名，ATOMIC 为对应的原子内建函数 */
 static const char* CUDA_ATOMIC_PREFIX =
@@ -216,7 +217,8 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
                        strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
                        strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
                        strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
-                       strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C);
+                       strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C) +
+                       strlen(ACE_GDN_STEP_DSL);
     char* out = (char*)malloc(total_len);
 
     snprintf(out, total_len,
@@ -255,7 +257,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s%s%s%s%s%s%s%s%s%s"
+        "%s%s%s%s%s%s%s%s%s%s%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -276,6 +278,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         ACE_GEMV_Q5K_DSL_C,
         ACE_GEMV_Q6K_DSL_C,
         ACE_GEMV_QUANT_DSL_C,
+        ACE_GDN_STEP_DSL,
         name, strchr(src, '(')
     );
 

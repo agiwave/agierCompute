@@ -296,7 +296,26 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.7.0 (最新)
+### v1.7.1 (最新)
+- ✅ 新增 `k_gdn_step` 语义原语（五端统一，使用端一行调用）：row-group 并行
+  （CB=32/RG=8，block=256，`grid=(h_v,ceil(S/32))`），每线程 ≤16 个 state 寄存器，
+  `work[256]` 共享内存归约；去掉 delta 广播屏障，每 row-group 独立重算 delta。
+  `ace_launch_gdn_step(h_v,S)` 提供 2D 启动配置；CPU 参考后端改为无屏障串行列实现，
+  修复 OpenMP 竞态。DSL 注入覆盖 CUDA/HIP/OpenCL/Vulkan。
+- ✅ Vulkan：`ACE_GDN_STEP_DSL_VK` 的 `while(0)` 改为 GLSL 合法的 `while(false)`；
+  软件渲染器（llvmpipe/softpipe/SwiftShader/lavapipe）自动使用无屏障串行 DSL 变体，
+  硬件 Vulkan 保持 row-group 快路径。修复 `f32_to_f16` 无符号指数下溢回绕并补齐
+  `f16_to_f32` subnormal 处理，GDN FLOAT16/Vulkan 由 `-inf` 转为正确值。
+- ✅ 新增 `bench_gdn_step`：Qwen4 geometry `S=128 h_k=16 h_v=32`，对比 legacy 与 `k_gdn_step`。
+  HIP(gfx906) FP32 约 29.75→123.32 GB/s（~4x），Vulkan 硬件设备约 1.3~1.5x；
+  CUDA 本机多次测量波动大（0.05~2 ms），暂不作稳定加速比结论。
+- ✅ `test_llm_kernels` 的 GDN 用例前移到 attention 之前，避免既有 Vulkan attention
+  编译失败掩盖 GDN 覆盖；`ACE_LLM_GDN_ONLY=1` 下 24/24 全通过
+  （CPU/CUDA/OpenCL/4×Vulkan/HIP × FLOAT32/FLOAT16/BFLOAT16）。
+- ⚠️ `ctest` 仍为 15/20，5 项失败与 v1.7.0 基线完全一致（LLM/GEMM_GROUPED/GEMV_Q4K/Q5K/Q6K），
+  未新增回归；其中 LLM 失败来自既有 Vulkan attention 的 `acc[128]` 与 `int && bool` GLSL 编译错误。
+
+### v1.7.0
 - ✅ 新增 GDN（gated delta net）可移植核心算子（面向 Qwen4 线性注意力层）：
   `llm_gdn_step`（delta-rule 状态递推，列并行免 barrier，state `(i,h,j)` 布局，
   支持 Qwen4 grouped 与 GGUF modulo 两种 head 配对）、`llm_gdn_conv`（4-tap 因果 conv
