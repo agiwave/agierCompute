@@ -185,7 +185,7 @@ else()
     target_link_libraries(bench_gemv_q4k PRIVATE ace_core m)
 endif()
 
-# 9d. GDN step throughput benchmark (manual): legacy vs k_gdn_step primitive
+# 9d. GDN step throughput benchmark (manual): legacy vs builtin kernel
 add_executable(bench_gdn_step bench_gdn_step.c)
 if(WIN32)
     target_link_libraries(bench_gdn_step PRIVATE ace_core)

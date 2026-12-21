@@ -212,19 +212,6 @@ ACE_KERNEL(llm_rope,
     }
 )
 
-/* GDN step via the k_gdn_step semantic primitive (row-group + shared-memory
- * reduction, backend-specialized).  Use-side source stays one line, identical
- * on all five backends; correctness is checked against the same host reference
- * as llm_gdn_step. */
-ACE_KERNEL(llm_gdn_step_prim,
-    void llm_gdn_step_prim(int S, int h_k, int h_v, int pair_mode,
-                           T* q, T* k, T* v, float* gate, float* beta,
-                           float* state, T* o) {
-        ACE_SHARED(float, work, 256);
-        k_gdn_step(q, k, v, gate, beta, state, o, S, h_k, h_v, pair_mode, work);
-    }
-)
-
 /* GDN (gated delta net) single-token recurrence, transcribed from Strata's
  * gdn_step / gdn_rec (strata/kernels/gdn.hpp, src/prefill/kernels.cu).
  * This is the state-update core of Qwen4's linear-attention layers (36 of 48
@@ -900,11 +887,7 @@ static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode, i
     int aS = S, aHK = h_k, aHV = h_v, aPair = pair_mode;
     void* args[] = {&aS, &aHK, &aHV, &aPair, bq, bk, bv, bg, bb, bst, bo};
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
-    if (mode == 1) {
-        ace_launch_config_t cfgp = ace_launch_gdn_step(h_v, S);
-        ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_llm_gdn_step_prim(), cfg->dtype,
-                                         &cfgp, args, sizes, 11) == ACE_OK);
-    } else if (mode == 2) {
+    if (mode == 2) {
         /* 内置内核：inline 友好封装，使用者无需组 args / 区分设备 */
         ACE_TEST_CHECK(ace_builtin_gdn_step(dev, cfg->dtype, S, h_k, h_v, pair_mode,
                                             bq, bk, bv, bg, bb, bst, bo) == ACE_OK);
@@ -925,7 +908,7 @@ static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode, i
     for (int i = 0; i < h_k * S; i++) qf[i] = host_read(hq, i, cfg);
     for (int i = 0; i < h_k * S; i++) kf[i] = host_read(hk, i, cfg);
     for (int i = 0; i < h_v * S; i++) vf[i] = host_read(hv, i, cfg);
-    const char* mode_tag = (mode == 1) ? "_prim" : (mode == 2) ? "_builtin" :
+    const char* mode_tag = (mode == 2) ? "_builtin" :
                            (mode == 3) ? "_builtin_invoke" : "";
     float rsqrtS = 1.0f / sqrtf((float)S);
     int failed = 0;
@@ -1108,13 +1091,7 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gdn_step(dev, cfg, 1, 0, 16);   /* legacy, GGUF modulo pairing */
     if (rc != ACE_TEST_PASS) return rc;
-    /* k_gdn_step prim uses S=32 (a multiple of CB=32) so every block column
-     * is valid; real Qwen4 S=128 is likewise a multiple. */
-    rc = run_gdn_step(dev, cfg, 0, 1, 32);   /* prim, Qwen4 grouped pairing */
-    if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_step(dev, cfg, 1, 1, 32);   /* prim, GGUF modulo pairing */
-    if (rc != ACE_TEST_PASS) return rc;
-    /* 内置内核：所有后端都实现（CPU 为等价模拟），调用方不区分设备。
+    /* 重度路径统一走内置内核（所有后端都实现，CPU 为等价模拟，调用方不区分设备）。
      * S=128 覆盖 Qwen4 典型形状；S=160 覆盖 S>128 的通用路径。 */
     rc = run_gdn_step(dev, cfg, 0, 2, 128);  /* builtin inline wrapper, Qwen4 grouped */
     if (rc != ACE_TEST_PASS) return rc;

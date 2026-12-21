@@ -3,8 +3,8 @@
  * @brief Vulkan 后端内置高性能内核
  *
  * 内置内核由后端持有源码并注册，调用方通过同一 ACE_INVOKE / inline 封装使用，
- * 不区分设备。S<=128 走 row-group GDN DSL（软件渲染器自动切换为无屏障串行
- * 变体）；S>128 走一线程一列的通用路径，保证任意形状都有实现。
+ * 不区分设备。S<=128 走自包含的 row-group 共享内存归约路径（软件渲染器自动
+ * 切换为无屏障串行变体）；S>128 走一线程一列的通用路径，任意形状都有实现。
  */
 #include "vulkan_backend.h"
 
@@ -12,13 +12,53 @@
 
 #ifdef VULKAN_AVAILABLE
 
-static const char* VK_BUILTIN_GDN_STEP_DSL_SRC =
+static const char* VK_BUILTIN_GDN_STEP_ROWGROUP_SRC =
     "void builtin_gdn_step(int S, int h_k, int h_v, int pair_mode, \n"
     "                      T* q, T* k, T* v, \n"
     "                      float* gate, float* beta, \n"
     "                      float* state, T* o) { \n"
     "    ACE_SHARED(float, work, 256); \n"
-    "    k_gdn_step(q, k, v, gate, beta, state, o, S, h_k, h_v, pair_mode, work); \n"
+    "    int head = BID_X; \n"
+    "    int col = BID_Y * 32 + LID_X; \n"
+    "    int rg = LID_Y; \n"
+    "    int qh = (pair_mode == 0) ? (head / (h_v / h_k)) : (head % h_k); \n"
+    "    int rpg = (S + 7) / 8; \n"
+    "    float s[16]; \n"
+    "    for (int r = 0; r < 16; r++) { \n"
+    "        int i = rg * rpg + r; \n"
+    "        s[r] = (r < rpg && col < S && i < S) \n"
+    "            ? state[((i * h_v) + head) * S + col] : 0.0f; \n"
+    "    } \n"
+    "    float g = kexp(gate[head]); \n"
+    "    float b = beta[head]; \n"
+    "    float sk = 0.0f; \n"
+    "    for (int r = 0; r < rpg; r++) { \n"
+    "        int i = rg * rpg + r; \n"
+    "        if (col < S && i < S) \n"
+    "            sk += (s[r] * g) * k_to_float(k[qh * S + i]); \n"
+    "    } \n"
+    "    work[rg * 32 + LID_X] = sk; \n"
+    "    BARRIER(); \n"
+    "    float tot = 0.0f; \n"
+    "    for (int grp = 0; grp < 8; grp++) tot += work[grp * 32 + LID_X]; \n"
+    "    float d = (col < S) ? (k_to_float(v[head * S + col]) - tot) * b : 0.0f; \n"
+    "    float ov = 0.0f; \n"
+    "    for (int r = 0; r < rpg; r++) { \n"
+    "        int i = rg * rpg + r; \n"
+    "        if (col < S && i < S) { \n"
+    "            float kk = k_to_float(k[qh * S + i]); \n"
+    "            float si = s[r] * g + kk * d; \n"
+    "            state[((i * h_v) + head) * S + col] = si; \n"
+    "            ov += si * k_to_float(q[qh * S + i]); \n"
+    "        } \n"
+    "    } \n"
+    "    work[rg * 32 + LID_X] = ov; \n"
+    "    BARRIER(); \n"
+    "    if (rg == 0 && col < S) { \n"
+    "        float tot_o = 0.0f; \n"
+    "        for (int grp = 0; grp < 8; grp++) tot_o += work[grp * 32 + LID_X]; \n"
+    "        o[head * S + col] = k_from_float(tot_o * krsqrt((float)S)); \n"
+    "    } \n"
     "} \n";
 
 static const char* VK_BUILTIN_GDN_STEP_SERIAL_SRC =
@@ -60,17 +100,31 @@ ace_error_t vk_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
     if (S <= 0 || h_v <= 0) return ACE_ERROR_INVALID;
 
     int fast = (S <= 128);
+    /* 软件渲染器的共享内存归约不可靠：直接走无屏障串行通用路径。 */
+    vk_device_internal_t* d = (vk_device_internal_t*)dev;
+    const char* dname = (d && d->dev) ? d->dev->props.deviceName : "";
+    if (strstr(dname, "llvmpipe") || strstr(dname, "softpipe") ||
+        strstr(dname, "SwiftShader") || strstr(dname, "lavapipe")) {
+        fast = 0;
+    }
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
     def.id = fast ? -3001 : -3002;
     def.name = "builtin_gdn_step";
-    def.src = fast ? VK_BUILTIN_GDN_STEP_DSL_SRC : VK_BUILTIN_GDN_STEP_SERIAL_SRC;
+    def.src = fast ? VK_BUILTIN_GDN_STEP_ROWGROUP_SRC : VK_BUILTIN_GDN_STEP_SERIAL_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
-    ace_launch_config_t c = fast
-        ? ace_launch_gdn_step(h_v, S)
-        : ace_launch_1d((size_t)h_v * (size_t)S, 256);
+    ace_launch_config_t c;
+    if (fast) {
+        c = (ace_launch_config_t){
+            {(size_t)h_v, (size_t)((S + 31) / 32), 1},
+            {32, 8, 1},
+            0
+        };
+    } else {
+        c = ace_launch_1d((size_t)h_v * (size_t)S, 256);
+    }
 
     size_t arg_sizes[32];
     for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];

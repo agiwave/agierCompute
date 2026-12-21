@@ -256,6 +256,9 @@ wave32/wave64 自适应。这些是 GDN 性能优化的下一层，当前算子�
 
 ## 3.6 GDN step 语义原语 `k_gdn_step`（v1.7.1）
 
+> 注（v1.8.1）：`k_gdn_step` 原语已移除，重度路径统一由 §3.7 的
+> `builtin_gdn_step` 承担。以下保留为历史设计记录与选型依据。
+
 §3.5 的 `llm_gdn_step` 是自定义内核基线：每 work-item 持有 `float s[128]` 独占一整列。
 在 Qwen4 真实 `S=128` 下，CUDA/HIP 每线程 128 个 FP32 state 寄存器容易 spill，
 无法达到高速推理目标；而「一份源码五端」的自定义内核又无法为 gfx906 wave64 /
@@ -303,7 +306,7 @@ CUDA 本机多次测量波动大（0.05~2 ms），暂不作稳定加速比结论
 
 ## 3.7 后端内置内核 `builtin_gdn_step` 与静态编译（v1.8.0）
 
-`k_gdn_step` 原语仍受限于运行时编译（NVRTC/HIPRTC）与可移植 DSL 的表达能力。按用户
+此前 `k_gdn_step` 原语受限于运行时编译（NVRTC/HIPRTC）与可移植 DSL 的表达能力。按用户
 授权，进一步引入「后端内置高性能内核」机制：核心只定义内核名与分发，实现完全由各后端
 提供，允许后端使用静态编译（nvcc fatbin / hipcc hsaco）做高度优化。
 
@@ -329,26 +332,31 @@ ace_builtin_gdn_step(dev, dtype, S, h_k, h_v, pair_mode,
 
 **五端实现**：
 
-- CPU：`cpu_builtin_kernels.c` 按 (head, col) 调用 `ace_cpu_gdn_step` 做等价模拟。
+- CPU：`cpu_builtin_kernels.c` 直接实现等价语义模拟（不再依赖 core 侧函数）。
 - CUDA：`cuda_builtin_gdn_step.cu` 构建期由 nvcc `-fatbin` 编译为多架构 fatbin
   （sm_75/80/86/89/90 + compute_86），`cmake/bin2c.cmake` 转为 C 头嵌入 `libace_be_cuda.so`；
   运行时 `cuModuleLoadData` + `cuModuleGetFunction` + `cuLaunchKernel`，不经过 NVRTC。
 - HIP：`hip_builtin_gdn_step.cpp` 构建期由 hipcc `--genco` 编译为多架构 hsaco
   （gfx906/908/90a），同样嵌入 `libace_be_hip.so`，运行时 `hipModuleLoadData` +
   `hipModuleLaunchKernel`，不经过 HIPRTC。
-- OpenCL / Vulkan：S≤128 复用 row-group `k_gdn_step` DSL，S>128 使用串行源码；
-  Vulkan 软件渲染器自动走无屏障变体。两条源码使用不同缓存键避免冲突。
+- OpenCL / Vulkan：S≤128 使用后端内置的自包含 row-group 源码（不再依赖用户侧
+  原语），S>128 使用串行源码；Vulkan 软件渲染器自动走无屏障串行路径。
+  两条源码使用不同缓存键避免冲突。
 
-**内核几何**：与 `k_gdn_step` 一致的合并访存 row-group（block=(32,8)=256，
+**内核几何**：合并访存 row-group（block=(32,8)=256，
 `grid=(h_v, ceil(S/32))`，`work[256]` 共享内存归约），S≤128 每线程 16 个 state
 寄存器快速路径；S>128 两遍扫描通用路径，任意 S 都有实现。静态编译让循环展开与
 指令调度在构建期完成，这是内置内核相对运行时编译的主要收益。
 
 **验证**：`ACE_LLM_GDN_ONLY=1 ./bin/test_llm_kernels` 24/24 通过（新增 builtin inline
 封装 ×2 pairing、`ACE_INVOKE`、S=32/160）。`bench_gdn_step`（Qwen4 geometry）：
-CUDA FP32 339 GB/s vs `k_gdn_step` 114 GB/s（约 3x），HIP 152 vs 130 GB/s（约 1.17x），
+CUDA FP32 339 GB/s vs 原语 114 GB/s（约 3x），HIP 152 vs 130 GB/s（约 1.17x），
 OpenCL 与原语持平。`ACE_DEBUG_KERNEL=1` 确认 CUDA/HIP builtin 不再触发 NVRTC/HIPRTC 编译。
 `ctest` 仍为 15/20，5 项失败与既有基线一致。
+
+**原语移除（v1.8.1）**：既然 builtin 在所有后端都不慢于原语，且静态编译在 CUDA/HIP
+显著更快，`k_gdn_step` 原语（含 `ace_gdn_dsl.h`、`ace_launch_gdn_step`、core 侧
+`ace_cpu_gdn_step`）已全部删除，重度路径只保留 `builtin_gdn_step`。
 
 ## 4. 建议的下一步顺序
 
@@ -370,8 +378,8 @@ OpenCL 与原语持平。`ACE_DEBUG_KERNEL=1` 确认 CUDA/HIP builtin 不再触�
    三者均 CPU/CUDA/OpenCL × FLOAT32/FLOAT16/BFLOAT16 全通过。
    待续：分块/共享内存版（长序列并行、wave64 归约 12 KV head）、KV fp8、prefill 多行分块。
 4. **运行时**：stream/event 异步 launch、graph、P2P 与外部 BLAS 解表接入。
-5. **GDN 性能深化**：✅ 已提供 delta-rule step / conv / L2 norm（§3.5）与 row-group
-   共享内存版语义原语 `k_gdn_step`（§3.6）。继续做 chunked scan（WY 表示 + cumsum
+5. **GDN 性能深化**：✅ 已提供 delta-rule step / conv / L2 norm（§3.5），重度 step 已
+   统一为内置内核 `builtin_gdn_step`（§3.7）。继续做 chunked scan（WY 表示 + cumsum
    分块递推，切碎长 prefill 的 token 串行链）、ab gate 与 out_norm 融合、
    launch bounds/寄存器上限与 wave32/64 自适应。
 6. **每内核编译控制**：launch bounds/寄存器上限，避免 GDN 类内核 spill。

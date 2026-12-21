@@ -296,7 +296,19 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.0 (最新)
+### v1.8.1 (最新)
+- ✅ 重度性能瓶颈路径统一到 builtin：`builtin_gdn_step` 在 CUDA/HIP 上优于原语
+  `k_gdn_step`（静态编译），OpenCL/Vulkan 持平，保留 builtin 作为唯一重度实现。
+- ✅ 移除 `k_gdn_step` 语义原语：删除 `include/ace.h` 的 `k_gdn_step` /
+  `ace_launch_gdn_step` / `ACE_GDN_*`，删除 `src/ace_gdn_dsl.h` 及
+  CUDA/HIP/OpenCL/Vulkan 的 DSL 注入；测试与 benchmark 的原语路径同步移除。
+- ✅ 各端 builtin 实现自包含：CPU 模拟移入 `src/cpu/cpu_builtin_kernels.c` 并删除
+  core 侧 `ace_cpu_gdn_step`；OpenCL/Vulkan 内置 row-group（S≤128）与串行（S>128）
+  源码，Vulkan 软件渲染器自动走串行路径；CUDA/HIP 继续静态编译。
+- ✅ 验证：`ACE_LLM_GDN_ONLY=1 ./bin/test_llm_kernels` 24/24 通过；
+  `ctest` 15/20，5 项既有失败与基线一致。
+
+### v1.8.0
 - ✅ 新增后端内置高性能内核（built-in kernels）机制：核心只保留内核名表与
   `(backend, kernel_name)` 分发（`ace_builtin_kernel`），不持有任何实现源码；
   各后端在 `ace_backend_init_extra()` 中用内部接口 `ace_builtin_register()` 注册。

@@ -2,6 +2,23 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.1）
+
+- 重度性能瓶颈路径统一到 builtin：对比 `builtin_gdn_step` 与原语 `k_gdn_step`，
+  builtin 在 CUDA/HIP 上更快（静态编译 fatbin/hsaco）、OpenCL/Vulkan 持平，
+  因此保留性能最优的 builtin 实现方案。
+- 移除 `k_gdn_step` 重度语义原语：删除公共 `k_gdn_step` 宏、`ace_launch_gdn_step`
+  启动辅助、`ACE_GDN_*` 几何常量、`src/ace_gdn_dsl.h` 以及各端 DSL 注入；
+  测试/benchmark 中的原语对比路径同步删除（`bench_gdn_step` 只对比 legacy 与 builtin）。
+- 五端 builtin 实现完全自包含，core 不再持有任何内置内核计算源码：
+  - CPU：等价模拟实现移入 `src/cpu/cpu_builtin_kernels.c`，删除 core 侧
+    `ace_cpu_gdn_step`
+  - OpenCL / Vulkan：S≤128 row-group 源码与 S>128 串行源码均内置在后端
+    builtin 文件中；Vulkan 软件渲染器自动走无屏障串行路径
+  - CUDA / HIP：保持构建期静态编译多架构 fatbin / hsaco
+- 验证：`ACE_LLM_GDN_ONLY=1 ./bin/test_llm_kernels` 24/24 通过；
+  `ctest` 15/20，5 项失败与既有基线一致。
+
 ## 已完成（v1.8.0）
 
 - 新增「后端内置高性能内核（built-in kernels）」机制，用于 `k_xxx` 原语仍无法达标的高复杂度计算：

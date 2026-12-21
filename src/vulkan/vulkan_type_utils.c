@@ -16,7 +16,6 @@
 #include "vulkan_backend.h"
 #include "vulkan_kernel_ops_table.h"
 #include "../ace_gemv_dsl.h"
-#include "../ace_gdn_dsl.h"
 
 /* ============================================================================
  * 公共 API：GLSL 代码翻译
@@ -428,17 +427,6 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     (void)name;
     const dtype_info_t* type = vk_dtype_info(&dev->dtype_table, dtype);
 
-    /* Software Vulkan renderers misbehave on the row-group shared-memory
-     * reduction; use the serial GDN DSL for them.  Hardware devices keep the
-     * fast row-group form.  This is a backend-only specialization: the
-     * use-side k_gdn_step(...) source is identical everywhere. */
-    const char* gdn_dsl = ACE_GDN_STEP_DSL_VK;
-    const char* vk_name = (dev && dev->dev) ? dev->dev->props.deviceName : "";
-    if (strstr(vk_name, "llvmpipe") || strstr(vk_name, "softpipe") ||
-        strstr(vk_name, "SwiftShader") || strstr(vk_name, "lavapipe")) {
-        gdn_dsl = ACE_GDN_STEP_DSL_VK_SERIAL;
-    }
-
     /* 解析函数体 */
     const char* body_start = strchr(src, '{');
     const char* body_end = strrchr(src, '}');
@@ -650,7 +638,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(type->extensions) + strlen(type->type_def) + strlen(shared_decls) +
                  strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
-                 strlen(VK_GEMM_PREFIX) + strlen(ACE_GEMV_COMMON_DSL_GLSL) + strlen(ACE_GEMV_Q8_DSL_GLSL) + strlen(ACE_GEMV_Q4K_DSL_GLSL) + strlen(ACE_GEMV_Q4_0_DSL_GLSL) + strlen(ACE_GEMV_Q8_0_DSL_GLSL) + strlen(ACE_GEMV_Q5K_DSL_GLSL) + strlen(ACE_GEMV_Q6K_DSL_GLSL) + strlen(ACE_GEMV_QUANT_DSL_GLSL) + strlen(gdn_dsl);
+                 strlen(VK_GEMM_PREFIX) + strlen(ACE_GEMV_COMMON_DSL_GLSL) + strlen(ACE_GEMV_Q8_DSL_GLSL) + strlen(ACE_GEMV_Q4K_DSL_GLSL) + strlen(ACE_GEMV_Q4_0_DSL_GLSL) + strlen(ACE_GEMV_Q8_0_DSL_GLSL) + strlen(ACE_GEMV_Q5K_DSL_GLSL) + strlen(ACE_GEMV_Q6K_DSL_GLSL) + strlen(ACE_GEMV_QUANT_DSL_GLSL);
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
@@ -668,7 +656,6 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s" /* ACE_GEMV_Q5K_DSL_GLSL */
         "%s" /* ACE_GEMV_Q6K_DSL_GLSL */
         "%s" /* ACE_GEMV_QUANT_DSL_GLSL */
-        "%s" /* GDN DSL */
         "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n"
         "#define T %s\n" /* type->name */
         "%s" /* type->type_def */
@@ -744,7 +731,6 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         ACE_GEMV_Q5K_DSL_GLSL,
         ACE_GEMV_Q6K_DSL_GLSL,
         ACE_GEMV_QUANT_DSL_GLSL,
-        gdn_dsl,
         type->name,
         type->type_def,
         buffers,

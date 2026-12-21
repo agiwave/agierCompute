@@ -2,7 +2,7 @@
  * @file hip_builtin_gdn_step.cpp
  * @brief HIP 后端内置 GDN step 内核（构建期 hipcc 静态编译为 hsaco）
  *
- * 几何与 k_gdn_step 原语一致：block=(32,8)=256 线程，threadIdx.x 为 32 列
+ * 几何为合并访存 row-group：block=(32,8)=256 线程，threadIdx.x 为 32 列
  * 连续列（状态读写合并），threadIdx.y 为 8 个 row-group，每线程持 S/8 行
  * state 寄存器，经 LDS 做跨 row-group 归约。S<=128 寄存器快速路径；S>128
  * 两遍扫描通用路径。构建期静态编译为多架构 hsaco 嵌入后端库，运行时不走

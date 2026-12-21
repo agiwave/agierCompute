@@ -109,13 +109,6 @@ ACE_API ace_error_t ace_builtin_register(const char* backend_name,
                                          const char* kernel_name,
                                          ace_builtin_launch_fn_t fn);
 
-/* CPU 参考原语：供 CPU 后端的 builtin 模拟实现复用（定义在 engine_cpu_ops.c）。 */
-ACE_API void ace_cpu_gdn_step(ace_dtype_t dtype,
-                              const void* q, const void* k, const void* v,
-                              const float* gate, const float* beta, float* state, void* o,
-                              int S, int h_k, int h_v, int pair_mode, float* work,
-                              int bid_x, int bid_y, int lid_x, int lid_y);
-
 /* 内核缓存键计算：核心 id、dtype 与编译配置共同决定唯一编译产物。
  * 不同编译配置必须产生不同键，避免命中错误特化的缓存。
  * 返回值可直接用于后端缓存桶哈希（% CACHE_SIZE）与条目比较。 */
