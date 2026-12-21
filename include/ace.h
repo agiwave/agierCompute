@@ -510,6 +510,26 @@ static inline ace_launch_config_t ace_launch_gemm(int M, int N) {
     return cfg;
 }
 
+/* MoE 分组 GEMM 的启动配置：M_padded 为按 ACE_GEMM_TILE_M 对齐后的总行数。
+ * 网格与稠密 GEMM 一致，使 BID_Y 恰好是全局 M tile 索引。 */
+static inline ace_launch_config_t ace_launch_gemm_grouped(int M_padded, int N) {
+    return ace_launch_gemm(M_padded, N);
+}
+
+/* 由每专家实际 token 数生成按 tile 对齐的 group_start/group_size。
+ * 返回对齐后的总行数（用于启动配置与缓冲区分配）。 */
+static inline int ace_group_layout(const int* counts, int E, int* starts, int* sizes) {
+    int acc = 0;
+    for (int e = 0; e < E; e++) {
+        starts[e] = acc;
+        int c = counts[e] > 0 ? counts[e] : 0;
+        int aligned = ((c + ACE_GEMM_TILE_M - 1) / ACE_GEMM_TILE_M) * ACE_GEMM_TILE_M;
+        sizes[e] = aligned;
+        acc += aligned;
+    }
+    return acc;
+}
+
 /* 量化 GEMV 语义原语 k_gemv_q8 的块大小与启动配置：每个 block 计算一行输出。 */
 #define ACE_GEMV_Q8_BLOCK 256
 static inline ace_launch_config_t ace_launch_gemv_q8(int N) {
@@ -685,6 +705,25 @@ ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
         ace_cpu_gemm_tile(_ace_dtype, _acegInDtype, _acegA, _acegB, _acegC, _acegM, _acegN, _acegK, \
                           _acegLda, _acegLdb, _acegLdc, _acegTb, \
                           BID_X, BID_Y, LID, BSIZE, _acegAs, _acegBs); \
+    } \
+    /* ---- MoE 分组 GEMM：复用 k_gemm_tile，按 BID_Y 查专家并给 B 加偏移 ---- */ \
+    void k_gemm_grouped(const void* _acegA, const void* _acegB, T* _acegC, \
+                        int _acegN, int _acegK, int _acegE, \
+                        const int* _acegG, const int* _acegGS, \
+                        int _acegLda, int _acegLdb, int _acegLdc, \
+                        int _acegTb, int _acegInDtype) { \
+        int _t = BID_Y * ACE_GEMM_TILE_M; \
+        int _e = 0; \
+        for (int _i = 0; _i < _acegE; _i++) { \
+            if (_t >= _acegG[_i] && _t < _acegG[_i] + _acegGS[_i]) { _e = _i; break; } \
+        } \
+        int _me = _acegG[_e] + _acegGS[_e]; \
+        int _lim = _t + ACE_GEMM_TILE_M; if (_lim > _me) _lim = _me; \
+        if (_lim <= _t) return; \
+        size_t _es = _acegInDtype ? 1u : sizeof(T); \
+        const char* _bp = (const char*)_acegB + (size_t)_e * (size_t)_acegK * (size_t)_acegN * _es; \
+        k_gemm_tile(_acegA, _bp, _acegC, _lim, _acegN, _acegK, \
+                    _acegLda, _acegLdb, _acegLdc, _acegTb, _acegInDtype); \
     } \
     /* ---- 量化 GEMV 语义原语的 CPU 转发层 ---- \
      * 具体实现位于 src/core/engine_cpu_ops.c（按 dtype 参数分派）， \

@@ -21,7 +21,7 @@ Strata 的关键手段：量化权重 Q8_0/Q4_K/IQ4_XS/Q6_K/Q3_K、int8 专家 G
 | Strata 热点/需求 | Strata 做法 | AgierCompute 现状 | 差距与优先级 |
 |------------------|-------------|-------------------|--------------|
 | Decode Q8/Q4 专家 GEMV | Q8_0/Q4_K 权重打包、共享内存复用激活、多行/块 | 已覆盖 Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED：同一份 DSL 生成五端内核；8 元素分块、每 wave 4 行共享激活、small-M 每 wave 2 行共享激活；NVIDIA 实测见 §3.2 | **P1**：IQ4_XS/Q3_K/Q2_K；Vulkan GLSL 同步 8 元素分块与子组归约；MoE 分组 GEMM |
-| Prefill MoE `gate/up` GEMM | int8 分块点积（tile 自动选择）、按专家分组 | 稠密 `k_gemm_tile`；CUDA sm_61+ INT8 输入已自动走 `__dp4a` 专用路径（使用端源码不变，见 §3.3）；HIP 仍走通用标量路径 | **P0**：HIP `v_dot4_i32_i8`、分组/MoE GEMM（专家偏移、变长 M）、权重/激活缩放与反量化加载 |
+| Prefill MoE `gate/up` GEMM | int8 分块点积（tile 自动选择）、按专家分组 | 稠密 `k_gemm_tile`；CUDA sm_61+ INT8 自动走 `__dp4a`（§3.3）；新增 `k_gemm_grouped` 支持专家偏移/变长 M（§3.4）；HIP 仍走通用标量路径 | **P0**：HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、专家 tile 自动选择 |
 | 注意力 QSA/MLA | 专用 query swizzle、wave64 reduce12、split-K、KV int8 | 有 `k_reduce_sum/max/min`、warp 原语、`kexp`，无注意力模板/在线 softmax 原语 | **P0**：在线 softmax/行最大值与归一化原语、KV int8/fp8 读取与反量化、causal/sliding-window mask、flash-attention 可移植内核模板 |
 | GDN / 状态更新 | 高 VGPR 内核、融合 conv/commit、PP/HEAD 调优 | 通用内核写法；无每内核寄存器/occupancy 控制 | **P1**：每内核编译配置支持 `__launch_bounds__`/maxrregcount；GDN/conv 相关融合原语或示例；wave32/wave64 自适应 |
 | 混合精度与 epilogue | FP16/BF16 输入、FP32 累加、按需融合 bias/SiLU/量化 | `k_gemm_tile`/`k_gemv_q8` 输出类型等于输入 `T`；已有 `k_to_float/k_from_float` 可手写融合 | **P1**：混合输入/输出 dtype；bias/SiLU/RMSNorm/RoPE/dequant 等 epilogue 融合辅助 |
@@ -173,12 +173,46 @@ M=8 约 5.7→8.0 GB/s（FLOAT32）。Q8_PACKED 旧基准约 33 GB/s，Q4_K 路�
 `test_gemm_int8` 在 dp4a 与回退路径下均 6/6 通过（FLOAT32/FLOAT16/BFLOAT16 输出 × CPU/CUDA），
 `test_gemm`、`test_dtype` 回归无变化。
 
+## 3.4 MoE 分组 GEMM `k_gemm_grouped`（v1.4）
+
+新增可移植语义原语 `k_gemm_grouped`，使用端仍是一份 `ACE_KERNEL` 源码：
+
+```cpp
+ACE_KERNEL(gemm_grouped,
+    void gemm_grouped(int N, int K, int E, signed char* A, signed char* B, T* C,
+                      const int* G, const int* GS,
+                      int lda, int ldb, int ldc, int tb) {
+        k_gemm_grouped(A, B, C, N, K, E, G, GS, lda, ldb, ldc, tb, 1);
+    }
+)
+```
+
+设计要点：**不新写 GEMM 内核**，复用已验证的 `k_gemm_tile`，因此自动继承各后端优化
+（含 CUDA sm_61+ dp4a 与 Vulkan 共享内存分块）。
+
+- 约定 host 侧先按 `ACE_GEMM_TILE_M`(64) 对齐每个专家的 token 范围，
+  `ace_group_layout(counts, E, starts, sizes)` 生成 `G`/`GS`；启动用
+  `ace_launch_gemm_grouped(M_padded, N)`，使 `BID_Y` 恰为全局 M tile 索引。
+- 内核侧只需线性查表得到所属专家 `e`，把 B 基址加 `e*K*N` 元素、把 M 上限设为该专家
+  的全局结束行，再调用 `k_gemm_tile`；越界 tile 自然跳过。
+- 五端接入：CUDA/HIP/OpenCL 注入 C 宏；OpenCL 用裸展开变体以满足 `__local` 必须声明在
+  内核最外层作用域的约束；Vulkan 用 GLSL 版本（`k_gemm_tile_off` 增加 B 偏移参数，
+  原 `k_gemm_tile` 接口以转发宏保持不变）。
+- 修复 CPU 后端共享内存检测：`cpu_backend.c` 原本只识别源码中的 `k_gemm_tile(`，
+  分组内核需同样识别 `k_gemm_grouped(`，否则块级共享内存不分配、`k_gemm_tile` 提前返回。
+
+验证：`test_gemm_grouped` 覆盖 4 专家变长 token、单专家跨 2 tile、单专家退化稠密三种布局
+× FLOAT32/FLOAT16/BFLOAT16 输出 × CPU/CUDA，6/6 通过；`test_gemm`/`test_gemm_int8`/
+`test_dtype`/`test_kernel`/`test_portability` 回归无变化。Vulkan 侧仅完成代码接入，
+本机未构建 Vulkan 后端，尚未实测。
+
 ## 4. 建议的下一步顺序
 
 1. **量化家族补齐**：IQ4_XS/Q3_K/Q2_K 的反量化点积；Vulkan GLSL 同步 8 元素分块与
    子组归约；MoE 分组 GEMM。
-2. **INT8/MoE 分组 GEMM**：CUDA `dp4a` 已完成；继续在 `k_gemm_tile` 基础上增加分组偏移与
-   专家调度，HIP 用 `v_dot4_i32_i8`，进一步评估 CUDA INT8 Tensor Core / `mma`。
+2. **INT8/MoE 分组 GEMM**：CUDA `dp4a` 与 `k_gemm_grouped`（专家偏移/变长 M）已完成；
+   继续补 HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、tile 按实际专家 token 数动态分配
+   （当前固定 64 对齐），并评估 CUDA INT8 Tensor Core / `mma`。
 3. **注意力模板**：基于已有归约/指数原语提供可移植 flash-attention / QSA 写法，
    支持 int8 KV 与窗口掩码。
 4. **运行时**：stream/event 异步 launch、graph、P2P 与外部 BLAS 解表接入。

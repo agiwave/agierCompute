@@ -351,7 +351,7 @@ static const char* VK_WAVE_PREFIX =
  * 64x64 输出块，256 线程，4x4 寄存器块；A/B 分块装入 shared 内存（B 行步长 72 减少 bank 冲突），
  * 屏障使用 ace_barrier()。shared 声明由翻译器在检测到 k_gemm_tile( 时注入。 */
 static const char* VK_GEMM_PREFIX =
-    "#define k_gemm_tile(A_, B_, C_, M_, N_, K_, lda_, ldb_, ldc_, tb_, in_dtype_) do { \\\n"
+    "#define k_gemm_tile_off(A_, B_, C_, M_, N_, K_, lda_, ldb_, ldc_, tb_, in_dtype_, BOFF_) do { \\\n"
     "    int _acegM = int(M_); int _acegN = int(N_); int _acegK = int(K_); \\\n"
     "    int _acegLda = int(lda_); int _acegLdb = int(ldb_); int _acegLdc = int(ldc_); \\\n"
     "    int _acegTb = int(tb_); \\\n"
@@ -373,7 +373,7 @@ static const char* VK_GEMM_PREFIX =
     "                int _acegcn = _acegix >> 4; int _acegrk = _acegix & 15; \\\n"
     "                int _aceggk = _acegk0 + _acegrk; int _aceggn = _acegBn + _acegcn; \\\n"
     "                T _acegv = K_ZERO; \\\n"
-    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (in_dtype_ == 0) ? (B_)[_aceggn * _acegLdb + _aceggk] : k_from_float(float((B_)[_aceggn * _acegLdb + _aceggk])); \\\n"
+    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (in_dtype_ == 0) ? (B_)[(BOFF_) + _aceggn * _acegLdb + _aceggk] : k_from_float(float((B_)[(BOFF_) + _aceggn * _acegLdb + _aceggk])); \\\n"
     "                _acegBs[_acegrk * 72 + _acegcn] = _acegv; \\\n"
     "            } \\\n"
     "        } else { \\\n"
@@ -382,7 +382,7 @@ static const char* VK_GEMM_PREFIX =
     "                int _acegrk = _acegix >> 6; int _acegcn = _acegix & 63; \\\n"
     "                int _aceggk = _acegk0 + _acegrk; int _aceggn = _acegBn + _acegcn; \\\n"
     "                T _acegv = K_ZERO; \\\n"
-    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (in_dtype_ == 0) ? (B_)[_aceggk * _acegLdb + _aceggn] : k_from_float(float((B_)[_aceggk * _acegLdb + _aceggn])); \\\n"
+    "                if (_aceggk < _acegK && _aceggn < _acegN) _acegv = (in_dtype_ == 0) ? (B_)[(BOFF_) + _aceggk * _acegLdb + _aceggn] : k_from_float(float((B_)[(BOFF_) + _aceggk * _acegLdb + _aceggn])); \\\n"
     "                _acegBs[_acegrk * 72 + _acegcn] = _acegv; \\\n"
     "            } \\\n"
     "        } \\\n"
@@ -405,6 +405,21 @@ static const char* VK_GEMM_PREFIX =
     "            if (_aceggm < _acegM && _aceggn < _acegN) \\\n"
     "                (C_)[_aceggm * _acegLdc + _aceggn] = k_from_float(_acegAcc[_acegi][_acegj]); \\\n"
     "        } \\\n"
+    "} while(false)\n"
+    /* 原有稠密 GEMM 接口保持不变，仅把 B 偏移设为 0 */
+    "#define k_gemm_tile(A_, B_, C_, M_, N_, K_, lda_, ldb_, ldc_, tb_, in_dtype_) \\\n"
+    "    k_gemm_tile_off(A_, B_, C_, M_, N_, K_, lda_, ldb_, ldc_, tb_, in_dtype_, 0)\n"
+    /* MoE 分组 GEMM：按 BID_Y 查专家，B 基址加 e*K*N */
+    "#define k_gemm_grouped(A_, B_, C_, N_, K_, E_, G_, GS_, lda_, ldb_, ldc_, tb_, dt_) do { \\\n"
+    "    int _acegt = BID_Y * 64; \\\n"
+    "    int _acege = 0; \\\n"
+    "    for (int _acegi = 0; _acegi < int(E_); _acegi++) { \\\n"
+    "        if (_acegt >= (G_)[_acegi] && _acegt < (G_)[_acegi] + (GS_)[_acegi]) { _acege = _acegi; break; } \\\n"
+    "    } \\\n"
+    "    int _acegme = (G_)[_acege] + (GS_)[_acege]; \\\n"
+    "    int _acegmlim = _acegt + 64; if (_acegmlim > _acegme) _acegmlim = _acegme; \\\n"
+    "    k_gemm_tile_off((A_), (B_), (C_), _acegmlim, (N_), (K_), (lda_), (ldb_), (ldc_), (tb_), (dt_), \\\n"
+    "                    _acege * int(K_) * int(N_)); \\\n"
     "} while(false)\n";
 
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
@@ -566,7 +581,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     }
     char shared_decls[4096];
     hoist_shared_decls(body, shared_decls, sizeof(shared_decls));
-    if (strstr(body, "k_gemm_tile(")) {
+    if (strstr(body, "k_gemm_tile(") || strstr(body, "k_gemm_grouped(")) {
         size_t sd_len = strlen(shared_decls);
         snprintf(shared_decls + sd_len, sizeof(shared_decls) - sd_len,
                  "shared T _acegAs[64 * 16];\nshared T _acegBs[16 * 72];\n");

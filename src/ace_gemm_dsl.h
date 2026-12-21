@@ -27,6 +27,32 @@
 #ifndef ACE_GEMM_DSL_H
 #define ACE_GEMM_DSL_H
 
+/* MoE 分组 GEMM 外层语义宏（五端共用）。
+ *
+ * 约定：每个专家的 token 范围按 ACE_GEMM_TILE_M(=64) 对齐；group_start[e] /
+ * group_size[e] 为对齐后的全局行范围。启动网格与稠密 GEMM 相同：BID_Y 即全局
+ * M tile 索引，因此本宏只需查出该 tile 属于哪个专家，把 B 基址加 e*K*N 元素
+ * 偏移，再把 M 上限设为该专家的全局结束行，其余完全复用 k_gemm_tile。
+ * 这样分组 GEMM 自动继承各后端已有的 GEMM 优化（含 CUDA sm_61+ 的 dp4a 路径），
+ * 使用端仍是一份 ACE_KERNEL 源码。
+ *
+ * 参数：A[M,K] 已按专家分组排序；B 为 E 个专家权重按 K*N 元素连续存放；
+ * C[M,N]；E 专家数；G/GS 长度 E 的 int 数组（起始行/行数）；tb 为 B 布局。 */
+static const char* ACE_GEMM_GROUPED_DSL =
+    "#define k_gemm_grouped(A_, B_, C_, N_, K_, E_, G_, GS_, lda_, ldb_, ldc_, tb_, dt_) do { \\\n"
+    "    int _acegt = BID_Y * 64; \\\n"
+    "    int _acege = 0; \\\n"
+    "    for (int _acegi = 0; _acegi < (int)(E_); _acegi++) { \\\n"
+    "        if (_acegt >= (G_)[_acegi] && _acegt < (G_)[_acegi] + (GS_)[_acegi]) { _acege = _acegi; break; } \\\n"
+    "    } \\\n"
+    "    int _acegme = (G_)[_acege] + (GS_)[_acege]; \\\n"
+    "    int _acegmlim = _acegt + 64; if (_acegmlim > _acegme) _acegmlim = _acegme; \\\n"
+    "    if (_acegmlim > _acegt) { \\\n"
+    "        k_gemm_tile((A_), ((B_) + (size_t)_acege * (size_t)(K_) * (size_t)(N_)), (C_), \\\n"
+    "                    _acegmlim, (N_), (K_), (lda_), (ldb_), (ldc_), (tb_), (dt_)); \\\n"
+    "    } \\\n"
+    "} while(0)\n";
+
 static const char* ACE_GEMM_DSL_GPU =
     "#define k_gemm_tile(A_, B_, C_, M_, N_, K_, lda_, ldb_, ldc_, tb_, in_dtype_) \\\n"
     "    ACE_GEMM_OPEN \\\n"
@@ -178,6 +204,20 @@ static const char* ACE_GEMM_DSL_CUDA_I8 =
     "                _acegC[_aceggm * _acegLdc + _aceggn] = k_from_float((float)_acegAcc[_acegi][_acegj]); \\\n"
     "        } \\\n"
     "} while(0)\n";
+
+/* OpenCL 变体：ACE_GEMM_DSL_GPU 的 __local 声明必须在内核最外层作用域，
+ * 因此不引入 do{}while / if 块；越界 tile 由 k_gemm_tile 内部的 M 检查自然跳过。 */
+static const char* ACE_GEMM_GROUPED_DSL_OCL =
+    "#define k_gemm_grouped(A_, B_, C_, N_, K_, E_, G_, GS_, lda_, ldb_, ldc_, tb_, dt_) \\\n"
+    "    int _acegt = BID_Y * 64; \\\n"
+    "    int _acege = 0; \\\n"
+    "    for (int _acegi = 0; _acegi < (int)(E_); _acegi++) { \\\n"
+    "        if (_acegt >= (G_)[_acegi] && _acegt < (G_)[_acegi] + (GS_)[_acegi]) { _acege = _acegi; break; } \\\n"
+    "    } \\\n"
+    "    int _acegme = (G_)[_acege] + (GS_)[_acege]; \\\n"
+    "    int _acegmlim = _acegt + 64; if (_acegmlim > _acegme) _acegmlim = _acegme; \\\n"
+    "    k_gemm_tile((A_), ((B_) + (size_t)_acege * (size_t)(K_) * (size_t)(N_)), (C_), \\\n"
+    "                _acegmlim, (N_), (K_), (lda_), (ldb_), (ldc_), (tb_), (dt_))\n";
 
 
 /* HIP + FLOAT16 专用路径：使用 gfx906 的 v_dot2_f32_f16 指令（半精度点积，

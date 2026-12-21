@@ -165,6 +165,7 @@
 - `Portability_Test`：120/120 通过（warp/atomic/块归约/前缀扫描 × 8 设备）
 - `GEMM_Test`：24/24 通过（`k_gemm_tile` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMM_INT8_Test`：24/24 通过（INT8 输入 × 输出 FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
+- `GEMM_GROUPED_Test`：24/24 通过（`k_gemm_grouped` MoE 分组 GEMM × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMV_Q8_Test`：24/24 通过（`k_gemv_q8` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMV_Q4K_Test`：24/24 通过（`k_gemv_quant` / `k_gemv_q4k` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMV_Q5K_Test`：24/24 通过（Q5_K 原生 K 量化 GEMV × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
@@ -307,6 +308,9 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ 新增 `tests/test_gemv_q5k.c` / `test_gemv_q6k.c` / `test_gemv_q4_0.c` / `test_gemv_q8_0.c` 与 `tests/lib/ace_bench.h` 可移植计时器
 - ✅ CUDA sm_61+ INT8 GEMM 自动选 `__dp4a` 专用 DSL（使用端一份源码不变）：512×4096×4096 从 666.94 提升到 941.15 GFLOPS（+41.1%）；`ACE_DISABLE_DP4A=1` 可回退对比
 - ✅ `bench_gemm` 新增 INT8→FLOAT32 用例与时间驱动预热/测量；`total_len` 改为按实际选中的 GEMM DSL 计算，避免缓冲区长度不匹配
+- ✅ 新增可移植 MoE 分组 GEMM `k_gemm_grouped`：复用 `k_gemm_tile`（自动继承 dp4a/Wmma 等后端优化），
+  `ace_group_layout` 按 64 对齐专家 token，`ace_launch_gemm_grouped` 启动；五端注入（OpenCL 裸展开变体、Vulkan `k_gemm_tile_off`）；
+  修复 CPU 后端共享内存检测未识别 `k_gemm_grouped(` 导致结果全 0 的问题；`test_gemm_grouped` 6/6 通过
 - 🔧 待办：Vulkan GLSL 量化 GEMV 仍为逐元素 grid-stride，需同步 8 元素分块与子组归约；OpenCL `k_gemm_tile` 地址空间编译错误待修
 
 ### v1.3.0

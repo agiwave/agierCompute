@@ -230,6 +230,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
                        strlen(type->name) + strlen(OCL_ATOMIC_PREFIX) +
                        strlen(dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK) +
                        strlen(OCL_GEMM_PREFIX) + strlen(ACE_GEMM_DSL_GPU) +
+                       strlen(ACE_GEMM_GROUPED_DSL_OCL) +
                        strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
                        strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
                        strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
@@ -272,7 +273,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
         "#define ACE_SHARED(type, name, count) __local type name[count]\n"
-        "%s%s%s%s%s%s%s%s%s%s%s%s",
+        "%s%s%s%s%s%s%s%s%s%s%s%s%s",
         type->extension,
         type->k_zero,
         type->k_one,
@@ -283,6 +284,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
         OCL_GEMM_PREFIX,
         ACE_GEMM_DSL_GPU,
+        ACE_GEMM_GROUPED_DSL_OCL,
         ACE_GEMV_COMMON_DSL_C,
         ACE_GEMV_Q8_DSL_C,
         ACE_GEMV_Q4K_DSL_C,

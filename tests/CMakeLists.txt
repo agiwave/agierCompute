@@ -26,6 +26,7 @@ set_source_files_properties(
     test_portability.c
     test_gemm.c
     test_gemm_int8.c
+    test_gemm_grouped.c
     test_gemv_q8.c
     test_gemv_q4k.c
     test_gemv_q4_0.c
@@ -101,6 +102,14 @@ if(WIN32)
     target_link_libraries(test_gemm_int8 PRIVATE ace_core ace_test)
 else()
     target_link_libraries(test_gemm_int8 PRIVATE ace_core ace_test m)
+endif()
+
+# 8d. Portable MoE grouped GEMM (compiled as C++)
+add_executable(test_gemm_grouped test_gemm_grouped.c)
+if(WIN32)
+    target_link_libraries(test_gemm_grouped PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_gemm_grouped PRIVATE ace_core ace_test m)
 endif()
 
 # 8b. Portable quantized Q8 GEMV (compiled as C++)
@@ -210,7 +219,10 @@ set_tests_properties(Portability_Test PROPERTIES LABELS "Core;Portability" TIMEO
 
 add_test(NAME GEMM_Test COMMAND test_gemm)
 add_test(NAME GEMM_INT8_Test COMMAND test_gemm_int8)
+add_test(NAME GEMM_GROUPED_Test COMMAND test_gemm_grouped)
 set_tests_properties(GEMM_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
+set_tests_properties(GEMM_INT8_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
+set_tests_properties(GEMM_GROUPED_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 
 add_test(NAME GEMV_Q8_Test COMMAND test_gemv_q8)
 set_tests_properties(GEMV_Q8_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)

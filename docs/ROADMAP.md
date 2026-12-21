@@ -20,7 +20,11 @@
   int32 累加，内层 4 次 `__dp4a` 替代 16 次 FFMA；使用端 `k_gemm_tile(..., 1)` 一份源码不变
   - 512×4096×4096 tb=1 从 666.94 提升到 941.15 GFLOPS（+41.1%）；`ACE_DISABLE_DP4A=1` 可回退 A/B
   - `bench_gemm` 新增 INT8→FLOAT32 用例；`test_gemm_int8` 在两条路径下均 6/6 通过
-- `docs/STRATA_QWEN4_GAP.md` 新增 3.2 节（原生量化家族与 8 元素多行 GEMV）与 3.3 节（CUDA INT8 dp4a GEMM）及实测数据
+- 新增可移植 MoE 分组 GEMM `k_gemm_grouped`：复用 `k_gemm_tile` 自动继承各后端优化，
+  host 侧 `ace_group_layout` 按 64 对齐专家 token、`ace_launch_gemm_grouped` 启动；
+  设备侧按 `BID_Y` 查专家并给 B 加 `e*K*N` 偏移；五端注入（OpenCL 裸展开、Vulkan `k_gemm_tile_off`）；
+  修复 CPU 共享内存检测未识别新原语的问题；`test_gemm_grouped` CPU/CUDA 6/6 通过
+- `docs/STRATA_QWEN4_GAP.md` 新增 3.2 / 3.3 / 3.4 节（量化 GEMV、CUDA INT8 dp4a、MoE 分组 GEMM）及实测数据
 
 ## 已完成（v1.3.0）
 
@@ -60,6 +64,7 @@
    - AMD MFMA / rocWMMA 路径（gfx908+ 自动启用；gfx906 继续使用 `v_dot2_f32_f16`）。
    - INT8/INT4 量化 GEMM：CUDA `dp4a` 已完成；继续补 HIP `v_dot4_i32_i8` 与反量化加载辅助，并评估 CUDA INT8 Tensor Core 路径。
    - 量化 GEMV 已覆盖 Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED，并实现 8 元素分块与多行共享激活；继续补 IQ4_XS/Q3_K/Q2_K。
+   - `k_gemm_grouped` 已支持按 64 对齐的专家偏移/变长 M；继续做 tile 按实际 token 数动态分配与 combine 辅助。
    - Vulkan GLSL 量化 GEMV 同步 8 元素分块与子组归约；OpenCL `k_gemm_tile` 地址空间编译错误待修。
    - MoE 分组 GEMM（专家偏移/变长 M）与 attention 模板（在线 softmax、int8 KV、窗口掩码）。
    - 混合输出 dtype（BF16/FP16 输入 + FP32 输出或反向）与 epilogue 融合（bias/激活/量化）。

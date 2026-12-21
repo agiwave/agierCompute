@@ -205,12 +205,16 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         hip_build_ldx(conv_macros + _clen, sizeof(conv_macros) - _clen, dtype, !type->needs_emulation);
     }
 
+    /* 与 CUDA 一致：total_len 与 snprintf 共用同一份 gemm_dsl，避免选择条件漂移 */
+    const char* gemm_dsl = ((dtype == ACE_DTYPE_FLOAT16) && !is_int8_gemm)
+                               ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU;
+
     size_t total_len = strlen(name) + body_len + 4096 + strlen(conv_macros) +
                        strlen(type->headers) + strlen(type->k_zero) +
                        strlen(type->k_one) + strlen(type->k_neg_one) +
                        strlen(type->name) + strlen(HIP_ATOMIC_PREFIX) +
                        strlen(HIP_WAVE_PREFIX) + strlen(HIP_GEMM_PREFIX) +
-                       strlen((dtype == ACE_DTYPE_FLOAT16) ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU) +
+                       strlen(gemm_dsl) + strlen(ACE_GEMM_GROUPED_DSL) +
                        strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
                        strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
                        strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
@@ -253,7 +257,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s%s%s%s%s%s%s%s%s"
+        "%s%s%s%s%s%s%s%s%s%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -264,7 +268,8 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         HIP_ATOMIC_PREFIX,
         HIP_WAVE_PREFIX,
         HIP_GEMM_PREFIX,
-        ((dtype == ACE_DTYPE_FLOAT16) && !is_int8_gemm) ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU,
+        gemm_dsl,
+        ACE_GEMM_GROUPED_DSL,
         ACE_GEMV_COMMON_DSL_C,
         ACE_GEMV_Q8_DSL_C,
         ACE_GEMV_Q4K_DSL_C,

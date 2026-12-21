@@ -211,7 +211,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
                        strlen(type->k_one) + strlen(type->k_neg_one) +
                        strlen(type->name) + strlen(CUDA_ATOMIC_PREFIX) +
                        strlen(CUDA_WAVE_PREFIX) + strlen(CUDA_GEMM_PREFIX) +
-                       strlen(gemm_dsl) +
+                       strlen(gemm_dsl) + strlen(ACE_GEMM_GROUPED_DSL) +
                        strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
                        strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
                        strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
@@ -254,7 +254,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s%s%s%s%s%s%s%s%s"
+        "%s%s%s%s%s%s%s%s%s%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -266,6 +266,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         CUDA_WAVE_PREFIX,
         CUDA_GEMM_PREFIX,
         gemm_dsl,
+        ACE_GEMM_GROUPED_DSL,
         ACE_GEMV_COMMON_DSL_C,
         ACE_GEMV_Q8_DSL_C,
         ACE_GEMV_Q4K_DSL_C,
