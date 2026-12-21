@@ -44,6 +44,21 @@ extern "C" __global__ void __launch_bounds__(128) \
 builtin_gemm_i8_##SFX(int M, int N, int K, const DT* x, const unsigned int* w, \
                       const float* sc, DT* y) { \
     ace_gemm_i8_body<DT>(M, N, K, x, w, sc, y); \
+} \
+extern "C" __global__ void __launch_bounds__(128) \
+builtin_moe_gemm_i8_##SFX(int E, int N, int K, int TM, int cap, \
+                          const int* tile_expert, const int* tile_row0, \
+                          const int* offsets, const int* num_tiles, \
+                          const DT* sorted_x, const unsigned int* w, \
+                          const float* sc, DT* sorted_y) { \
+    ace_moe_gemm_i8_body<DT>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
+                             num_tiles, sorted_x, w, sc, sorted_y); \
+} \
+extern "C" __global__ void __launch_bounds__(128) \
+builtin_gemm_i8_a8_##SFX(int M, int N, int K, const signed char* xq, \
+                         const float* xsc, const unsigned int* w, \
+                         const float* sc, DT* y) { \
+    ace_gemm_i8_a8_body<DT>(M, N, K, xq, xsc, w, sc, y); \
 }
 
 ACE_MOE_T_ENTRIES(float, f32)

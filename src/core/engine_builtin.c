@@ -25,6 +25,8 @@ static const char* const g_builtin_kernel_names[] = {
     "builtin_moe_gather",
     "builtin_moe_combine",
     "builtin_gemm_i8",
+    "builtin_moe_gemm_i8",
+    "builtin_gemm_i8_a8",
 };
 
 ace_kernel_t ace_builtin_kernel(const char* name) {

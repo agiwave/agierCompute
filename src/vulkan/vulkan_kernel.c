@@ -211,9 +211,9 @@ static ace_error_t create_pipeline(vk_device_internal_t* d, ace_kernel_def_t* ke
     free(glsl_src);
 
     /* 创建 Descriptor Set Layout */
-    VkDescriptorSetLayoutBinding bindings[8];
+    VkDescriptorSetLayoutBinding bindings[12];
     int binding_count = 0;
-    for (int i = 0; i < *n_buffers && i < 8; i++) {
+    for (int i = 0; i < *n_buffers && i < 12; i++) {
         bindings[binding_count].binding = i;
         bindings[binding_count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[binding_count].descriptorCount = 1;
@@ -308,7 +308,7 @@ static ace_error_t create_pipeline(vk_device_internal_t* d, ace_kernel_def_t* ke
     }
 
     /* 创建 Descriptor Pool 和 Set */
-    VkDescriptorPoolSize pool_sizes[8];
+    VkDescriptorPoolSize pool_sizes[12];
     int pool_size_count = 0;
     for (int i = 0; i < binding_count; i++) {
         pool_sizes[pool_size_count].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -413,12 +413,12 @@ ace_error_t vk_prepare_kernel(vk_device_internal_t* d, ace_kernel_def_t* kernel_
     /* Update the descriptor set to reference the current buffer arguments.
      * CPU-side, must precede vkBeginCommandBuffer (see header comment). */
     if (k->n_buffers > 0 && k->desc_set != VK_NULL_HANDLE) {
-        VkWriteDescriptorSet writes[8];
-        VkDescriptorBufferInfo buf_infos[8];
+        VkWriteDescriptorSet writes[12];
+        VkDescriptorBufferInfo buf_infos[12];
         memset(writes, 0, sizeof(writes));
         memset(buf_infos, 0, sizeof(buf_infos));
         int buf_idx = 0;
-        for (int i = 0; i < n && buf_idx < k->n_buffers && buf_idx < 8; i++) {
+        for (int i = 0; i < n && buf_idx < k->n_buffers && buf_idx < 12; i++) {
             if (sizes[i] <= 0) {
                 vk_buffer_t* buf = (vk_buffer_t*)args[i];
                 if (!buf) return ACE_ERROR_DEVICE;

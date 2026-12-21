@@ -1,0 +1,645 @@
+/**
+ * @file test_llm_ops.c
+ * @brief 可复用 LLM 算子头文件 include/ace_llm.h 测试
+ *
+ * 覆盖所有后端（CPU/CUDA/HIP/OpenCL/Vulkan）与 FLOAT32/FLOAT16/BFLOAT16：
+ *   - ace_llm_rmsnorm / ace_llm_residual_add / ace_llm_swiglu / ace_llm_softmax
+ *   - ace_llm_rope（交错/半切分）/ ace_llm_embedding
+ *   - ace_llm_quantize_q8（配合 builtin_gemm_i8_a8 校验）
+ *   - ace_llm_kv_quantize（int8 KV cache 量化精度）
+ *   - ace_llm_moe_ffn_i8（topk->route->tile_alloc->gather->gate/up->swiglu->down->combine 端到端）
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ace.h"
+#include "ace_llm.h"
+#include "ace_test.h"
+
+typedef struct {
+    ace_dtype_t dtype;
+    const char* name;
+    size_t elem_size;
+    float atol;
+    float rtol;
+} dt_cfg_t;
+
+static const dt_cfg_t g_dts[3] = {
+    {ACE_DTYPE_FLOAT32,  "FLOAT32",  4, 1e-4f, 1e-4f},
+    {ACE_DTYPE_FLOAT16,  "FLOAT16",  2, 2e-2f, 2e-2f},
+    {ACE_DTYPE_BFLOAT16, "BFLOAT16", 2, 8e-2f, 8e-2f},
+};
+
+static uint32_t g_rng = 0xbb67ae85u;
+
+static uint32_t rng_next(void) {
+    uint32_t x = g_rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_rng = x;
+    return x;
+}
+
+static float rng_uniform(float lo, float hi) {
+    float u = (float)(rng_next() & 0xFFFFFFu) / (float)0x1000000u;
+    return lo + (hi - lo) * u;
+}
+
+static float host_read(const unsigned char* raw, size_t idx, const dt_cfg_t* cfg) {
+    const unsigned char* p = raw + idx * cfg->elem_size;
+    if (cfg->dtype == ACE_DTYPE_FLOAT32) {
+        float v;
+        memcpy(&v, p, sizeof(v));
+        return v;
+    }
+    uint16_t h;
+    memcpy(&h, p, sizeof(h));
+    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? float16_to_float(h)
+                                             : bfloat16_to_float(h);
+}
+
+static void host_write(unsigned char* raw, size_t idx, const dt_cfg_t* cfg, float v) {
+    unsigned char* p = raw + idx * cfg->elem_size;
+    if (cfg->dtype == ACE_DTYPE_FLOAT32) {
+        memcpy(p, &v, sizeof(v));
+        return;
+    }
+    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? float_to_float16(v)
+                                                    : float_to_bfloat16(v);
+    memcpy(p, &h, sizeof(h));
+}
+
+/* ---------------- 基础算子 ---------------- */
+
+static int run_basic_ops(ace_device_t dev, void* user_data) {
+    const dt_cfg_t* dt = &g_dts[(int)(intptr_t)user_data];
+    size_t es = dt->elem_size;
+    int failed = 0;
+
+    /* RMSNorm: rows=5, dim=48 */
+    {
+        const int rows = 5, dim = 48;
+        size_t bytes = (size_t)rows * dim * es;
+        unsigned char* hx = (unsigned char*)malloc(bytes);
+        unsigned char* hw = (unsigned char*)malloc((size_t)dim * es);
+        unsigned char* hout = (unsigned char*)calloc((size_t)rows * dim, es);
+        if (!hx || !hw || !hout) { free(hx); free(hw); free(hout); return ACE_TEST_FAIL; }
+        for (int i = 0; i < rows * dim; i++) host_write(hx, (size_t)i, dt, rng_uniform(-1.0f, 1.0f));
+        for (int j = 0; j < dim; j++) host_write(hw, (size_t)j, dt, 0.5f + 0.01f * (float)(j % 7));
+        ace_buffer_t bx = NULL, bw = NULL, bo = NULL;
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bx) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)dim * es, &bw) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bo) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bx, hx, bytes) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bw, hw, (size_t)dim * es) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_rmsnorm(dev, dt->dtype, rows, dim, 1e-5f, bx, bw, bo) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bo, hout, bytes) == ACE_OK);
+        for (int r = 0; r < rows && !failed; r++) {
+            float sum = 0.0f;
+            for (int j = 0; j < dim; j++) {
+                float v = host_read(hx, (size_t)r * dim + j, dt);
+                sum += v * v;
+            }
+            float inv = 1.0f / sqrtf(sum / (float)dim + 1e-5f);
+            for (int j = 0; j < dim && !failed; j++) {
+                float exp = host_read(hx, (size_t)r * dim + j, dt) * inv *
+                            host_read(hw, (size_t)j, dt);
+                float got = host_read(hout, (size_t)r * dim + j, dt);
+                float tol = dt->atol + dt->rtol * fabsf(exp);
+                if (!(fabsf(got - exp) <= tol)) {
+                    ace_test_failf(__FILE__, __LINE__, "rmsnorm %s [%d,%d]: got %g exp %g",
+                                   dt->name, r, j, got, exp);
+                    failed = 1;
+                }
+            }
+        }
+        ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bo);
+        free(hx); free(hw); free(hout);
+    }
+
+    /* residual add + swiglu */
+    {
+        const int n = 37;
+        unsigned char* ha = (unsigned char*)malloc((size_t)n * es);
+        unsigned char* hb = (unsigned char*)malloc((size_t)n * es);
+        unsigned char* ho = (unsigned char*)calloc((size_t)n, es);
+        if (!ha || !hb || !ho) { free(ha); free(hb); free(ho); return ACE_TEST_FAIL; }
+        for (int i = 0; i < n; i++) {
+            host_write(ha, (size_t)i, dt, rng_uniform(-2.0f, 2.0f));
+            host_write(hb, (size_t)i, dt, rng_uniform(-2.0f, 2.0f));
+        }
+        ace_buffer_t ba = NULL, bb = NULL, bo = NULL;
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * es, &ba) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * es, &bb) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * es, &bo) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(ba, ha, (size_t)n * es) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bb, hb, (size_t)n * es) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_residual_add(dev, dt->dtype, n, ba, bb, bo) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bo, ho, (size_t)n * es) == ACE_OK);
+        for (int i = 0; i < n && !failed; i++) {
+            float exp = host_read(ha, (size_t)i, dt) + host_read(hb, (size_t)i, dt);
+            float got = host_read(ho, (size_t)i, dt);
+            if (!(fabsf(got - exp) <= dt->atol + dt->rtol * fabsf(exp))) {
+                ace_test_failf(__FILE__, __LINE__, "residual_add %s [%d]: got %g exp %g",
+                               dt->name, i, got, exp);
+                failed = 1;
+            }
+        }
+        /* swiglu: 复用 ba/bb，覆盖写 bo */
+        for (int i = 0; i < n; i++) {
+            host_write(ha, (size_t)i, dt, rng_uniform(-3.0f, 3.0f));
+            host_write(hb, (size_t)i, dt, rng_uniform(-2.0f, 2.0f));
+        }
+        ACE_TEST_CHECK(ace_buffer_write(ba, ha, (size_t)n * es) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bb, hb, (size_t)n * es) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_swiglu(dev, dt->dtype, n, ba, bb, bo) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bo, ho, (size_t)n * es) == ACE_OK);
+        for (int i = 0; i < n && !failed; i++) {
+            float g = host_read(ha, (size_t)i, dt);
+            float u = host_read(hb, (size_t)i, dt);
+            float exp = (g / (1.0f + expf(-g))) * u;
+            float got = host_read(ho, (size_t)i, dt);
+            if (!(fabsf(got - exp) <= dt->atol + dt->rtol * fabsf(exp))) {
+                ace_test_failf(__FILE__, __LINE__, "swiglu %s [%d]: got %g exp %g",
+                               dt->name, i, got, exp);
+                failed = 1;
+            }
+        }
+        ace_buffer_free(ba); ace_buffer_free(bb); ace_buffer_free(bo);
+        free(ha); free(hb); free(ho);
+    }
+
+    /* softmax: rows=4, dim=33 */
+    {
+        const int rows = 4, dim = 33;
+        size_t bytes = (size_t)rows * dim * es;
+        unsigned char* hx = (unsigned char*)malloc(bytes);
+        unsigned char* ho = (unsigned char*)calloc((size_t)rows * dim, es);
+        if (!hx || !ho) { free(hx); free(ho); return ACE_TEST_FAIL; }
+        for (int i = 0; i < rows * dim; i++) host_write(hx, (size_t)i, dt, rng_uniform(-3.0f, 3.0f));
+        ace_buffer_t bx = NULL, bo = NULL;
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bx) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bo) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bx, hx, bytes) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_softmax(dev, dt->dtype, rows, dim, bx, bo) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bo, ho, bytes) == ACE_OK);
+        for (int r = 0; r < rows && !failed; r++) {
+            float maxv = -1e30f;
+            for (int j = 0; j < dim; j++) {
+                float v = host_read(hx, (size_t)r * dim + j, dt);
+                if (v > maxv) maxv = v;
+            }
+            float sum = 0.0f;
+            for (int j = 0; j < dim; j++)
+                sum += expf(host_read(hx, (size_t)r * dim + j, dt) - maxv);
+            for (int j = 0; j < dim && !failed; j++) {
+                float exp = expf(host_read(hx, (size_t)r * dim + j, dt) - maxv) / sum;
+                float got = host_read(ho, (size_t)r * dim + j, dt);
+                if (!(fabsf(got - exp) <= dt->atol + dt->rtol * fabsf(exp))) {
+                    ace_test_failf(__FILE__, __LINE__, "softmax %s [%d,%d]: got %g exp %g",
+                                   dt->name, r, j, got, exp);
+                    failed = 1;
+                }
+            }
+        }
+        ace_buffer_free(bx); ace_buffer_free(bo);
+        free(hx); free(ho);
+    }
+
+    /* RoPE: rows=6, D=64, mode 0/1 */
+    for (int mode = 0; mode < 2 && !failed; mode++) {
+        const int rows = 6, D = 64, half = D / 2;
+        size_t bytes = (size_t)rows * D * es;
+        int total = rows * half;
+        unsigned char* hx = (unsigned char*)malloc(bytes);
+        unsigned char* hy = (unsigned char*)calloc((size_t)rows * D, es);
+        float* hcos = (float*)malloc((size_t)total * sizeof(float));
+        float* hsin = (float*)malloc((size_t)total * sizeof(float));
+        if (!hx || !hy || !hcos || !hsin) {
+            free(hx); free(hy); free(hcos); free(hsin); return ACE_TEST_FAIL;
+        }
+        for (int i = 0; i < rows * D; i++) host_write(hx, (size_t)i, dt, rng_uniform(-1.0f, 1.0f));
+        for (int i = 0; i < total; i++) {
+            float ang = 0.1f * (float)(i % 17);
+            hcos[i] = cosf(ang);
+            hsin[i] = sinf(ang);
+        }
+        ace_buffer_t bx = NULL, by = NULL, bc = NULL, bs = NULL;
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bx) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &by) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)total * sizeof(float), &bc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)total * sizeof(float), &bs) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bx, hx, bytes) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bc, hcos, (size_t)total * sizeof(float)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bs, hsin, (size_t)total * sizeof(float)) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_rope(dev, dt->dtype, rows, D, mode, bx, bc, bs, by) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(by, hy, bytes) == ACE_OK);
+        for (int row = 0; row < rows && !failed; row++) {
+            for (int i = 0; i < half && !failed; i++) {
+                int a, b;
+                if (mode == 0) { a = row * D + 2 * i; b = a + 1; }
+                else { a = row * D + i; b = row * D + half + i; }
+                int ti = row * half + i;
+                float va = host_read(hx, (size_t)a, dt);
+                float vb = host_read(hx, (size_t)b, dt);
+                float ea = va * hcos[ti] - vb * hsin[ti];
+                float eb = va * hsin[ti] + vb * hcos[ti];
+                float ga = host_read(hy, (size_t)a, dt);
+                float gb = host_read(hy, (size_t)b, dt);
+                if (!(fabsf(ga - ea) <= dt->atol + dt->rtol * fabsf(ea)) ||
+                    !(fabsf(gb - eb) <= dt->atol + dt->rtol * fabsf(eb))) {
+                    ace_test_failf(__FILE__, __LINE__, "rope %s mode=%d [%d,%d]: got (%g,%g) exp (%g,%g)",
+                                   dt->name, mode, row, i, ga, gb, ea, eb);
+                    failed = 1;
+                }
+            }
+        }
+        ace_buffer_free(bx); ace_buffer_free(by); ace_buffer_free(bc); ace_buffer_free(bs);
+        free(hx); free(hy); free(hcos); free(hsin);
+    }
+
+    /* embedding: 3 tokens from table[8,16] */
+    {
+        const int ntok = 3, dim = 16, ntab = 8;
+        int htok[3] = {5, 0, 7};
+        unsigned char* htab = (unsigned char*)malloc((size_t)ntab * dim * es);
+        unsigned char* ho = (unsigned char*)calloc((size_t)ntok * dim, es);
+        if (!htab || !ho) { free(htab); free(ho); return ACE_TEST_FAIL; }
+        for (int i = 0; i < ntab * dim; i++) host_write(htab, (size_t)i, dt, rng_uniform(-1.0f, 1.0f));
+        ace_buffer_t bt = NULL, btab = NULL, bo = NULL;
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(int) * ntok, &bt) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)ntab * dim * es, &btab) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)ntok * dim * es, &bo) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bt, htok, sizeof(int) * ntok) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(btab, htab, (size_t)ntab * dim * es) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_embedding(dev, dt->dtype, ntok, dim, bt, btab, bo) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bo, ho, (size_t)ntok * dim * es) == ACE_OK);
+        for (int t = 0; t < ntok && !failed; t++) {
+            for (int d = 0; d < dim && !failed; d++) {
+                float exp = host_read(htab, (size_t)htok[t] * dim + d, dt);
+                float got = host_read(ho, (size_t)t * dim + d, dt);
+                if (!(fabsf(got - exp) <= dt->atol + dt->rtol * fabsf(exp))) {
+                    ace_test_failf(__FILE__, __LINE__, "embedding %s [%d,%d]: got %g exp %g",
+                                   dt->name, t, d, got, exp);
+                    failed = 1;
+                }
+            }
+        }
+        ace_buffer_free(bt); ace_buffer_free(btab); ace_buffer_free(bo);
+        free(htab); free(ho);
+    }
+
+    /* quantize_q8 + builtin_gemm_i8_a8 一致性：rows=3, K=45, N=9 */
+    {
+        const int rows = 3, K = 45, N = 9;
+        int scw = (K + 31) / 32;
+        int kw = (K + 3) / 4;
+        unsigned char* hx = (unsigned char*)malloc((size_t)rows * K * es);
+        signed char* hxq = (signed char*)calloc((size_t)rows * K, 1);
+        float* hxsc = (float*)calloc((size_t)rows * scw, sizeof(float));
+        unsigned int* hw = (unsigned int*)calloc((size_t)N * kw, sizeof(unsigned int));
+        float* hsc = (float*)calloc((size_t)N * scw, sizeof(float));
+        unsigned char* hy = (unsigned char*)calloc((size_t)rows * N, es);
+        if (!hx || !hxq || !hxsc || !hw || !hsc || !hy) {
+            free(hx); free(hxq); free(hxsc); free(hw); free(hsc); free(hy);
+            return ACE_TEST_FAIL;
+        }
+        for (int i = 0; i < rows * K; i++) host_write(hx, (size_t)i, dt, rng_uniform(-2.0f, 2.0f));
+        for (int n = 0; n < N; n++) {
+            for (int b = 0; b < scw; b++) hsc[(size_t)n * scw + b] = 0.25f + 0.125f * (float)(b & 1);
+            for (int k = 0; k < K; k++) {
+                int q = (int)(rng_next() % 17u) - 8;
+                hw[(size_t)n * kw + (k >> 2)] |= ((unsigned int)(q & 0xFF)) << ((k & 3) * 8);
+            }
+        }
+        ace_buffer_t bx = NULL, bxq = NULL, bxsc = NULL, bw = NULL, bsc = NULL, by = NULL;
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * K * es, &bx) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * K, &bxq) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * scw * sizeof(float), &bxsc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)N * kw * sizeof(unsigned int), &bw) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)N * scw * sizeof(float), &bsc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * N * es, &by) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bx, hx, (size_t)rows * K * es) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bw, hw, (size_t)N * kw * sizeof(unsigned int)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bsc, hsc, (size_t)N * scw * sizeof(float)) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_quantize_q8(dev, dt->dtype, rows, K, bx, bxq, bxsc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bxq, hxq, (size_t)rows * K) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bxsc, hxsc, (size_t)rows * scw * sizeof(float)) == ACE_OK);
+        /* 量化误差：|dequant - x| <= scale * 0.5 + dtype 量化误差 */
+        for (int r = 0; r < rows && !failed; r++) {
+            for (int k = 0; k < K && !failed; k++) {
+                int b = k >> 5;
+                float deq = (float)hxq[(size_t)r * K + k] * hxsc[(size_t)r * scw + b];
+                float xv = host_read(hx, (size_t)r * K + k, dt);
+                float tol = hxsc[(size_t)r * scw + b] * 0.5001f + dt->atol + dt->rtol * fabsf(xv);
+                if (!(fabsf(deq - xv) <= tol)) {
+                    ace_test_failf(__FILE__, __LINE__, "quantize_q8 %s [%d,%d]: deq %g x %g scale %g",
+                                   dt->name, r, k, deq, xv, hxsc[(size_t)r * scw + b]);
+                    failed = 1;
+                }
+            }
+        }
+        ACE_TEST_CHECK(ace_builtin_gemm_i8_a8(dev, dt->dtype, rows, N, K,
+                                              bxq, bxsc, bw, bsc, by) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(by, hy, (size_t)rows * N * es) == ACE_OK);
+        for (int r = 0; r < rows && !failed; r++) {
+            for (int n = 0; n < N && !failed; n++) {
+                double acc = 0.0;
+                for (int kb = 0; kb < scw; kb++) {
+                    int k0 = kb << 5, k1 = k0 + 32;
+                    if (k1 > K) k1 = K;
+                    int isum = 0;
+                    for (int k = k0; k < k1; k++) {
+                        unsigned int word = hw[(size_t)n * kw + (k >> 2)];
+                        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                        if (q >= 128) q -= 256;
+                        isum += (int)hxq[(size_t)r * K + k] * q;
+                    }
+                    acc += (double)isum * hxsc[(size_t)r * scw + kb] * hsc[(size_t)n * scw + kb];
+                }
+                float exp = (float)acc;
+                float got = host_read(hy, (size_t)r * N + n, dt);
+                if (!(fabsf(got - exp) <= dt->atol + dt->rtol * fabsf(exp))) {
+                    ace_test_failf(__FILE__, __LINE__, "quant+gemm_i8_a8 %s [%d,%d]: got %g exp %g",
+                                   dt->name, r, n, got, exp);
+                    failed = 1;
+                }
+            }
+        }
+        ace_buffer_free(bx); ace_buffer_free(bxq); ace_buffer_free(bxsc);
+        ace_buffer_free(bw); ace_buffer_free(bsc); ace_buffer_free(by);
+        free(hx); free(hxq); free(hxsc); free(hw); free(hsc); free(hy);
+    }
+
+    /* kv_quantize: N=3, H=2, D=16 */
+    {
+        const int N = 3, H = 2, D = 16;
+        size_t bytes = (size_t)N * H * D * es;
+        unsigned char* hK = (unsigned char*)malloc(bytes);
+        unsigned char* hV = (unsigned char*)malloc(bytes);
+        signed char* hKq = (signed char*)calloc((size_t)N * H * D, 1);
+        signed char* hVq = (signed char*)calloc((size_t)N * H * D, 1);
+        float* hKs = (float*)calloc((size_t)N * H, sizeof(float));
+        float* hVs = (float*)calloc((size_t)N * H, sizeof(float));
+        if (!hK || !hV || !hKq || !hVq || !hKs || !hVs) {
+            free(hK); free(hV); free(hKq); free(hVq); free(hKs); free(hVs);
+            return ACE_TEST_FAIL;
+        }
+        for (int i = 0; i < N * H * D; i++) {
+            host_write(hK, (size_t)i, dt, rng_uniform(-2.0f, 2.0f));
+            host_write(hV, (size_t)i, dt, rng_uniform(-2.0f, 2.0f));
+        }
+        ace_buffer_t bK = NULL, bV = NULL, bKq = NULL, bVq = NULL, bKs = NULL, bVs = NULL;
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bK) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bV) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)N * H * D, &bKq) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)N * H * D, &bVq) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)N * H * sizeof(float), &bKs) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)N * H * sizeof(float), &bVs) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bK, hK, bytes) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bV, hV, bytes) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_kv_quantize(dev, dt->dtype, N, H, D, bK, bV,
+                                           bKq, bVq, bKs, bVs) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bKq, hKq, (size_t)N * H * D) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bVq, hVq, (size_t)N * H * D) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bKs, hKs, (size_t)N * H * sizeof(float)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bVs, hVs, (size_t)N * H * sizeof(float)) == ACE_OK);
+        for (int i = 0; i < N * H && !failed; i++) {
+            for (int d = 0; d < D && !failed; d++) {
+                float k = host_read(hK, (size_t)i * D + d, dt);
+                float v = host_read(hV, (size_t)i * D + d, dt);
+                float dk = (float)hKq[(size_t)i * D + d] * hKs[i];
+                float dv = (float)hVq[(size_t)i * D + d] * hVs[i];
+                float tk = hKs[i] * 0.5001f + dt->atol + dt->rtol * fabsf(k);
+                float tv = hVs[i] * 0.5001f + dt->atol + dt->rtol * fabsf(v);
+                if (!(fabsf(dk - k) <= tk) || !(fabsf(dv - v) <= tv)) {
+                    ace_test_failf(__FILE__, __LINE__, "kv_quantize %s [%d,%d]: K %g/%g V %g/%g",
+                                   dt->name, i, d, dk, k, dv, v);
+                    failed = 1;
+                }
+            }
+        }
+        ace_buffer_free(bK); ace_buffer_free(bV); ace_buffer_free(bKq);
+        ace_buffer_free(bVq); ace_buffer_free(bKs); ace_buffer_free(bVs);
+        free(hK); free(hV); free(hKq); free(hVq); free(hKs); free(hVs);
+    }
+
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
+/* ---------------- MoE FFN 全链路 ---------------- */
+
+static void host_matvec_q8(int N, int K, const unsigned int* w, const float* sc,
+                           const float* x, float* y) {
+    int kw = (K + 3) / 4;
+    int scw = (K + 31) / 32;
+    for (int n = 0; n < N; n++) {
+        double acc = 0.0;
+        for (int k = 0; k < K; k++) {
+            unsigned int word = w[(size_t)n * kw + (k >> 2)];
+            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+            if (q >= 128) q -= 256;
+            acc += (double)x[k] * (double)q * (double)sc[(size_t)n * scw + (k >> 5)];
+        }
+        y[n] = (float)acc;
+    }
+}
+
+static void host_topk_softmax(int T, int E, int K, int normalize,
+                              const float* logits, int* idx, float* weights) {
+    for (int t = 0; t < T; t++) {
+        const float* row = logits + (size_t)t * E;
+        float maxv = row[0];
+        for (int e = 1; e < E; e++) if (row[e] > maxv) maxv = row[e];
+        float den = 0.0f;
+        for (int e = 0; e < E; e++) den += expf(row[e] - maxv);
+        float inv = den > 0.0f ? 1.0f / den : 0.0f;
+        float prev_v = 1e30f;
+        int prev_e = -1;
+        float wsum = 0.0f;
+        for (int k = 0; k < K; k++) {
+            float bv = -1e30f;
+            int be = 0;
+            for (int e = 0; e < E; e++) {
+                float v = row[e];
+                if (!(v < prev_v || (v == prev_v && e > prev_e))) continue;
+                if (v > bv) { bv = v; be = e; }
+            }
+            idx[t * K + k] = be;
+            float w = expf(bv - maxv) * inv;
+            weights[t * K + k] = w;
+            wsum += w;
+            prev_v = bv;
+            prev_e = be;
+        }
+        if (normalize && wsum > 0.0f) {
+            float wi = 1.0f / wsum;
+            for (int k = 0; k < K; k++) weights[t * K + k] *= wi;
+        }
+    }
+}
+
+static int run_moe_ffn(ace_device_t dev, void* user_data) {
+    const dt_cfg_t* dt = &g_dts[(int)(intptr_t)user_data];
+    size_t es = dt->elem_size;
+    const int T = 3, E = 4, K_top = 2, H = 16, I = 24, TM = 2;
+    int kwH = (H + 3) / 4, scwH = (H + 31) / 32;
+    int kwI = (I + 3) / 4, scwI = (I + 31) / 32;
+
+    float* hlogits = (float*)malloc((size_t)T * E * sizeof(float));
+    unsigned char* hx = (unsigned char*)malloc((size_t)T * H * es);
+    unsigned char* hout = (unsigned char*)calloc((size_t)T * H, es);
+    unsigned int* hgw = (unsigned int*)calloc((size_t)E * I * kwH, sizeof(unsigned int));
+    unsigned int* huw = (unsigned int*)calloc((size_t)E * I * kwH, sizeof(unsigned int));
+    unsigned int* hdw = (unsigned int*)calloc((size_t)E * H * kwI, sizeof(unsigned int));
+    float* hgsc = (float*)calloc((size_t)E * I * scwH, sizeof(float));
+    float* husc = (float*)calloc((size_t)E * I * scwH, sizeof(float));
+    float* hdsc = (float*)calloc((size_t)E * H * scwI, sizeof(float));
+    if (!hlogits || !hx || !hout || !hgw || !huw || !hdw || !hgsc || !husc || !hdsc) {
+        free(hlogits); free(hx); free(hout); free(hgw); free(huw); free(hdw);
+        free(hgsc); free(husc); free(hdsc);
+        return ACE_TEST_FAIL;
+    }
+    for (int i = 0; i < T * E; i++) hlogits[i] = rng_uniform(-2.0f, 2.0f);
+    for (int i = 0; i < T * H; i++) host_write(hx, (size_t)i, dt, rng_uniform(-0.5f, 0.5f));
+
+    /* 随机 Q8_PACKED 专家权重与缩放 */
+    for (int e = 0; e < E; e++) {
+        for (int n = 0; n < I; n++) {
+            size_t roww = (size_t)e * I + n;
+            for (int b = 0; b < scwH; b++)
+                hgsc[roww * scwH + b] = husc[roww * scwH + b] = 0.0625f + 0.015625f * (float)((e + n + b) & 3);
+            for (int k = 0; k < H; k++) {
+                int q1 = (int)(rng_next() % 9u) - 4;
+                int q2 = (int)(rng_next() % 9u) - 4;
+                hgw[roww * kwH + (k >> 2)] |= ((unsigned int)(q1 & 0xFF)) << ((k & 3) * 8);
+                huw[roww * kwH + (k >> 2)] |= ((unsigned int)(q2 & 0xFF)) << ((k & 3) * 8);
+            }
+        }
+        for (int n = 0; n < H; n++) {
+            size_t roww = (size_t)e * H + n;
+            for (int b = 0; b < scwI; b++)
+                hdsc[roww * scwI + b] = 0.0625f + 0.015625f * (float)((e + n + b) & 3);
+            for (int k = 0; k < I; k++) {
+                int q = (int)(rng_next() % 9u) - 4;
+                hdw[roww * kwI + (k >> 2)] |= ((unsigned int)(q & 0xFF)) << ((k & 3) * 8);
+            }
+        }
+    }
+
+    /* 主机参考：topk -> 每个 (t,k) 专家 FFN（Q8 反量化 matvec + SwiGLU）加权累加 */
+    int* hidx = (int*)malloc((size_t)T * K_top * sizeof(int));
+    float* hwt = (float*)malloc((size_t)T * K_top * sizeof(float));
+    if (!hidx || !hwt) {
+        free(hlogits); free(hx); free(hout); free(hgw); free(huw); free(hdw);
+        free(hgsc); free(husc); free(hdsc); free(hidx); free(hwt);
+        return ACE_TEST_FAIL;
+    }
+    host_topk_softmax(T, E, K_top, 1, hlogits, hidx, hwt);
+    float* ref = (float*)calloc((size_t)T * H, sizeof(float));
+    float* xrow = (float*)malloc((size_t)H * sizeof(float));
+    float* gate = (float*)malloc((size_t)I * sizeof(float));
+    float* up = (float*)malloc((size_t)I * sizeof(float));
+    float* act = (float*)malloc((size_t)I * sizeof(float));
+    float* yrow = (float*)malloc((size_t)H * sizeof(float));
+    if (!ref || !xrow || !gate || !up || !act || !yrow) {
+        free(hlogits); free(hx); free(hout); free(hgw); free(huw); free(hdw);
+        free(hgsc); free(husc); free(hdsc); free(hidx); free(hwt);
+        free(ref); free(xrow); free(gate); free(up); free(act); free(yrow);
+        return ACE_TEST_FAIL;
+    }
+    for (int t = 0; t < T; t++) {
+        for (int d = 0; d < H; d++) xrow[d] = host_read(hx, (size_t)t * H + d, dt);
+        for (int k = 0; k < K_top; k++) {
+            int pos = t * K_top + k;
+            int e = hidx[pos];
+            float w = hwt[pos];
+            host_matvec_q8(I, H, hgw + (size_t)e * I * kwH, hgsc + (size_t)e * I * scwH, xrow, gate);
+            host_matvec_q8(I, H, huw + (size_t)e * I * kwH, husc + (size_t)e * I * scwH, xrow, up);
+            for (int i = 0; i < I; i++) {
+                float g = gate[i];
+                act[i] = (g / (1.0f + expf(-g))) * up[i];
+            }
+            host_matvec_q8(H, I, hdw + (size_t)e * H * kwI, hdsc + (size_t)e * H * scwI, act, yrow);
+            for (int d = 0; d < H; d++) ref[(size_t)t * H + d] += w * yrow[d];
+        }
+    }
+
+    ace_buffer_t bx = NULL, blog = NULL, bgw = NULL, bgsc = NULL, buw = NULL;
+    ace_buffer_t busc = NULL, bdw = NULL, bdsc = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)T * H * es, &bx) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)T * E * sizeof(float), &blog) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * I * kwH * sizeof(unsigned int), &bgw) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * I * scwH * sizeof(float), &bgsc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * I * kwH * sizeof(unsigned int), &buw) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * I * scwH * sizeof(float), &busc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * H * kwI * sizeof(unsigned int), &bdw) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * H * scwI * sizeof(float), &bdsc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)T * H * es, &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bx, hx, (size_t)T * H * es) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(blog, hlogits, (size_t)T * E * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bgw, hgw,
+                                    (size_t)E * I * kwH * sizeof(unsigned int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bgsc, hgsc,
+                                    (size_t)E * I * scwH * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(buw, huw,
+                                    (size_t)E * I * kwH * sizeof(unsigned int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(busc, husc,
+                                    (size_t)E * I * scwH * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bdw, hdw,
+                                    (size_t)E * H * kwI * sizeof(unsigned int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bdsc, hdsc,
+                                    (size_t)E * H * scwI * sizeof(float)) == ACE_OK);
+
+    ACE_TEST_CHECK(ace_llm_moe_ffn_i8(dev, dt->dtype, T, E, K_top, H, I, TM,
+                                      bx, blog, bgw, bgsc, buw, busc, bdw, bdsc, bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, hout, (size_t)T * H * es) == ACE_OK);
+
+    int failed = 0;
+    for (int t = 0; t < T && !failed; t++) {
+        for (int d = 0; d < H && !failed; d++) {
+            float exp = ref[(size_t)t * H + d];
+            float got = host_read(hout, (size_t)t * H + d, dt);
+            float tol = dt->atol + dt->rtol * fabsf(exp);
+            if (!(fabsf(got - exp) <= tol)) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "moe_ffn %s [%d,%d]: got %g expect %g (tol %g)",
+                               dt->name, t, d, got, exp, tol);
+                failed = 1;
+            }
+        }
+    }
+
+    ace_buffer_free(bx); ace_buffer_free(blog); ace_buffer_free(bgw);
+    ace_buffer_free(bgsc); ace_buffer_free(buw); ace_buffer_free(busc);
+    ace_buffer_free(bdw); ace_buffer_free(bdsc); ace_buffer_free(bout);
+    free(hlogits); free(hx); free(hout); free(hgw); free(huw); free(hdw);
+    free(hgsc); free(husc); free(hdsc); free(hidx); free(hwt);
+    free(ref); free(xrow); free(gate); free(up); free(act); free(yrow);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
+int main(void) {
+    ace_test_case_t cases[16];
+    static char names[16][80];
+    size_t n = 0;
+
+    for (int i = 0; i < 3; i++) {
+        snprintf(names[n], sizeof(names[n]), "llm basic ops %s", g_dts[i].name);
+        cases[n].name = names[n];
+        cases[n].run = run_basic_ops;
+        cases[n].user_data = (void*)(intptr_t)i;
+        n++;
+    }
+    for (int i = 0; i < 3; i++) {
+        snprintf(names[n], sizeof(names[n]), "moe ffn i8 e2e %s", g_dts[i].name);
+        cases[n].name = names[n];
+        cases[n].run = run_moe_ffn;
+        cases[n].user_data = (void*)(intptr_t)i;
+        n++;
+    }
+    return ace_test_run_devices("LLM Ops Header Tests", cases, n);
+}

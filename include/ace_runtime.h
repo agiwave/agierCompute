@@ -341,6 +341,39 @@ static inline ace_error_t ace_builtin_gemm_i8_async(ace_device_t dev, ace_dtype_
                                    (size_t)M * (size_t)N, args, sizes, 7, stream);
 }
 
+static inline ace_error_t ace_builtin_moe_gemm_i8_async(ace_device_t dev, ace_dtype_t dtype,
+                                                        int E, int N, int K, int TM, int cap,
+                                                        ace_buffer_t tile_expert,
+                                                        ace_buffer_t tile_row0,
+                                                        ace_buffer_t offsets,
+                                                        ace_buffer_t num_tiles,
+                                                        ace_buffer_t sorted_x,
+                                                        ace_buffer_t w, ace_buffer_t sc,
+                                                        ace_buffer_t sorted_y,
+                                                        ace_stream_t stream) {
+    int aE = E, aN = N, aK = K, aTM = TM, aCap = cap;
+    void* args[] = {&aE, &aN, &aK, &aTM, &aCap,
+                    tile_expert, tile_row0, offsets, num_tiles,
+                    sorted_x, w, sc, sorted_y};
+    size_t sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                      0, 0, 0, 0, 0, 0, 0, 0};
+    return ace_kernel_invoke_async(dev, _ace_get_builtin_moe_gemm_i8(), dtype,
+                                   (size_t)cap * (size_t)N, args, sizes, 13, stream);
+}
+
+static inline ace_error_t ace_builtin_gemm_i8_a8_async(ace_device_t dev, ace_dtype_t dtype,
+                                                       int M, int N, int K,
+                                                       ace_buffer_t xq, ace_buffer_t xsc,
+                                                       ace_buffer_t w, ace_buffer_t sc,
+                                                       ace_buffer_t y,
+                                                       ace_stream_t stream) {
+    int aM = M, aN = N, aK = K;
+    void* args[] = {&aM, &aN, &aK, xq, xsc, w, sc, y};
+    size_t sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+    return ace_kernel_invoke_async(dev, _ace_get_builtin_gemm_i8_a8(), dtype,
+                                   (size_t)M * (size_t)N, args, sizes, 8, stream);
+}
+
 #ifdef __cplusplus
 }
 #endif

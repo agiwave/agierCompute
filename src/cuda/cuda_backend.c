@@ -53,6 +53,8 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("CUDA", "builtin_moe_gather", cuda_builtin_moe_gather_launch);
     ace_builtin_register("CUDA", "builtin_moe_combine", cuda_builtin_moe_combine_launch);
     ace_builtin_register("CUDA", "builtin_gemm_i8", cuda_builtin_gemm_i8_launch);
+    ace_builtin_register("CUDA", "builtin_moe_gemm_i8", cuda_builtin_moe_gemm_i8_launch);
+    ace_builtin_register("CUDA", "builtin_gemm_i8_a8", cuda_builtin_gemm_i8_a8_launch);
 }
 
 #else

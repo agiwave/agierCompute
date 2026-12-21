@@ -2,6 +2,35 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.6）
+
+- 新增 MoE 分组/变长 INT8 GEMM 内置内核 `builtin_moe_gemm_i8`（五端实现）：
+  - ABI `(int E, int N, int K, int TM, int cap, const int* tile_expert,
+    const int* tile_row0, const int* offsets, const int* num_tiles,
+    const T* sorted_x, const unsigned int* w, const float* sc, T* sorted_y)`；
+    按 `builtin_moe_tile_alloc` 的 tile 列表动态调度（`num_tiles[0]` 个有效 tile，
+    `cap` 为启动网格容量），权重按专家分片堆叠 `w[E,N,kw]` / `sc[E,N,scw]`。
+  - CUDA/HIP 静态编译（每线程一列 n、tile 内 BM=4 行复用权重解码，grid =
+    (ceil(N/128), cap)）；OpenCL/Vulkan 自包含源码；CPU 等价模拟。
+- 新增量化激活 INT8 GEMM 内置内核 `builtin_gemm_i8_a8`（五端实现）：
+  - ABI `(int M, int N, int K, const signed char* xq, const float* xsc,
+    const unsigned int* w, const float* sc, T* y)`；xq[M,K] int8 激活 +
+    xsc[M,scw] 每 32 个 K 元素一个 float 缩放；每个 32 元素块内 CUDA 用
+    `__dp4a`、HIP gfx906+ 用 `sdot4` 做 int32 点积累加，块末统一乘缩放；
+    其余架构/OpenCL/Vulkan/CPU 使用等价 int32 标量累加。
+- 新增可复用 LLM 算子头文件 `include/ace_llm.h`：
+  - 可移植 DSL 内核 + host 内联封装：`ace_llm_rmsnorm`、`ace_llm_residual_add`、
+    `ace_llm_swiglu`、`ace_llm_softmax`、`ace_llm_rope`（交错/半切分）、
+    `ace_llm_embedding`、`ace_llm_quantize_q8`、`ace_llm_kv_quantize`。
+  - 组合封装 `ace_llm_moe_ffn_i8`：一次调用完成 topk→route→tile_alloc→gather→
+    gate/up 分组 INT8 GEMM→SwiGLU→down 分组 INT8 GEMM→combine 全链路。
+- Vulkan 翻译器增强：`rewrite_c_casts` 支持多词 C 强转 `(signed char)` →
+  `int8_t(...)`、`(unsigned char)` → `uint8_t(...)`；Vulkan 内核缓冲参数上限
+  8→12（分组 GEMM 需要 8 个缓冲）。
+- 验证：`MoE_Ops_Test` 扩展至 296/296（新增 moe_gemm_i8 5 组形状、gemm_i8_a8
+  5 组形状与异步流用例）；新增 `LLM_Ops_Test`（48/48，覆盖全部算子与 MoE FFN
+  端到端）；全量 `ctest` 24/24 通过。
+
 ## 已完成（v1.8.5）
 
 - 新增 5 个内置内核，五端（CPU/CUDA/HIP/OpenCL/Vulkan）全部实现并注册，core 只保留名称表：

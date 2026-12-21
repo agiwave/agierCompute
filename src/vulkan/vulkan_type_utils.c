@@ -94,12 +94,29 @@ static char* rewrite_c_casts(const char* src) {
             size_t tlen = (size_t)(t - ts);
             const char* after = t;
             while (*after == ' ' || *after == '\t' || *after == '\n' || *after == '\r') after++;
-            if (tlen > 0 && *after == ')' && is_glsl_scalar_type(ts, tlen)) {
+            /* 多词 C 类型：signed char -> int8_t，unsigned char -> uint8_t */
+            const char* cast_t = ts;
+            size_t cast_len = tlen;
+            if ((tlen == 6 && strncmp(ts, "signed", 6) == 0) ||
+                (tlen == 8 && strncmp(ts, "unsigned", 8) == 0)) {
+                const char* q = after;
+                if (strncmp(q, "char", 4) == 0) {
+                    const char* q2 = q + 4;
+                    while (*q2 == ' ' || *q2 == '\t' || *q2 == '\n' || *q2 == '\r') q2++;
+                    if (*q2 == ')') {
+                        cast_t = (tlen == 6) ? "int8_t" : "uint8_t";
+                        cast_len = 6;
+                        after = q2;
+                        tlen = cast_len;
+                    }
+                }
+            }
+            if (tlen > 0 && *after == ')' && is_glsl_scalar_type(cast_t, cast_len)) {
                 const char* op = after + 1;
                 size_t oplen = scan_glsl_operand(op);
-                if (oplen > 0 && used + tlen + oplen + 3 < cap) {
-                    memcpy(out + used, ts, tlen);
-                    used += tlen;
+                if (oplen > 0 && used + cast_len + oplen + 3 < cap) {
+                    memcpy(out + used, cast_t, cast_len);
+                    used += cast_len;
                     out[used++] = '(';
                     memcpy(out + used, op, oplen);
                     used += oplen;

@@ -149,6 +149,14 @@ ace_error_t ocl_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
                                             const ace_launch_config_t* cfg,
                                             void** args, int* sizes, int nargs,
                                             void* stream);
+ace_error_t ocl_builtin_moe_gemm_i8_launch(void* dev, ace_dtype_t dtype,
+                                    const ace_launch_config_t* cfg,
+                                    void** args, int* sizes, int nargs,
+                                    void* stream);
+ace_error_t ocl_builtin_gemm_i8_a8_launch(void* dev, ace_dtype_t dtype,
+                                   const ace_launch_config_t* cfg,
+                                   void** args, int* sizes, int nargs,
+                                   void* stream);
 
 #endif /* OPENCL_AVAILABLE */
 

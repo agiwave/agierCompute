@@ -456,6 +456,64 @@ static const char* OCL_BUILTIN_GEMM_I8_SRC =
     "    y[idx] = k_from_float(acc); \n"
     "} \n";
 
+static const char* OCL_BUILTIN_MOE_GEMM_I8_SRC =
+    "void builtin_moe_gemm_i8(int E, int N, int K, int TM, int cap, \n"
+    "    int* tile_expert, int* tile_row0, int* offsets, int* num_tiles, \n"
+    "    T* sorted_x, unsigned int* w, float* sc, T* sorted_y) { \n"
+    "    int idx = GID; \n"
+    "    int total = cap * N; \n"
+    "    if (idx >= total) return; \n"
+    "    int tile = idx / N; \n"
+    "    int n = idx - tile * N; \n"
+    "    if (tile >= num_tiles[0]) return; \n"
+    "    int e = tile_expert[tile]; \n"
+    "    int row0 = tile_row0[tile]; \n"
+    "    int row_end = row0 + TM; \n"
+    "    int lim = offsets[e + 1]; \n"
+    "    if (row_end > lim) row_end = lim; \n"
+    "    int kw = (K + 3) >> 2; \n"
+    "    int scw = (K + 31) >> 5; \n"
+    "    int roww = e * N + n; \n"
+    "    unsigned int* wrow = w + roww * kw; \n"
+    "    float* srow = sc + roww * scw; \n"
+    "    for (int r = row0; r < row_end; r++) { \n"
+    "        float acc = 0.0f; \n"
+    "        for (int k = 0; k < K; k++) { \n"
+    "            unsigned int word = wrow[k >> 2]; \n"
+    "            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "            if (q >= 128) q -= 256; \n"
+    "            acc += k_to_float(sorted_x[r * K + k]) * (float)q * srow[k >> 5]; \n"
+    "        } \n"
+    "        sorted_y[r * N + n] = k_from_float(acc); \n"
+    "    } \n"
+    "} \n";
+
+static const char* OCL_BUILTIN_GEMM_I8_A8_SRC =
+    "void builtin_gemm_i8_a8(int M, int N, int K, signed char* xq, float* xsc, \n"
+    "                        unsigned int* w, float* sc, T* y) { \n"
+    "    int idx = GID; \n"
+    "    int total = M * N; \n"
+    "    if (idx >= total) return; \n"
+    "    int m = idx / N; \n"
+    "    int n = idx - m * N; \n"
+    "    int kw = (K + 3) >> 2; \n"
+    "    int scw = (K + 31) >> 5; \n"
+    "    float acc = 0.0f; \n"
+    "    for (int kb = 0; kb < scw; kb++) { \n"
+    "        int k0 = kb << 5; \n"
+    "        int k1 = k0 + 32; if (k1 > K) k1 = K; \n"
+    "        int isum = 0; \n"
+    "        for (int k = k0; k < k1; k++) { \n"
+    "            unsigned int word = w[n * kw + (k >> 2)]; \n"
+    "            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu); \n"
+    "            if (q >= 128) q -= 256; \n"
+    "            isum += (int)xq[m * K + k] * q; \n"
+    "        } \n"
+    "        acc += (float)isum * xsc[m * scw + kb] * sc[n * scw + kb]; \n"
+    "    } \n"
+    "    y[idx] = k_from_float(acc); \n"
+    "} \n";
+
 ace_error_t ocl_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
                                                  const ace_launch_config_t* cfg,
                                                  void** args, int* sizes, int nargs,
@@ -560,6 +618,54 @@ ace_error_t ocl_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
     def.id = -2011;
     def.name = "builtin_gemm_i8";
     def.src = OCL_BUILTIN_GEMM_I8_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)N, 64);
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t ocl_builtin_moe_gemm_i8_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs,
+                                        void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 13 || !args || !sizes) return ACE_ERROR_INVALID;
+    int E = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    int TM = *(const int*)args[3];
+    int cap = *(const int*)args[4];
+    if (E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0) return ACE_ERROR_INVALID;
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2012;
+    def.name = "builtin_moe_gemm_i8";
+    def.src = OCL_BUILTIN_MOE_GEMM_I8_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+    ace_launch_config_t c = ace_launch_1d((size_t)cap * (size_t)N, 64);
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t ocl_builtin_gemm_i8_a8_launch(void* dev, ace_dtype_t dtype,
+                                   const ace_launch_config_t* cfg,
+                                   void** args, int* sizes, int nargs,
+                                   void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2011;
+    def.name = "builtin_gemm_i8_a8";
+    def.src = OCL_BUILTIN_GEMM_I8_A8_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
     ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)N, 64);

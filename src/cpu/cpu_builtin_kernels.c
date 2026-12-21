@@ -568,6 +568,113 @@ static ace_error_t cpu_builtin_gemm_i8_launch(void* dev, ace_dtype_t dtype,
     return ACE_OK;
 }
 
+/* MoE 分组/变长 INT8 GEMM（builtin_moe_gemm_i8）。
+ * args: (int E, int N, int K, int TM, int cap,
+ *        int* tile_expert, int* tile_row0, int* offsets, int* num_tiles,
+ *        T* sorted_x, unsigned int* w, float* sc, T* sorted_y) */
+static ace_error_t cpu_builtin_moe_gemm_i8_launch(void* dev, ace_dtype_t dtype,
+                                                  const ace_launch_config_t* cfg,
+                                                  void** args, int* sizes, int nargs,
+                                                  void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
+    if (!args || nargs != 13) return ACE_ERROR_INVALID;
+    int E = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    int TM = *(const int*)args[3];
+    int cap = *(const int*)args[4];
+    const int* tile_expert = (const int*)args[5];
+    const int* tile_row0 = (const int*)args[6];
+    const int* offsets = (const int*)args[7];
+    const int* num_tiles = (const int*)args[8];
+    const void* sorted_x = args[9];
+    const unsigned int* w = (const unsigned int*)args[10];
+    const float* sc = (const float*)args[11];
+    void* sorted_y = args[12];
+    if (E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0) return ACE_ERROR_INVALID;
+    if (!tile_expert || !tile_row0 || !offsets || !num_tiles ||
+        !sorted_x || !w || !sc || !sorted_y) return ACE_ERROR_INVALID;
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
+
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+    int nt = num_tiles[0];
+    if (nt > cap) nt = cap;
+    for (int t = 0; t < nt; t++) {
+        int e = tile_expert[t];
+        int row0 = tile_row0[t];
+        int row_end = row0 + TM;
+        int lim = offsets[e + 1];
+        if (row_end > lim) row_end = lim;
+        if (row0 < 0 || row_end <= row0) continue;
+        for (int r = row0; r < row_end; r++) {
+            for (int n = 0; n < N; n++) {
+                size_t roww = (size_t)e * (size_t)N + (size_t)n;
+                const unsigned int* wrow = w + roww * (size_t)kw;
+                const float* srow = sc + roww * (size_t)scw;
+                float acc = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    unsigned int word = wrow[k >> 2];
+                    int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                    if (q >= 128) q -= 256;
+                    float xv = cpu_gdn_load_elem(sorted_x,
+                                                 (size_t)r * (size_t)K + k, dtype);
+                    acc += xv * (float)q * srow[k >> 5];
+                }
+                cpu_gdn_store_elem(sorted_y, (size_t)r * (size_t)N + n, dtype, acc);
+            }
+        }
+    }
+    return ACE_OK;
+}
+
+/* 量化激活 INT8 GEMM（builtin_gemm_i8_a8）。
+ * args: (int M, int N, int K, signed char* xq, float* xsc,
+ *        unsigned int* w, float* sc, T* y) */
+static ace_error_t cpu_builtin_gemm_i8_a8_launch(void* dev, ace_dtype_t dtype,
+                                                 const ace_launch_config_t* cfg,
+                                                 void** args, int* sizes, int nargs,
+                                                 void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
+    if (!args || nargs != 8) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    const signed char* xq = (const signed char*)args[3];
+    const float* xsc = (const float*)args[4];
+    const unsigned int* w = (const unsigned int*)args[5];
+    const float* sc = (const float*)args[6];
+    void* y = args[7];
+    if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    if (!xq || !xsc || !w || !sc || !y) return ACE_ERROR_INVALID;
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) return ACE_ERROR_INVALID;
+
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+    for (int m = 0; m < M; m++) {
+        for (int n = 0; n < N; n++) {
+            float acc = 0.0f;
+            for (int kb = 0; kb < scw; kb++) {
+                int k0 = kb << 5;
+                int k1 = k0 + 32;
+                if (k1 > K) k1 = K;
+                int isum = 0;
+                for (int k = k0; k < k1; k++) {
+                    unsigned int word = w[(size_t)n * kw + (k >> 2)];
+                    int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                    if (q >= 128) q -= 256;
+                    isum += (int)xq[(size_t)m * (size_t)K + k] * q;
+                }
+                acc += (float)isum * xsc[(size_t)m * scw + kb] * sc[(size_t)n * scw + kb];
+            }
+            cpu_gdn_store_elem(y, (size_t)m * (size_t)N + n, dtype, acc);
+        }
+    }
+    return ACE_OK;
+}
+
 void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gdn_step", cpu_builtin_gdn_step_launch);
     ace_builtin_register("CPU", "builtin_gemv", cpu_builtin_gemv_launch);
@@ -579,4 +686,6 @@ void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_moe_gather", cpu_builtin_moe_gather_launch);
     ace_builtin_register("CPU", "builtin_moe_combine", cpu_builtin_moe_combine_launch);
     ace_builtin_register("CPU", "builtin_gemm_i8", cpu_builtin_gemm_i8_launch);
+    ace_builtin_register("CPU", "builtin_moe_gemm_i8", cpu_builtin_moe_gemm_i8_launch);
+    ace_builtin_register("CPU", "builtin_gemm_i8_a8", cpu_builtin_gemm_i8_a8_launch);
 }

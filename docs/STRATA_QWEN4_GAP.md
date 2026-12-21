@@ -471,8 +471,11 @@ D=16/64/128、inline 封装与 `ACE_INVOKE` × 8 设备 × 3 dtype）；`ACE_DEB
 1. **量化家族补齐**：IQ4_XS/Q3_K/Q2_K 的反量化点积；Vulkan GLSL 同步 8 元素分块与
    子组归约（当前量化 GEMV 已统一为 `builtin_gemv`，见 §3.8）；MoE 分组 GEMM。
 2. **INT8/MoE 分组 GEMM**：CUDA `dp4a`、HIP `sdot4`（v1.8.3）与 `k_gemm_grouped`
-   （专家偏移/变长 M）已完成；继续补权重/激活缩放与反量化加载、tile 按实际专家 token 数
-   动态分配（当前固定 64 对齐）、大 K 形状 `sdot4` 调优，并评估 CUDA INT8 Tensor Core / `mma`。
+   （专家偏移/变长 M）已完成；v1.8.5 补齐 Q8_PACKED 缩放/反量化 `builtin_gemm_i8` 与
+   MoE 辅助链，v1.8.6 新增按 tile 动态调度的 `builtin_moe_gemm_i8`（权重按专家分片）
+   与量化激活 `builtin_gemm_i8_a8`（CUDA `dp4a` / HIP `sdot4`）。后续可做：分组 Q8
+   激活变体、更大的 tile/共享内存复用、大 K 形状 `sdot4` 调优，并评估 CUDA INT8
+   Tensor Core / `mma` 与 W4A16 分组路径。
 3. **注意力模板**：✅ 已提供可移植 attention 家族（v1.5/v1.6）与内置内核
    `builtin_attention`（v1.8.3，§3.9，CUDA/HIP 静态编译、block=1024 wave 级 KV 并行）：
    单份 `ACE_KERNEL` 源码：
@@ -595,3 +598,67 @@ OpenCL/Vulkan 新内核分配唯一 id（-2007..-2011 / -3007..-3011）；Vulkan
 （含 FLOAT16/BFLOAT16 与 D=7 非对齐）、gemm_i8 10 组（M=1..8、N=7..129、K=32..96）、
 `topk_softmax → route → gather → combine` 端到端（专家恒等时输出等于输入）与异步流
 提交，共 208/208；全量 `ctest` 23/23 通过。
+
+## 3.12 MoE 分组 GEMM、量化激活 GEMM 与可复用 LLM 算子头文件（v1.8.6）
+
+**MoE 分组/变长 INT8 GEMM `builtin_moe_gemm_i8`**：
+
+```cpp
+ace_builtin_moe_gemm_i8(dev, dtype, E, N, K, TM, cap,
+                        tile_expert, tile_row0, offsets, num_tiles,
+                        sorted_x, w, sc, sorted_y);
+```
+
+- ABI：`(int E, int N, int K, int TM, int cap, int* tile_expert, int* tile_row0,
+  int* offsets, int* num_tiles, T* sorted_x, unsigned int* w, float* sc,
+  T* sorted_y)`；tile 列表由 `builtin_moe_tile_alloc` 生成，`num_tiles[0]` 为有效
+  tile 数，`cap` 为启动网格容量（kernel 对 `tile >= num_tiles[0]` 直接返回）。
+  tile t 处理专家 `e = tile_expert[t]` 的槽位行 `[row0, min(row0+TM, offsets[e+1]))`。
+- 权重按专家分片堆叠：`w` 为 `[E, N, kw]` 打包 int8（`kw=(K+3)/4`），`sc` 为
+  `[E, N, scw]`（`scw=(K+31)/32`，每 32 个 K 元素一个 float 缩放）。
+- CUDA/HIP 静态编译：block=128，每线程负责输出列 n，tile 内按 BM=4 行一组复用
+  权重解码，grid=(ceil(N/128), cap)；OpenCL/Vulkan 自包含源码（一工作项一个
+  (tile, n)，循环 tile 内行）；CPU 等价模拟。
+
+**量化激活 INT8 GEMM `builtin_gemm_i8_a8`（dp4a / sdot4）**：
+
+```cpp
+ace_builtin_gemm_i8_a8(dev, dtype, M, N, K, xq, xsc, w, sc, y);
+```
+
+- ABI：`(int M, int N, int K, const signed char* xq, const float* xsc,
+  const unsigned int* w, const float* sc, T* y)`；`xq[M,K]` 为 int8 激活，
+  `xsc[M, scw]` 为每 32 个 K 元素一个 float 缩放；`w`/`sc` 与 `builtin_gemm_i8`
+  布局相同。`y[m,n] = sum_k xq[m,k] * dequant(w[n,k]) * xsc[m,k/32]`。
+- 每个 32 元素块内：CUDA sm_61+ 用 `__dp4a`、HIP gfx906/908/90a/90c 用
+  `__builtin_amdgcn_sdot4` 一次完成 4 组 int8 点积并累加到 int32，块末统一乘
+  `xsc * sc` 转 float；其余架构回退 4 次标量乘加（结果一致）；OpenCL/Vulkan/CPU
+  按等价 int32 块累加实现。配合 `ace_llm_quantize_q8` 可完成端到端 Q8 推理路径。
+
+**可复用 LLM 算子头文件 `include/ace_llm.h`**：
+
+- 可移植 DSL 内核（`ACE_KERNEL`，一份源码五端通用）与 host 内联封装：
+  - `ace_llm_rmsnorm(dev, dtype, rows, dim, eps, x, weight, out)`
+  - `ace_llm_residual_add(dev, dtype, n, a, b, out)`
+  - `ace_llm_swiglu(dev, dtype, n, gate, up, out)`
+  - `ace_llm_softmax(dev, dtype, rows, dim, x, out)`
+  - `ace_llm_rope(dev, dtype, rows, D, mode, x, costab, sintab, y)`
+    （mode 0 交错对 / mode 1 半切分，cos/sin 表 `[rows, D/2]`）
+  - `ace_llm_embedding(dev, dtype, n_tokens, dim, tokens, table, out)`
+  - `ace_llm_quantize_q8(dev, dtype, rows, K, x, xq, xsc)`：每 32 个 K 元素对称
+    int8 量化（`scale = amax/127`），输出可直接送入 `builtin_gemm_i8_a8`
+  - `ace_llm_kv_quantize(dev, dtype, N, H, D, K, V, Kq, Vq, Ksc, Vsc)`：按
+    `(token, head)` 对称 int8 量化 KV cache，输出布局供 `builtin_attention`
+- 组合封装 `ace_llm_moe_ffn_i8`：一次调用完成一个 MoE 层专家 FFN 前向：
+  `topk_softmax → route → tile_alloc → gather → gate/up 分组 INT8 GEMM →
+  SwiGLU → down 分组 INT8 GEMM → combine`，权重布局
+  `gate/up: [E,I,kwH] / [E,I,scwH]`，`down: [E,H,kwI] / [E,H,scwI]`；中间工作区
+  由函数内部分配并释放（高吞吐场景可复用下层 builtin 自行预分配）。
+
+**Vulkan 翻译器与后端**：`rewrite_c_casts` 新增多词 C 强转识别
+`(signed char)` → `int8_t(...)`、`(unsigned char)` → `uint8_t(...)`；Vulkan 内核
+缓冲参数上限从 8 提升到 12（分组 GEMM 需 8 个缓冲）。
+
+**验证**：`MoE_Ops_Test` 扩展至 296/296（新增 `moe_gemm_i8` 5 组形状含非对齐
+N/K 与 F16/BF16、`gemm_i8_a8` 5 组形状、异步流用例）；新增 `LLM_Ops_Test`
+48/48（全部算子 + `ace_llm_moe_ffn_i8` 端到端）；全量 `ctest` 24/24 通过。

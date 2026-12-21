@@ -320,4 +320,172 @@ __device__ __forceinline__ void ace_gemm_i8_body(
     }
 }
 
+/* ============================================================================
+ * MoE 分组/变长 INT8 GEMM（builtin_moe_gemm_i8）
+ *
+ * 参数 ABI：
+ *   (int E, int N, int K, int TM, int cap,
+ *    const int* tile_expert, const int* tile_row0, const int* offsets,
+ *    const int* num_tiles,
+ *    const T* sorted_x, const unsigned int* w, const float* sc, T* sorted_y)
+ *
+ *   tile 列表由 builtin_moe_tile_alloc 生成：num_tiles[0] 个有效 tile，
+ *   tile t 处理专家 e = tile_expert[t] 的分组缓冲区行 [row0, min(row0+TM,
+ *   offsets[e+1]))；cap 为调用方给出的 tile 容量（>= num_tiles[0]），用于
+ *   固定启动网格，kernel 对 tile >= num_tiles[0] 直接返回。
+ *   w 为按专家分片堆叠的 Q8_PACKED 权重：w[e, n, :] 位于
+ *   ((size_t)e*N + n)*kw 字偏移；sc 同理位于 ((size_t)e*N + n)*scw。
+ *   sorted_y[r, n] = sum_k sorted_x[r, k] * dequant(w[e,n,k]) * sc[e,n,k/32]。
+ *
+ * 几何：block = 128 线程；每线程负责输出列 n 与 tile 内 BM=4 行一组，
+ * grid = (ceil(N/128), cap)；权重解码一次服务 4 行。
+ * ============================================================================ */
+template <typename T>
+__device__ __forceinline__ void ace_moe_gemm_i8_body(
+    int E, int N, int K, int TM, int cap,
+    const int* tile_expert, const int* tile_row0, const int* offsets,
+    const int* num_tiles,
+    const T* sorted_x, const unsigned int* w, const float* sc, T* sorted_y) {
+    (void)E; (void)cap;
+    int n = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    int tile = (int)blockIdx.y;
+    if (n >= N) return;
+    if (tile >= num_tiles[0]) return;
+    int e = tile_expert[tile];
+    int row0 = tile_row0[tile];
+    int row_end = row0 + TM;
+    int lim = offsets[e + 1];
+    if (row_end > lim) row_end = lim;
+    if (row0 >= row_end) return;
+
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+    size_t roww = (size_t)e * (size_t)N + (size_t)n;
+    const unsigned int* wrow = w + roww * (size_t)kw;
+    const float* srow = sc + roww * (size_t)scw;
+
+    const int BM = 4;
+    for (int r0 = row0; r0 < row_end; r0 += BM) {
+        int nr = row_end - r0;
+        if (nr > BM) nr = BM;
+        float acc[BM];
+        for (int r = 0; r < BM; r++) acc[r] = 0.0f;
+        for (int kb = 0; kb < scw; kb++) {
+            float s = srow[kb];
+            int k0 = kb << 5;
+            int k1 = k0 + 32;
+            if (k1 > K) k1 = K;
+            for (int k = k0; k < k1; k++) {
+                int q = (int)((wrow[k >> 2] >> ((k & 3) * 8)) & 0xFFu);
+                if (q >= 128) q -= 256;
+                float wv = (float)q * s;
+                for (int r = 0; r < nr; r++) {
+                    acc[r] += ace_to_f32(sorted_x[(size_t)(r0 + r) * (size_t)K + k]) * wv;
+                }
+            }
+        }
+        for (int r = 0; r < nr; r++) {
+            ace_store_f32(&sorted_y[(size_t)(r0 + r) * (size_t)N + n], acc[r]);
+        }
+    }
+}
+
+/* ============================================================================
+ * INT8 点积辅助（builtin_gemm_i8_a8 / 未来分组变体共用）
+ *   CUDA sm_61+：__dp4a 一次完成 4 组 int8 点积；HIP gfx906/908/90a/90c：
+ *   sdot4（v_dot4_i32_i8）；其余架构回退为 4 次标量乘加（结果一致）。
+ * ============================================================================ */
+__device__ __forceinline__ int ace_dp4a_i8(int a, int b, int c) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx90c__)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+    int s = c;
+    for (int i = 0; i < 4; i++) {
+        int sa = (int)(signed char)((a >> (8 * i)) & 0xFF);
+        int sb = (int)(signed char)((b >> (8 * i)) & 0xFF);
+        s += sa * sb;
+    }
+    return s;
+#endif
+#else
+    return __dp4a(a, b, c);
+#endif
+}
+
+/* ============================================================================
+ * 量化激活 INT8 GEMM（builtin_gemm_i8_a8）：int8 激活 x Q8_PACKED 权重
+ *
+ * 参数 ABI：
+ *   (int M, int N, int K, const signed char* xq, const float* xsc,
+ *    const unsigned int* w, const float* sc, T* y)
+ *   xq[M, K] 为 int8 激活；xsc[M, scw]（scw=(K+31)/32）为每 32 个 K 元素
+ *   一个 float 缩放；w/sc 与 builtin_gemm_i8 布局相同（Q8_PACKED + 每 32
+ *   元素缩放）。y[M,N] = sum_k xq[m,k]*dequant(w[n,k])*xsc[m,k/32]。
+ *   每个 32 元素块内用 dp4a/sdot4 做 int32 点积累加，块末统一乘
+ *   xsc*sc 转 float 累加，避免逐元素浮点乘。
+ * 几何：block=128，每线程一列 n 与 BM=4 个 token 行，grid=(ceil(N/128),
+ *   ceil(M/4))。
+ * ============================================================================ */
+template <typename T>
+__device__ __forceinline__ void ace_gemm_i8_a8_body(
+    int M, int N, int K, const signed char* xq, const float* xsc,
+    const unsigned int* w, const float* sc, T* y) {
+    const int BM = 4;
+    int n = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (n >= N) return;
+    int m0 = (int)blockIdx.y * BM;
+    if (m0 >= M) return;
+
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+    const unsigned int* wrow = w + (size_t)n * (size_t)kw;
+    const float* srow = sc + (size_t)n * (size_t)scw;
+
+    float acc[BM];
+    for (int r = 0; r < BM; r++) acc[r] = 0.0f;
+
+    for (int kb = 0; kb < scw; kb++) {
+        float sw = srow[kb];
+        int k0 = kb << 5;
+        int k1 = k0 + 32;
+        if (k1 > K) k1 = K;
+        int idot[BM];
+        for (int r = 0; r < BM; r++) idot[r] = 0;
+        int k = k0;
+        for (; k + 4 <= k1; k += 4) {
+            unsigned int ww = wrow[k >> 2];
+            for (int r = 0; r < BM; r++) {
+                int m = m0 + r;
+                if (m < M) {
+                    const signed char* xr = xq + (size_t)m * (size_t)K + k;
+                    unsigned int xw = (unsigned int)(unsigned char)xr[0]
+                        | ((unsigned int)(unsigned char)xr[1] << 8)
+                        | ((unsigned int)(unsigned char)xr[2] << 16)
+                        | ((unsigned int)(unsigned char)xr[3] << 24);
+                    idot[r] = ace_dp4a_i8((int)xw, (int)ww, idot[r]);
+                }
+            }
+        }
+        for (; k < k1; k++) {
+            int qw = (int)((wrow[k >> 2] >> ((k & 3) * 8)) & 0xFFu);
+            if (qw >= 128) qw -= 256;
+            for (int r = 0; r < BM; r++) {
+                int m = m0 + r;
+                if (m < M) {
+                    idot[r] += (int)xq[(size_t)m * (size_t)K + k] * qw;
+                }
+            }
+        }
+        for (int r = 0; r < BM; r++) {
+            int m = m0 + r;
+            if (m < M) acc[r] += (float)idot[r] * xsc[(size_t)m * (size_t)scw + kb] * sw;
+        }
+    }
+    for (int r = 0; r < BM; r++) {
+        int m = m0 + r;
+        if (m < M) ace_store_f32(&y[(size_t)m * (size_t)N + n], acc[r]);
+    }
+}
+
 #endif /* ACE_MOE_DEVICE_H */

@@ -1123,6 +1123,52 @@ static inline ace_error_t ace_builtin_gemm_i8(ace_device_t dev, ace_dtype_t dtyp
                              (size_t)M * (size_t)N, args, sizes, 7);
 }
 
+/* 内置内核：MoE 分组/变长 INT8 GEMM（与 builtin_moe_tile_alloc 配套）。
+ *   tile_expert/tile_row0/offsets/num_tiles 来自 tile_alloc；tile 容量 cap
+ *   由调用方给出（>= num_tiles[0]，一般取 E + (T*K + TM - 1)/TM）。
+ *   权重按专家分片堆叠：w 为 [E, N, kw] 打包 int8（kw=(K+3)/4），sc 为
+ *   [E, N, scw]（scw=(K+31)/32）；sorted_x[T*K, K] 为分组激活，
+ *   sorted_y[T*K, N] 为分组输出（类型 T = FLOAT32/FLOAT16/BFLOAT16）。
+ *   sorted_y[r, n] = sum_k sorted_x[r, k] * dequant(w[e,n,k]) * sc[e,n,k/32]。 */
+#define _ace_get_builtin_moe_gemm_i8() ace_builtin_kernel("builtin_moe_gemm_i8")
+
+static inline ace_error_t ace_builtin_moe_gemm_i8(ace_device_t dev, ace_dtype_t dtype,
+                                                  int E, int N, int K, int TM, int cap,
+                                                  ace_buffer_t tile_expert,
+                                                  ace_buffer_t tile_row0,
+                                                  ace_buffer_t offsets,
+                                                  ace_buffer_t num_tiles,
+                                                  ace_buffer_t sorted_x,
+                                                  ace_buffer_t w, ace_buffer_t sc,
+                                                  ace_buffer_t sorted_y) {
+    int aE = E, aN = N, aK = K, aTM = TM, aCap = cap;
+    void* args[] = {&aE, &aN, &aK, &aTM, &aCap,
+                    tile_expert, tile_row0, offsets, num_tiles,
+                    sorted_x, w, sc, sorted_y};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   0, 0, 0, 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_moe_gemm_i8(), dtype,
+                             (size_t)cap * (size_t)N, args, sizes, 13);
+}
+
+/* 内置内核：量化激活 INT8 GEMM（int8 激活 x Q8_PACKED 权重）。
+ *   xq[M, K] 为 int8 激活；xsc[M, scw]（scw=(K+31)/32）为每 32 个 K 元素
+ *   一个 float 缩放；w/sc 与 builtin_gemm_i8 布局相同；y[M, N] 类型 T。
+ *   CUDA/HIP 在 32 元素块内用 dp4a / sdot4 做 int32 点积，块末统一乘缩放。 */
+#define _ace_get_builtin_gemm_i8_a8() ace_builtin_kernel("builtin_gemm_i8_a8")
+
+static inline ace_error_t ace_builtin_gemm_i8_a8(ace_device_t dev, ace_dtype_t dtype,
+                                                 int M, int N, int K,
+                                                 ace_buffer_t xq, ace_buffer_t xsc,
+                                                 ace_buffer_t w, ace_buffer_t sc,
+                                                 ace_buffer_t y) {
+    int aM = M, aN = N, aK = K;
+    void* args[] = {&aM, &aN, &aK, xq, xsc, w, sc, y};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_gemm_i8_a8(), dtype,
+                             (size_t)M * (size_t)N, args, sizes, 8);
+}
+
 /* ----------------------------------------------------------------------------
  * 同步（可选，buffer_read会自动同步）
  * ---------------------------------------------------------------------------- */

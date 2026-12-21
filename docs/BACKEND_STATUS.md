@@ -296,7 +296,21 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.5 (最新)
+### v1.8.6 (最新)
+- ✅ 新增内置内核 `builtin_moe_gemm_i8`（MoE 分组/变长 INT8 GEMM，按 tile 列表
+  动态调度，权重按专家分片 `[E,N,kw]`/`[E,N,scw]`），CPU/CUDA/HIP/OpenCL/Vulkan
+  五端全部实现；CUDA/HIP 静态编译（BM=4 行复用权重解码）。
+- ✅ 新增内置内核 `builtin_gemm_i8_a8`（int8 激活 + 每 32 K 元素缩放 × Q8_PACKED
+  权重），CUDA 用 `__dp4a`、HIP gfx906+ 用 `sdot4` 做 int32 点积，其余后端等价
+  标量累加；五端全部实现。
+- ✅ 新增可复用 LLM 算子头文件 `include/ace_llm.h`：RMSNorm、residual add、
+  SwiGLU、softmax、RoPE、embedding、Q8 量化、KV cache 量化及 `ace_llm_moe_ffn_i8`
+  MoE FFN 全链路编排。
+- ✅ Vulkan 翻译器支持 `(signed char)` / `(unsigned char)` 多词强转重写；内核缓冲
+  参数上限 8→12。
+- ✅ 测试：`MoE_Ops_Test` 296/296、`LLM_Ops_Test` 48/48、全量 `ctest` 24/24。
+
+### v1.8.5
 - ✅ 新增 5 个内置内核（CPU/CUDA/HIP/OpenCL/Vulkan 五端全部实现）：
   `builtin_moe_route`、`builtin_moe_tile_alloc`、`builtin_moe_gather`、
   `builtin_moe_combine`、`builtin_gemm_i8`；核心仅登记名称，各后端分别实现高性能版本
