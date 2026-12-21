@@ -638,6 +638,38 @@ Vulkan 翻译器参数解析上限相应从 16 提升到 24。
 **验证**：`MoE_Ops_Test` 336/336（新增 `moe_gemm_a8` 5 组形状覆盖 F32/F16/BF16
 与非对齐 K/N）、`LLM_Ops_Test` 48/48、全量 `ctest` 24/24 通过。
 
+## 3.14 MoE GEMM afmt=T 路径 dp4a/sdot4 加速与基准测量（v1.8.8）
+
+v1.8.7 的 `builtin_moe_gemm` afmt=T 路径是逐元素浮点乘加（激活反量化为
+float 后与解包权重逐元素相乘），而权重本身即 int8 量化。v1.8.8 把该路径
+改为与 afmt=INT8 路径相同的整数点积语义：
+
+- **激活量化语义**：T 激活在每个 32 元素缩放块内做对称 int8 量化
+  （块内 amax/127 动态缩放，round-to-nearest，饱和 [-127,127]，与
+  `ace_llm_quantize_q8` 同语义），量化后与解包权重 int8 用 dp4a/sdot4
+  做 int32 点积，块末统一乘 (块缩放 x 权重缩放) 转 float 累加。
+  权重不变化，激活量化误差与 MoE int8 推理一致。
+- **五端一致**：CUDA/HIP 静态内核（`moe_device.h` 的
+  `ace_moe_gemm_i8_body`，BM=4 行复用权重解码 + `__dp4a`/`sdot4`）；
+  OpenCL/Vulkan 回退源码与 CPU 模拟实现采用逐位相同的量化语义；
+  测试主机参考同步为相同语义（`test_moe_ops.c` 同步/异步用例、
+  `test_llm_ops.c` 的 e2e 参考 `host_matvec_q8`）。
+- **基准工具** `tests/bench_moe_gemm.c`（`build/bin/bench_moe_gemm
+  [设备名]`，手动运行不占 ctest）：MoE grouped GEMM decode 形状
+  （E=64, N=768, K=2048, rows=32）与 prefill 形状（E=64, N=2048,
+  K=768, rows=2048）各测 afmt=T/I8，另测 `ace_llm_moe_ffn_i8` 全链路
+  （Qwen4 类形状 E=64, H=2048, I=768, K_top=4，T=8/512），输出 ms 与
+  有效 TFLOPS。
+- **实测（RTX A3000 Laptop, CUDA）**：prefill 形状 afmt=I8 约
+  10.2~10.5 ms（0.61~0.64 TFLOPS）；afmt=T 路径在本机静态内核上约
+  148 ms（0.04 TFLOPS）。gfx906（HIP）afmt=I8 14.6 ms（0.44
+  TFLOPS）vs afmt=T 60.7 ms（0.11 TFLOPS）。afmt=T 路径的进一步
+  提速（共享内存 staging、更大 BM）列为 v1.8.9 方向；当前 afmt=T
+  的正确性语义已与 afmt=INT8 路径收敛，为后续纯性能优化铺平道路。
+
+**验证**：`MoE_Ops_Test` 336/336、`LLM_Ops_Test` 48/48、全量 `ctest`
+24/24 通过（五端）。
+
 ## 3.12 MoE 分组 GEMM、量化激活 GEMM 与可复用 LLM 算子头文件（v1.8.6）
 
 **MoE 分组/变长 INT8 GEMM `builtin_moe_gemm_i8`**（v1.8.7 起统一为

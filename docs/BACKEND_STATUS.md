@@ -296,7 +296,24 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.7 (最新)
+### v1.8.8 (最新)
+- ✅ `builtin_moe_gemm` afmt=T 路径性能深化：T 激活在每 32 元素缩放块内做
+  对称 int8 量化（amax/127，round-to-nearest，饱和 [-127,127]，与
+  `ace_llm_quantize_q8` 同语义），与解包权重 int8 用 dp4a/sdot4 做 int32
+  点积，块末乘 (块缩放 x 权重缩放)；CUDA/HIP 静态内核（BM=4 行复用权重
+  解码）、OpenCL/Vulkan 回退源码、CPU 模拟实现与测试主机参考逐位一致，
+  五端语义收敛。
+- ✅ 新增基准工具 `tests/bench_moe_gemm.c`（`bin/bench_moe_gemm [设备]`）：
+  MoE grouped GEMM decode/prefill 形状（afmt=T/I8）与 `ace_llm_moe_ffn_i8`
+  全链路（Qwen4 类形状 E=64/H=2048/I=768/K_top=4，T=8/512）。
+- ✅ 实测（RTX A3000 Laptop, CUDA）：prefill 形状 afmt=I8 ≈10.2 ms
+  （0.63 TFLOPS）、afmt=T ≈148 ms（0.04 TFLOPS）；gfx906（HIP）afmt=I8
+  ≈14.6 ms（0.44 TFLOPS）。afmt=T 进一步提速（共享内存 staging、更大
+  BM）列为 v1.8.9 方向。
+- ✅ 测试：`MoE_Ops_Test` 336/336、`LLM_Ops_Test` 48/48、全量 `ctest`
+  24/24（五端）。
+
+### v1.8.7
 - ✅ 内置 GEMM 内核统一为通用入口：`builtin_gemm` / `builtin_moe_gemm`，
   权重格式由 `fmt`、激活格式由 `afmt`（`ACE_ACT_FMT_T` / `ACE_ACT_FMT_INT8`）
   选择；移除 `builtin_gemm_i8`、`builtin_gemm_i8_a8`、`builtin_moe_gemm_i8`

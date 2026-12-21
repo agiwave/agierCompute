@@ -2,6 +2,23 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.8）
+
+- `builtin_moe_gemm` afmt=T 路径性能深化：T 激活在每个 32 元素缩放块内做
+  对称 int8 量化（块内 amax/127 动态缩放，round-to-nearest，饱和
+  [-127,127]，与 `ace_llm_quantize_q8` 同语义），与解包权重 int8 用
+  dp4a/sdot4 做 int32 点积，块末统一乘 (块缩放 x 权重缩放)。
+  - CUDA/HIP 静态内核（`moe_device.h`，BM=4 行复用权重解码）；
+    OpenCL/Vulkan 回退源码与 CPU 模拟实现逐位一致；测试主机参考
+    （同步/异步用例、LLM e2e 参考）同步为相同语义，五端一致。
+  - 新增基准工具 `tests/bench_moe_gemm.c`（`bin/bench_moe_gemm [设备]`）：
+    MoE grouped GEMM decode/prefill 形状（afmt=T/I8）+ `ace_llm_moe_ffn_i8`
+    全链路（Qwen4 类形状，T=8/512），输出 ms 与有效 TFLOPS。
+  - 实测（RTX A3000）：prefill 形状 afmt=I8 ≈10.2 ms（0.63 TFLOPS）；
+    afmt=T 静态内核路径 ≈148 ms（0.04 TFLOPS）。afmt=T 进一步提速
+    （共享内存 staging、更大 BM）列为 v1.8.9 方向。
+- 验证：`MoE_Ops_Test` 336/336、`LLM_Ops_Test` 48/48、全量 `ctest` 24/24。
+
 ## 已完成（v1.8.7）
 
 - 内置 GEMM 内核命名统一为通用入口（不再把数据格式写进内核名）：

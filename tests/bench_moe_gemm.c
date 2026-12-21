@@ -1,0 +1,350 @@
+/**
+ * @file bench_moe_gemm.c
+ * @brief builtin_moe_gemm throughput benchmark (manual, not CTest)
+ *
+ * Usage: bench_moe_gemm [device_filter]   e.g. bench_moe_gemm HIP
+ *
+ * Shapes approximate Qwen4-class MoE FFN layers (hidden H, expert IFM
+ * I, E experts, TM = rows per tile). Measures:
+ *   - builtin_moe_gemm with afmt=T   (T activations x Q8_PACKED weights)
+ *   - builtin_moe_gemm with afmt=INT8 (int8 quantized activations, dp4a/sdot4)
+ *   - ace_llm_moe_ffn_i8 full chain  (topk->route->gather->3x gemm->combine)
+ * Reports effective TFLOPS (2 * rows * N * K) and ms per call.
+ *
+ * NOTE: compiled as C++ (ace_llm.h composed wrappers require C++).
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ace.h"
+#include "ace_llm.h"
+#include "lib/ace_bench.h"
+
+static const char* dev_type_name(ace_device_type_t t) {
+    switch (t) {
+        case ACE_DEVICE_CPU: return "CPU";
+        case ACE_DEVICE_CUDA: return "CUDA";
+        case ACE_DEVICE_OPENCL: return "OPENCL";
+        case ACE_DEVICE_VULKAN: return "VULKAN";
+        case ACE_DEVICE_HIP: return "HIP";
+        default: return "GPU";
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Synthetic MoE workload: expert assignment + tile allocation (host). */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    int E, TM;
+    int* hte;    /* cap */
+    int* htr;    /* cap */
+    int* hoff;   /* E+1 */
+    int nt;
+    int cap;
+} moe_plan_t;
+
+static void moe_plan_free(moe_plan_t* p) {
+    free(p->hte); free(p->htr); free(p->hoff);
+}
+
+/* Distribute `rows` tokens over E experts (round-robin + jitter), then
+ * build the tile list exactly like builtin_moe_tile_alloc. */
+static int moe_plan_build(int rows, int E, int TM, moe_plan_t* p) {
+    memset(p, 0, sizeof(*p));
+    p->E = E; p->TM = TM;
+    int cap = E + rows / TM + 4;
+    p->cap = cap;
+    p->hte = (int*)calloc((size_t)cap, sizeof(int));
+    p->htr = (int*)calloc((size_t)cap, sizeof(int));
+    p->hoff = (int*)calloc((size_t)(E + 1), sizeof(int));
+    if (!p->hte || !p->htr || !p->hoff) { moe_plan_free(p); return 1; }
+
+    for (int r = 0; r < rows; r++) {
+        int e = r % E;
+        if (r % 7 == 3) e = (e + 1) % E;   /* mild imbalance */
+        p->hoff[e + 1]++;
+    }
+    for (int e = 0; e < E; e++) p->hoff[e + 1] += p->hoff[e];
+
+    int nt = 0;
+    for (int e = 0; e < E; e++) {
+        int cnt = p->hoff[e + 1] - p->hoff[e];
+        for (int b = 0; b < cnt; b += TM) {
+            p->hte[nt] = e;
+            p->htr[nt] = p->hoff[e] + b;
+            nt++;
+        }
+    }
+    p->nt = nt;
+    return 0;
+}
+
+typedef struct { ace_dtype_t t; const char* n; size_t es; } dt_cfg_t;
+
+/* ------------------------------------------------------------------ */
+/* One moe_gemm shape benchmark.                                      */
+/* ------------------------------------------------------------------ */
+static int bench_moe_gemm_shape(ace_device_t dev, const char* dev_name,
+                                const dt_cfg_t* dt, int is_int8,
+                                int E, int N, int K, int rows, int TM,
+                                int warm_ms) {
+    size_t es = dt->es;
+    int kw = (K + 3) / 4;
+    int scw = (K + 31) / 32;
+    moe_plan_t plan;
+    int rc = 1;
+    if (moe_plan_build(rows, E, TM, &plan)) {
+        printf("  %-8s %-6s %5dx%-5dx%-5d rows=%-5d TM=%-3d PLAN_FAIL\n",
+               dev_name, dt->n, E, N, K, rows, TM);
+        return 1;
+    }
+
+    unsigned char* hsx = (unsigned char*)malloc((size_t)rows * K * es);
+    signed char* hxq = (signed char*)malloc((size_t)rows * K);
+    float* hxsc = (float*)malloc((size_t)rows * scw * sizeof(float));
+    unsigned char* hw = (unsigned char*)malloc((size_t)E * N * kw * sizeof(unsigned int));
+    unsigned char* hsc = (unsigned char*)malloc((size_t)E * N * scw * sizeof(float));
+    ace_buffer_t bte = NULL, btr = NULL, bnt = NULL, bsx = NULL, bsxq = NULL;
+    ace_buffer_t bsxsc = NULL, bw = NULL, bsc = NULL, bsy = NULL, boff = NULL;
+    ace_act_fmt_t afmt = is_int8 ? ACE_ACT_FMT_INT8 : ACE_ACT_FMT_T;
+    ace_buffer_t a_in = NULL, a_sc = NULL;
+    double w0 = 0.0, t0 = 0.0, elapsed = 0.0, flops = 0.0, tflops = 0.0;
+    int iters = 0;
+    if (!hsx || !hxq || !hxsc || !hw || !hsc ||
+        ace_buffer_alloc(dev, (size_t)plan.cap * sizeof(int), &bte) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)plan.cap * sizeof(int), &btr) != ACE_OK ||
+        ace_buffer_alloc(dev, sizeof(int), &bnt) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)rows * K * es, &bsx) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)rows * K, &bsxq) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)rows * scw * sizeof(float), &bsxsc) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * N * kw * sizeof(unsigned int), &bw) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * N * scw * sizeof(float), &bsc) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)rows * N * es, &bsy) != ACE_OK)
+        goto cleanup;
+
+    for (size_t i = 0; i < (size_t)rows * K; i++) {
+        if (es == 4) { float v = 0.25f * ((float)(i % 5) - 2); memcpy(hsx + i * 4, &v, 4); }
+        else { uint16_t h = dt->t == ACE_DTYPE_FLOAT16 ? float_to_float16(0.25f)
+                                                       : float_to_bfloat16(0.25f);
+               memcpy(hsx + i * 2, &h, 2); }
+        hxq[i] = (signed char)((int)(i % 13) - 6);
+    }
+    for (size_t i = 0; i < (size_t)rows * scw; i++) hxsc[i] = 0.125f;
+    for (size_t i = 0; i < (size_t)E * N * kw; i++)
+        hw[i] = (unsigned char)(i * 37 + 11);
+    for (size_t i = 0; i < (size_t)E * N * scw; i++)
+        hsc[i] = 0.0625f + (float)(i % 3) * 0.03125f;
+
+    ace_buffer_write(bte, plan.hte, (size_t)plan.cap * sizeof(int));
+    ace_buffer_write(btr, plan.htr, (size_t)plan.cap * sizeof(int));
+    ace_buffer_write(bnt, &plan.nt, sizeof(int));
+    if (ace_buffer_alloc(dev, (size_t)(plan.E + 1) * sizeof(int), &boff) != ACE_OK ||
+        ace_buffer_write(boff, plan.hoff,
+                         (size_t)(plan.E + 1) * sizeof(int)) != ACE_OK)
+        goto cleanup;
+    ace_buffer_write(bsx, hsx, (size_t)rows * K * es);
+    ace_buffer_write(bsxq, hxq, (size_t)rows * K);
+    ace_buffer_write(bsxsc, hxsc, (size_t)rows * scw * sizeof(float));
+    ace_buffer_write(bw, hw, (size_t)E * N * kw * sizeof(unsigned int));
+    ace_buffer_write(bsc, hsc, (size_t)E * N * scw * sizeof(float));
+
+    a_in = is_int8 ? bsxq : bsx;
+    a_sc = is_int8 ? bsxsc : NULL;
+
+    if (ace_builtin_moe_gemm(dev, dt->t, ACE_DTYPE_Q8_PACKED, afmt,
+                             E, N, K, TM, plan.cap,
+                             bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy)
+        != ACE_OK) {
+        printf("  %-8s %-6s %5dx%-5dx%-5d rows=%-5d TM=%-3d LAUNCH_FAIL\n",
+               dev_name, dt->n, E, N, K, rows, TM);
+        goto cleanup;
+    }
+    for (int i = 0; i < 5; i++)
+        ace_builtin_moe_gemm(dev, dt->t, ACE_DTYPE_Q8_PACKED, afmt,
+                             E, N, K, TM, plan.cap,
+                             bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
+    ace_finish(dev);
+
+    w0 = ace_bench_ms();
+    do {
+        for (int i = 0; i < 20; i++)
+            ace_builtin_moe_gemm(dev, dt->t, ACE_DTYPE_Q8_PACKED, afmt,
+                                 E, N, K, TM, plan.cap,
+                                 bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
+        ace_finish(dev);
+    } while (ace_bench_ms() - w0 < (double)warm_ms);
+
+    t0 = ace_bench_ms();
+    do {
+        for (int i = 0; i < 20; i++)
+            ace_builtin_moe_gemm(dev, dt->t, ACE_DTYPE_Q8_PACKED, afmt,
+                                 E, N, K, TM, plan.cap,
+                                 bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
+        ace_finish(dev);
+        iters += 20;
+    } while (ace_bench_ms() - t0 < 200.0);
+    elapsed = (ace_bench_ms() - t0) / (double)iters;
+    flops = 2.0 * (double)rows * (double)N * (double)K;
+    tflops = (flops / 1e12) / (elapsed / 1000.0);
+    printf("  %-8s %-8s %-4s E=%-4d N=%-5d K=%-5d rows=%-5d TM=%-3d  "
+           "%7.3f ms  %6.2f TFLOPS\n",
+           dev_name, dt->n, is_int8 ? "I8" : "T", E, N, K, rows, TM,
+           elapsed, tflops);
+    rc = 0;
+
+cleanup:
+    ace_buffer_free(bte); ace_buffer_free(btr); ace_buffer_free(bnt);
+    ace_buffer_free(boff);
+    ace_buffer_free(bsx); ace_buffer_free(bsxq); ace_buffer_free(bsxsc);
+    ace_buffer_free(bw); ace_buffer_free(bsc); ace_buffer_free(bsy);
+    free(hsx); free(hxq); free(hxsc); free(hw); free(hsc);
+    moe_plan_free(&plan);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Full MoE FFN chain benchmark (ace_llm_moe_ffn_i8).                 */
+/* ------------------------------------------------------------------ */
+static int bench_moe_ffn(ace_device_t dev, const char* dev_name,
+                         const dt_cfg_t* dt, int T, int E, int K_top,
+                         int H, int I, int TM, int warm_ms) {
+    size_t es = dt->es;
+    int kwH = (H + 3) / 4, scwH = (H + 31) / 32;
+    int kwI = (I + 3) / 4, scwI = (I + 31) / 32;
+
+    unsigned char* hx = (unsigned char*)malloc((size_t)T * H * es);
+    float* logits = (float*)malloc((size_t)T * E * sizeof(float));
+    unsigned char* gw = (unsigned char*)malloc((size_t)E * I * kwH * sizeof(unsigned int));
+    unsigned char* gsc = (unsigned char*)malloc((size_t)E * I * scwH * sizeof(float));
+    unsigned char* uw = (unsigned char*)malloc((size_t)E * I * kwH * sizeof(unsigned int));
+    unsigned char* usc = (unsigned char*)malloc((size_t)E * I * scwH * sizeof(float));
+    unsigned char* dw = (unsigned char*)malloc((size_t)E * H * kwI * sizeof(unsigned int));
+    unsigned char* dsc = (unsigned char*)malloc((size_t)E * H * scwI * sizeof(float));
+    ace_buffer_t bx = NULL, blog = NULL, bgw = NULL, bgsc = NULL;
+    ace_buffer_t buw = NULL, busc = NULL, bdw = NULL, bdsc = NULL, bout = NULL;
+    double w0 = 0.0, t0 = 0.0, elapsed = 0.0, flops = 0.0, tflops = 0.0;
+    int iters = 0;
+    int rc = 1;
+    if (!hx || !logits || !gw || !gsc || !uw || !usc || !dw || !dsc ||
+        ace_buffer_alloc(dev, (size_t)T * H * es, &bx) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)T * E * sizeof(float), &blog) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * I * kwH * sizeof(unsigned int), &bgw) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * I * scwH * sizeof(float), &bgsc) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * I * kwH * sizeof(unsigned int), &buw) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * I * scwH * sizeof(float), &busc) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * H * kwI * sizeof(unsigned int), &bdw) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * H * scwI * sizeof(float), &bdsc) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)T * H * es, &bout) != ACE_OK)
+        goto cleanup;
+
+    for (size_t i = 0; i < (size_t)T * H; i++) {
+        if (es == 4) { float v = 0.1f * ((float)(i % 5) - 2); memcpy(hx + i * 4, &v, 4); }
+        else { uint16_t h = dt->t == ACE_DTYPE_FLOAT16 ? float_to_float16(0.1f)
+                                                       : float_to_bfloat16(0.1f);
+               memcpy(hx + i * 2, &h, 2); }
+    }
+    for (size_t i = 0; i < (size_t)T * E; i++)
+        logits[i] = (float)((i * 7919) % 1000) / 1000.0f;
+    for (size_t i = 0; i < (size_t)E * I * kwH; i++) gw[i] = (unsigned char)(i * 31 + 7);
+    for (size_t i = 0; i < (size_t)E * I * scwH; i++) gsc[i] = 0.03125f;
+    for (size_t i = 0; i < (size_t)E * I * kwH; i++) uw[i] = (unsigned char)(i * 17 + 3);
+    for (size_t i = 0; i < (size_t)E * I * scwH; i++) usc[i] = 0.03125f;
+    for (size_t i = 0; i < (size_t)E * H * kwI; i++) dw[i] = (unsigned char)(i * 13 + 5);
+    for (size_t i = 0; i < (size_t)E * H * scwI; i++) dsc[i] = 0.0625f;
+
+    ace_buffer_write(bx, hx, (size_t)T * H * es);
+    ace_buffer_write(blog, logits, (size_t)T * E * sizeof(float));
+    ace_buffer_write(bgw, gw, (size_t)E * I * kwH * sizeof(unsigned int));
+    ace_buffer_write(bgsc, gsc, (size_t)E * I * scwH * sizeof(float));
+    ace_buffer_write(buw, uw, (size_t)E * I * kwH * sizeof(unsigned int));
+    ace_buffer_write(busc, usc, (size_t)E * I * scwH * sizeof(float));
+    ace_buffer_write(bdw, dw, (size_t)E * H * kwI * sizeof(unsigned int));
+    ace_buffer_write(bdsc, dsc, (size_t)E * H * scwI * sizeof(float));
+
+    if (ace_llm_moe_ffn_i8(dev, dt->t, T, E, K_top, H, I, TM,
+                           bx, blog, bgw, bgsc, buw, busc, bdw, bdsc, bout)
+        != ACE_OK) {
+        printf("  %-8s %-8s ffn T=%-4d E=%-4d Kt=%d H=%-5d I=%-5d FFN_FAIL\n",
+               dev_name, dt->n, T, E, K_top, H, I);
+        goto cleanup;
+    }
+    for (int i = 0; i < 3; i++)
+        ace_llm_moe_ffn_i8(dev, dt->t, T, E, K_top, H, I, TM,
+                           bx, blog, bgw, bgsc, buw, busc, bdw, bdsc, bout);
+    ace_finish(dev);
+
+    w0 = ace_bench_ms();
+    do {
+        for (int i = 0; i < 5; i++)
+            ace_llm_moe_ffn_i8(dev, dt->t, T, E, K_top, H, I, TM,
+                               bx, blog, bgw, bgsc, buw, busc, bdw, bdsc, bout);
+        ace_finish(dev);
+    } while (ace_bench_ms() - w0 < (double)warm_ms);
+
+    t0 = ace_bench_ms();
+    do {
+        for (int i = 0; i < 5; i++)
+            ace_llm_moe_ffn_i8(dev, dt->t, T, E, K_top, H, I, TM,
+                               bx, blog, bgw, bgsc, buw, busc, bdw, bdsc, bout);
+        ace_finish(dev);
+        iters += 5;
+    } while (ace_bench_ms() - t0 < 200.0);
+    elapsed = (ace_bench_ms() - t0) / (double)iters;
+    /* 3 grouped GEMMs per token*topk: gate(I,H) + up(I,H) + down(H,I) */
+    flops = 2.0 * (double)T * (double)K_top *
+            (3.0 * (double)I * (double)H);
+    tflops = (flops / 1e12) / (elapsed / 1000.0);
+    printf("  %-8s %-8s ffn  T=%-4d E=%-4d Kt=%-2d H=%-5d I=%-5d TM=%-3d  "
+           "%7.3f ms  %6.2f TFLOPS\n",
+           dev_name, dt->n, T, E, K_top, H, I, TM, elapsed, tflops);
+    rc = 0;
+
+cleanup:
+    ace_buffer_free(bx); ace_buffer_free(blog);
+    ace_buffer_free(bgw); ace_buffer_free(bgsc);
+    ace_buffer_free(buw); ace_buffer_free(busc);
+    ace_buffer_free(bdw); ace_buffer_free(bdsc); ace_buffer_free(bout);
+    free(hx); free(logits);
+    free(gw); free(gsc); free(uw); free(usc); free(dw); free(dsc);
+    return rc;
+}
+
+int main(int argc, char** argv) {
+    const char* filter = (argc > 1) ? argv[1] : NULL;
+    int count = 0;
+    ace_device_count(ACE_DEVICE_ALL, &count);
+
+    static const dt_cfg_t dts[] = {
+        {ACE_DTYPE_FLOAT32,  "FLOAT32",  4},
+        {ACE_DTYPE_FLOAT16,  "FLOAT16",  2},
+    };
+
+    for (int i = 0; i < count; i++) {
+        ace_device_t dev = NULL;
+        if (ace_device_get(ACE_DEVICE_ALL, i, &dev) != ACE_OK || !dev) continue;
+        ace_device_props_t props;
+        ace_device_props(dev, &props);
+        const char* dn = dev_type_name(props.type);
+        if (filter && strcmp(filter, dn) != 0) { ace_device_release(dev); continue; }
+        printf("\n[%s] %s\n", dn, props.name);
+
+        /* Qwen4-class MoE FFN shapes (decode T=8, prefill T=512).
+         * E=64 experts, H=2048 hidden, I=768 expert intermediate, TM=8. */
+        for (size_t d = 0; d < sizeof(dts) / sizeof(dts[0]); d++) {
+            bench_moe_gemm_shape(dev, dn, &dts[d], 0,
+                                 64, 768, 2048, 8 * 4, 8, 200);
+            bench_moe_gemm_shape(dev, dn, &dts[d], 1,
+                                 64, 768, 2048, 8 * 4, 8, 200);
+            bench_moe_gemm_shape(dev, dn, &dts[d], 0,
+                                 64, 2048, 768, 512 * 4, 8, 200);
+            bench_moe_gemm_shape(dev, dn, &dts[d], 1,
+                                 64, 2048, 768, 512 * 4, 8, 200);
+            bench_moe_ffn(dev, dn, &dts[d], 8, 64, 4, 2048, 768, 8, 200);
+            bench_moe_ffn(dev, dn, &dts[d], 512, 64, 4, 2048, 768, 8, 200);
+        }
+        ace_device_release(dev);
+    }
+    return 0;
+}

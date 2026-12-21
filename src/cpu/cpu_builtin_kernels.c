@@ -678,13 +678,37 @@ static ace_error_t cpu_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
                         acc += (float)isum * sorted_xsc[(size_t)r * scw + kb] * srow[kb];
                     }
                 } else {
-                    for (int k = 0; k < K; k++) {
-                        unsigned int word = wrow[k >> 2];
-                        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
-                        if (q >= 128) q -= 256;
-                        float xv = cpu_gdn_load_elem(sorted_x,
-                                                     (size_t)r * (size_t)K + k, dtype);
-                        acc += xv * (float)q * srow[k >> 5];
+                    /* v1.8.8：与其他后端一致，T 激活在每 32 元素缩放块内
+                     * 做对称 int8 量化（amax/127，round-to-nearest，饱和
+                     * [-127,127]），与解包权重 int8 做 int32 点积，块末乘
+                     * (块缩放 x 权重缩放)。 */
+                    for (int kb = 0; kb < scw; kb++) {
+                        int k0 = kb << 5;
+                        int k1 = k0 + 32;
+                        if (k1 > K) k1 = K;
+                        float amax = 0.0f;
+                        for (int k = k0; k < k1; k++) {
+                            float v = cpu_gdn_load_elem(sorted_x,
+                                                        (size_t)r * (size_t)K + k, dtype);
+                            float av = v < 0.0f ? -v : v;
+                            if (av > amax) amax = av;
+                        }
+                        float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                        float inv = 1.0f / scale;
+                        int isum = 0;
+                        for (int k = k0; k < k1; k++) {
+                            unsigned int word = wrow[k >> 2];
+                            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                            if (q >= 128) q -= 256;
+                            float xv = cpu_gdn_load_elem(sorted_x,
+                                                         (size_t)r * (size_t)K + k, dtype);
+                            float sv = xv * inv;
+                            int qx = (int)(sv >= 0.0f ? (sv + 0.5f) : (sv - 0.5f));
+                            if (qx > 127) qx = 127;
+                            if (qx < -127) qx = -127;
+                            isum += qx * q;
+                        }
+                        acc += (float)isum * scale * srow[kb];
                     }
                 }
                 cpu_gdn_store_elem(sorted_y, (size_t)r * (size_t)N + n, dtype, acc);

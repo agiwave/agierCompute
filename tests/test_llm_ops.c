@@ -433,19 +433,41 @@ static int run_basic_ops(ace_device_t dev, void* user_data) {
 
 /* ---------------- MoE FFN 全链路 ---------------- */
 
+/* v1.8.8：与 builtin_moe_gemm afmt=T 内核一致的参考语义——激活在每 32
+ * 元素缩放块内做对称 int8 量化（amax/127，round-to-nearest，饱和
+ * [-127,127]），与解包权重 int8 做 int32 点积，块末乘 (块缩放 x 权重
+ * 缩放)。链路中三次 GEMM 均为该语义。 */
 static void host_matvec_q8(int N, int K, const unsigned int* w, const float* sc,
                            const float* x, float* y) {
     int kw = (K + 3) / 4;
     int scw = (K + 31) / 32;
     for (int n = 0; n < N; n++) {
-        double acc = 0.0;
-        for (int k = 0; k < K; k++) {
-            unsigned int word = w[(size_t)n * kw + (k >> 2)];
-            int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
-            if (q >= 128) q -= 256;
-            acc += (double)x[k] * (double)q * (double)sc[(size_t)n * scw + (k >> 5)];
+        float acc = 0.0f;
+        for (int kb = 0; kb < scw; kb++) {
+            int k0 = kb << 5;
+            int k1 = k0 + 32;
+            if (k1 > K) k1 = K;
+            float amax = 0.0f;
+            for (int k = k0; k < k1; k++) {
+                float av = x[k] < 0.0f ? -x[k] : x[k];
+                if (av > amax) amax = av;
+            }
+            float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+            float inv = 1.0f / scale;
+            int isum = 0;
+            for (int k = k0; k < k1; k++) {
+                unsigned int word = w[(size_t)n * kw + (k >> 2)];
+                int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                if (q >= 128) q -= 256;
+                float sv = x[k] * inv;
+                int qx = (int)(sv >= 0.0f ? (sv + 0.5f) : (sv - 0.5f));
+                if (qx > 127) qx = 127;
+                if (qx < -127) qx = -127;
+                isum += qx * q;
+            }
+            acc += (float)isum * scale * sc[(size_t)n * scw + kb];
         }
-        y[n] = (float)acc;
+        y[n] = acc;
     }
 }
 

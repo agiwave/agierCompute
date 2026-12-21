@@ -513,7 +513,10 @@ static int run_moe_gemm_case(ace_device_t dev, void* user_data) {
         }
     }
 
-    /* 主机参考：按 tile 覆盖每个分组槽位。 */
+    /* 主机参考：按 tile 覆盖每个分组槽位。
+     * v1.8.8 起内核 afmt=T 路径对激活做 per-(row, 32 元素块) 对称 int8
+     * 量化（amax/127，round-to-nearest，饱和 [-127,127]）后用 dp4a/sdot4
+     * 做 int32 点积，因此参考实现采用相同的量化语义（见 ace_q8_ref）。 */
     for (int t = 0; t < nt; t++) {
         int e = hte[t];
         int row0 = htr[t];
@@ -522,15 +525,33 @@ static int run_moe_gemm_case(ace_device_t dev, void* user_data) {
         for (int r = row0; r < row_end; r++) {
             for (int n = 0; n < N; n++) {
                 size_t roww = (size_t)e * N + n;
-                double acc = 0.0;
-                for (int k = 0; k < KD; k++) {
-                    unsigned int word = hw[roww * kw + (k >> 2)];
-                    int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
-                    if (q >= 128) q -= 256;
-                    float xv = host_read(hsx, (size_t)r * KD + k, dt);
-                    acc += (double)xv * (double)q * (double)hsc[roww * scw + (k >> 5)];
+                float acc = 0.0f;
+                for (int kb = 0; kb < scw; kb++) {
+                    int k0 = kb << 5;
+                    int k1 = k0 + 32;
+                    if (k1 > KD) k1 = KD;
+                    float amax = 0.0f;
+                    for (int k = k0; k < k1; k++) {
+                        float v = host_read(hsx, (size_t)r * KD + k, dt);
+                        float av = v < 0.0f ? -v : v;
+                        if (av > amax) amax = av;
+                    }
+                    float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                    float inv = 1.0f / scale;
+                    int isum = 0;
+                    for (int k = k0; k < k1; k++) {
+                        unsigned int word = hw[roww * kw + (k >> 2)];
+                        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                        if (q >= 128) q -= 256;
+                        float xv = host_read(hsx, (size_t)r * KD + k, dt) * inv;
+                        int qx = (int)(xv >= 0.0f ? (xv + 0.5f) : (xv - 0.5f));
+                        if (qx > 127) qx = 127;
+                        if (qx < -127) qx = -127;
+                        isum += qx * q;
+                    }
+                    acc += (float)isum * scale * hsc[roww * scw + kb];
                 }
-                href[(size_t)r * N + n] = (float)acc;
+                href[(size_t)r * N + n] = acc;
             }
         }
     }
@@ -1079,15 +1100,34 @@ static int run_async_moe_gemm(ace_device_t dev, void* user_data) {
         for (int r = row0; r < row_end; r++) {
             for (int n = 0; n < N; n++) {
                 size_t roww = (size_t)e * N + n;
-                double acc = 0.0;
-                for (int k = 0; k < KD; k++) {
-                    unsigned int word = hw[roww * kw + (k >> 2)];
-                    int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
-                    if (q >= 128) q -= 256;
-                    acc += (double)hsx[(size_t)r * KD + k] * (double)q *
-                           (double)hsc[roww * scw + (k >> 5)];
+                /* v1.8.8：与内核一致的 per-(row, 32 块) 对称 int8 量化参考 */
+                float acc = 0.0f;
+                for (int kb = 0; kb < scw; kb++) {
+                    int k0 = kb << 5;
+                    int k1 = k0 + 32;
+                    if (k1 > KD) k1 = KD;
+                    float amax = 0.0f;
+                    for (int k = k0; k < k1; k++) {
+                        float v = hsx[(size_t)r * KD + k];
+                        float av = v < 0.0f ? -v : v;
+                        if (av > amax) amax = av;
+                    }
+                    float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                    float inv = 1.0f / scale;
+                    int isum = 0;
+                    for (int k = k0; k < k1; k++) {
+                        unsigned int word = hw[roww * kw + (k >> 2)];
+                        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                        if (q >= 128) q -= 256;
+                        float xv = hsx[(size_t)r * KD + k] * inv;
+                        int qx = (int)(xv >= 0.0f ? (xv + 0.5f) : (xv - 0.5f));
+                        if (qx > 127) qx = 127;
+                        if (qx < -127) qx = -127;
+                        isum += qx * q;
+                    }
+                    acc += (float)isum * scale * hsc[roww * scw + kb];
                 }
-                href[(size_t)r * N + n] = (float)acc;
+                href[(size_t)r * N + n] = acc;
             }
         }
     }
