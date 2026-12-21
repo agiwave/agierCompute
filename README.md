@@ -126,6 +126,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `LLM_Kernel_Test` | RMSNorm、SwiGLU、softmax、行向量线性层；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `GEMM_Test` | 可移植 tiled GEMM（`k_gemm_tile`）：边界块、非整除尺寸、`B[K,N]` 与 `B[N,K]^T`；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `GEMV_Q8_Test` | 可移植量化 GEMV（`k_gemv_q8`）：打包 INT8 权重 + 块缩放，含 K 尾部填充；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `GEMV_Q4K_Test` | GGUF Q4_K GEMV（`k_gemv_quant` / `k_gemv_q4k`），含 K 尾部；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `MultiDevice_Test` | 跨设备缓冲区拷贝、各设备内核执行、设备间数据互操作 | 全局（多设备） |
 | `Example_DeviceEnum` | 设备枚举示例 | 全局 |
 | `Example_UserKernels` | 用户内核示例 | 每设备 |
@@ -140,6 +141,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 - `Portability_Test`：120/120
 - `GEMM_Test`：24/24（8 设备 × 3 dtype）
 - `GEMV_Q8_Test`：24/24（8 设备 × 3 dtype）
+- `GEMV_Q4K_Test`：24/24（8 设备 × 3 dtype）
 - `MultiDevice_Test`：1/1
 
 ## 示例程序
@@ -171,7 +173,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 ### LLM 内核辅助函数
 
 - 可移植 tiled GEMM：`k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, trans_b)`，使用端只写一份内核代码，各后端自动选择实现（HIP FLOAT16 在 gfx906 上使用 `v_dot2_f32_f16`）。启动配置用 `ace_launch_gemm(M, N)` 生成。详见 [GEMM 设计](docs/GEMM_DESIGN.md)。
-- 可移植量化 GEMV：`k_gemv_q8(x, wq, sc, y, N, K, work)`（打包 INT8 权重 + 每 32 元素 float 缩放），启动配置用 `ace_launch_gemv_q8(N)`；面向 decode 阶段的量化线性层。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md)。
+- 可移植量化 GEMV：`k_gemv_q8(x, wq, sc, y, N, K, work)`（打包 INT8 权重 + 每 32 元素 float 缩放），启动配置用 `ace_launch_gemv_q8(N)`；统一入口 `k_gemv_quant(x, w, fmt, y, N, K, work)` 以格式枚举隐藏具体布局（当前支持 `ACE_QUANT_Q4_K`，GGUF Q4_K 原始块），启动配置 `ace_launch_gemv_q4k(N)`。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md)。
 - 类型转换：`k_to_float(x)`、`k_from_float(x)`，在 FLOAT16/BFLOAT16/整数上统一转为 FP32 累加后再写回 `T`。
 - 数学函数：`kexp`、`ksqrt`、`krsqrt`、`ktanh`、`klog`、`kpow`、`kabs`、`kmax`、`kmin`。
 - FLOAT32/FLOAT16/BFLOAT16 均可使用同一份 `ACE_KERNEL` 代码，详见 [LLM 内核开发指南](docs/LLM_GUIDE.md)。

@@ -321,6 +321,8 @@ static const char* VK_WAVE_PREFIX =
     "#define K_SHUFFLE_DOWN(v, d) subgroupShuffleDown(v, d)\n"
     "#define K_SHUFFLE_XOR(v, m) subgroupShuffleXor(v, m)\n"
     "#define K_BALLOT(pred) int(subgroupBallot(pred).x)\n"
+    "#define _ACEG_U2F(u) uintBitsToFloat(u)\n"
+    "#define _ACEG_DEVICE\n"
     "#define k_wave_size() K_WAVE_SIZE\n"
     "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
     "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
@@ -621,7 +623,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(type->extensions) + strlen(type->type_def) + strlen(shared_decls) +
                  strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
-                 strlen(VK_GEMM_PREFIX) + strlen(ACE_GEMV_Q8_DSL_GLSL);
+                 strlen(VK_GEMM_PREFIX) + strlen(ACE_GEMV_Q8_DSL_GLSL) + strlen(ACE_GEMV_Q4K_DSL_GLSL) + strlen(ACE_GEMV_QUANT_DSL_GLSL);
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
@@ -632,6 +634,8 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s" /* VK_WAVE_PREFIX */
         "%s" /* VK_GEMM_PREFIX */
         "%s" /* ACE_GEMV_Q8_DSL_GLSL */
+        "%s" /* ACE_GEMV_Q4K_DSL_GLSL */
+        "%s" /* ACE_GEMV_QUANT_DSL_GLSL */
         "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n"
         "#define T %s\n" /* type->name */
         "%s" /* type->type_def */
@@ -700,6 +704,8 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         VK_WAVE_PREFIX,
         VK_GEMM_PREFIX,
         ACE_GEMV_Q8_DSL_GLSL,
+        ACE_GEMV_Q4K_DSL_GLSL,
+        ACE_GEMV_QUANT_DSL_GLSL,
         type->name,
         type->type_def,
         buffers,

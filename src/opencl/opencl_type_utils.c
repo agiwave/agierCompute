@@ -36,6 +36,8 @@ static const char* OCL_WAVE_PREFIX_NATIVE =
     "#define K_SHUFFLE_DOWN(v, d) sub_group_shuffle_down((v), (d))\n"
     "#define K_SHUFFLE_XOR(v, m) sub_group_shuffle_xor((v), (m))\n"
     "#define K_BALLOT(pred) sub_group_ballot((pred))\n"
+    "#define _ACEG_U2F(u) as_float(u)\n"
+    "#define _ACEG_DEVICE\n"
     "#define k_wave_size() K_WAVE_SIZE\n"
     "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
     "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
@@ -61,6 +63,8 @@ static const char* OCL_WAVE_PREFIX_NATIVE =
 static const char* OCL_WAVE_PREFIX_FALLBACK =
     "#define K_WAVE_SIZE 1\n"
     "#define K_WAVE_ACTIVE_MASK() 1u\n"
+    "#define _ACEG_U2F(u) as_float(u)\n"
+    "#define _ACEG_DEVICE\n"
     "#define K_SHUFFLE(v, lane) (v)\n"
     "#define K_SHUFFLE_UP(v, d) (v)\n"
     "#define K_SHUFFLE_DOWN(v, d) (v)\n"
@@ -164,7 +168,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
         "#define ACE_SHARED(type, name, count) __local type name[count]\n"
-        "%s%s%s%s%s",
+        "%s%s%s%s%s%s%s",
         type->extension,
         type->k_zero,
         type->k_one,
@@ -175,7 +179,9 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
         OCL_GEMM_PREFIX,
         ACE_GEMM_DSL_GPU,
-        ACE_GEMV_Q8_DSL_C
+        ACE_GEMV_Q8_DSL_C,
+        ACE_GEMV_Q4K_DSL_C,
+        ACE_GEMV_QUANT_DSL_C
     );
 
     /* 处理参数列表，添加 __global 限定符 */

@@ -35,6 +35,8 @@ static const char* HIP_WAVE_PREFIX =
     "#define K_SHUFFLE_DOWN(v, d) __shfl_down((v), (d))\n"
     "#define K_SHUFFLE_XOR(v, m) __shfl_xor((v), (m))\n"
     "#define K_BALLOT(pred) __ballot((pred))\n"
+    "#define _ACEG_U2F(u) __uint_as_float(u)\n"
+    "#define _ACEG_DEVICE __device__\n"
     /* 小写别名：与 CPU 后端 k_* 函数命名统一 */
     "#define k_wave_size() K_WAVE_SIZE\n"
     "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
@@ -147,7 +149,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s%s"
+        "%s%s%s%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -160,6 +162,8 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         HIP_GEMM_PREFIX,
         (dtype == ACE_DTYPE_FLOAT16) ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU,
         ACE_GEMV_Q8_DSL_C,
+        ACE_GEMV_Q4K_DSL_C,
+        ACE_GEMV_QUANT_DSL_C,
         name, strchr(src, '(')
     );
 

@@ -26,6 +26,7 @@ set_source_files_properties(
     test_portability.c
     test_gemm.c
     test_gemv_q8.c
+    test_gemv_q4k.c
     bench_gemm.c
     bench_gemv_q8.c
     benchmark.c
@@ -96,6 +97,14 @@ else()
     target_link_libraries(test_gemv_q8 PRIVATE ace_core ace_test m)
 endif()
 
+# 8c. Portable quantized Q4_K GEMV (compiled as C++)
+add_executable(test_gemv_q4k test_gemv_q4k.c)
+if(WIN32)
+    target_link_libraries(test_gemv_q4k PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_gemv_q4k PRIVATE ace_core ace_test m)
+endif()
+
 # 9. GEMM throughput benchmark (manual)
 add_executable(bench_gemm bench_gemm.c)
 if(WIN32)
@@ -151,6 +160,9 @@ set_tests_properties(GEMM_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 add_test(NAME GEMV_Q8_Test COMMAND test_gemv_q8)
 set_tests_properties(GEMV_Q8_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 
+add_test(NAME GEMV_Q4K_Test COMMAND test_gemv_q4k)
+set_tests_properties(GEMV_Q4K_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
+
 # =============================================================================
 # Custom targets
 # =============================================================================
@@ -163,7 +175,7 @@ add_custom_target(test-quick
 
 add_custom_target(test-all
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice test_portability test_gemm test_gemv_q8
+    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice test_portability test_gemm test_gemv_q8 test_gemv_q4k
     COMMENT "Running all tests..."
 )
 

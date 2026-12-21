@@ -476,6 +476,23 @@ static inline ace_launch_config_t ace_launch_gemv_q8(int N) {
     return cfg;
 }
 
+/* 量化 GEMV 语义原语 k_gemv_q4k 的块大小与启动配置：每个 block 计算一行输出。
+ * Q4_K 每个 256 元素块占 144 字节（36 个 unsigned int），布局与 GGUF Q4_K 一致。 */
+typedef enum {
+    ACE_QUANT_Q8_PACKED = 0,  /* 打包 int8 权重 + 每 32 元素 float 缩放（k_gemv_q8 布局） */
+    ACE_QUANT_Q4_K = 1        /* GGUF Q4_K 原始块（144 字节 / 256 元素） */
+} ace_quant_format_t;
+
+#define ACE_GEMV_Q4K_BLOCK 256
+static inline ace_launch_config_t ace_launch_gemv_q4k(int N) {
+    ace_launch_config_t cfg = {
+        .grid = {(size_t)N, 1, 1},
+        .block = {ACE_GEMV_Q4K_BLOCK, 1, 1},
+        .shared_mem = 0
+    };
+    return cfg;
+}
+
 /* 简化宏 */
 #define ACE_1D(n) ace_launch_1d(n, 256)
 #define ACE_1D_BLOCK(n, b) ace_launch_1d(n, b)
@@ -702,6 +719,54 @@ static inline ace_launch_config_t ace_launch_gemv_q8(int N) {
         } \
         k_reduce_sum(_acegSum, _acegWork); \
         if (LID == 0) _acegY[_acegRow] = k_from_float(_acegWork[0]); \
+    } \
+    /* ---- 量化 Q4_K GEMV 语义原语（五端统一） ---- \
+     * k_gemv_q4k(x, wq, y, N, K, work)： \
+     * wq 为 GGUF Q4_K 原始权重块（每 256 元素 144 字节 = 36 个 unsigned int， \
+     * 小端），行块数 nb=(K+255)/256；K 非 256 倍数时末尾元素忽略。 \
+     * work 为至少 256 个 float 的块内归约工作区。 */ \
+    void k_gemv_q4k(const T* _acegX, const unsigned int* _acegWq, \
+                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
+        int _acegRow = BID_X; \
+        if (_acegRow >= _acegN) return; \
+        int _acegNb = (_acegK + 255) >> 8; \
+        float _acegSum = 0.0f; \
+        for (int _acegk = LID; _acegk < _acegK; _acegk += BSIZE) { \
+            int _acegB = _acegk >> 8; \
+            int _acegKk = _acegk & 255; \
+            int _acegBase = (_acegRow * _acegNb + _acegB) * 36; \
+            auto _acegByte = [&](int _off) -> int { \
+                return (int)((_acegWq[_acegBase + (_off >> 2)] >> ((_off & 3) * 8)) & 255u); \
+            }; \
+            int _acegJ = _acegKk >> 5; \
+            int _acegSc, _acegMn; \
+            if (_acegJ < 4) { \
+                _acegSc = _acegByte(4 + _acegJ) & 63; \
+                _acegMn = _acegByte(8 + _acegJ) & 63; \
+            } else { \
+                _acegSc = (_acegByte(8 + _acegJ) & 15) | ((_acegByte(_acegJ) >> 6) << 4); \
+                _acegMn = (_acegByte(8 + _acegJ) >> 4) | ((_acegByte(4 + _acegJ) >> 6) << 4); \
+            } \
+            int _acegG = _acegKk >> 6; \
+            int _acegL = _acegKk & 31; \
+            int _acegQ = _acegByte(16 + 32 * _acegG + _acegL); \
+            _acegQ = (_acegJ & 1) ? (_acegQ >> 4) : (_acegQ & 15); \
+            unsigned int _acegDb = (unsigned int)(_acegByte(0) | (_acegByte(1) << 8)); \
+            unsigned int _acegMb = (unsigned int)(_acegByte(2) | (_acegByte(3) << 8)); \
+            float _acegD = float16_to_float((ace_float16_t)_acegDb); \
+            float _acegDm = float16_to_float((ace_float16_t)_acegMb); \
+            float _acegWgt = _acegD * (float)_acegSc * (float)_acegQ - _acegDm * (float)_acegMn; \
+            _acegSum += k_to_float(_acegX[_acegk]) * _acegWgt; \
+        } \
+        k_reduce_sum(_acegSum, _acegWork); \
+        if (LID == 0) _acegY[_acegRow] = k_from_float(_acegWork[0]); \
+    } \
+    /* ---- 统一量化 GEMV 入口：k_gemv_quant(x, w, fmt, y, N, K, work) ---- */ \
+    void k_gemv_quant(const T* _acegX, const unsigned int* _acegW, int _acegFmt, \
+                      T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
+        if (_acegFmt == ACE_QUANT_Q4_K) { \
+            k_gemv_q4k(_acegX, _acegW, _acegY, _acegN, _acegK, _acegWork); \
+        } \
     }
 
 #define ACE_SHARED(type, name, count) \

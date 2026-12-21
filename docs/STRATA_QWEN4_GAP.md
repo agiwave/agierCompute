@@ -73,6 +73,25 @@ Vulkan 翻译器同时改为按参数声明的指针类型生成 buffer 类型�
 - 局限：缩放为 float（需离线从 fp16 转换）；一行一 block 会重复读取激活 `x`；
   尚未覆盖 Q4_K/IQ4_XS/Q6_K；未做多行共享激活优化；Vulkan 路径尚未启用 shuffle 归约。
 
+
+## 3.1 新增 Q4_K GEMV 与统一量化入口
+
+为覆盖 UD-Q4_K_M 权重，新增 `k_gemv_q4k(x, wq, y, N, K, work)`：`wq` 为 GGUF
+Q4_K 原始权重块（每 256 元素 144 字节 = 36 个 unsigned int，小端），行块数
+`nb=(K+255)/256`；支持 FLOAT32/FLOAT16/BFLOAT16 激活与输出，`K` 非 256 倍数时末尾
+元素忽略。
+
+为避免使用端直接接触具体格式布局，对外统一入口为：
+
+```cpp
+// fmt 从模型加载器取得，使用端不需要知道 Q4_K 的块结构
+k_gemv_quant(x, wq, fmt, y, N, K, work);
+```
+
+目前 `fmt` 支持 `ACE_QUANT_Q4_K`（后续 Q6_K/IQ4_XS 等作为新格式在 ACE 内部扩展）。
+`k_gemv_q8` 与 `k_gemv_q4k` 保留为低级原语；`GEMV_Q4K_Test` 覆盖 3 种 dtype ×
+8 设备，包含 `K=256/300/512/768`。
+
 ## 4. 建议的下一步顺序
 
 1. **量化家族补齐**：Q8_0 原生 fp16 缩放/packed 布局；Q4_K/IQ4_XS/Q6_K/Q3_K 的
