@@ -28,6 +28,7 @@ set_source_files_properties(
     test_gemm_int8.c
     test_gemv_q8.c
     test_gemv_q4k.c
+    test_gemv_q4_0.c
     bench_gemm.c
     bench_gemv_q8.c
     bench_gemv_q4k.c
@@ -109,6 +110,14 @@ endif()
 
 # 8c. Portable quantized Q4_K GEMV (compiled as C++)
 add_executable(test_gemv_q4k test_gemv_q4k.c)
+
+# 8d. Portable quantized Q4_0 GEMV (compiled as C++)
+add_executable(test_gemv_q4_0 test_gemv_q4_0.c)
+if(WIN32)
+    target_link_libraries(test_gemv_q4_0 PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_gemv_q4_0 PRIVATE ace_core ace_test m)
+endif()
 if(WIN32)
     target_link_libraries(test_gemv_q4k PRIVATE ace_core ace_test)
 else()
@@ -181,6 +190,9 @@ set_tests_properties(GEMV_Q8_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 
 add_test(NAME GEMV_Q4K_Test COMMAND test_gemv_q4k)
 set_tests_properties(GEMV_Q4K_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
+
+add_test(NAME GEMV_Q4_0_Test COMMAND test_gemv_q4_0)
+set_tests_properties(GEMV_Q4_0_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 
 # =============================================================================
 # Custom targets

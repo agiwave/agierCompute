@@ -82,7 +82,8 @@ static const char* ACE_GEMV_Q8_DSL_C =
     "            if (LID == 0) (y)[_acegRow] = k_from_float(work[0]); \\\n"
     "        } \\\n"
     "    } \\\n"
-    "} while(0)\n";
+    "} while(0)\n"
+    "#define k_gemv_q8_0(x, wq, sc, y, N, K, work) k_gemv_q8(x, wq, sc, y, N, K, work)\n";
 
 static const char* ACE_GEMV_Q8_DSL_GLSL =
     "#define k_gemv_q8(x, wq, sc, y, N, K, work) do { \\\n"
@@ -124,7 +125,8 @@ static const char* ACE_GEMV_Q8_DSL_GLSL =
     "        k_reduce_sum(_acegSum, work); \\\n"
     "        if (LID == 0) (y)[_acegRow] = k_from_float(work[0]); \\\n"
     "    } \\\n"
-    "} while(false)\n";
+    "} while(false)\n"
+    "#define k_gemv_q8_0(x, wq, sc, y, N, K, work) k_gemv_q8(x, wq, sc, y, N, K, work)\n";
 
 static const char* ACE_GEMV_Q4K_DSL_C =
     "#define ACE_DTYPE_Q8_PACKED 10\n"
@@ -458,8 +460,11 @@ static const char* ACE_GEMV_Q4_0_DSL_C =
     "        float _q4Sum = 0.0f; \\\n"
     "        for (int _q4k = LID; _q4k < _q4K; _q4k += BSIZE) { \\\n"
     "            int _q4b = _q4k >> 5; \\\n"
-    "            int _q4q = ((const unsigned char*)(wq))[_q4Row * _q4Nb * 16 + (_q4k >> 1)] >> ((_q4k & 1) * 4); \\\n"
-    "            _q4q &= 15; \\\n"
+    "            int _q4ByteIdx = _q4Row * _q4Nb * 16 + (_q4k >> 1); \\\n"
+    "            int _q4UintIdx = _q4ByteIdx >> 2; \\\n"
+    "            int _q4Shift = (_q4ByteIdx & 3) << 3; \\\n"
+    "            int _q4Byte = (int)(((wq)[_q4UintIdx] >> _q4Shift) & 255u); \\\n"
+    "            int _q4q = (_q4Byte >> ((_q4k & 1) * 4)) & 15; \\\n"
     "            float _q4xv = k_to_float((x)[_q4k]); \\\n"
     "            _q4Sum += _q4xv * (float)(_q4q - 8) * (sc)[_q4Row * _q4Nb + _q4b]; \\\n"
     "        } \\\n"
@@ -477,8 +482,11 @@ static const char* ACE_GEMV_Q4_0_DSL_GLSL =
     "        float _q4Sum = 0.0; \\\n"
     "        for (int _q4k = LID; _q4k < _q4K; _q4k += BSIZE) { \\\n"
     "            int _q4b = _q4k >> 5; \\\n"
-    "            int _q4q = int(((const uint8_t*)(wq))[_q4Row * _q4Nb * 16 + (_q4k >> 1)]) >> ((_q4k & 1) * 4); \\\n"
-    "            _q4q &= 15; \\\n"
+    "            int _q4ByteIdx = _q4Row * _q4Nb * 16 + (_q4k >> 1); \\\n"
+    "            int _q4UintIdx = _q4ByteIdx >> 2; \\\n"
+    "            int _q4Shift = (_q4ByteIdx & 3) << 3; \\\n"
+    "            int _q4Byte = int(((wq)[_q4UintIdx] >> uint(_q4Shift)) & 255u); \\\n"
+    "            int _q4q = (_q4Byte >> ((_q4k & 1) * 4)) & 15; \\\n"
     "            float _q4xv = k_to_float((x)[_q4k]); \\\n"
     "            _q4Sum += _q4xv * float(_q4q - 8) * (sc)[_q4Row * _q4Nb + _q4b]; \\\n"
     "        } \\\n"
