@@ -20,11 +20,20 @@ static const char* FP16_DEF =
     "ushort f32_to_f16(float x) {\n"
     "    uint u = as_uint(x);\n"
     "    uint sign = (u >> 16u) & 0x8000u;\n"
-    "    uint exp = ((u >> 23u) & 0xFFu) - 112u;\n"
+    "    uint e = (u >> 23u) & 0xFFu;\n"
     "    uint man = (u >> 13u) & 0x3FFu;\n"
     "    if ((u & 0x7FFFFFFFu) == 0u) return sign;\n"
-    "    if (exp > 30u) return sign | 0x7C00u;\n"
-    "    return sign | (exp << 10u) | man;\n"
+    "    if (e == 0xFFu) return sign | 0x7C00u;\n"
+    "    /* signed exponent; the old unsigned -112u wrapped on underflow and\n"
+    "     * wrongly turned small values (e.g. GDN readout ~1e-6) into +/-inf. */\n"
+    "    int E = (int)e - 127 + 15;  /* FP16 biased exponent */\n"
+    "    if (E > 30) return sign | 0x7C00u;\n"
+    "    if (E <= 0) {\n"
+    "        if (E < -10) return sign;  /* below half of min subnormal -> 0 */\n"
+    "        uint m = man | 0x400u;     /* subnormal: implicit leading bit */\n"
+    "        return sign | (m >> (1 - E));\n"
+    "    }\n"
+    "    return sign | ((uint)E << 10u) | man;\n"
     "}\n";
 
 static const char* BF16_DEF =

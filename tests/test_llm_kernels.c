@@ -212,6 +212,111 @@ ACE_KERNEL(llm_rope,
     }
 )
 
+/* GDN (gated delta net) single-token recurrence, transcribed from Strata's
+ * gdn_step / gdn_rec (strata/kernels/gdn.hpp, src/prefill/kernels.cu).
+ * This is the state-update core of Qwen4's linear-attention layers (36 of 48
+ * layers; ~27% of prefill).  The recurrence, per value head h and column j:
+ *
+ *     dec   = exp(gate[h])                       (per value head, pre-exp input)
+ *     st    = state * dec                        (decay BEFORE rank-1 update)
+ *     sk[j] = sum_i st[i][j] * k[qh][i]
+ *     d[j]  = (v[h][j] - sk[j]) * beta[h]
+ *     state[i][j] = st[i][j] + k[qh][i] * d[j]    (rank-1 update, in place)
+ *     o[j]  = sum_i state[i][j] * q[qh][i]        (readout from updated state)
+ *
+ * Pairing (`pair_mode`): 0 = Qwen4 grouped (qh = h/(h_v/h_k), HF
+ * repeat_interleave order); 1 = GGUF/llama.cpp modulo (qh = h%h_k).
+ * q/k are L2-normalised.  Columns j are independent: one work-item owns one
+ * (head, column) and strides the S rows in registers, no barrier needed.
+ * State layout is (i, h, j) with j fastest: state[(i*h_v+h)*S+j], so a warp
+ * walking j reads contiguous memory.  H/V buffers are T-typed; state/gate/
+ * beta are FP32.  One ACE_KERNEL source, all backends. */
+ACE_KERNEL(llm_gdn_step,
+    void llm_gdn_step(int S, int h_k, int h_v, int pair_mode,
+                      T* q, T* k, T* v, float* gate, float* beta,
+                      float* state, T* o) {
+        int idx = GID;
+        int cols = h_v * S;
+        if (idx < cols) {
+            int h = idx / S;
+            int j = idx - h * S;
+            int qh = 0;
+            if (pair_mode == 0) { qh = h / (h_v / h_k); }
+            else { qh = h % h_k; }
+            /* 固定上界 128：覆盖 S=128（Qwen4 真实值）。 */
+            float s[128];
+            for (int i = 0; i < S; i++) {
+                s[i] = state[((i * h_v) + h) * S + j];
+            }
+            float g = kexp(gate[h]);
+            float b = beta[h];
+            float sk = 0.0f;
+            for (int i = 0; i < S; i++) {
+                sk += (s[i] * g) * k_to_float(k[qh * S + i]);
+            }
+            float d = (k_to_float(v[h * S + j]) - sk) * b;
+            float ov = 0.0f;
+            for (int i = 0; i < S; i++) {
+                float kk = k_to_float(k[qh * S + i]);
+                float si = s[i] * g + kk * d;
+                s[i] = si;
+                ov += si * k_to_float(q[qh * S + i]);
+                state[((i * h_v) + h) * S + j] = si;
+            }
+            o[h * S + j] = k_from_float(ov * krsqrt((float)S));
+        }
+    }
+)
+
+/* Gated delta-net 4-tap causal conv + L2 norm (Strata gdn_conv_step +
+ * gdn_l2_norm).  conv_state (d_conv-1, C) holds the previous columns OLDEST
+ * FIRST; x (C,) is the new column; kW (C, d_conv) is GGML-native (tap i of
+ * channel c at kW[c*d_conv+i]).  inp = [conv_state | x]:
+ *     out[c] = silu( sum_{i<d_conv} inp[i][c] * kW[c*d_conv+i] )
+ * then conv_state shifts left and x becomes the last row.  L2 norm over the
+ * last axis of each of the first qk_heads heads makes the recurrence's q/k
+ * L2-normalised.  One work-item per channel for conv; one per row for norm. */
+ACE_KERNEL(llm_gdn_conv,
+    void llm_gdn_conv(int C, int d_conv, T* x, float* conv_state,
+                      float* kW, T* out) {
+        int c = GID;
+        if (c < C) {
+            float sum = 0.0f;
+            for (int i = 0; i < d_conv - 1; i++) {
+                sum += conv_state[i * C + c] * kW[c * d_conv + i];
+            }
+            sum += k_to_float(x[c]) * kW[c * d_conv + (d_conv - 1)];
+            /* SiLU, matching the fused conv+SiLU path. */
+            out[c] = k_from_float(sum / (1.0f + kexp(-sum)));
+            for (int i = 0; i < d_conv - 2; i++) {
+                conv_state[i * C + c] = conv_state[(i + 1) * C + c];
+            }
+            conv_state[(d_conv - 2) * C + c] = k_to_float(x[c]);
+        }
+    }
+)
+
+/* L2 norm over the last axis, per row (Strata build_gdn_l2_norm):
+ *     x[r][c] /= sqrt( sum_c x[r][c]^2 + eps )
+ * The +eps floors the SQUARED sum (no division by width). */
+ACE_KERNEL(llm_gdn_l2_norm,
+    void llm_gdn_l2_norm(int rows, int cols, float eps, T* x) {
+        int r = GID;
+        if (r < rows) {
+            int base = r * cols;
+            float sum = 0.0f;
+            for (int c = 0; c < cols; c++) {
+                float v = k_to_float(x[base + c]);
+                sum += v * v;
+            }
+            float inv = krsqrt(sum + eps);
+            for (int c = 0; c < cols; c++) {
+                x[base + c] = k_from_float(k_to_float(x[base + c]) * inv);
+            }
+        }
+    }
+)
+
 /* ============================================================================
  * Host dtype helpers
  * ============================================================================ */
@@ -715,6 +820,244 @@ static int run_rope(ace_device_t dev, const llm_cfg_t* cfg, int mode) {
     return ACE_TEST_PASS;
 }
 
+/* GDN step reference: one value head h, state (S,h_v,S) in (i,h,j) layout,
+ * q/k (h_k,S) L2-normalised, v (h_v,S), gate/beta (h_v,).  Mirrors the kernel
+ * arithmetic exactly (decay BEFORE rank-1 update, readout from updated state). */
+static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode) {
+    const int S = 16, h_k = 2, h_v = 4;
+    const int qk_elems = h_k * S;
+    const int v_elems = h_v * S;
+    const int st_elems = S * h_v * S;
+    const size_t qk_bytes = (size_t)qk_elems * cfg->elem_size;
+    const size_t v_bytes = (size_t)v_elems * cfg->elem_size;
+    const size_t st_bytes = (size_t)st_elems * sizeof(float);
+
+    unsigned char* hq = (unsigned char*)malloc(qk_bytes);
+    unsigned char* hk = (unsigned char*)malloc(qk_bytes);
+    unsigned char* hv = (unsigned char*)malloc(v_bytes);
+    unsigned char* ho = (unsigned char*)malloc(v_bytes);
+    float* hg = (float*)malloc(h_v * sizeof(float));
+    float* hb = (float*)malloc(h_v * sizeof(float));
+    float* hst = (float*)malloc(st_bytes);
+    float* hst_ref = (float*)malloc(st_bytes);
+    if (!hq || !hk || !hv || !ho || !hg || !hb || !hst || !hst_ref) {
+        free(hq); free(hk); free(hv); free(ho);
+        free(hg); free(hb); free(hst); free(hst_ref);
+        return ACE_TEST_FAIL;
+    }
+
+    /* Deterministic, L2-normalise q/k rows across S; gate negative (decay<1),
+     * beta in (0,1).  Start state small and bounded. */
+    for (int hh = 0; hh < h_k; hh++) {
+        float nq = 0.0f, nk = 0.0f;
+        for (int i = 0; i < S; i++) {
+            float qv = 0.35f * sinf((float)(hh * S + i) * 0.41f);
+            float kv = 0.35f * cosf((float)(hh * S + i) * 0.33f + 0.2f);
+            host_write(hq, hh * S + i, cfg, qv);
+            host_write(hk, hh * S + i, cfg, kv);
+            nq += qv * qv; nk += kv * kv;
+        }
+        float iq = 1.0f / sqrtf(nq), ik = 1.0f / sqrtf(nk);
+        for (int i = 0; i < S; i++) {
+            host_write(hq, hh * S + i, cfg, host_read(hq, hh * S + i, cfg) * iq);
+            host_write(hk, hh * S + i, cfg, host_read(hk, hh * S + i, cfg) * ik);
+        }
+    }
+    for (int i = 0; i < v_elems; i++)
+        host_write(hv, i, cfg, 0.5f * sinf((float)i * 0.27f + 0.7f));
+    for (int h = 0; h < h_v; h++) {
+        hg[h] = -0.2f - 0.05f * (float)h;   /* exp(gate) < 1 */
+        hb[h] = 0.4f + 0.1f * (float)h;      /* in (0,1) */
+    }
+    for (int i = 0; i < st_elems; i++) {
+        hst[i] = 0.02f * sinf((float)i * 0.13f);
+        hst_ref[i] = hst[i];
+    }
+
+    ace_buffer_t bq = NULL, bk = NULL, bv = NULL, bo = NULL;
+    ace_buffer_t bg = NULL, bb = NULL, bst = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qk_bytes, hq, &bq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qk_bytes, hk, &bk) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, v_bytes, hv, &bv) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, v_bytes, ho, &bo) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, h_v * sizeof(float), hg, &bg) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, h_v * sizeof(float), hb, &bb) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, st_bytes, hst, &bst) == ACE_TEST_PASS);
+
+    int aS = S, aHK = h_k, aHV = h_v, aPair = pair_mode;
+    void* args[] = {&aS, &aHK, &aHV, &aPair, bq, bk, bv, bg, bb, bst, bo};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_gdn_step(), cfg->dtype,
+                                     (size_t)v_elems, args, sizes, 11) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, v_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bst, hst, st_bytes) == ACE_OK);
+
+    /* Host reference: same op order, FP32 throughout. */
+    float qf[256], kf[256], vf[256];  /* h_k*S<=256, h_v*S<=256 */
+    for (int i = 0; i < h_k * S; i++) qf[i] = host_read(hq, i, cfg);
+    for (int i = 0; i < h_k * S; i++) kf[i] = host_read(hk, i, cfg);
+    for (int i = 0; i < h_v * S; i++) vf[i] = host_read(hv, i, cfg);
+    float rsqrtS = 1.0f / sqrtf((float)S);
+    int failed = 0;
+    for (int h = 0; h < h_v && !failed; h++) {
+        int qh = (pair_mode == 0) ? (h / (h_v / h_k)) : (h % h_k);
+        float g = expf(hg[h]);
+        float b = hb[h];
+        for (int j = 0; j < S && !failed; j++) {
+            float sk = 0.0f;
+            for (int i = 0; i < S; i++) {
+                int si = (i * h_v + h) * S + j;
+                sk += (hst_ref[si] * g) * kf[qh * S + i];
+            }
+            float d = (vf[h * S + j] - sk) * b;
+            float ov = 0.0f;
+            for (int i = 0; i < S; i++) {
+                int si = (i * h_v + h) * S + j;
+                float kk = kf[qh * S + i];
+                float si_new = hst_ref[si] * g + kk * d;
+                hst_ref[si] = si_new;
+                ov += si_new * qf[qh * S + i];
+            }
+            float expect_o = ov * rsqrtS;
+            float actual_o = host_read(ho, h * S + j, cfg);
+            if (fabsf(actual_o - expect_o) > cfg->tolerance * 6.0f) {
+                ace_test_failf(__FILE__, __LINE__, "%s gdn_step o[%d,%d]: %g vs %g",
+                               cfg->name, h, j, actual_o, expect_o);
+                failed = 1;
+            }
+            for (int i = 0; i < S && !failed; i++) {
+                int si = (i * h_v + h) * S + j;
+                if (fabsf(hst[si] - hst_ref[si]) > cfg->tolerance * 6.0f) {
+                    ace_test_failf(__FILE__, __LINE__, "%s gdn_step state[%d,%d,%d]: %g vs %g",
+                                   cfg->name, i, h, j, hst[si], hst_ref[si]);
+                    failed = 1;
+                }
+            }
+        }
+    }
+
+    ace_buffer_free(bq); ace_buffer_free(bk); ace_buffer_free(bv);
+    ace_buffer_free(bo); ace_buffer_free(bg); ace_buffer_free(bb);
+    ace_buffer_free(bst);
+    free(hq); free(hk); free(hv); free(ho);
+    free(hg); free(hb); free(hst); free(hst_ref);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
+/* GDN conv + L2-norm reference.  Covers the 4-tap causal conv with SiLU and
+ * in-place conv_state shift; L2 norm is exercised separately on a q/k row. */
+static int run_gdn_conv(ace_device_t dev, const llm_cfg_t* cfg) {
+    const int C = 32, d_conv = 4;
+    const size_t c_bytes = (size_t)C * cfg->elem_size;
+    const size_t cs_bytes = (size_t)(d_conv - 1) * C * sizeof(float);
+    const size_t kw_bytes = (size_t)C * d_conv * sizeof(float);
+    unsigned char* hx = (unsigned char*)malloc(c_bytes);
+    unsigned char* ho = (unsigned char*)malloc(c_bytes);
+    float* hcs = (float*)malloc(cs_bytes);
+    float* hcs_ref = (float*)malloc(cs_bytes);
+    float* hkw = (float*)malloc(kw_bytes);
+    if (!hx || !ho || !hcs || !hcs_ref || !hkw) {
+        free(hx); free(ho); free(hcs); free(hcs_ref); free(hkw);
+        return ACE_TEST_FAIL;
+    }
+    for (int c = 0; c < C; c++) host_write(hx, c, cfg, 0.4f * sinf((float)c * 0.29f));
+    for (int i = 0; i < (d_conv - 1) * C; i++) {
+        hcs[i] = 0.1f * cosf((float)i * 0.17f);
+        hcs_ref[i] = hcs[i];
+    }
+    for (int i = 0; i < C * d_conv; i++) hkw[i] = 0.25f * sinf((float)i * 0.23f);
+
+    ace_buffer_t bx = NULL, bo = NULL, bcs = NULL, bkw = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, c_bytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, c_bytes, ho, &bo) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, cs_bytes, hcs, &bcs) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, kw_bytes, hkw, &bkw) == ACE_TEST_PASS);
+
+    int aC = C, aDC = d_conv;
+    void* args[] = {&aC, &aDC, bx, bcs, bkw, bo};
+    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_gdn_conv(), cfg->dtype,
+                                     (size_t)C, args, sizes, 6) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, c_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bcs, hcs, cs_bytes) == ACE_OK);
+
+    /* Host reference, computed from pristine conv_state before the shift. */
+    int failed = 0;
+    for (int c = 0; c < C && !failed; c++) {
+        float sum = 0.0f;
+        for (int i = 0; i < d_conv - 1; i++)
+            sum += hcs_ref[i * C + c] * hkw[c * d_conv + i];
+        sum += host_read(hx, c, cfg) * hkw[c * d_conv + (d_conv - 1)];
+        float expect = sum / (1.0f + expf(-sum));
+        float actual = host_read(ho, c, cfg);
+        if (fabsf(actual - expect) > cfg->tolerance * 6.0f) {
+            ace_test_failf(__FILE__, __LINE__, "%s gdn_conv c=%d: %g vs %g",
+                           cfg->name, c, actual, expect);
+            failed = 1;
+        }
+        /* Expected in-place shift: rows shift up, new x becomes last row. */
+        for (int i = 0; i < d_conv - 2; i++)
+            hcs_ref[i * C + c] = hcs_ref[(i + 1) * C + c];
+        hcs_ref[(d_conv - 2) * C + c] = host_read(hx, c, cfg);
+    }
+    for (int i = 0; i < (d_conv - 1) * C && !failed; i++) {
+        if (fabsf(hcs[i] - hcs_ref[i]) > cfg->tolerance * 6.0f) {
+            ace_test_failf(__FILE__, __LINE__, "%s gdn_conv state[%d]: %g vs %g",
+                           cfg->name, i, hcs[i], hcs_ref[i]);
+            failed = 1;
+        }
+    }
+
+    ace_buffer_free(bx); ace_buffer_free(bo); ace_buffer_free(bcs); ace_buffer_free(bkw);
+    free(hx); free(ho); free(hcs); free(hcs_ref); free(hkw);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
+/* GDN L2 norm over the last axis: x[r][c] /= sqrt(sum_c x^2 + eps). */
+static int run_gdn_l2_norm(ace_device_t dev, const llm_cfg_t* cfg) {
+    const int rows = 3, cols = 16;
+    const size_t bytes = (size_t)rows * cols * cfg->elem_size;
+    unsigned char* hx = (unsigned char*)malloc(bytes);
+    unsigned char* hx_ref = (unsigned char*)malloc(bytes);
+    if (!hx || !hx_ref) { free(hx); free(hx_ref); return ACE_TEST_FAIL; }
+    for (int i = 0; i < rows * cols; i++) {
+        float v = 0.7f * sinf((float)i * 0.31f + 0.4f);
+        host_write(hx, i, cfg, v);
+        host_write(hx_ref, i, cfg, v);
+    }
+    ace_buffer_t bx = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, bytes, hx, &bx) == ACE_TEST_PASS);
+    int arows = rows, acols = cols;
+    float eps = 1e-5f;
+    void* args[] = {&arows, &acols, &eps, bx};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(float), 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_llm_gdn_l2_norm(), cfg->dtype,
+                                     (size_t)rows, args, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bx, hx, bytes) == ACE_OK);
+
+    int failed = 0;
+    for (int r = 0; r < rows && !failed; r++) {
+        float sum = 0.0f;
+        for (int c = 0; c < cols; c++) {
+            float v = host_read(hx_ref, r * cols + c, cfg);
+            sum += v * v;
+        }
+        float inv = 1.0f / sqrtf(sum + eps);
+        for (int c = 0; c < cols && !failed; c++) {
+            float expect = host_read(hx_ref, r * cols + c, cfg) * inv;
+            float actual = host_read(hx, r * cols + c, cfg);
+            if (fabsf(actual - expect) > cfg->tolerance * 6.0f) {
+                ace_test_failf(__FILE__, __LINE__, "%s gdn_l2 [%d,%d]: %g vs %g",
+                               cfg->name, r, c, actual, expect);
+                failed = 1;
+            }
+        }
+    }
+    ace_buffer_free(bx);
+    free(hx); free(hx_ref);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
 static int run_llm_kernels(ace_device_t dev, void* user_data) {
     const llm_cfg_t* cfg = (const llm_cfg_t*)user_data;
     int rc = run_rmsnorm(dev, cfg);
@@ -743,7 +1086,19 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */
     rc = run_rope(dev, cfg, 0);
     if (rc != ACE_TEST_PASS) return rc;
-    return run_rope(dev, cfg, 1);
+    rc = run_rope(dev, cfg, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+
+    /* GDN (gated delta net): Qwen4 线性注意力状态更新核心。
+     * step 覆盖两种 head 配对：0=Qwen4 grouped、1=GGUF modulo；
+     * conv（4-tap causal + SiLU + in-place shift）与 L2 norm 为前后处理。 */
+    rc = run_gdn_step(dev, cfg, 0);   /* Qwen4 grouped pairing */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_step(dev, cfg, 1);   /* GGUF modulo pairing */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_conv(dev, cfg);
+    if (rc != ACE_TEST_PASS) return rc;
+    return run_gdn_l2_norm(dev, cfg);
 }
 
 int main(void) {

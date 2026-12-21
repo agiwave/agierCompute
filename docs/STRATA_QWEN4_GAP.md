@@ -23,7 +23,7 @@ Strata 的关键手段：量化权重 Q8_0/Q4_K/IQ4_XS/Q6_K/Q3_K、int8 专家 G
 | Decode Q8/Q4 专家 GEMV | Q8_0/Q4_K 权重打包、共享内存复用激活、多行/块 | 已覆盖 Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED：同一份 DSL 生成五端内核；8 元素分块、每 wave 4 行共享激活、small-M 每 wave 2 行共享激活；NVIDIA 实测见 §3.2 | **P1**：IQ4_XS/Q3_K/Q2_K；Vulkan GLSL 同步 8 元素分块与子组归约；MoE 分组 GEMM |
 | Prefill MoE `gate/up` GEMM | int8 分块点积（tile 自动选择）、按专家分组 | 稠密 `k_gemm_tile`；CUDA sm_61+ INT8 自动走 `__dp4a`（§3.3）；新增 `k_gemm_grouped` 支持专家偏移/变长 M（§3.4）；HIP 仍走通用标量路径 | **P0**：HIP `v_dot4_i32_i8`、权重/激活缩放与反量化加载、专家 tile 自动选择 |
 | 注意力 QSA/MLA | 专用 query swizzle、wave64 reduce12、split-K、KV int8 | 已有可移植 attention 家族：在线 softmax、GQA、int8 KV 反量化、causal/sliding mask、RoPE（§4.3、v1.6）；均为单份源码五端 | **P0→P1**：分块/共享内存版（长序列并行、wave64 reduce12 query swizzle）、KV fp8、split-K |
-| GDN / 状态更新 | 高 VGPR 内核、融合 conv/commit、PP/HEAD 调优 | 通用内核写法；无每内核寄存器/occupancy 控制 | **P1**：每内核编译配置支持 `__launch_bounds__`/maxrregcount；GDN/conv 相关融合原语或示例；wave32/wave64 自适应 |
+| GDN / 状态更新 | 高 VGPR 内核、融合 conv/commit、PP/HEAD 调优 | 已提供 GDN 核心算子示例（§3.5）：delta-rule 递推 step、4-tap conv+SiLU、L2 norm，一份源码五端；列并行免 barrier | **P1→P2**：chunked scan（长 prefill）；每内核 `__launch_bounds__`/maxrregcount 控制寄存器溢出；wave32/wave64 自适应；完整 ab gate / out_norm 融合 |
 | 混合精度与 epilogue | FP16/BF16 输入、FP32 累加、按需融合 bias/SiLU/量化 | `k_gemm_tile`/`k_gemv_q8` 输出类型等于输入 `T`；已有 `k_to_float/k_from_float` 可手写融合 | **P1**：混合输入/输出 dtype；bias/SiLU/RMSNorm/RoPE/dequant 等 epilogue 融合辅助 |
 | 大型稠密 GEMM | rocBLAS + 实测 solution 解表；FP16 prompt 路径 | 自研 `k_gemm_tile`（gfx906 3.0~4.3 TFLOPS，CUDA WMMA 4.7~5.6 TFLOPS） | **P1**：外部 BLAS（rocBLAS/hipBLAS/cuBLAS）互操作与传入缓冲区/解表；大 tile/双缓冲继续优化 |
 | 异步执行与多卡 | stream、event、DFlash2 投机、split hand-over | 启动同步完成为主；多设备经主机暂存拷贝 | **P1**：per-device stream/event、异步 launch/copy、CUDA/HIP graph、P2P 直拷、多设备张量切分 |
@@ -206,6 +206,54 @@ ACE_KERNEL(gemm_grouped,
 `test_dtype`/`test_kernel`/`test_portability` 回归无变化。Vulkan 侧仅完成代码接入，
 本机未构建 Vulkan 后端，尚未实测。
 
+## 3.5 GDN（gated delta net）核心算子（v1.7）
+
+对照 Strata `strata/kernels/gdn.hpp`、`src/prefill/kernels.cu` 的 gdn_step/gdn_rec，在
+`test_llm_kernels.c` 新增三份可移植内核（一份 `ACE_KERNEL` 源码五端一致）：
+
+```cpp
+// delta-rule 递推，state (S,h_v,S) 布局 (i,h,j)，in-place
+ACE_KERNEL(llm_gdn_step,
+    void llm_gdn_step(int S, int h_k, int h_v, int pair_mode,
+                      T* q, T* k, T* v, float* gate, float* beta,
+                      float* state, T* o) { ... }
+)
+// pair_mode=0: Qwen4 grouped qh=h/(h_v/h_k)（HF repeat_interleave）
+// pair_mode=1: GGUF/llama.cpp modulo qh=h%h_k
+```
+
+递推（每 value head h、每列 j，逐 token 一次 step）：
+
+```
+dec   = exp(gate[h])                       // pre-exp 输入，内核内取 exp
+sk[j] = sum_i (state[i][j] * dec) * k[qh][i]
+d[j]  = (v[h][j] - sk[j]) * beta[h]
+state[i][j] = state[i][j]*dec + k[qh][i] * d[j]   // rank-1 更新，in-place
+o[j]  = sum_i state[i][j] * q[qh][i] * rsqrt(S)   // 从更新后的 state 读出
+```
+
+- **列并行免 barrier**：每个 (head, 列 j) 相互独立，一个 work-item 用 `float s[128]`
+  寄存器数组独占整列、跨 S 行（S=128 为 Qwen4 真实值），热循环无屏障；state 布局
+  `(i,h,j)` 让固定 i 的 warp 读连续 j。
+- **decay 先于 rank-1 更新**（Strata `ref/gdn.py` PROPERTY 5 明确 pin 的顺序），
+  测试同时校验输出 `o` 与 in-place state。
+- `llm_gdn_conv`：4-tap 因果 conv + SiLU + conv_state 原地左移（GGML-native 权重布局
+  `kW[c*d_conv+i]`）；`llm_gdn_l2_norm`：末轴 L2 归一（`+eps` 作用在平方和上，不除以宽度）。
+
+**验证**：`test_llm_kernels` 新增 gdn_step(两种 pairing)/gdn_conv/gdn_l2_norm，覆盖
+FLOAT32/FLOAT16/BFLOAT16。CPU/CUDA 13.1/HIP(gfx906)/OpenCL 全部通过；Vulkan 的 GDN
+内核编译通过（该环境 Vulkan 的既有 attention 内核 `acc[128]` 数组与 `int && bool`
+在 shaderc 下编译失败，属与本改动无关的既有问题）。
+
+**附带修复**：`src/opencl/opencl_dtype_table.c` 的 `f32_to_f16` 原用无符号
+`exp = ((u>>23)&0xFF) - 112u`，对小值（如 GDN readout ~1e-6，FP32 指数 <112）下溢
+回绕成巨大值，误判为 `>30` 返回 inf。改为有符号指数并正确处理 subnormal/下溢，
+GDN FLOAT16/OpenCL 由 `-inf` 变为正确值；`test_llm_kernels` FLOAT16/OpenCL 从失败转通过。
+
+**剩余差距**：chunked scan（prefill 长序列的 WY/cumsum 分块递推）、ab gate（softplus+sigmoid）
+与 out_norm（rmsnorm*gamma*sigmoid/silu(z)）融合、每内核 launch bounds/寄存器上限、
+wave32/wave64 自适应。这些是 GDN 性能优化的下一层，当前算子提供正确的五端语义基线。
+
 ## 4. 建议的下一步顺序
 
 1. **量化家族补齐**：IQ4_XS/Q3_K/Q2_K 的反量化点积；Vulkan GLSL 同步 8 元素分块与
@@ -226,4 +274,7 @@ ACE_KERNEL(gemm_grouped,
    三者均 CPU/CUDA/OpenCL × FLOAT32/FLOAT16/BFLOAT16 全通过。
    待续：分块/共享内存版（长序列并行、wave64 归约 12 KV head）、KV fp8、prefill 多行分块。
 4. **运行时**：stream/event 异步 launch、graph、P2P 与外部 BLAS 解表接入。
-5. **每内核编译控制**：launch bounds/寄存器上限，避免 GDN 类内核 spill。
+5. **GDN 性能深化**：✅ 已提供 delta-rule step / conv / L2 norm（§3.5）。继续做 chunked
+   scan（WY 表示 + cumsum 分块递推，切碎长 prefill 的 token 串行链）、ab gate 与 out_norm
+   融合、列块/共享内存版与 wave64 归约。
+6. **每内核编译控制**：launch bounds/寄存器上限，避免 GDN 类内核 spill。

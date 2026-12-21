@@ -296,7 +296,22 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.6.0 (最新)
+### v1.7.0 (最新)
+- ✅ 新增 GDN（gated delta net）可移植核心算子（面向 Qwen4 线性注意力层）：
+  `llm_gdn_step`（delta-rule 状态递推，列并行免 barrier，state `(i,h,j)` 布局，
+  支持 Qwen4 grouped 与 GGUF modulo 两种 head 配对）、`llm_gdn_conv`（4-tap 因果 conv
+  + SiLU + conv_state 原地左移）、`llm_gdn_l2_norm`（末轴 L2 归一）。一份 `ACE_KERNEL`
+  源码五端一致；`test_llm_kernels` 覆盖 4 场景 × 3 dtype，CPU/CUDA/HIP/OpenCL 全通过，
+  Vulkan GDN 内核编译通过。
+- ✅ 修复 OpenCL `f32_to_f16` 下溢回绕 bug：无符号 `exp - 112u` 对小值（FP32 指数 <112，
+  如 GDN readout ~1e-6）回绕成巨大值误判为 inf；改为有符号指数并正确处理 subnormal，
+  FLOAT16/OpenCL 的 GDN 由 `-inf` 转为正确值，`test_llm_kernels` FLOAT16/OpenCL 由失败转通过。
+- ⚠️ 本机既有问题（与本版本无关）：当前 Vulkan 设备（Intel ARL / shaderc）对既有
+  `llm_attention` 的 `acc[128]` 局部数组与 `llm_attention_gqa_i8` 的 `int && bool` 报
+  GLSL 编译错误；`ctest` 为 15/20 通过（5 项既有失败：LLM/GEMM_GROUPED/GEMV_Q4K/Q5K/Q6K）。
+  A/B 验证（stash 前后）确认这些失败在修改前即存在。
+
+### v1.6.0
 - ✅ 新增 QSA-like 可移植注意力 `llm_attention_gqa_i8`（单份 `ACE_KERNEL` 源码五端）：
   GQA（H query head 共享 Hkv KV head，组映射 `h/(H/Hkv)`）、int8 K/V cache
   （`signed char` + per-(token,head) float scale，内核内反量化）、causal 与

@@ -2,6 +2,21 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.7.0）
+
+- 新增 GDN（gated delta net）可移植核心算子，对齐 Qwen4-35B-A3B 的线性注意力层
+  （48 层中 36 层为 GDN，prefill ~27% 最大单一热点）：
+  - `llm_gdn_step`：delta-rule 状态递推（decay 先于 rank-1 更新，从更新后 state 读出），
+    state `(S,h_v,S)` 布局 `(i,h,j)`，列并行免 barrier，一份源码五端；支持两种 head 配对
+    `pair_mode=0` Qwen4 grouped / `=1` GGUF modulo
+  - `llm_gdn_conv`：4-tap 因果 conv + SiLU + conv_state 原地左移（GGML-native 权重布局）
+  - `llm_gdn_l2_norm`：末轴 L2 归一（`+eps` 作用于平方和）
+  - `test_llm_kernels` 新增 4 个场景（step×2 pairing + conv + l2），CPU/CUDA/HIP/OpenCL
+    × FLOAT32/FLOAT16/BFLOAT16 全通过；Vulkan 的 GDN 内核编译通过
+  - 修复 OpenCL `f32_to_f16` 无符号指数下溢回绕 bug：小值（如 GDN readout ~1e-6）原被
+    误转为 inf，改为有符号指数 + subnormal 处理；FLOAT16/OpenCL 由失败转通过
+- 剩余：GDN chunked scan、ab gate / out_norm 融合、每内核 launch bounds、wave32/64 自适应
+
 ## 已完成（v1.4.0）
 
 - 原生量化家族统一 GEMV：`ACE_DTYPE_Q4_K` / `Q5_K` / `Q6_K` / `Q4_0` / `Q8_0` / `Q8_PACKED`，
