@@ -316,7 +316,11 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   修复 CPU 后端共享内存检测未识别 `k_gemm_grouped(` 导致结果全 0 的问题；`test_gemm_grouped` 6/6 通过
 - ✅ 修复 OpenCL `k_gemm_tile` 地址空间编译错误：新增 `ACE_GEMM_GLOBAL` 限定符宏，GEMM 三项测试在 OpenCL 上 9/9 通过；
   CUDA INT8 dp4a 吞吐无回归（512×4096×4096 934.43 GFLOPS）
-- 🔧 待办：Vulkan GLSL 量化 GEMV 仍为逐元素 grid-stride，需同步 8 元素分块与子组归约；OpenCL 量化 GEMV 触发 `common_clang64.dll` 段错误（已定位：生成的 53KB GEMV DSL 无语法错误，崩溃在 `clCreateProgramWithSource`/`clBuildProgram` 阶段，属 Intel 编译器对复杂宏展开的限制；GEMM 路径不受影响）
+- ✅ 修复 OpenCL 全后端 `clBuildProgram` 段错误（原误判为 GEMV DSL 段错误）。真实根因有两层：
+  1. `snprintf` 格式串 `%s` 数量与参数数量不匹配（注入 DSL 从 8 个改为 1 个时未同步格式串），读取野指针导致崩溃；现改为单一 `%s` 动态拼装 DSL，从结构上消除这类不匹配。
+  2. Intel UHD 630 声明支持 `cl_khr_subgroups`，但其 `sub_group_*`（如 `sub_group_get_size`）内建在 `clBuildProgram` 触发驱动段错误；现默认走可移植 workgroup fallback（wave=1，语义正确），`ACE_OCL_SUBGROUPS=1` 可显式启用原生 subgroup。
+  同时改为按需注入 DSL（只注入内核实际引用的语义原语）。`ctest` 20/20 全部通过，`test_portability` 30/30、`test_gemm*` 9/9、六个 GEMV 用例全通过。
+- 🔧 待办：Vulkan GLSL 量化 GEMV 仍为逐元素 grid-stride，需同步 8 元素分块与子组归约。
 
 ### v1.3.0
 - ✅ 新增可移植 tiled GEMM 语义原语 `k_gemm_tile` 与 `ace_launch_gemm(M, N)`，五端统一

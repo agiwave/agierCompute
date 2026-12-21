@@ -195,6 +195,12 @@ static void ocl_build_ldx(char* buf, size_t cap, ace_dtype_t dtype, int native_f
 
 char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = ocl_dtype_info(&dev->dtype_table, dtype);
+
+    /* 部分实现（如 Intel UHD 630 的 cl_khr_subgroups）声明支持扩展，但其
+     * sub_group_* 内建在 clBuildProgram 时触发驱动段错误。默认使用可移植的
+     * workgroup fallback（wave=1，语义正确），ACE_OCL_SUBGROUPS=1 可强制启用。 */
+    int use_subgroups = dev->dtype_table.exts.has_subgroups &&
+                        getenv("ACE_OCL_SUBGROUPS") != NULL;
     
     const char* body_start = strchr(src, '{');
     const char* body_end = strrchr(src, '}');
@@ -226,17 +232,45 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         ocl_build_ldx(conv_macros + _clen, sizeof(conv_macros) - _clen, dtype, !type->needs_emulation);
     }
 
+    /* 按需注入 DSL：只注入内核实际引用的语义原语对应的 DSL。
+     * 好处：生成代码更小、编译更快、每个内核的编译单元更专注。
+     * 用单一 %s 承载全部 DSL，避免格式串与参数数量不匹配。 */
+    int need_gemm = (strstr(src, "k_gemm_tile(") != NULL) ||
+                    (strstr(src, "k_gemm_grouped(") != NULL);
+    int need_gemv = (strstr(src, "k_gemv_") != NULL);
+    size_t dsl_cap = 1;
+    if (need_gemm) {
+        dsl_cap += strlen(ACE_GEMM_DSL_GPU) + strlen(ACE_GEMM_GROUPED_DSL_OCL);
+    }
+    if (need_gemv) {
+        dsl_cap += strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
+                   strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
+                   strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
+                   strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C);
+    }
+    char* dsl = (char*)malloc(dsl_cap);
+    dsl[0] = '\0';
+    if (need_gemm) {
+        strcat(dsl, ACE_GEMM_DSL_GPU);
+        strcat(dsl, ACE_GEMM_GROUPED_DSL_OCL);
+    }
+    if (need_gemv) {
+        strcat(dsl, ACE_GEMV_COMMON_DSL_C);
+        strcat(dsl, ACE_GEMV_Q8_DSL_C);
+        strcat(dsl, ACE_GEMV_Q4K_DSL_C);
+        strcat(dsl, ACE_GEMV_Q4_0_DSL_C);
+        strcat(dsl, ACE_GEMV_Q8_0_DSL_C);
+        strcat(dsl, ACE_GEMV_Q5K_DSL_C);
+        strcat(dsl, ACE_GEMV_Q6K_DSL_C);
+        strcat(dsl, ACE_GEMV_QUANT_DSL_C);
+    }
+
     size_t total_len = strlen(name) + body_len + 8192 + strlen(conv_macros) +
                        strlen(type->extension) + strlen(type->k_zero) +
                        strlen(type->k_one) + strlen(type->k_neg_one) +
                        strlen(type->name) + strlen(OCL_ATOMIC_PREFIX) +
-                       strlen(dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK) +
-                       strlen(OCL_GEMM_PREFIX) + strlen(ACE_GEMM_DSL_GPU) +
-                       strlen(ACE_GEMM_GROUPED_DSL_OCL) +
-                       strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
-                       strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
-                       strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
-                       strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C);
+                       strlen(use_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK) +
+                       strlen(OCL_GEMM_PREFIX) + strlen(dsl) + 1;
     char* out = (char*)malloc(total_len);
 
     snprintf(out, total_len,
@@ -275,7 +309,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
         "#define ACE_SHARED(type, name, count) __local type name[count]\n"
-        "%s%s%s%s%s%s%s%s%s%s%s%s%s",
+        "%s%s%s%s",
         type->extension,
         type->k_zero,
         type->k_one,
@@ -283,19 +317,11 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         type->name,
         conv_macros,
         OCL_ATOMIC_PREFIX,
-        dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
+        use_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
         OCL_GEMM_PREFIX,
-        ACE_GEMM_DSL_GPU,
-        ACE_GEMM_GROUPED_DSL_OCL,
-        ACE_GEMV_COMMON_DSL_C,
-        ACE_GEMV_Q8_DSL_C,
-        ACE_GEMV_Q4K_DSL_C,
-        ACE_GEMV_Q4_0_DSL_C,
-        ACE_GEMV_Q8_0_DSL_C,
-        ACE_GEMV_Q5K_DSL_C,
-        ACE_GEMV_Q6K_DSL_C,
-        ACE_GEMV_QUANT_DSL_C
+        dsl
     );
+    free(dsl);
 
     /* 处理参数列表，添加 __global 限定符 */
     const char* params_start = strchr(src, '(');
