@@ -465,6 +465,17 @@ static inline ace_launch_config_t ace_launch_gemm(int M, int N) {
     return cfg;
 }
 
+/* 量化 GEMV 语义原语 k_gemv_q8 的块大小与启动配置：每个 block 计算一行输出。 */
+#define ACE_GEMV_Q8_BLOCK 256
+static inline ace_launch_config_t ace_launch_gemv_q8(int N) {
+    ace_launch_config_t cfg = {
+        .grid = {(size_t)N, 1, 1},
+        .block = {ACE_GEMV_Q8_BLOCK, 1, 1},
+        .shared_mem = 0
+    };
+    return cfg;
+}
+
 /* 简化宏 */
 #define ACE_1D(n) ace_launch_1d(n, 256)
 #define ACE_1D_BLOCK(n, b) ace_launch_1d(n, b)
@@ -669,6 +680,28 @@ static inline ace_launch_config_t ace_launch_gemm(int M, int N) {
                 if (_aceggm < _acegM && _aceggn < _acegN) \
                     _acegC[_aceggm * _acegLdc + _aceggn] = k_from_float(_acegAcc[_acegi][_acegj]); \
             } \
+    } \
+    /* ---- 量化 Q8 GEMV 语义原语（五端统一） ---- \
+     * k_gemv_q8(x, wq, sc, y, N, K, work)： \
+     * 每 block 计算一行输出；wq 为按 uint 打包的 4 个有符号 int8（低字节在前）， \
+     * 行步长 kw=(K+3)/4；sc 为每 32 个 K 元素一个 float 缩放，行步长 scw=(K+31)/32； \
+     * work 为至少 256 个 float 的块内归约工作区。 */ \
+    void k_gemv_q8(const T* _acegX, const unsigned int* _acegWq, const float* _acegSc, \
+                   T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
+        int _acegRow = BID_X; \
+        if (_acegRow >= _acegN) return; \
+        int _acegKw = (_acegK + 3) >> 2; \
+        int _acegScw = (_acegK + 31) >> 5; \
+        float _acegSum = 0.0f; \
+        for (int _acegk = LID; _acegk < _acegK; _acegk += BSIZE) { \
+            unsigned int _acegw = _acegWq[_acegRow * _acegKw + (_acegk >> 2)]; \
+            int _acegq = (int)((_acegw >> ((_acegk & 3) * 8)) & 0xFFu); \
+            if (_acegq >= 128) _acegq -= 256; \
+            float _acegsc = _acegSc[_acegRow * _acegScw + (_acegk >> 5)]; \
+            _acegSum += k_to_float(_acegX[_acegk]) * (float)_acegq * _acegsc; \
+        } \
+        k_reduce_sum(_acegSum, _acegWork); \
+        if (LID == 0) _acegY[_acegRow] = k_from_float(_acegWork[0]); \
     }
 
 #define ACE_SHARED(type, name, count) \

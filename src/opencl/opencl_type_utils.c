@@ -11,6 +11,7 @@
 #include "opencl_backend.h"
 #include "opencl_kernel_ops_table.h"
 #include "../ace_gemm_dsl.h"
+#include "../ace_gemv_dsl.h"
 
 /* 原子操作前缀：OpenCL 2.x/3.0 内建 atomic_*（设备扩展检测决定可用性）。
  * 注意：atomic_add/max/min/xchg/or/and/xor 是 OpenCL 内建函数，名字与 DSL
@@ -112,7 +113,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
 
     /* 构建基础代码框架 */
     size_t total_len = strlen(name) + body_len + 16384 +
-                       strlen(type->extension) + strlen(type->k_zero);
+                       strlen(type->extension) + strlen(type->k_zero) + 8192;
     char* out = (char*)malloc(total_len);
 
     char conv_macros[512];
@@ -163,7 +164,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
         "#define ACE_SHARED(type, name, count) __local type name[count]\n"
-        "%s%s%s%s",
+        "%s%s%s%s%s",
         type->extension,
         type->k_zero,
         type->k_one,
@@ -173,7 +174,8 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         OCL_ATOMIC_PREFIX,
         dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
         OCL_GEMM_PREFIX,
-        ACE_GEMM_DSL_GPU
+        ACE_GEMM_DSL_GPU,
+        ACE_GEMV_Q8_DSL_C
     );
 
     /* 处理参数列表，添加 __global 限定符 */

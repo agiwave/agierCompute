@@ -125,6 +125,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `Data_Type_Test` | 9 种 dtype × 15 种操作（算术、比较、SCALE 等）矩阵 | 每设备 |
 | `LLM_Kernel_Test` | RMSNorm、SwiGLU、softmax、行向量线性层；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `GEMM_Test` | 可移植 tiled GEMM（`k_gemm_tile`）：边界块、非整除尺寸、`B[K,N]` 与 `B[N,K]^T`；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
+| `GEMV_Q8_Test` | 可移植量化 GEMV（`k_gemv_q8`）：打包 INT8 权重 + 块缩放，含 K 尾部填充；FLOAT32/FLOAT16/BFLOAT16 | 每设备 |
 | `MultiDevice_Test` | 跨设备缓冲区拷贝、各设备内核执行、设备间数据互操作 | 全局（多设备） |
 | `Example_DeviceEnum` | 设备枚举示例 | 全局 |
 | `Example_UserKernels` | 用户内核示例 | 每设备 |
@@ -138,6 +139,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 - `LLM_Kernel_Test`：24/24
 - `Portability_Test`：120/120
 - `GEMM_Test`：24/24（8 设备 × 3 dtype）
+- `GEMV_Q8_Test`：24/24（8 设备 × 3 dtype）
 - `MultiDevice_Test`：1/1
 
 ## 示例程序
@@ -149,6 +151,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 | `demo` | C++ 示例 |
 | `benchmark` | 带宽基准测试 |
 | `bench_gemm` | 可移植 tiled GEMM 吞吐基准（按设备类型筛选，如 `./bin/bench_gemm HIP`） |
+| `bench_gemv_q8` | 量化 Q8 GEMV 带宽基准（如 `./bin/bench_gemv_q8 HIP`） |
 
 ## 内核内建变量
 
@@ -168,6 +171,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 ### LLM 内核辅助函数
 
 - 可移植 tiled GEMM：`k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, trans_b)`，使用端只写一份内核代码，各后端自动选择实现（HIP FLOAT16 在 gfx906 上使用 `v_dot2_f32_f16`）。启动配置用 `ace_launch_gemm(M, N)` 生成。详见 [GEMM 设计](docs/GEMM_DESIGN.md)。
+- 可移植量化 GEMV：`k_gemv_q8(x, wq, sc, y, N, K, work)`（打包 INT8 权重 + 每 32 元素 float 缩放），启动配置用 `ace_launch_gemv_q8(N)`；面向 decode 阶段的量化线性层。详见 [Strata/Qwen4 差距分析](docs/STRATA_QWEN4_GAP.md)。
 - 类型转换：`k_to_float(x)`、`k_from_float(x)`，在 FLOAT16/BFLOAT16/整数上统一转为 FP32 累加后再写回 `T`。
 - 数学函数：`kexp`、`ksqrt`、`krsqrt`、`ktanh`、`klog`、`kpow`、`kabs`、`kmax`、`kmin`。
 - FLOAT32/FLOAT16/BFLOAT16 均可使用同一份 `ACE_KERNEL` 代码，详见 [LLM 内核开发指南](docs/LLM_GUIDE.md)。
@@ -228,6 +232,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 - [完善路线图](docs/ROADMAP.md) - 面向 LLM 推理和多设备支持的后续计划
 - [后端状态](docs/BACKEND_STATUS.md) - 各后端实现状态和测试报告
 - [GEMM 设计与 Tensor Core 路线](docs/GEMM_DESIGN.md) - `k_gemm_tile` 接口、各后端实现与性能数据
+- [Strata/Qwen4 支持差距与改进路线](docs/STRATA_QWEN4_GAP.md) - 对照 Strata-gfx906 热点的 AgierCompute 能力差距与 `k_gemv_q8` 说明
 
 ## 许可证
 

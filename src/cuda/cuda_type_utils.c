@@ -12,6 +12,7 @@
 #include "cuda_backend.h"
 #include "cuda_kernel_ops_table.h"
 #include "../ace_gemm_dsl.h"
+#include "../ace_gemv_dsl.h"
 
 /* 原子操作前缀：T 为内核 dtype 别名，ATOMIC 为对应的原子内建函数 */
 static const char* CUDA_ATOMIC_PREFIX =
@@ -81,7 +82,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
     size_t body_len = body_end - body_start - 1;
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 49152 +
+    size_t total_len = strlen(name) + body_len + 49152 + 8192 +
                        strlen(type->headers) + strlen(type->k_zero);
     char* out = (char*)malloc(total_len);
 
@@ -133,7 +134,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s"
+        "%s%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -148,6 +149,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
          (dtype == ACE_DTYPE_BFLOAT16 &&
           (dev->compute_major > 8 || (dev->compute_major == 8 && dev->compute_minor >= 0))))
             ? ACE_GEMM_DSL_CUDA_TC : ACE_GEMM_DSL_GPU,
+        ACE_GEMV_Q8_DSL_C,
         name, strchr(src, '(')
     );
 

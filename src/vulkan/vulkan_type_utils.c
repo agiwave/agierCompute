@@ -15,6 +15,7 @@
 #include "ace.h"
 #include "vulkan_backend.h"
 #include "vulkan_kernel_ops_table.h"
+#include "../ace_gemv_dsl.h"
 
 /* ============================================================================
  * 公共 API：GLSL 代码翻译
@@ -533,7 +534,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
             char buf_decl[256];
             snprintf(buf_decl, sizeof(buf_decl),
                 "layout(binding = %d, std430) buffer B%d { %s d%d[]; };\n",
-                buf_idx, buf_idx, type->name, buf_idx);
+                buf_idx, buf_idx, params[i].glsl_type, buf_idx);
             strcat(buffers, buf_decl);
             if (need_uint_view) {
                 char uv_decl[256];
@@ -620,7 +621,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(type->extensions) + strlen(type->type_def) + strlen(shared_decls) +
                  strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
-                 strlen(VK_GEMM_PREFIX);
+                 strlen(VK_GEMM_PREFIX) + strlen(ACE_GEMV_Q8_DSL_GLSL);
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
@@ -630,6 +631,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s" /* atomic_prefix */
         "%s" /* VK_WAVE_PREFIX */
         "%s" /* VK_GEMM_PREFIX */
+        "%s" /* ACE_GEMV_Q8_DSL_GLSL */
         "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n"
         "#define T %s\n" /* type->name */
         "%s" /* type->type_def */
@@ -697,6 +699,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         atomic_prefix,
         VK_WAVE_PREFIX,
         VK_GEMM_PREFIX,
+        ACE_GEMV_Q8_DSL_GLSL,
         type->name,
         type->type_def,
         buffers,

@@ -11,6 +11,7 @@
 #include "hip_backend.h"
 #include "hip_kernel_ops_table.h"
 #include "../ace_gemm_dsl.h"
+#include "../ace_gemv_dsl.h"
 
 /* 原子操作前缀：HIP 的原子内建与 CUDA 同名（atomicAdd 等） */
 static const char* HIP_ATOMIC_PREFIX =
@@ -95,7 +96,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
     size_t body_len = body_end - body_start - 1;
 
     size_t total_len = strlen(name) + body_len + 24576 +
-                       strlen(type->headers) + strlen(type->k_zero);
+                       strlen(type->headers) + strlen(type->k_zero) + 8192;
     char* out = (char*)malloc(total_len);
 
     char conv_macros[512];
@@ -146,7 +147,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s"
+        "%s%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -158,6 +159,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         HIP_WAVE_PREFIX,
         HIP_GEMM_PREFIX,
         (dtype == ACE_DTYPE_FLOAT16) ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU,
+        ACE_GEMV_Q8_DSL_C,
         name, strchr(src, '(')
     );
 

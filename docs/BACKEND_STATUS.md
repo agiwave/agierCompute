@@ -162,6 +162,7 @@
 - `LLM_Kernel_Test`：24/24 通过（RMSNorm/SwiGLU/softmax/matvec × FLOAT32/FLOAT16/BFLOAT16）
 - `Portability_Test`：120/120 通过（warp/atomic/块归约/前缀扫描 × 8 设备）
 - `GEMM_Test`：24/24 通过（`k_gemm_tile` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
+- `GEMV_Q8_Test`：24/24 通过（`k_gemv_q8` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `MultiDevice_Test`：1/1 通过（CPU/CUDA/OpenCL/HIP 跨设备拷贝与内核执行）
 - 示例测试：`Example_DeviceEnum`、`Example_UserKernels`、`Demo_CPP`、`Example_RuntimeAdvanced` 均通过
 
@@ -251,6 +252,9 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ Vulkan `k_gemm_tile` 从全局内存降级路径升级为 GLSL 共享内存分块路径（64×64 块，自动注入 shared 声明）
 - ✅ HIP FLOAT16 路径在 gfx906 使用 `v_dot2_f32_f16`；BFLOAT16 位搬运转换；unroll 2 抑制寄存器溢出
 - ✅ 新增 `GEMM_Test`、`bench_gemm` 性能基准与 `docs/GEMM_DESIGN.md`
+- ✅ 新增量化 GEMV 语义原语 `k_gemv_q8`（五端统一，打包 INT8 权重 + 块缩放）与 `GEMV_Q8_Test`、`bench_gemv_q8`
+- ✅ Vulkan buffer 声明改为按参数指针类型生成（支持同内核混用 `T*`、`unsigned int*`、`float*`）
+- ✅ 新增 `docs/STRATA_QWEN4_GAP.md`：对照 Strata-gfx906/Qwen4 热点的能力差距与优先级
 - ✅ HIP 后端支持 `ACE_DEBUG_KERNEL=1` 打印生成代码
 
 ### v1.2.1

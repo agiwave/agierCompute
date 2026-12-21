@@ -14,6 +14,8 @@
   - Vulkan `k_gemm_tile` 升级为 GLSL 共享内存分块路径（64×64 块，自动注入 shared 声明与屏障）
   - 新增 `GEMM_Test`（24/24）与 `bench_gemm` 吞吐基准；gfx906 实测 3.0~4.3 TFLOPS，CUDA FP16/BF16 WMMA 大形状实测约 4.7~5.6 TFLOPS
   - 设计文档 `docs/GEMM_DESIGN.md`（含 Tensor Core / rocWMMA 接入路线）
+- 新增量化 GEMV 语义原语 `k_gemv_q8`（打包 INT8 权重 + 每 32 元素 float 缩放，五端统一）与 `GEMV_Q8_Test`、`bench_gemv_q8`；Vulkan 支持同内核混合参数指针类型
+- 新增 `docs/STRATA_QWEN4_GAP.md`：对照 Strata-gfx906/Qwen4-35B-A3B 热点的差距分析与改进顺序
 
 ## 已完成（v1.2.1）
 
@@ -37,6 +39,8 @@
    - CUDA Tensor Core 路径已接入基础 WMMA（FP16/BF16）；继续优化大 tile、双缓冲与 TF32/PTX MMA。
    - AMD MFMA / rocWMMA 路径（gfx908+ 自动启用；gfx906 继续使用 `v_dot2_f32_f16`）。
    - INT8/INT4 量化 GEMM：HIP `v_dot4_i32_i8` 与反量化加载辅助。
+   - 量化 GEMV 已接入 `k_gemv_q8`；继续补 Q8_0 原生 fp16 缩放、Q4_K/IQ4_XS/Q6_K/Q3_K、多行共享激活与小 M 批处理。
+   - MoE 分组 GEMM（专家偏移/变长 M）与 attention 模板（在线 softmax、int8 KV、窗口掩码）。
    - 混合输出 dtype（BF16/FP16 输入 + FP32 输出或反向）与 epilogue 融合（bias/激活/量化）。
    - 小 M 形状（decode/GEMV）与 split-K/Stream-K 支持。
 2. **块内归约与 LLM 内核**
