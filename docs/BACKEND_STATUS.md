@@ -124,6 +124,9 @@
   - BFLOAT16 使用 `ushort` 存储 + 转换函数
   - 自动为指针参数添加 `__global` 限定符
 - **注意**: 某些设备可能不支持 `cl_khr_fp16` 扩展
+- **GEMM 地址空间修复**：`k_gemm_tile` 原先把 `__global` 指针隐式转成 generic `void*`，OpenCL C 不允许；
+  现由 `ACE_GEMM_GLOBAL` 宏按后端注入地址空间限定符（OpenCL `__global`、CUDA/HIP 空），
+  `test_gemm` / `test_gemm_int8` / `test_gemm_grouped` 在 OpenCL 上均由失败转为 9/9 通过
 
 ### Vulkan ✅
 - **编译方式**: SPIR-V 编译（shaderc）
@@ -311,6 +314,8 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ 新增可移植 MoE 分组 GEMM `k_gemm_grouped`：复用 `k_gemm_tile`（自动继承 dp4a/Wmma 等后端优化），
   `ace_group_layout` 按 64 对齐专家 token，`ace_launch_gemm_grouped` 启动；五端注入（OpenCL 裸展开变体、Vulkan `k_gemm_tile_off`）；
   修复 CPU 后端共享内存检测未识别 `k_gemm_grouped(` 导致结果全 0 的问题；`test_gemm_grouped` 6/6 通过
+- ✅ 修复 OpenCL `k_gemm_tile` 地址空间编译错误：新增 `ACE_GEMM_GLOBAL` 限定符宏，GEMM 三项测试在 OpenCL 上 9/9 通过；
+  CUDA INT8 dp4a 吞吐无回归（512×4096×4096 934.43 GFLOPS）
 - 🔧 待办：Vulkan GLSL 量化 GEMV 仍为逐元素 grid-stride，需同步 8 元素分块与子组归约；OpenCL `k_gemm_tile` 地址空间编译错误待修
 
 ### v1.3.0

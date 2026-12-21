@@ -102,6 +102,8 @@ static const char* OCL_WAVE_PREFIX_FALLBACK =
         "if (LID>=_o) (w)[LID]=(w)[LID]+_t; barrier(CLK_LOCAL_MEM_FENCE); } } while(0)\n";
 
 static const char* OCL_GEMM_PREFIX =
+    /* OpenCL 内核参数是 __global 指针，禁止隐式转为 generic void* */
+    "#define ACE_GEMM_GLOBAL __global\n"
     "#define ACE_GEMM_SHARED __local\n"
     "#define ACE_GEMM_SYNC barrier(CLK_LOCAL_MEM_FENCE)\n"
     "#define ACE_GEMM_OPEN\n"

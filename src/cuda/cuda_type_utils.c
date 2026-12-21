@@ -68,6 +68,7 @@ static const char* CUDA_WAVE_PREFIX =
         "if (LID>=_o) (w)[LID]=(w)[LID]+_t; __syncthreads(); } } while(0)\n";
 
 static const char* CUDA_GEMM_PREFIX =
+    "#define ACE_GEMM_GLOBAL\n"
     "#define ACE_GEMM_SHARED __shared__\n"
     "#define ACE_GEMM_SYNC __syncthreads()\n"
     "#define ACE_GEMM_OPEN do {\n"

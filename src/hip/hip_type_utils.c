@@ -82,6 +82,7 @@ static const char* HIP_GEMM_PREFIX =
     "    r.x = (unsigned short)(c.u >> 16);\n"
     "    return __hip_bfloat16(r);\n"
     "}\n"
+    "#define ACE_GEMM_GLOBAL\n"
     "#define ACE_GEMM_SHARED __shared__\n"
     "#define ACE_GEMM_SYNC __syncthreads()\n"
     "#define ACE_GEMM_OPEN do {\n"
