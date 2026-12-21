@@ -20,8 +20,8 @@ Strata 的关键手段：量化权重 Q8_0/Q4_K/IQ4_XS/Q6_K/Q3_K、int8 专家 G
 
 | Strata 热点/需求 | Strata 做法 | AgierCompute 现状 | 差距与优先级 |
 |------------------|-------------|-------------------|--------------|
-| Decode Q8/Q4 专家 GEMV | Q8_0/Q4_K 权重打包、共享内存复用激活、多行/块 | 新增 `k_gemv_q8`（packed uint + float 块缩放，一行一 block）；无 Q4_K/Q6_K | **P0**：Q4_K/IQ4_XS/Q6_K/Q3_K 反量化点积；Q8_0 原生 fp16 缩放与 packed 布局；一行多块/多行共享激活；投机验证 M=4~8 的小 M GEMV |
-| Prefill MoE `gate/up` GEMM | int8 分块点积（tile 自动选择）、按专家分组 | 只有稠密 `k_gemm_tile`；INT8 可运行但走通用标量路径，无 `v_dot4_i32_i8`/dp4a 使用 | **P0**：INT8 GEMM（HIP `v_dot4_i32_i8`、CUDA `dp4a`/`mma`）、分组/MoE GEMM（专家偏移、变长 M）、权重/激活缩放与反量化加载 |
+| Decode Q8/Q4 专家 GEMV | Q8_0/Q4_K 权重打包、共享内存复用激活、多行/块 | 已覆盖 Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED：同一份 DSL 生成五端内核；8 元素分块、每 wave 4 行共享激活、small-M 每 wave 2 行共享激活；NVIDIA 实测见 §3.2 | **P1**：IQ4_XS/Q3_K/Q2_K；Vulkan GLSL 同步 8 元素分块与子组归约；MoE 分组 GEMM |
+| Prefill MoE `gate/up` GEMM | int8 分块点积（tile 自动选择）、按专家分组 | 稠密 `k_gemm_tile`；CUDA sm_61+ INT8 输入已自动走 `__dp4a` 专用路径（使用端源码不变，见 §3.3）；HIP 仍走通用标量路径 | **P0**：HIP `v_dot4_i32_i8`、分组/MoE GEMM（专家偏移、变长 M）、权重/激活缩放与反量化加载 |
 | 注意力 QSA/MLA | 专用 query swizzle、wave64 reduce12、split-K、KV int8 | 有 `k_reduce_sum/max/min`、warp 原语、`kexp`，无注意力模板/在线 softmax 原语 | **P0**：在线 softmax/行最大值与归一化原语、KV int8/fp8 读取与反量化、causal/sliding-window mask、flash-attention 可移植内核模板 |
 | GDN / 状态更新 | 高 VGPR 内核、融合 conv/commit、PP/HEAD 调优 | 通用内核写法；无每内核寄存器/occupancy 控制 | **P1**：每内核编译配置支持 `__launch_bounds__`/maxrregcount；GDN/conv 相关融合原语或示例；wave32/wave64 自适应 |
 | 混合精度与 epilogue | FP16/BF16 输入、FP32 累加、按需融合 bias/SiLU/量化 | `k_gemm_tile`/`k_gemv_q8` 输出类型等于输入 `T`；已有 `k_to_float/k_from_float` 可手写融合 | **P1**：混合输入/输出 dtype；bias/SiLU/RMSNorm/RoPE/dequant 等 epilogue 融合辅助 |
@@ -106,12 +106,79 @@ CPU 重型原语（`k_gemv_*`、`k_reduce_*`、`k_prefix_scan`、`k_gemm_tile`�
 打包尺寸查询：`ace_dtype_pack_info(dtype)` 返回 `{bytes, elems}`；`ace_dtype_packed_size` /
 `ace_dtype_packed_count` 分别取字节数与元素数；`ace_dtype_size` 兼容旧接口返回字节数。
 
+## 3.2 原生量化家族与 8 元素多行的统一 GEMV（v1.4）
+
+在 `src/ace_gemv_dsl.h` 中补齐 GGUF Q5_K（176 B/256 元素）、Q6_K（210 B/256 元素）、
+Q4_0（18 B/32 元素）、Q8_0（34 B/32 元素）原生布局，并统一权重为线性形式
+`w = A*q + C`：Q4_K/Q5_K/Q6_K 的 `A=d*sc`、`C=-dmin*mn`（Q6_K 为 `-32*A`），
+Q4_0 为 `A=d`、`C=-8*A`，Q8_0 为 `A=d`、`C=0`。使用端通过
+`k_gemv_quant(x, w, fmt, y, N, K, work)` / `k_gemv_quant_batch(...)` 按 `ace_dtype_t`
+分发，格式细节仍留在 DSL；`_ACEG_H2F` 让 CUDA/HIP 走硬件 fp16→fp32 转换，OpenCL
+保留软件回退。
+
+内核几何从「4 元素分块 + 每 wave 一行」升级为：
+
+- 8 元素分块：Q4_K/Q5_K 权重一次 64 位加载，元数据解码开销减半；`x` 用各后端按 dtype
+  生成的 `_ACEG_LDX8`（FLOAT32 `float4×2`、FLOAT16 native `__half2×4`/`half4×2`、
+  BFLOAT16 `ushort4×2`，未对齐时回退标量）。
+- wave≥32 时每个 wave 一次处理 4 行：`x` 块只加载一次进寄存器，被 4 行共享；
+  行号钳制到 `N-1`，热循环内无行边界分支，仅写回时判断是否有效；warp shuffle 归约，
+  无块屏障。启动网格按保守 wave64 的 16 行/block 计算：`ace_launch_gemv_q4k(N)`。
+- 投机验证（`*batch`）每 wave 处理 2 行，两个输出行共享同一份 `x` 块；权重流式加载
+  使用 `_ACEG_LDCG`（CUDA/HIP：`__ldcg`，OpenCL：普通加载），避免污染 `x` 的缓存。
+- 权重加载/解码/x 加载/归约全部由一份宏 DSL 生成，CUDA(NVRTC)/HIP(hipRTC)/OpenCL/
+  Vulkan(SPIR-V)/CPU 使用端代码不变；Vulkan GLSL 目前仍是逐元素 grid-stride 实现，
+  未同步 8 元素分块。
+
+**CUDA 12.9 / GTX 1050 Ti（sm_61）实测**，`bench_gemv_q4k CUDA`（稳态预热 ≥300 ms、
+测量 ≥200 ms；带宽按权重+激活+输出字节计算）：
+
+| x dtype | M=1, N=4096 | M=1, N=8192 | M=4, N=4096 | M=8, N=4096 |
+|---------|------------|------------|------------|------------|
+| FLOAT32 | 50.25 GB/s（0.188 ms） | 55.28 GB/s（0.342 ms） | 14.55 GB/s（0.658 ms） | 7.97 GB/s（1.218 ms） |
+| FLOAT16 | 42.36 GB/s（0.223 ms） | 48.15 GB/s（0.393 ms） | 11.77 GB/s（0.808 ms） | 7.42 GB/s（1.289 ms） |
+| BFLOAT16 | 43.79 GB/s（0.216 ms） | 47.56 GB/s（0.397 ms） | 14.19 GB/s（0.670 ms） | 9.48 GB/s（1.010 ms） |
+
+相对本轮优化前（4 元素分块、每 wave 一行）：M=1 FLOAT32 约 29→50 GB/s、
+FLOAT16 约 32→42 GB/s、BFLOAT16 约 31→44 GB/s；M=4 约 7.6→14.6 GB/s、
+M=8 约 5.7→8.0 GB/s（FLOAT32）。Q8_PACKED 旧基准约 33 GB/s，Q4_K 路径已超过它。
+`bench_gemv_q8 CUDA` FLOAT32 约 33.5/34.2 GB/s（N=4096/8192）。
+
+测试：`test_gemv_q4k/q5k/q6k/q4_0/q8_0/q8` 在 CPU+CUDA 上均 6/6 通过；
+`test_dtype` 修复了仿真 dtype 操作函数重复注入（同名操作只注入一次），18/18 通过。
+
+## 3.3 CUDA INT8 GEMM 的 dp4a 专用路径（v1.4）
+
+在 `src/ace_gemm_dsl.h` 新增 `ACE_GEMM_DSL_CUDA_I8`：使用端仍是同一份
+`k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, tb, 1)`，CUDA 翻译器在 sm_61+ 时
+自动选择该路径，其余后端/架构仍走通用路径，**一份源码多后端高速运行**的策略不变。
+
+- A/B 两侧都按 `[行/列][K 组]` 把 4 个连续 int8 打包进一个 32 位字存入共享内存，
+  因此 `__dp4a` 两侧的字节顺序天然对齐；`tb=0/1` 两种布局在装载阶段分别处理，
+  越界 K 补零，输出 `C` 仍为调用端 dtype（FLOAT32/FLOAT16/BFLOAT16）。
+- 内层从「int8→float 后 16 次 FFMA / 16K」降为「4 次 `__dp4a` / 16K」，
+  累加器为 int32（K=4096 时最大 |和| 约 6.6e7，远小于 2^31）。
+- `total_len` 改为按实际选中的 `gemm_dsl` 变量计算，避免缓冲区长度与生成代码不匹配。
+- A/B 开关：设置 `ACE_DISABLE_DP4A=1` 强制回退通用路径，便于基准对比与回归。
+
+**CUDA 12.9 / GTX 1050 Ti（sm_61）实测**（`bench_gemm CUDA`，时间驱动预热 ≥300 ms、
+测量 ≥200 ms，输出 FLOAT32）：
+
+| 形状 | 通用路径 | `__dp4a` 路径 | 提升 |
+|------|---------|--------------|------|
+| 512×2048×1024, tb=0 | 897.64 GFLOPS（2.392 ms） | 976.85 GFLOPS（2.198 ms） | +8.8% |
+| 512×4096×4096, tb=1 | 666.94 GFLOPS（25.759 ms） | 941.15 GFLOPS（18.254 ms） | +41.1% |
+
+大 K 形状（更接近 Qwen4 MoE gate/up 投影）收益显著；小形状受装载与占用率限制，收益较小。
+`test_gemm_int8` 在 dp4a 与回退路径下均 6/6 通过（FLOAT32/FLOAT16/BFLOAT16 输出 × CPU/CUDA），
+`test_gemm`、`test_dtype` 回归无变化。
+
 ## 4. 建议的下一步顺序
 
-1. **量化家族补齐**：Q8_0 原生 fp16 缩放/packed 布局；Q4_K/IQ4_XS/Q6_K/Q3_K 的
-   反量化点积原语；`k_gemv_q8` 支持多行共享激活和投机验证的小 M 批。
-2. **INT8/MoE 分组 GEMM**：在 `k_gemm_tile` 基础上增加分组偏移与专家调度，HIP 用
-   `v_dot4_i32_i8`，CUDA 用 `dp4a`/Tensor Core。
+1. **量化家族补齐**：IQ4_XS/Q3_K/Q2_K 的反量化点积；Vulkan GLSL 同步 8 元素分块与
+   子组归约；MoE 分组 GEMM。
+2. **INT8/MoE 分组 GEMM**：CUDA `dp4a` 已完成；继续在 `k_gemm_tile` 基础上增加分组偏移与
+   专家调度，HIP 用 `v_dot4_i32_i8`，进一步评估 CUDA INT8 Tensor Core / `mma`。
 3. **注意力模板**：基于已有归约/指数原语提供可移植 flash-attention / QSA 写法，
    支持 int8 KV 与窗口掩码。
 4. **运行时**：stream/event 异步 launch、graph、P2P 与外部 BLAS 解表接入。

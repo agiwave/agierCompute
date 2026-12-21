@@ -1,3 +1,10 @@
+/**
+ * @file test_gemv_q4_0.c
+ * @brief Portability test for native GGUF Q4_0 GEMV (k_gemv_q4_0)
+ *
+ * Block layout: 18 bytes / 32 elements = fp16 d + 16 nibble bytes.
+ * Element j (0..15) = low nibble of byte j, element j+16 = high nibble.
+ */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -7,9 +14,9 @@
 #include "ace_test.h"
 
 ACE_KERNEL(gemv_q4_0_test,
-    void gemv_q4_0_test(int N, int K, T* x, unsigned int* wq, float* sc, T* y) {
+    void gemv_q4_0_test(int N, int K, T* x, unsigned int* wq, T* y) {
         ACE_SHARED(float, work, 256);
-        k_gemv_q4_0(x, wq, sc, y, N, K, work);
+        k_gemv_q4_0(x, wq, y, N, K, work);
     }
 )
 
@@ -42,76 +49,85 @@ static void host_write(unsigned char* raw, int idx, const gemv_cfg_t* cfg, float
     memcpy(p, &h, sizeof(h));
 }
 
+static float host_decode_q4_0(const unsigned char* hw, int row, int nb, int k) {
+    int b = k >> 5;
+    int kk = k & 31;
+    const unsigned char* blk = hw + (size_t)(row * nb + b) * 18;
+    uint16_t db; memcpy(&db, blk, sizeof(db));
+    float d = float16_to_float((ace_float16_t)db);
+    int qb = blk[2 + (kk & 15)];
+    int q = (kk < 16) ? (qb & 15) : (qb >> 4);
+    return d * (float)(q - 8);
+}
+
 static int run_shape(ace_device_t dev, const gemv_cfg_t* cfg, int N, int K) {
     const int nb = (K + 31) >> 5;
     const size_t xbytes = (size_t)K * cfg->elem_size;
-    const size_t wbytes = (size_t)N * nb * 16;
-    const size_t sbytes = (size_t)N * nb * sizeof(float);
+    const size_t wbytes = (size_t)N * nb * 18;
     const size_t ybytes = (size_t)N * cfg->elem_size;
 
     unsigned char* hx = (unsigned char*)calloc(1, xbytes ? xbytes : 1);
     unsigned char* hy = (unsigned char*)calloc(1, ybytes ? ybytes : 1);
     unsigned char* hw = (unsigned char*)calloc(1, wbytes ? wbytes : 1);
-    float* hs = (float*)calloc(1, sbytes ? sbytes : sizeof(float));
-    if (!hx || !hy || !hw || !hs) { free(hx); free(hy); free(hw); free(hs); return ACE_TEST_FAIL; }
+    if (!hx || !hy || !hw) { free(hx); free(hy); free(hw); return ACE_TEST_FAIL; }
 
     for (int k = 0; k < K; k++)
         host_write(hx, k, cfg, (float)(((k * 5) % 9) - 4) * 0.125f);
+
     for (int n = 0; n < N; n++) {
-        for (int b = 0; b < nb; b++)
-            hs[n * nb + b] = 0.25f + (float)((n + b * 3) % 4) * 0.0625f;
-        for (int k = 0; k < K; k++) {
-            int q = ((n * 7 + k * 3) % 16); /* 0..15, value q-8 */
-            unsigned char* byte = &hw[n * nb * 16 + (k >> 1)];
-            if (k & 1) *byte |= (unsigned char)(q << 4);
-            else *byte = (unsigned char)q;
+        for (int b = 0; b < nb; b++) {
+            unsigned char* blk = hw + (size_t)(n * nb + b) * 18;
+            uint16_t d = float_to_float16(0.0625f + (float)((n + b * 3) % 4) * 0.015625f);
+            blk[0] = (unsigned char)(d & 0xFF);
+            blk[1] = (unsigned char)(d >> 8);
+            for (int i = 0; i < 16; i++) {
+                int lo = (n * 7 + b * 3 + i * 5) & 15;
+                int hi = (n * 11 + b * 5 + i * 3 + 7) & 15;
+                blk[2 + i] = (unsigned char)(lo | (hi << 4));
+            }
         }
     }
 
-    ace_buffer_t bx=NULL,bw=NULL,bs=NULL,by=NULL;
-    ACE_TEST_CHECK(ace_buffer_alloc(dev, xbytes?xbytes:1, &bx) == ACE_OK);
-    ACE_TEST_CHECK(ace_buffer_alloc(dev, wbytes?wbytes:1, &bw) == ACE_OK);
-    ACE_TEST_CHECK(ace_buffer_alloc(dev, sbytes?sbytes:1, &bs) == ACE_OK);
-    ACE_TEST_CHECK(ace_buffer_alloc(dev, ybytes?ybytes:1, &by) == ACE_OK);
-    ACE_TEST_CHECK(ace_buffer_write(bx, hx, xbytes?xbytes:1) == ACE_OK);
-    ACE_TEST_CHECK(ace_buffer_write(bw, hw, wbytes?wbytes:1) == ACE_OK);
-    ACE_TEST_CHECK(ace_buffer_write(bs, hs, sbytes?sbytes:1) == ACE_OK);
+    ace_buffer_t bx = NULL, bw = NULL, by = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, xbytes ? xbytes : 1, &bx) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, wbytes ? wbytes : 1, &bw) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, ybytes ? ybytes : 1, &by) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bx, hx, xbytes ? xbytes : 1) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bw, hw, wbytes ? wbytes : 1) == ACE_OK);
 
-    int aN=N,aK=K;
-    void* args[] = {&aN, &aK, bx, bw, bs, by};
-    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
-    ace_launch_config_t launch = ace_launch_gemv_q8(N);
-    ace_error_t _kr = ace_kernel_launch(dev, _ace_get_gemv_q4_0_test(), cfg->dtype,
-                                     &launch, args, sizes, 6);
-    if (_kr != ACE_OK) {
-        ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bs); ace_buffer_free(by);
-        free(hx); free(hy); free(hw); free(hs);
+    int aN = N, aK = K;
+    void* args[] = {&aN, &aK, bx, bw, by};
+    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0};
+    ace_launch_config_t launch = ace_launch_gemv_q4k(N);
+    ace_error_t kr = ace_kernel_launch(dev, _ace_get_gemv_q4_0_test(), cfg->dtype,
+                                       &launch, args, sizes, 5);
+    if (kr != ACE_OK) {
+        ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
+        free(hx); free(hy); free(hw);
         return ACE_TEST_SKIP;
     }
     ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
-    ACE_TEST_CHECK(ace_buffer_read(by, hy, ybytes?ybytes:1) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(by, hy, ybytes ? ybytes : 1) == ACE_OK);
 
     for (int n = 0; n < N; n++) {
         double expected = 0.0;
         for (int k = 0; k < K; k++) {
-            unsigned char byte = hw[n * nb * 16 + (k >> 1)];
-            int q = (k & 1) ? (byte >> 4) : (byte & 15);
             float xv = host_read(hx, k, cfg);
-            expected += (double)xv * (double)(q - 8) * (double)hs[n * nb + (k >> 5)];
+            expected += (double)xv * (double)host_decode_q4_0(hw, n, nb, k);
         }
         float actual = host_read(hy, n, cfg);
         if (!(fabsf(actual - (float)expected) <= cfg->tolerance)) {
             ace_test_failf(__FILE__, __LINE__,
                            "%s GEMV_Q4_0 N=%d K=%d at row %d: got %g expected %g",
                            cfg->name, N, K, n, actual, expected);
-            ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bs); ace_buffer_free(by);
-            free(hx); free(hy); free(hw); free(hs);
+            ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
+            free(hx); free(hy); free(hw);
             return ACE_TEST_FAIL;
         }
     }
 
-    ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bs); ace_buffer_free(by);
-    free(hx); free(hy); free(hw); free(hs);
+    ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
+    free(hx); free(hy); free(hw);
     return ACE_TEST_PASS;
 }
 

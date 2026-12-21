@@ -9,8 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include "ace.h"
+#include "lib/ace_bench.h"
 
 ACE_KERNEL(bench_gemv_q8_tiled,
     void bench_gemv_q8_tiled(int N, int K, T* x, unsigned int* wq, float* sc, T* y) {
@@ -18,12 +18,6 @@ ACE_KERNEL(bench_gemv_q8_tiled,
         k_gemv_q8(x, wq, sc, y, N, K, work);
     }
 )
-
-static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
-}
 
 static const char* dev_type_name(ace_device_type_t t) {
     switch (t) {
@@ -89,11 +83,11 @@ static int run_case(ace_device_t dev, const char* dev_name,
         ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 6);
     ace_finish(dev);
 
-    double t0 = now_ms();
+    double t0 = ace_bench_ms();
     for (int i = 0; i < iters; i++)
         ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 6);
     ace_finish(dev);
-    double elapsed = (now_ms() - t0) / (double)iters;
+    double elapsed = (ace_bench_ms() - t0) / (double)iters;
     double bytes = (double)wbytes + (double)sbytes + (double)xbytes + (double)ybytes;
     double gbs = (bytes / 1e9) / (elapsed / 1000.0);
     double gflops = (2.0 * (double)N * (double)K / 1e9) / (elapsed / 1000.0);

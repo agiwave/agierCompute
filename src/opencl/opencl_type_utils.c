@@ -37,7 +37,11 @@ static const char* OCL_WAVE_PREFIX_NATIVE =
     "#define K_SHUFFLE_XOR(v, m) sub_group_shuffle_xor((v), (m))\n"
     "#define K_BALLOT(pred) sub_group_ballot((pred))\n"
     "#define _ACEG_U2F(u) as_float(u)\n"
+    "#define _ACEG_H2F(u) _acegHalfToFloat((u))\n"
     "#define _ACEG_DEVICE\n"
+    "#define _ACEG_PTR_Q __global\n"
+    "#define _ACEG_PTR16(p) ((((unsigned long)(p)) & 15UL) == 0)\n"
+    "#define _ACEG_LDCG(p) (*(p))\n"
     "#define k_wave_size() K_WAVE_SIZE\n"
     "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
     "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
@@ -64,7 +68,11 @@ static const char* OCL_WAVE_PREFIX_FALLBACK =
     "#define K_WAVE_SIZE 1\n"
     "#define K_WAVE_ACTIVE_MASK() 1u\n"
     "#define _ACEG_U2F(u) as_float(u)\n"
+    "#define _ACEG_H2F(u) _acegHalfToFloat((u))\n"
     "#define _ACEG_DEVICE\n"
+    "#define _ACEG_PTR_Q __global\n"
+    "#define _ACEG_PTR16(p) ((((unsigned long)(p)) & 15UL) == 0)\n"
+    "#define _ACEG_LDCG(p) (*(p))\n"
     "#define K_SHUFFLE(v, lane) (v)\n"
     "#define K_SHUFFLE_UP(v, d) (v)\n"
     "#define K_SHUFFLE_DOWN(v, d) (v)\n"
@@ -100,6 +108,89 @@ static const char* OCL_GEMM_PREFIX =
     "#define ACE_GEMM_CLOSE\n"
     "#define ACE_GEMM_UNROLL\n";
 
+/* x 的 4/8 元素向量加载宏：按 dtype 生成并写入 conv_macros（DSL 的 _ACEG_DOT4/DOT8 使用） */
+static void ocl_build_ldx(char* buf, size_t cap, ace_dtype_t dtype, int native_fp16) {
+    switch (dtype) {
+    case ACE_DTYPE_FLOAT32:
+        snprintf(buf, cap,
+            "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+            "    const _ACEG_PTR_Q float4 _acegXv = *((_ACEG_PTR_Q const float4*)((xp) + (k0))); \\\n"
+            "    a = _acegXv.x; b = _acegXv.y; c = _acegXv.z; d = _acegXv.w; \\\n"
+            "} while(0)\n"
+            "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+            "    const _ACEG_PTR_Q float4* _acegXp = (_ACEG_PTR_Q const float4*)((xp) + (k0)); \\\n"
+            "    float4 _acegXa = _acegXp[0]; float4 _acegXb = _acegXp[1]; \\\n"
+            "    a0 = _acegXa.x; a1 = _acegXa.y; a2 = _acegXa.z; a3 = _acegXa.w; \\\n"
+            "    a4 = _acegXb.x; a5 = _acegXb.y; a6 = _acegXb.z; a7 = _acegXb.w; \\\n"
+            "} while(0)\n");
+        break;
+    case ACE_DTYPE_FLOAT16:
+        if (native_fp16) {
+            snprintf(buf, cap,
+                "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+                "    const _ACEG_PTR_Q half4 _acegXv = *((_ACEG_PTR_Q const half4*)((xp) + (k0))); \\\n"
+                "    a = (float)_acegXv.x; b = (float)_acegXv.y; \\\n"
+                "    c = (float)_acegXv.z; d = (float)_acegXv.w; \\\n"
+                "} while(0)\n"
+                "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+                "    const _ACEG_PTR_Q half4* _acegXp = (_ACEG_PTR_Q const half4*)((xp) + (k0)); \\\n"
+                "    half4 _acegXa = _acegXp[0]; half4 _acegXb = _acegXp[1]; \\\n"
+                "    a0 = (float)_acegXa.x; a1 = (float)_acegXa.y; \\\n"
+                "    a2 = (float)_acegXa.z; a3 = (float)_acegXa.w; \\\n"
+                "    a4 = (float)_acegXb.x; a5 = (float)_acegXb.y; \\\n"
+                "    a6 = (float)_acegXb.z; a7 = (float)_acegXb.w; \\\n"
+                "} while(0)\n");
+        } else {
+            snprintf(buf, cap,
+                "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+                "    const _ACEG_PTR_Q ushort4 _acegXv = *((_ACEG_PTR_Q const ushort4*)((xp) + (k0))); \\\n"
+                "    a = _acegHalfToFloat(_acegXv.x); b = _acegHalfToFloat(_acegXv.y); \\\n"
+                "    c = _acegHalfToFloat(_acegXv.z); d = _acegHalfToFloat(_acegXv.w); \\\n"
+                "} while(0)\n"
+                "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+                "    const _ACEG_PTR_Q ushort4* _acegXp = (_ACEG_PTR_Q const ushort4*)((xp) + (k0)); \\\n"
+                "    ushort4 _acegXa = _acegXp[0]; ushort4 _acegXb = _acegXp[1]; \\\n"
+                "    a0 = _acegHalfToFloat(_acegXa.x); a1 = _acegHalfToFloat(_acegXa.y); \\\n"
+                "    a2 = _acegHalfToFloat(_acegXa.z); a3 = _acegHalfToFloat(_acegXa.w); \\\n"
+                "    a4 = _acegHalfToFloat(_acegXb.x); a5 = _acegHalfToFloat(_acegXb.y); \\\n"
+                "    a6 = _acegHalfToFloat(_acegXb.z); a7 = _acegHalfToFloat(_acegXb.w); \\\n"
+                "} while(0)\n");
+        }
+        break;
+    case ACE_DTYPE_BFLOAT16:
+        snprintf(buf, cap,
+            "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+            "    const _ACEG_PTR_Q ushort4 _acegXv = *((_ACEG_PTR_Q const ushort4*)((xp) + (k0))); \\\n"
+            "    a = _ACEG_U2F(((unsigned int)_acegXv.x) << 16); \\\n"
+            "    b = _ACEG_U2F(((unsigned int)_acegXv.y) << 16); \\\n"
+            "    c = _ACEG_U2F(((unsigned int)_acegXv.z) << 16); \\\n"
+            "    d = _ACEG_U2F(((unsigned int)_acegXv.w) << 16); \\\n"
+            "} while(0)\n"
+            "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+            "    const _ACEG_PTR_Q ushort4* _acegXp = (_ACEG_PTR_Q const ushort4*)((xp) + (k0)); \\\n"
+            "    ushort4 _acegXa = _acegXp[0]; ushort4 _acegXb = _acegXp[1]; \\\n"
+            "    a0 = _ACEG_U2F(((unsigned int)_acegXa.x) << 16); a1 = _ACEG_U2F(((unsigned int)_acegXa.y) << 16); \\\n"
+            "    a2 = _ACEG_U2F(((unsigned int)_acegXa.z) << 16); a3 = _ACEG_U2F(((unsigned int)_acegXa.w) << 16); \\\n"
+            "    a4 = _ACEG_U2F(((unsigned int)_acegXb.x) << 16); a5 = _ACEG_U2F(((unsigned int)_acegXb.y) << 16); \\\n"
+            "    a6 = _ACEG_U2F(((unsigned int)_acegXb.z) << 16); a7 = _ACEG_U2F(((unsigned int)_acegXb.w) << 16); \\\n"
+            "} while(0)\n");
+        break;
+    default:
+        snprintf(buf, cap,
+            "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+            "    a = k_to_float((xp)[(k0) + 0]); b = k_to_float((xp)[(k0) + 1]); \\\n"
+            "    c = k_to_float((xp)[(k0) + 2]); d = k_to_float((xp)[(k0) + 3]); \\\n"
+            "} while(0)\n"
+            "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+            "    a0 = k_to_float((xp)[(k0) + 0]); a1 = k_to_float((xp)[(k0) + 1]); \\\n"
+            "    a2 = k_to_float((xp)[(k0) + 2]); a3 = k_to_float((xp)[(k0) + 3]); \\\n"
+            "    a4 = k_to_float((xp)[(k0) + 4]); a5 = k_to_float((xp)[(k0) + 5]); \\\n"
+            "    a6 = k_to_float((xp)[(k0) + 6]); a7 = k_to_float((xp)[(k0) + 7]); \\\n"
+            "} while(0)\n");
+        break;
+    }
+}
+
 char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = ocl_dtype_info(&dev->dtype_table, dtype);
     
@@ -116,17 +207,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
     size_t body_len = body_end - body_start - 1;
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 8192 +
-                       strlen(type->extension) + strlen(type->k_zero) +
-                       strlen(type->k_one) + strlen(type->k_neg_one) +
-                       strlen(type->name) + strlen(OCL_ATOMIC_PREFIX) +
-                       strlen(dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK) +
-                       strlen(OCL_GEMM_PREFIX) + strlen(ACE_GEMM_DSL_GPU) +
-                       strlen(ACE_GEMV_Q8_DSL_C) + strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
-                       strlen(ACE_GEMV_QUANT_DSL_C);
-    char* out = (char*)malloc(total_len);
-
-    char conv_macros[512];
+    char conv_macros[2048];
     if (type->fn_to_f32 && type->fn_from_f32) {
         snprintf(conv_macros, sizeof(conv_macros),
                  "#define k_to_float(x) %s((x))\n"
@@ -137,6 +218,23 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
                  "#define k_to_float(x) ((float)(x))\n"
                  "#define k_from_float(x) ((T)(x))\n");
     }
+
+    {
+        size_t _clen = strlen(conv_macros);
+        ocl_build_ldx(conv_macros + _clen, sizeof(conv_macros) - _clen, dtype, !type->needs_emulation);
+    }
+
+    size_t total_len = strlen(name) + body_len + 8192 + strlen(conv_macros) +
+                       strlen(type->extension) + strlen(type->k_zero) +
+                       strlen(type->k_one) + strlen(type->k_neg_one) +
+                       strlen(type->name) + strlen(OCL_ATOMIC_PREFIX) +
+                       strlen(dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK) +
+                       strlen(OCL_GEMM_PREFIX) + strlen(ACE_GEMM_DSL_GPU) +
+                       strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
+                       strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
+                       strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
+                       strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C);
+    char* out = (char*)malloc(total_len);
 
     snprintf(out, total_len,
         "%s"
@@ -174,7 +272,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
         "#define ACE_SHARED(type, name, count) __local type name[count]\n"
-        "%s%s%s%s%s%s%s%s",
+        "%s%s%s%s%s%s%s%s%s%s%s%s",
         type->extension,
         type->k_zero,
         type->k_one,
@@ -185,9 +283,13 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
         OCL_GEMM_PREFIX,
         ACE_GEMM_DSL_GPU,
+        ACE_GEMV_COMMON_DSL_C,
         ACE_GEMV_Q8_DSL_C,
         ACE_GEMV_Q4K_DSL_C,
         ACE_GEMV_Q4_0_DSL_C,
+        ACE_GEMV_Q8_0_DSL_C,
+        ACE_GEMV_Q5K_DSL_C,
+        ACE_GEMV_Q6K_DSL_C,
         ACE_GEMV_QUANT_DSL_C
     );
 

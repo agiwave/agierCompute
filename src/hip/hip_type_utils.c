@@ -28,6 +28,8 @@ static const char* HIP_ATOMIC_PREFIX =
 
 /* warp/subgroup 原语前缀：HIP 提供 __shfl_* 与 __ballot（wave32/64 自动） */
 static const char* HIP_WAVE_PREFIX =
+    "#include <hip/hip_fp16.h>\n"
+    "#define _ACEG_H2F(u) __half2float(__ushort_as_half((unsigned short)(u)))\n"
     "#define K_WAVE_SIZE warpSize\n"
     "#define K_WAVE_ACTIVE_MASK() __activemask()\n"
     "#define K_SHUFFLE(v, lane) __shfl((v), (lane))\n"
@@ -37,6 +39,9 @@ static const char* HIP_WAVE_PREFIX =
     "#define K_BALLOT(pred) __ballot((pred))\n"
     "#define _ACEG_U2F(u) __uint_as_float(u)\n"
     "#define _ACEG_DEVICE __device__\n"
+    "#define _ACEG_PTR_Q\n"
+    "#define _ACEG_PTR16(p) ((((unsigned long long)(p)) & 15ULL) == 0)\n"
+    "#define _ACEG_LDCG(p) __ldcg(p)\n"
     /* 小写别名：与 CPU 后端 k_* 函数命名统一 */
     "#define k_wave_size() K_WAVE_SIZE\n"
     "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
@@ -83,6 +88,91 @@ static const char* HIP_GEMM_PREFIX =
     "#define ACE_GEMM_CLOSE } while(0)\n"
     "#define ACE_GEMM_UNROLL _Pragma(\"unroll 2\")\n";
 
+/* x 的 4/8 元素向量加载宏：按 dtype 生成并写入 conv_macros（DSL 的 _ACEG_DOT4/DOT8 使用） */
+static void hip_build_ldx(char* buf, size_t cap, ace_dtype_t dtype, int native_fp16) {
+    switch (dtype) {
+    case ACE_DTYPE_FLOAT32:
+        snprintf(buf, cap,
+            "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+            "    const _ACEG_PTR_Q float4 _acegXv = *((_ACEG_PTR_Q const float4*)((xp) + (k0))); \\\n"
+            "    a = _acegXv.x; b = _acegXv.y; c = _acegXv.z; d = _acegXv.w; \\\n"
+            "} while(0)\n"
+            "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+            "    const _ACEG_PTR_Q float4* _acegXp = (_ACEG_PTR_Q const float4*)((xp) + (k0)); \\\n"
+            "    float4 _acegXa = _acegXp[0]; float4 _acegXb = _acegXp[1]; \\\n"
+            "    a0 = _acegXa.x; a1 = _acegXa.y; a2 = _acegXa.z; a3 = _acegXa.w; \\\n"
+            "    a4 = _acegXb.x; a5 = _acegXb.y; a6 = _acegXb.z; a7 = _acegXb.w; \\\n"
+            "} while(0)\n");
+        break;
+    case ACE_DTYPE_FLOAT16:
+        if (native_fp16) {
+            snprintf(buf, cap,
+                "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+                "    const _ACEG_PTR_Q __half2* _acegXp = (_ACEG_PTR_Q const __half2*)((xp) + (k0)); \\\n"
+                "    __half2 _acegXh0 = _acegXp[0]; __half2 _acegXh1 = _acegXp[1]; \\\n"
+                "    a = __half2float(_acegXh0.x); b = __half2float(_acegXh0.y); \\\n"
+                "    c = __half2float(_acegXh1.x); d = __half2float(_acegXh1.y); \\\n"
+                "} while(0)\n"
+                "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+                "    const _ACEG_PTR_Q __half2* _acegXp = (_ACEG_PTR_Q const __half2*)((xp) + (k0)); \\\n"
+                "    __half2 _acegXh0 = _acegXp[0]; __half2 _acegXh1 = _acegXp[1]; \\\n"
+                "    __half2 _acegXh2 = _acegXp[2]; __half2 _acegXh3 = _acegXp[3]; \\\n"
+                "    a0 = __half2float(_acegXh0.x); a1 = __half2float(_acegXh0.y); \\\n"
+                "    a2 = __half2float(_acegXh1.x); a3 = __half2float(_acegXh1.y); \\\n"
+                "    a4 = __half2float(_acegXh2.x); a5 = __half2float(_acegXh2.y); \\\n"
+                "    a6 = __half2float(_acegXh3.x); a7 = __half2float(_acegXh3.y); \\\n"
+                "} while(0)\n");
+        } else {
+            snprintf(buf, cap,
+                "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+                "    const _ACEG_PTR_Q ushort4 _acegXv = *((_ACEG_PTR_Q const ushort4*)((xp) + (k0))); \\\n"
+                "    a = _acegHalfToFloat(_acegXv.x); b = _acegHalfToFloat(_acegXv.y); \\\n"
+                "    c = _acegHalfToFloat(_acegXv.z); d = _acegHalfToFloat(_acegXv.w); \\\n"
+                "} while(0)\n"
+                "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+                "    const _ACEG_PTR_Q ushort4* _acegXp = (_ACEG_PTR_Q const ushort4*)((xp) + (k0)); \\\n"
+                "    ushort4 _acegXa = _acegXp[0]; ushort4 _acegXb = _acegXp[1]; \\\n"
+                "    a0 = _acegHalfToFloat(_acegXa.x); a1 = _acegHalfToFloat(_acegXa.y); \\\n"
+                "    a2 = _acegHalfToFloat(_acegXa.z); a3 = _acegHalfToFloat(_acegXa.w); \\\n"
+                "    a4 = _acegHalfToFloat(_acegXb.x); a5 = _acegHalfToFloat(_acegXb.y); \\\n"
+                "    a6 = _acegHalfToFloat(_acegXb.z); a7 = _acegHalfToFloat(_acegXb.w); \\\n"
+                "} while(0)\n");
+        }
+        break;
+    case ACE_DTYPE_BFLOAT16:
+        snprintf(buf, cap,
+            "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+            "    const _ACEG_PTR_Q ushort4 _acegXv = *((_ACEG_PTR_Q const ushort4*)((xp) + (k0))); \\\n"
+            "    a = _ACEG_U2F(((unsigned int)_acegXv.x) << 16); \\\n"
+            "    b = _ACEG_U2F(((unsigned int)_acegXv.y) << 16); \\\n"
+            "    c = _ACEG_U2F(((unsigned int)_acegXv.z) << 16); \\\n"
+            "    d = _ACEG_U2F(((unsigned int)_acegXv.w) << 16); \\\n"
+            "} while(0)\n"
+            "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+            "    const _ACEG_PTR_Q ushort4* _acegXp = (_ACEG_PTR_Q const ushort4*)((xp) + (k0)); \\\n"
+            "    ushort4 _acegXa = _acegXp[0]; ushort4 _acegXb = _acegXp[1]; \\\n"
+            "    a0 = _ACEG_U2F(((unsigned int)_acegXa.x) << 16); a1 = _ACEG_U2F(((unsigned int)_acegXa.y) << 16); \\\n"
+            "    a2 = _ACEG_U2F(((unsigned int)_acegXa.z) << 16); a3 = _ACEG_U2F(((unsigned int)_acegXa.w) << 16); \\\n"
+            "    a4 = _ACEG_U2F(((unsigned int)_acegXb.x) << 16); a5 = _ACEG_U2F(((unsigned int)_acegXb.y) << 16); \\\n"
+            "    a6 = _ACEG_U2F(((unsigned int)_acegXb.z) << 16); a7 = _ACEG_U2F(((unsigned int)_acegXb.w) << 16); \\\n"
+            "} while(0)\n");
+        break;
+    default:
+        snprintf(buf, cap,
+            "#define _ACEG_LDX4(xp, k0, a, b, c, d) do { \\\n"
+            "    a = k_to_float((xp)[(k0) + 0]); b = k_to_float((xp)[(k0) + 1]); \\\n"
+            "    c = k_to_float((xp)[(k0) + 2]); d = k_to_float((xp)[(k0) + 3]); \\\n"
+            "} while(0)\n"
+            "#define _ACEG_LDX8(xp, k0, a0, a1, a2, a3, a4, a5, a6, a7) do { \\\n"
+            "    a0 = k_to_float((xp)[(k0) + 0]); a1 = k_to_float((xp)[(k0) + 1]); \\\n"
+            "    a2 = k_to_float((xp)[(k0) + 2]); a3 = k_to_float((xp)[(k0) + 3]); \\\n"
+            "    a4 = k_to_float((xp)[(k0) + 4]); a5 = k_to_float((xp)[(k0) + 5]); \\\n"
+            "    a6 = k_to_float((xp)[(k0) + 6]); a7 = k_to_float((xp)[(k0) + 7]); \\\n"
+            "} while(0)\n");
+        break;
+    }
+}
+
 char* hip_translate_code(const hip_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = hip_dtype_info(&dev->dtype_table, dtype);
 
@@ -98,17 +188,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
     size_t body_len = body_end - body_start - 1;
     int is_int8_gemm = strstr(src, ", 1)") != NULL;
 
-    size_t total_len = strlen(name) + body_len + 4096 +
-                       strlen(type->headers) + strlen(type->k_zero) +
-                       strlen(type->k_one) + strlen(type->k_neg_one) +
-                       strlen(type->name) + strlen(HIP_ATOMIC_PREFIX) +
-                       strlen(HIP_WAVE_PREFIX) + strlen(HIP_GEMM_PREFIX) +
-                       strlen((dtype == ACE_DTYPE_FLOAT16) ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU) +
-                       strlen(ACE_GEMV_Q8_DSL_C) + strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
-                       strlen(ACE_GEMV_QUANT_DSL_C);
-    char* out = (char*)malloc(total_len);
-
-    char conv_macros[512];
+    char conv_macros[2048];
     if (type->fn_to_f32 && type->fn_from_f32) {
         snprintf(conv_macros, sizeof(conv_macros),
                  "#define k_to_float(x) %s((x))\n"
@@ -119,6 +199,23 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
                  "#define k_to_float(x) ((float)(x))\n"
                  "#define k_from_float(x) ((T)(x))\n");
     }
+
+    {
+        size_t _clen = strlen(conv_macros);
+        hip_build_ldx(conv_macros + _clen, sizeof(conv_macros) - _clen, dtype, !type->needs_emulation);
+    }
+
+    size_t total_len = strlen(name) + body_len + 4096 + strlen(conv_macros) +
+                       strlen(type->headers) + strlen(type->k_zero) +
+                       strlen(type->k_one) + strlen(type->k_neg_one) +
+                       strlen(type->name) + strlen(HIP_ATOMIC_PREFIX) +
+                       strlen(HIP_WAVE_PREFIX) + strlen(HIP_GEMM_PREFIX) +
+                       strlen((dtype == ACE_DTYPE_FLOAT16) ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU) +
+                       strlen(ACE_GEMV_COMMON_DSL_C) + strlen(ACE_GEMV_Q8_DSL_C) +
+                       strlen(ACE_GEMV_Q4K_DSL_C) + strlen(ACE_GEMV_Q4_0_DSL_C) +
+                       strlen(ACE_GEMV_Q8_0_DSL_C) + strlen(ACE_GEMV_Q5K_DSL_C) +
+                       strlen(ACE_GEMV_Q6K_DSL_C) + strlen(ACE_GEMV_QUANT_DSL_C);
+    char* out = (char*)malloc(total_len);
 
     snprintf(out, total_len,
         "%s"
@@ -156,7 +253,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s%s%s%s%s"
+        "%s%s%s%s%s%s%s%s%s%s%s%s"
         "extern \"C\" __global__ void %s%s\n",
         type->headers,
         type->k_zero,
@@ -168,9 +265,13 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         HIP_WAVE_PREFIX,
         HIP_GEMM_PREFIX,
         ((dtype == ACE_DTYPE_FLOAT16) && !is_int8_gemm) ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU,
+        ACE_GEMV_COMMON_DSL_C,
         ACE_GEMV_Q8_DSL_C,
         ACE_GEMV_Q4K_DSL_C,
         ACE_GEMV_Q4_0_DSL_C,
+        ACE_GEMV_Q8_0_DSL_C,
+        ACE_GEMV_Q5K_DSL_C,
+        ACE_GEMV_Q6K_DSL_C,
         ACE_GEMV_QUANT_DSL_C,
         name, strchr(src, '(')
     );
@@ -194,6 +295,9 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         }
     }
 
+    /* 同名操作只注入一次（仿真 dtype 用函数定义，重复会冲突） */
+    const char* injected_ops[16];
+    int injected_count = 0;
     const char* s = src;
     while (*s) {
         if (islower(*s) && s[1] && islower(s[1]) && s[2] && islower(s[2])) {
@@ -207,7 +311,14 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
                     func_name[len] = '\0';
                     if (func_name[0] == 'k' && func_name[1] && func_name[2]) {
                         const kernel_op_t* op = hip_find_kernel_op(func_name);
-                        if (op && op->inject) {
+                        int already_injected = 0;
+                        if (op) {
+                            for (int _inj_i = 0; _inj_i < injected_count; _inj_i++) {
+                                if (strcmp(injected_ops[_inj_i], op->name) == 0) { already_injected = 1; break; }
+                            }
+                        }
+                        if (op && op->inject && !already_injected) {
+                            if (injected_count < (int)(sizeof(injected_ops)/sizeof(injected_ops[0]))) injected_ops[injected_count++] = op->name;
                             char* insert_pos = strstr(out, "extern \"C\"");
                             if (!insert_pos) insert_pos = out + strlen(out);
 

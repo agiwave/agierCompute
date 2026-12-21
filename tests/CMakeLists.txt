@@ -29,6 +29,9 @@ set_source_files_properties(
     test_gemv_q8.c
     test_gemv_q4k.c
     test_gemv_q4_0.c
+    test_gemv_q5k.c
+    test_gemv_q6k.c
+    test_gemv_q8_0.c
     bench_gemm.c
     bench_gemv_q8.c
     bench_gemv_q4k.c
@@ -118,6 +121,30 @@ if(WIN32)
 else()
     target_link_libraries(test_gemv_q4_0 PRIVATE ace_core ace_test m)
 endif()
+
+# 8e. Portable quantized Q5_K GEMV (compiled as C++)
+add_executable(test_gemv_q5k test_gemv_q5k.c)
+if(WIN32)
+    target_link_libraries(test_gemv_q5k PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_gemv_q5k PRIVATE ace_core ace_test m)
+endif()
+
+# 8f. Portable quantized Q6_K GEMV (compiled as C++)
+add_executable(test_gemv_q6k test_gemv_q6k.c)
+if(WIN32)
+    target_link_libraries(test_gemv_q6k PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_gemv_q6k PRIVATE ace_core ace_test m)
+endif()
+
+# 8g. Portable quantized Q8_0 GEMV (compiled as C++)
+add_executable(test_gemv_q8_0 test_gemv_q8_0.c)
+if(WIN32)
+    target_link_libraries(test_gemv_q8_0 PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_gemv_q8_0 PRIVATE ace_core ace_test m)
+endif()
 if(WIN32)
     target_link_libraries(test_gemv_q4k PRIVATE ace_core ace_test)
 else()
@@ -193,6 +220,15 @@ set_tests_properties(GEMV_Q4K_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 
 add_test(NAME GEMV_Q4_0_Test COMMAND test_gemv_q4_0)
 set_tests_properties(GEMV_Q4_0_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
+
+add_test(NAME GEMV_Q5K_Test COMMAND test_gemv_q5k)
+set_tests_properties(GEMV_Q5K_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
+
+add_test(NAME GEMV_Q6K_Test COMMAND test_gemv_q6k)
+set_tests_properties(GEMV_Q6K_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
+
+add_test(NAME GEMV_Q8_0_Test COMMAND test_gemv_q8_0)
+set_tests_properties(GEMV_Q8_0_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 
 # =============================================================================
 # Custom targets

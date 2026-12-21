@@ -88,6 +88,8 @@
   - 自动启用 `-use_fast_math` 优化性能
   - `k_gemm_tile`：FLOAT32 / 旧架构走共享内存分块 + 4×4 寄存器块；FLOAT16（sm_70+）与
     BFLOAT16（sm_80+）自动使用 `nvcuda::wmma` Tensor Core 路径（16×16×16，FP32 累加）
+  - INT8 输入（`in_dtype=1`）在 sm_61+ 自动切换 `__dp4a` 专用路径（int8 打包共享内存 + int32 累加），
+    与 Tensor Core 路径互斥；`ACE_DISABLE_DP4A=1` 可回退通用 int8→float 路径做 A/B
   - Tensor Core 路径内部使用 128×128 块，启动时自动把 64×64 网格 X/Y 减半，使用端不变
   - 修复了后端重复定义 `__CUDA_ARCH__` 导致 CUDA 头文件走入旧架构分支的问题
   - 实测（RTX A3000 Laptop，sm_86，`bench_gemm CUDA`，机器另有 GPU 负载）：512×4096×4096
@@ -162,16 +164,34 @@
 - `LLM_Kernel_Test`：24/24 通过（RMSNorm/SwiGLU/softmax/matvec × FLOAT32/FLOAT16/BFLOAT16）
 - `Portability_Test`：120/120 通过（warp/atomic/块归约/前缀扫描 × 8 设备）
 - `GEMM_Test`：24/24 通过（`k_gemm_tile` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
+- `GEMM_INT8_Test`：24/24 通过（INT8 输入 × 输出 FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMV_Q8_Test`：24/24 通过（`k_gemv_q8` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `GEMV_Q4K_Test`：24/24 通过（`k_gemv_quant` / `k_gemv_q4k` × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
+- `GEMV_Q5K_Test`：24/24 通过（Q5_K 原生 K 量化 GEMV × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
+- `GEMV_Q6K_Test`：24/24 通过（Q6_K 原生 K 量化 GEMV × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
+- `GEMV_Q4_0_Test`：24/24 通过（Q4_0 原生 GEMV × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
+- `GEMV_Q8_0_Test`：24/24 通过（Q8_0 原生 GEMV × FLOAT32/FLOAT16/BFLOAT16 × 8 设备）
 - `MultiDevice_Test`：1/1 通过（CPU/CUDA/OpenCL/HIP 跨设备拷贝与内核执行）
 - 示例测试：`Example_DeviceEnum`、`Example_UserKernels`、`Demo_CPP`、`Example_RuntimeAdvanced` 均通过
 
 > Vulkan 后端已在当前环境构建并验证：9/9 测试通过（使用本地安装的 `libvulkan-dev` + `libshaderc-dev`；官方 apt 包同样适用）。
 
+### 本机 Windows + CUDA 12.9 验证（v1.4）
+
+本机 CUDA 12.9.41（`C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9`，GTX 1050 Ti，`sm_61`），
+以 CPU + CUDA 隔离目录运行（避免 OpenCL 运行时崩溃干扰），逐个 exe 结果：
+- `test_gemv_q4k` / `test_gemv_q5k` / `test_gemv_q6k` / `test_gemv_q4_0` / `test_gemv_q8_0` / `test_gemv_q8`：各 6/6 通过
+- `test_gemm` / `test_gemm_int8` / `test_api` / `test_llm_kernels`：各 6/6 通过
+  （`test_gemm_int8` 在 dp4a 与 `ACE_DISABLE_DP4A=1` 回退路径下均 6/6）
+- `test_dtype`：18/18 通过（`kmul`/`ksub` 重复注入修复后）
+- `test_kernel`：20/20 通过；`test_memory`：10/10 通过；`test_portability`：30/30 通过
+
+Git Bash 会话的 `CUDA_PATH`/`PATH` 可能仍指向 v11.6；构建时需显式传入 CUDA 12.9 的
+`CUDAToolkit_ROOT` / `CUDA_INCLUDE_DIR` / `NVRTC_INCLUDE_DIR`，运行时前置 v12.9/bin 到 `PATH`。
+
 ### 后端测试覆盖
 - CPU: ✅ 通过（单线程静态模板执行）
-- CUDA: ✅ 通过（使用系统 `/usr/local/cuda-13.1`）
+- CUDA: ✅ 通过（本机 Windows CUDA 12.9 / GTX 1050 Ti；前述 8 设备统计使用 `/usr/local/cuda-13.1`）
 - HIP: ✅ 通过
 - OpenCL: ✅ 通过
 
@@ -200,6 +220,32 @@ cd build && ./bin/benchmark
 - 向量乘法带宽
 
 输出每个设备的有效带宽（GB/s）并校验结果；基准测试不纳入 CTest。
+
+### Q4_K GEMV（`bench_gemv_q4k CUDA`，CUDA 12.9 / GTX 1050 Ti sm_61）
+
+时间驱动预热至少 300ms、测量累计至少 200ms，规避 GPU 时钟爬升带来的顺序偏差。
+统一量化入口 `k_gemv_quant`，8 元素分块 + 每 wave 4 行共享激活（M=1）/ 每 wave 2 行（M=4/8）：
+
+| x dtype | M=1, N=4096 | M=1, N=8192 | M=4, N=4096 | M=8, N=4096 |
+|---------|------------|------------|------------|------------|
+| FLOAT32 | 50.25 GB/s（0.188 ms） | 55.28 GB/s（0.342 ms） | 14.55 GB/s（0.658 ms） | 7.97 GB/s（1.218 ms） |
+| FLOAT16 | 42.36 GB/s（0.223 ms） | 48.15 GB/s（0.393 ms） | 11.77 GB/s（0.808 ms） | 7.42 GB/s（1.289 ms） |
+| BFLOAT16 | 43.79 GB/s（0.216 ms） | 47.56 GB/s（0.397 ms） | 14.19 GB/s（0.670 ms） | 9.48 GB/s（1.010 ms） |
+
+`bench_gemv_q8 CUDA`：FLOAT32 33.46 / 34.20 GB/s，FLOAT16 25.70 / 28.65 GB/s，BFLOAT16 34.65 / 36.56 GB/s。
+
+瓶颈定位（PTX/SASS）：核心 FFMA/LDG 指令数在三种 dtype 下接近，差异主要来自 `x` 被每个 block 重复读取；
+因此从每 wave 一行改为多行共享 `x` 后，M=1 FLOAT32 从约 29 GB/s 提升到约 50 GB/s，
+M=4 从约 6.8 GB/s 提升到约 14.6 GB/s，M=8 从约 3.7 GB/s 提升到约 8.0 GB/s。
+
+### INT8 GEMM（`bench_gemm CUDA`，CUDA 12.9 / GTX 1050 Ti sm_61）
+
+`k_gemm_tile(..., in_dtype=1)` 在 sm_61+ 自动选择 `__dp4a` 路径（`ACE_DISABLE_DP4A=1` 可回退 A/B）：
+
+| 形状 | 通用路径 | `__dp4a` 路径 | 提升 |
+|------|---------|--------------|------|
+| 512×2048×1024, tb=0 | 897.64 GFLOPS（2.392 ms） | 976.85 GFLOPS（2.198 ms） | +8.8% |
+| 512×4096×4096, tb=1 | 666.94 GFLOPS（25.759 ms） | 941.15 GFLOPS（18.254 ms） | +41.1% |
 
 ## 使用示例
 
@@ -246,7 +292,24 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.3.0 (最新)
+### v1.4.0 (最新)
+- ✅ 补齐原生量化家族统一 GEMV：`ACE_DTYPE_Q4_K` / `Q5_K` / `Q6_K` / `Q4_0` / `Q8_0` / `Q8_PACKED`，
+  统一入口 `k_gemv_quant` / `k_gemv_quant_batch`，`w = A * q + C` 归一化为不同格式的缩放/零点表达
+- ✅ DSL 从 4 元素分块升级为 8 元素分块：权重一次 64 位加载，元数据解码开销减半；
+  新增 `_ACEG_LDX8` / `_ACEG_LDX8_SAFE` / `_ACEG_DOT8X` / `_ACEG_ROW_ACC` / `_ACEG_WAVE_STORE` / `_ACEG_B2_*`
+- ✅ 每 wave 4 行共享激活（M=1）与 small-M 每 wave 2 行共享激活（M=4/8），权重用 `_ACEG_LDCG`（`__ldcg`）流式加载避免污染 `x` 缓存
+- ✅ 三后端（CUDA/HIP/OpenCL）新增 `_ACEG_LDX8` 生成：FLOAT32 用两个 `float4`；
+  native FLOAT16 用 `__half2`（CUDA/HIP）/ `half4`（OpenCL）；BFLOAT16 用 `ushort4` + `_ACEG_U2F`
+- ✅ 修复生成代码缓冲区溢出：`conv_macros[2048]` 构建前移到 `total_len` 计算之前并计入长度
+- ✅ 修复 CUDA/HIP dtype 操作函数重复注入导致 BFLOAT16 `kmul`/`ksub` 重定义（`test_dtype` 18/18）
+- ✅ CPU 转发层改 grid-stride 行循环以适配 `ACE_GEMV_QUANT_ROWS_PER_BLOCK=16` 的新启动配置；batch 路径补行循环，修复漏行
+- ✅ `bench_gemv_q4k` 改为时间驱动预热/测量；本机 CUDA 12.9 GTX 1050 Ti 实测 M=1/N=8192 达 55.28 GB/s
+- ✅ 新增 `tests/test_gemv_q5k.c` / `test_gemv_q6k.c` / `test_gemv_q4_0.c` / `test_gemv_q8_0.c` 与 `tests/lib/ace_bench.h` 可移植计时器
+- ✅ CUDA sm_61+ INT8 GEMM 自动选 `__dp4a` 专用 DSL（使用端一份源码不变）：512×4096×4096 从 666.94 提升到 941.15 GFLOPS（+41.1%）；`ACE_DISABLE_DP4A=1` 可回退对比
+- ✅ `bench_gemm` 新增 INT8→FLOAT32 用例与时间驱动预热/测量；`total_len` 改为按实际选中的 GEMM DSL 计算，避免缓冲区长度不匹配
+- 🔧 待办：Vulkan GLSL 量化 GEMV 仍为逐元素 grid-stride，需同步 8 元素分块与子组归约；OpenCL `k_gemm_tile` 地址空间编译错误待修
+
+### v1.3.0
 - ✅ 新增可移植 tiled GEMM 语义原语 `k_gemm_tile` 与 `ace_launch_gemm(M, N)`，五端统一
 - ✅ CUDA FLOAT16（sm_70+）/ BFLOAT16（sm_80+）自动选择 `nvcuda::wmma` Tensor Core 路径，内部 128×128 块、启动自动适配网格，使用端代码不变
 - ✅ 修复 CUDA 后端手动定义 `__CUDA_ARCH__` 的错误；消除 Tensor Core B 共享内存转置 bank 冲突

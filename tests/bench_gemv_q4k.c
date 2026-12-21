@@ -9,8 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include "ace.h"
+#include "lib/ace_bench.h"
 
 ACE_KERNEL(bench_gemv_q4k_tiled,
     void bench_gemv_q4k_tiled(int N, int K, T* x, unsigned int* wq, T* y) {
@@ -25,12 +25,6 @@ ACE_KERNEL(bench_gemv_q4k_batch_tiled,
         k_gemv_q4k_batch(x, wq, y, N, K, M, work);
     }
 )
-
-static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
-}
 
 static const char* dev_type_name(ace_device_type_t t) {
     switch (t) {
@@ -90,15 +84,29 @@ static int run_case(ace_device_t dev, const char* dev_name,
         return 1;
     }
     ace_finish(dev);
-    for (int i = 0; i < 20; i++)
-        ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs);
-    ace_finish(dev);
+    /* 预热：至少 300ms，让 GPU 时钟爬升到稳态（否则第一个 dtype 会被低估） */
+    {
+        double w0 = ace_bench_ms();
+        do {
+            for (int i = 0; i < 20; i++)
+                ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs);
+            ace_finish(dev);
+        } while (ace_bench_ms() - w0 < 300.0);
+    }
 
-    double t0 = now_ms();
-    for (int i = 0; i < iters; i++)
-        ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs);
-    ace_finish(dev);
-    double elapsed = (now_ms() - t0) / (double)iters;
+    /* 测量：至少累计 200ms 再取平均，降低时钟/调度抖动 */
+    double elapsed = 0.0;
+    {
+        double t0 = ace_bench_ms();
+        int done = 0;
+        do {
+            for (int i = 0; i < iters; i++)
+                ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs);
+            ace_finish(dev);
+            done += iters;
+            elapsed = (ace_bench_ms() - t0) / (double)done;
+        } while (ace_bench_ms() - t0 < 200.0);
+    }
     double bytes = (double)wbytes + (double)xbytes + (double)ybytes;
     double gbs = (bytes / 1e9) / (elapsed / 1000.0);
     double gflops = (2.0 * (double)N * (double)K / 1e9) / (elapsed / 1000.0);

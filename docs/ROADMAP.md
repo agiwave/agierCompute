@@ -2,6 +2,26 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.4.0）
+
+- 原生量化家族统一 GEMV：`ACE_DTYPE_Q4_K` / `Q5_K` / `Q6_K` / `Q4_0` / `Q8_0` / `Q8_PACKED`，
+  统一入口 `k_gemv_quant` / `k_gemv_quant_batch`，用 `w = A * q + C` 归一化各格式的缩放与零点表达
+  - DSL 从 4 元素分块升级为 8 元素分块：权重一次 64 位加载，元数据解码开销减半
+  - 每 wave 4 行共享激活（M=1）、small-M 每 wave 2 行共享激活（M=4/8）；权重走 `__ldcg` 流式加载
+  - CUDA/HIP/OpenCL 三端新增 `_ACEG_LDX8` 代码生成：native FP16 走 `__half2` / `half4`，BF16 走 `ushort4` + 位转换
+  - `ACE_GEMV_QUANT_ROWS_PER_BLOCK=16`，CPU 转发层与 GPU batch 路径均改 grid-stride 行循环，修复漏行
+  - 新增 `test_gemv_q5k` / `test_gemv_q6k` / `test_gemv_q4_0` / `test_gemv_q8_0`（CPU + CUDA 各 6/6 通过）
+  - 修复生成代码缓冲区溢出（`conv_macros[2048]` 计入 `total_len`）与 BF16 `kmul`/`ksub` 重复注入（`test_dtype` 18/18）
+- CUDA 12.9 实测（GTX 1050 Ti sm_61，`bench_gemv_q4k` 时间驱动预热/测量）：
+  M=1/N=8192 FLOAT32 55.28 GB/s、FLOAT16 48.15 GB/s、BFLOAT16 47.56 GB/s；
+  M=4/N=4096 FLOAT32 14.55 GB/s，M=8/N=4096 9.48 GB/s（BFLOAT16）
+  - PTX/SASS 诊断确认瓶颈为 `x` 被重复读取而非算术指令，多行共享后 M=1 从约 29 提升到约 50 GB/s
+- CUDA sm_61+ INT8 GEMM 自动切换 `__dp4a` 专用 DSL：A/B 按 `[行/列][K 组]` 打包 int8 进共享内存、
+  int32 累加，内层 4 次 `__dp4a` 替代 16 次 FFMA；使用端 `k_gemm_tile(..., 1)` 一份源码不变
+  - 512×4096×4096 tb=1 从 666.94 提升到 941.15 GFLOPS（+41.1%）；`ACE_DISABLE_DP4A=1` 可回退 A/B
+  - `bench_gemm` 新增 INT8→FLOAT32 用例；`test_gemm_int8` 在两条路径下均 6/6 通过
+- `docs/STRATA_QWEN4_GAP.md` 新增 3.2 节（原生量化家族与 8 元素多行 GEMV）与 3.3 节（CUDA INT8 dp4a GEMM）及实测数据
+
 ## 已完成（v1.3.0）
 
 - 新增可移植 tiled GEMM 语义原语 `k_gemm_tile` 与启动辅助 `ace_launch_gemm(M,N)`：
@@ -38,8 +58,9 @@
    - 大线程块（8×4/8×8 分块）与寄存器预算控制，配合双缓冲/异步加载（CUDA cp.async、HIP 向量加载）。
    - CUDA Tensor Core 路径已接入基础 WMMA（FP16/BF16）；继续优化大 tile、双缓冲与 TF32/PTX MMA。
    - AMD MFMA / rocWMMA 路径（gfx908+ 自动启用；gfx906 继续使用 `v_dot2_f32_f16`）。
-   - INT8/INT4 量化 GEMM：HIP `v_dot4_i32_i8` 与反量化加载辅助。
-   - 量化 GEMV 已接入 `k_gemv_q8`；继续补 Q8_0 原生 fp16 缩放、Q4_K/IQ4_XS/Q6_K/Q3_K、多行共享激活与小 M 批处理。
+   - INT8/INT4 量化 GEMM：CUDA `dp4a` 已完成；继续补 HIP `v_dot4_i32_i8` 与反量化加载辅助，并评估 CUDA INT8 Tensor Core 路径。
+   - 量化 GEMV 已覆盖 Q4_K/Q5_K/Q6_K/Q4_0/Q8_0/Q8_PACKED，并实现 8 元素分块与多行共享激活；继续补 IQ4_XS/Q3_K/Q2_K。
+   - Vulkan GLSL 量化 GEMV 同步 8 元素分块与子组归约；OpenCL `k_gemm_tile` 地址空间编译错误待修。
    - MoE 分组 GEMM（专家偏移/变长 M）与 attention 模板（在线 softmax、int8 KV、窗口掩码）。
    - 混合输出 dtype（BF16/FP16 输入 + FP32 输出或反向）与 epilogue 融合（bias/激活/量化）。
    - 小 M 形状（decode/GEMV）与 split-K/Stream-K 支持。

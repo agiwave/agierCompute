@@ -132,7 +132,7 @@ static ace_error_t cuda_graph_cancel_capture(void* stream) {
 static ace_error_t cuda_graph_instantiate(void* graph, void** exec) {
     if (!graph || !exec) return ACE_ERROR_INVALID;
     CUgraphExec e = NULL;
-    CUresult r = cuGraphInstantiate(&e, (CUgraph)graph, 0);
+    CUresult r = cuGraphInstantiateWithFlags(&e, (CUgraph)graph, 0);
     if (r != CUDA_SUCCESS || !e) {
         printf("[CUDA] cuGraphInstantiate failed: %d\n", r);
         return ACE_ERROR_LAUNCH;
