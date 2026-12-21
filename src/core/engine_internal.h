@@ -128,4 +128,12 @@ kernel_template_t* engine_get_template(ace_kernel_t kernel);
 /* 注册内置内核句柄（只有名字，没有源码/CPU 实现；实现由各后端提供）。 */
 ace_kernel_t ace_kernel_register_builtin(const char* name);
 
+/* 尝试将内核分发到后端内置实现。stream == NULL 为同步语义，非 NULL 为
+ * 后端原生流（异步提交）。handled=1 表示已由内置实现处理（返回其错误码）。 */
+ace_error_t ace_engine_try_builtin(ace_device_t dev, const char* kernel_name,
+                                   int is_builtin, ace_dtype_t dtype,
+                                   const ace_launch_config_t* cfg,
+                                   void** args, size_t* sizes, int nargs,
+                                   void* stream, int* handled);
+
 #endif /* ENGINE_INTERNAL_H */

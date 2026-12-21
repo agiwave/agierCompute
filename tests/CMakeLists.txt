@@ -23,6 +23,8 @@ set_source_files_properties(
     test_dtype.c
     test_multidevice.c
     test_llm_kernels.c
+    test_moe.c
+    test_async.c
     test_portability.c
     test_gemm.c
     test_gemm_int8.c
@@ -72,6 +74,22 @@ if(WIN32)
     target_link_libraries(test_llm_kernels PRIVATE ace_core ace_test)
 else()
     target_link_libraries(test_llm_kernels PRIVATE ace_core ace_test m)
+endif()
+
+# 5b. MoE routing builtin kernel (builtin_topk_softmax)
+add_executable(test_moe test_moe.c)
+if(WIN32)
+    target_link_libraries(test_moe PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_moe PRIVATE ace_core ace_test m)
+endif()
+
+# 5c. Async stream execution for builtin kernels
+add_executable(test_async test_async.c)
+if(WIN32)
+    target_link_libraries(test_async PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_async PRIVATE ace_core ace_test m)
 endif()
 
 # 6. Multi-device copy and launch tests
@@ -229,6 +247,12 @@ set_tests_properties(Data_Type_Test PROPERTIES LABELS "Core;DataType" TIMEOUT 30
 add_test(NAME LLM_Kernel_Test COMMAND test_llm_kernels)
 set_tests_properties(LLM_Kernel_Test PROPERTIES LABELS "Core;LLM" TIMEOUT 300)
 
+add_test(NAME MoE_TopK_Test COMMAND test_moe)
+set_tests_properties(MoE_TopK_Test PROPERTIES LABELS "Core;LLM" TIMEOUT 300)
+
+add_test(NAME Async_Stream_Test COMMAND test_async)
+set_tests_properties(Async_Stream_Test PROPERTIES LABELS "Core;Runtime" TIMEOUT 300)
+
 add_test(NAME MultiDevice_Test COMMAND test_multidevice)
 set_tests_properties(MultiDevice_Test PROPERTIES LABELS "Core;MultiDevice" TIMEOUT 300)
 
@@ -272,7 +296,7 @@ add_custom_target(test-quick
 
 add_custom_target(test-all
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice test_portability test_gemm test_gemv_q8 test_gemv_q4k
+    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_moe test_async test_multidevice test_portability test_gemm test_gemv_q8 test_gemv_q4k
     COMMENT "Running all tests..."
 )
 

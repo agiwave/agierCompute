@@ -148,20 +148,30 @@ ace_error_t vk_finish(void* dev);
 
 ace_error_t vk_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
                               ace_launch_config_t* cfg, void** args, size_t* sizes, int n);
+/* 等待 Vulkan 流上已提交的工作（供同步执行的内置内核保持流顺序）。 */
+ace_error_t vk_runtime_stream_sync(void* stream);
 
 /* 后端内置内核入口（vulkan_builtin_kernels.c） */
 ace_error_t vk_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                        const ace_launch_config_t* cfg,
-                                       void** args, int* sizes, int nargs);
+                                       void** args, int* sizes, int nargs,
+                                       void* stream);
 ace_error_t vk_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                    const ace_launch_config_t* cfg,
-                                   void** args, int* sizes, int nargs);
+                                   void** args, int* sizes, int nargs,
+                                   void* stream);
 ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
-                                         void** args, int* sizes, int nargs);
+                                         void** args, int* sizes, int nargs,
+                                         void* stream);
 ace_error_t vk_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
-                                        void** args, int* sizes, int nargs);
+                                        void** args, int* sizes, int nargs,
+                                        void* stream);
+ace_error_t vk_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
+                                           const ace_launch_config_t* cfg,
+                                           void** args, int* sizes, int nargs,
+                                           void* stream);
 
 /* ============================================================================
  * Global state

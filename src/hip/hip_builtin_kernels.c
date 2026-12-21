@@ -19,6 +19,17 @@
  * （S>128 或 wave32）走两遍扫描的通用路径，任意 S 都有实现、无形状例外。
  * 参数 ABI 与 ACE_KERNEL(builtin_gdn_step, ...) 完全一致。
  */
+/* 回退路径提交：stream == NULL 同步，stream != NULL 异步提交到流。 */
+static ace_error_t hip_builtin_submit(void* dev, ace_kernel_def_t* def,
+                                      ace_launch_config_t* c,
+                                      void** args, int* sizes, int nargs, void* stream) {
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    if (stream)
+        return hip_kernel_launch_async(dev, def, c, args, arg_sizes, nargs, stream);
+    return hip_kernel_launch(dev, def, c, args, arg_sizes, nargs);
+}
+
 static const char* HIP_BUILTIN_GDN_STEP_SRC =
     "void builtin_gdn_step(int S, int h_k, int h_v, int pair_mode, \n"
     "                      T* q, T* k, T* v, \n"
@@ -133,7 +144,8 @@ static hipFunction_t hip_static_gdn_func(void* dev, hip_device_t* d, ace_dtype_t
 
 ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
-                                        void** args, int* sizes, int nargs) {
+                                        void** args, int* sizes, int nargs,
+                                        void* stream) {
     (void)cfg;
     if (!dev || nargs != 11 || !args || !sizes) return ACE_ERROR_INVALID;
 
@@ -165,12 +177,13 @@ ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
         hipError_t r = hipModuleLaunchKernel(fn,
             (unsigned int)h_v, (unsigned int)((S + 31) / 32), 1,
             32, 8, 1,
-            0, 0, kargs, NULL);
+            0, stream ? (hipStream_t)stream : 0, kargs, NULL);
         if (r != hipSuccess) {
             printf("[HIP] static builtin hipModuleLaunchKernel failed: %s\n",
                    hipGetErrorString(r));
             return ACE_ERROR_LAUNCH;
         }
+        if (stream) return ACE_OK;   /* 异步：调用方同步流 */
         return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
     }
 #endif
@@ -189,9 +202,7 @@ ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
         {(size_t)ws, (size_t)warps, 1},
         0
     };
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return hip_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 /* ----------------------------------------------------------------------------
@@ -267,7 +278,8 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
 #endif /* ACE_HIP_STATIC_BUILTIN */
 
 static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int fmt,
-                                          int ws, void** args, int* sizes, int nargs) {
+                                          int ws, void** args, int* sizes, int nargs,
+                                          void* stream) {
     void* kargs[32];
     void* ptrs[32];
     for (int i = 0; i < nargs; i++) {
@@ -286,19 +298,22 @@ static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int fmt,
         int rows_per_block = (256 / ws) * 4;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
     }
-    hipError_t r = hipModuleLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, 0,
+    hipError_t r = hipModuleLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0,
+                                         stream ? (hipStream_t)stream : 0,
                                          kargs, NULL);
     if (r != hipSuccess) {
         printf("[HIP] static builtin GEMV hipModuleLaunchKernel failed: %s\n",
                hipGetErrorString(r));
         return ACE_ERROR_LAUNCH;
     }
+    if (stream) return ACE_OK;   /* 异步：调用方同步流 */
     return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
 }
 
 ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                     const ace_launch_config_t* cfg,
-                                    void** args, int* sizes, int nargs) {
+                                    void** args, int* sizes, int nargs,
+                                    void* stream) {
     (void)cfg;
     if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
     int N = *(const int*)args[4];
@@ -312,7 +327,7 @@ ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 
 #ifdef ACE_HIP_STATIC_BUILTIN
     hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0);
-    if (fn) return hip_static_launch_gemv(fn, N, fmt, ws, args, sizes, nargs);
+    if (fn) return hip_static_launch_gemv(fn, N, fmt, ws, args, sizes, nargs, stream);
 #endif
 
     ace_kernel_def_t def;
@@ -329,14 +344,13 @@ ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
     } else {
         c = (ace_launch_config_t){{(size_t)((N + 15) / 16), 1, 1}, {256, 1, 1}, 0};
     }
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return hip_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                           const ace_launch_config_t* cfg,
-                                          void** args, int* sizes, int nargs) {
+                                          void** args, int* sizes, int nargs,
+                                          void* stream) {
     (void)cfg;
     if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
     int N = *(const int*)args[3];
@@ -351,7 +365,7 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
 
 #ifdef ACE_HIP_STATIC_BUILTIN
     hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 1);
-    if (fn) return hip_static_launch_gemv(fn, N, fmt, ws, args, sizes, nargs);
+    if (fn) return hip_static_launch_gemv(fn, N, fmt, ws, args, sizes, nargs, stream);
 #endif
 
     ace_kernel_def_t def;
@@ -367,9 +381,7 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
         {256, 1, 1},
         0
     };
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return hip_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 /* ----------------------------------------------------------------------------
@@ -434,41 +446,57 @@ typedef struct {
     void* dev;
     hipModule_t module;
     hipFunction_t fn[3];
+    hipFunction_t split[3];
+    hipFunction_t combine[3];
+    void* scratch;
+    size_t scratch_bytes;
 } hip_static_attn_t;
 
 #define MAX_HIP_STATIC_ATTN_DEVS 16
 static hip_static_attn_t g_hip_static_attn[MAX_HIP_STATIC_ATTN_DEVS];
 static int g_hip_static_attn_count = 0;
 
-static hipFunction_t hip_static_attn_func(void* dev, hip_device_t* d, ace_dtype_t dtype) {
-    int slot = hip_dtype_slot(dtype);
-    if (slot < 0) return NULL;
-    hip_static_attn_t* e = NULL;
+static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     for (int i = 0; i < g_hip_static_attn_count; i++) {
-        if (g_hip_static_attn[i].dev == dev) { e = &g_hip_static_attn[i]; break; }
+        if (g_hip_static_attn[i].dev == dev) return &g_hip_static_attn[i];
     }
-    if (!e) {
-        if (g_hip_static_attn_count >= MAX_HIP_STATIC_ATTN_DEVS) return NULL;
-        hipSetDevice(d->device_id);
-        e = &g_hip_static_attn[g_hip_static_attn_count];
-        memset(e, 0, sizeof(*e));
-        if (hipModuleLoadData(&e->module, g_hip_builtin_attention_hsaco) != hipSuccess) {
-            printf("[HIP] static builtin attention module load failed\n");
-            return NULL;
-        }
-        hipModuleGetFunction(&e->fn[0], e->module, "builtin_attention_f32");
-        hipModuleGetFunction(&e->fn[1], e->module, "builtin_attention_f16");
-        hipModuleGetFunction(&e->fn[2], e->module, "builtin_attention_bf16");
-        e->dev = dev;
-        g_hip_static_attn_count++;
+    if (g_hip_static_attn_count >= MAX_HIP_STATIC_ATTN_DEVS) return NULL;
+    hipSetDevice(d->device_id);
+    hip_static_attn_t* e = &g_hip_static_attn[g_hip_static_attn_count];
+    memset(e, 0, sizeof(*e));
+    if (hipModuleLoadData(&e->module, g_hip_builtin_attention_hsaco) != hipSuccess) {
+        printf("[HIP] static builtin attention module load failed\n");
+        return NULL;
     }
-    return e->fn[slot];
+    hipModuleGetFunction(&e->fn[0], e->module, "builtin_attention_f32");
+    hipModuleGetFunction(&e->fn[1], e->module, "builtin_attention_f16");
+    hipModuleGetFunction(&e->fn[2], e->module, "builtin_attention_bf16");
+    hipModuleGetFunction(&e->split[0], e->module, "builtin_attention_split_f32");
+    hipModuleGetFunction(&e->split[1], e->module, "builtin_attention_split_f16");
+    hipModuleGetFunction(&e->split[2], e->module, "builtin_attention_split_bf16");
+    hipModuleGetFunction(&e->combine[0], e->module, "builtin_attention_combine_f32");
+    hipModuleGetFunction(&e->combine[1], e->module, "builtin_attention_combine_f16");
+    hipModuleGetFunction(&e->combine[2], e->module, "builtin_attention_combine_bf16");
+    e->dev = dev;
+    g_hip_static_attn_count++;
+    return e;
 }
 #endif /* ACE_HIP_STATIC_BUILTIN */
 
+/* decode 低并行度时按 KV 切分：M*H < 64 且 N >= 256，每片约 256 token，
+ * 最多 16 片（填满 GPU 同时控制 scratch 大小与 combine 开销）。 */
+static int hip_attn_split_count(int M, int N, int H) {
+    if (M * H >= 64 || N < 256) return 1;
+    int ns = (N + 255) / 256;
+    if (ns > 16) ns = 16;
+    if (ns < 1) ns = 1;
+    return ns;
+}
+
 ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
-                                         void** args, int* sizes, int nargs) {
+                                         void** args, int* sizes, int nargs,
+                                         void* stream) {
     (void)cfg;
     if (!dev || nargs != 14 || !args || !sizes) return ACE_ERROR_INVALID;
     int M = *(const int*)args[0];
@@ -485,8 +513,29 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     hipSetDevice(d->device_id);
 
 #ifdef ACE_HIP_STATIC_BUILTIN
-    hipFunction_t fn = hip_static_attn_func(dev, d, dtype);
-    if (fn) {
+    int slot = hip_dtype_slot(dtype);
+    hip_static_attn_t* e = (slot >= 0) ? hip_static_attn_entry(dev, d) : NULL;
+    if (e && e->fn[slot]) {
+        hipStream_t s = stream ? (hipStream_t)stream : 0;
+        int nsplit = hip_attn_split_count(M, N, H);
+        if (nsplit > 1 && e->split[slot] && e->combine[slot]) {
+            size_t need = (size_t)nsplit * (size_t)M * (size_t)H *
+                          (size_t)(D + 2) * sizeof(float);
+            if (e->scratch_bytes < need) {
+                if (e->scratch) hipFree(e->scratch);
+                e->scratch = NULL;
+                e->scratch_bytes = 0;
+                if (hipMalloc(&e->scratch, need) != hipSuccess) {
+                    printf("[HIP] attention scratch alloc failed, fallback single-pass\n");
+                    nsplit = 1;
+                } else {
+                    e->scratch_bytes = need;
+                }
+            }
+        } else {
+            nsplit = 1;
+        }
+
         void* kargs[32];
         void* ptrs[32];
         for (int i = 0; i < nargs; i++) {
@@ -498,14 +547,44 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                 kargs[i] = args[i];
             }
         }
-        hipError_t r = hipModuleLaunchKernel(fn,
+
+        if (nsplit > 1) {
+            void* scratch = e->scratch;
+            /* split 内核参数：前 13 个与原 ABI 相同（到 Vsc），随后 scratch、nsplit */
+            kargs[13] = &scratch;        /* float* scratch（替换 O） */
+            kargs[14] = &nsplit;         /* int nsplit */
+            hipError_t r = hipModuleLaunchKernel(e->split[slot],
+                (unsigned int)(M * H), (unsigned int)nsplit, 1,
+                1024, 1, 1, 0, s, kargs, NULL);
+            if (r != hipSuccess) {
+                printf("[HIP] static builtin attention split launch failed: %s\n",
+                       hipGetErrorString(r));
+                return ACE_ERROR_LAUNCH;
+            }
+            int cM = M, cH = H, cD = D, cns = nsplit;
+            void* o_ptr = ptrs[13];
+            void* cargs[6] = {&cM, &cH, &cD, &cns, &scratch, &o_ptr};
+            r = hipModuleLaunchKernel(e->combine[slot],
+                (unsigned int)(M * H), 1, 1,
+                128, 1, 1, 0, s, cargs, NULL);
+            if (r != hipSuccess) {
+                printf("[HIP] static builtin attention combine launch failed: %s\n",
+                       hipGetErrorString(r));
+                return ACE_ERROR_LAUNCH;
+            }
+            if (stream) return ACE_OK;
+            return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
+        }
+
+        hipError_t r = hipModuleLaunchKernel(e->fn[slot],
             (unsigned int)(M * H), 1, 1,
-            1024, 1, 1, 0, 0, kargs, NULL);
+            1024, 1, 1, 0, s, kargs, NULL);
         if (r != hipSuccess) {
             printf("[HIP] static builtin attention hipModuleLaunchKernel failed: %s\n",
                    hipGetErrorString(r));
             return ACE_ERROR_LAUNCH;
         }
+        if (stream) return ACE_OK;   /* 异步：调用方同步流 */
         return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
     }
 #endif
@@ -519,9 +598,136 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     def.config = NULL;
 
     ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)H, 64);
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return hip_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
+ * 内置 MoE 路由 top-k softmax（builtin_topk_softmax）
+ *
+ * 参数 ABI：(int T, int E, int K, int normalize, float* logits, int* idx, float* weights)
+ * 首选构建期 hipcc 静态编译 hsaco（一 block 一 token，block=128）；回退 HIPRTC
+ * 源码为一工作项一 token 的串行实现。
+ * ---------------------------------------------------------------------------- */
+
+static const char* HIP_BUILTIN_TOPK_SOFTMAX_SRC =
+    "void builtin_topk_softmax(int nt, int ne, int nk, int normalize, \n"
+    "                          float* logits, int* idx, float* weights) { \n"
+    "    int t = GID; \n"
+    "    if (t >= nt) return; \n"
+    "    int base = t * ne; \n"
+    "    float mx = -1e30f; \n"
+    "    for (int e = 0; e < ne; e++) { float v = logits[base + e]; if (v > mx) mx = v; } \n"
+    "    float den = 0.0f; \n"
+    "    for (int e = 0; e < ne; e++) den += kexp(logits[base + e] - mx); \n"
+    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n"
+    "    float prev_v = 1e30f; int prev_e = -1; \n"
+    "    float wsum = 0.0f; \n"
+    "    for (int k = 0; k < nk; k++) { \n"
+    "        float bv = -1e30f; int be = 0; \n"
+    "        for (int e = 0; e < ne; e++) { \n"
+    "            float v = logits[base + e]; \n"
+    "            if (!(v < prev_v || (v == prev_v && e > prev_e))) continue; \n"
+    "            if (v > bv) { bv = v; be = e; } \n"
+    "        } \n"
+    "        idx[t * nk + k] = be; \n"
+    "        float w = kexp(bv - mx) * inv; \n"
+    "        weights[t * nk + k] = w; \n"
+    "        wsum += w; \n"
+    "        prev_v = bv; prev_e = be; \n"
+    "    } \n"
+    "    if (normalize != 0 && wsum > 0.0f) { \n"
+    "        float wi = 1.0f / wsum; \n"
+    "        for (int k = 0; k < nk; k++) weights[t * nk + k] *= wi; \n"
+    "    } \n"
+    "} \n";
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+#include "hip_builtin_moe_hsaco.h"
+
+typedef struct {
+    void* dev;
+    hipModule_t module;
+    hipFunction_t fn;
+} hip_static_moe_t;
+
+#define MAX_HIP_STATIC_MOE_DEVS 16
+static hip_static_moe_t g_hip_static_moe[MAX_HIP_STATIC_MOE_DEVS];
+static int g_hip_static_moe_count = 0;
+
+static hipFunction_t hip_static_moe_func(void* dev, hip_device_t* d) {
+    for (int i = 0; i < g_hip_static_moe_count; i++) {
+        if (g_hip_static_moe[i].dev == dev) return g_hip_static_moe[i].fn;
+    }
+    if (g_hip_static_moe_count >= MAX_HIP_STATIC_MOE_DEVS) return NULL;
+    hipSetDevice(d->device_id);
+    hip_static_moe_t* e = &g_hip_static_moe[g_hip_static_moe_count];
+    memset(e, 0, sizeof(*e));
+    if (hipModuleLoadData(&e->module, g_hip_builtin_moe_hsaco) != hipSuccess) {
+        printf("[HIP] static builtin MoE module load failed\n");
+        return NULL;
+    }
+    if (hipModuleGetFunction(&e->fn, e->module, "builtin_topk_softmax") != hipSuccess) {
+        printf("[HIP] static builtin MoE symbol not found\n");
+        return NULL;
+    }
+    e->dev = dev;
+    g_hip_static_moe_count++;
+    return e->fn;
+}
+#endif /* ACE_HIP_STATIC_BUILTIN */
+
+ace_error_t hip_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
+                                            const ace_launch_config_t* cfg,
+                                            void** args, int* sizes, int nargs,
+                                            void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int E = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    if (T <= 0 || E <= 0 || K <= 0 || K > E) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hipFunction_t fn = hip_static_moe_func(dev, d);
+    if (fn) {
+        void* kargs[16];
+        void* ptrs[16];
+        for (int i = 0; i < nargs; i++) {
+            if (sizes[i] <= 0) {
+                hip_buffer_t* buf = (hip_buffer_t*)args[i];
+                ptrs[i] = buf ? buf->ptr : NULL;
+                kargs[i] = &ptrs[i];
+            } else {
+                kargs[i] = args[i];
+            }
+        }
+        hipError_t r = hipModuleLaunchKernel(fn,
+            (unsigned int)T, 1, 1,
+            128, 1, 1, 0,
+            stream ? (hipStream_t)stream : 0, kargs, NULL);
+        if (r != hipSuccess) {
+            printf("[HIP] static builtin topk_softmax launch failed: %s\n",
+                   hipGetErrorString(r));
+            return ACE_ERROR_LAUNCH;
+        }
+        if (stream) return ACE_OK;   /* 异步：调用方同步流 */
+        return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
+    }
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1005;
+    def.name = "builtin_topk_softmax";
+    def.src = HIP_BUILTIN_TOPK_SOFTMAX_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)T, 128);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 #endif /* HIP_AVAILABLE */

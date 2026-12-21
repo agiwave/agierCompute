@@ -37,6 +37,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("Vulkan", "builtin_gemv", vk_builtin_gemv_launch);
     ace_builtin_register("Vulkan", "builtin_gemv_batch", vk_builtin_gemv_batch_launch);
     ace_builtin_register("Vulkan", "builtin_attention", vk_builtin_attention_launch);
+    ace_builtin_register("Vulkan", "builtin_topk_softmax", vk_builtin_topk_softmax_launch);
 }
 
 ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_VULKAN, "Vulkan", &vk_ops)

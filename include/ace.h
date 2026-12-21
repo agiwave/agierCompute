@@ -905,6 +905,18 @@ ACE_API ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
                                        ace_dtype_t dtype, ace_launch_config_t* config,
                                        void** args, int* types, int nargs);
 
+/* 异步流句柄（创建/销毁见 ace_runtime.h 的 ace_stream_create/ace_stream_sync） */
+typedef struct ace_stream_* ace_stream_t;
+
+/* 在流上异步执行内核（参数模型与 ace_kernel_invoke 相同）。
+ * 内置内核由后端直接异步入队（CUDA/HIP 原生流，OpenCL 流队列）；其余后端
+ * 可能同步执行（语义一致，仅无重叠）。返回前不保证结果可见，需由调用方
+ * ace_stream_sync(stream) 或 ace_finish(dev) 同步。 */
+ACE_API ace_error_t ace_kernel_invoke_async(ace_device_t dev, ace_kernel_t kernel,
+                                            ace_dtype_t dtype, size_t n,
+                                            void** args, size_t* sizes, int nargs,
+                                            ace_stream_t stream);
+
 /* ----------------------------------------------------------------------------
  * 内置高性能内核（built-in kernels）
  *
@@ -1000,6 +1012,24 @@ static inline ace_error_t ace_builtin_attention(ace_device_t dev, ace_dtype_t dt
                    sizeof(float), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
     return ace_kernel_invoke(dev, _ace_get_builtin_attention(), dtype,
                              (size_t)M * (size_t)H, args, sizes, 14);
+}
+
+/* 内置内核：MoE 路由 top-k softmax（Qwen4 MoE 每 token 选专家热点）。
+ *   logits 形状 (T, E)（float），idx 形状 (T, K)（int），weights 形状 (T, K)（float）。
+ *   每 token 对 E 个 logits 做数值稳定 softmax 后取 top-K（按 score 降序，
+ *   同分时较小专家下标优先）；normalize != 0 时在 top-K 内重新归一化使权重和为 1。
+ *   K <= E；所有后端都有实现（CPU 为等价模拟），调用方不区分设备。 */
+#define _ace_get_builtin_topk_softmax() ace_builtin_kernel("builtin_topk_softmax")
+
+static inline ace_error_t ace_builtin_topk_softmax(ace_device_t dev,
+                                                   int T, int E, int K, int normalize,
+                                                   ace_buffer_t logits, ace_buffer_t idx,
+                                                   ace_buffer_t weights) {
+    int aT = T, aE = E, aK = K, aN = normalize;
+    void* args[] = {&aT, &aE, &aK, &aN, logits, idx, weights};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_topk_softmax(), ACE_DTYPE_FLOAT32,
+                             (size_t)T, args, sizes, 7);
 }
 
 /* ----------------------------------------------------------------------------
@@ -1159,7 +1189,7 @@ inline void cpu_call_member(C* obj, R (C::*fn)(Args...), void** args) {
 
         KInvoker() : nArgs(0) {}
 
-        ace_error_t invoke(ace_device_t device, ace_kernel_t kernel, ace_dtype_t dtype, size_t n) {
+        void collect(void** _args, size_t* _sizes) {
             /* 递归构造会逆序收集参数，这里恢复为调用时的顺序 */
             for (int i = 0; i < nArgs / 2; i++) {
                 int j = nArgs - 1 - i;
@@ -1167,7 +1197,6 @@ inline void cpu_call_member(C* obj, R (C::*fn)(Args...), void** args) {
                 EInvokeArgType tt = pArgType[i]; pArgType[i] = pArgType[j]; pArgType[j] = tt;
                 auto tmp = pArgs[i]; pArgs[i] = pArgs[j]; pArgs[j] = tmp;
             }
-            void* _args[MAX_INVOKE_ARGS];
             for (int i = 0; i < nArgs; i++) {
                 switch(pArgType[i]) {
                     case EBuffer:
@@ -1184,14 +1213,33 @@ inline void cpu_call_member(C* obj, R (C::*fn)(Args...), void** args) {
                         _args[i] = nullptr;
                         break;
                 }
+                _sizes[i] = (size_t)pArgSizes[i];
             }
-            return ace_kernel_invoke(device, kernel, dtype, n, _args, pArgSizes, nArgs);
+        }
+        ace_error_t invoke(ace_device_t device, ace_kernel_t kernel, ace_dtype_t dtype, size_t n) {
+            void* _args[MAX_INVOKE_ARGS];
+            size_t _sizes[MAX_INVOKE_ARGS];
+            collect(_args, _sizes);
+            int _sizes_i[MAX_INVOKE_ARGS];
+            for (int i = 0; i < nArgs; i++) _sizes_i[i] = (int)_sizes[i];
+            return ace_kernel_invoke(device, kernel, dtype, n, _args, _sizes_i, nArgs);
+        }
+        ace_error_t invoke_async(ace_device_t device, ace_kernel_t kernel, ace_dtype_t dtype,
+                                 size_t n, ace_stream_t stream) {
+            void* _args[MAX_INVOKE_ARGS];
+            size_t _sizes[MAX_INVOKE_ARGS];
+            collect(_args, _sizes);
+            return ace_kernel_invoke_async(device, kernel, dtype, n, _args, _sizes, nArgs, stream);
         }
     };
 
     /* ACE_INVOKE: C++ 类型安全宏 */
     #define ACE_INVOKE(dev, kernel_name, dtype, n, ...) \
         KInvoker(__VA_ARGS__).invoke(dev, _ace_get_##kernel_name(), dtype, n)
+
+    /* ACE_INVOKE_ASYNC: 在流上异步执行（stream 位于 n 之后） */
+    #define ACE_INVOKE_ASYNC(dev, kernel_name, dtype, n, stream, ...) \
+        KInvoker(__VA_ARGS__).invoke_async(dev, _ace_get_##kernel_name(), dtype, n, stream)
 
 #else
     /* ============================================================================
@@ -1256,6 +1304,13 @@ inline void cpu_call_member(C* obj, R (C::*fn)(Args...), void** args) {
             (void*[]){ _ACE_ARGS(__VA_ARGS__) }, \
             (int[]){ _ACE_SIZES(__VA_ARGS__) }, \
             _ACE_NARGS(__VA_ARGS__))
+
+    /* ACE_INVOKE_ASYNC: 在流上异步执行（stream 位于 n 之后） */
+    #define ACE_INVOKE_ASYNC(dev, kernel_name, dtype, n, stream, ...) \
+        ace_kernel_invoke_async(dev, _ace_get_##kernel_name(), dtype, n, \
+            (void*[]){ _ACE_ARGS(__VA_ARGS__) }, \
+            (size_t[]){ _ACE_SIZES(__VA_ARGS__) }, \
+            _ACE_NARGS(__VA_ARGS__), stream)
 #endif
 
 #endif /* ACE_H */

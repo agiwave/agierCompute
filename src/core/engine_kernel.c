@@ -57,10 +57,11 @@ ace_error_t ace_builtin_register(const char* backend_name,
  * 用户内核，继续走原有 JIT / CPU 静态路径。内置内核（is_builtin 模板或
  * builtin_ 前缀）没有任何核心侧实现：任一后端缺少实现时直接报错，不做隐式
  * 回退，保证“定义了内置内核 => 所有后端都实现”。 */
-static ace_error_t try_builtin(ace_device_t dev, const char* kernel_name,
-                               int is_builtin,
-                               ace_dtype_t dtype, const ace_launch_config_t* cfg,
-                               void** args, size_t* sizes, int nargs, int* handled) {
+ace_error_t ace_engine_try_builtin(ace_device_t dev, const char* kernel_name,
+                                   int is_builtin,
+                                   ace_dtype_t dtype, const ace_launch_config_t* cfg,
+                                   void** args, size_t* sizes, int nargs,
+                                   void* stream, int* handled) {
     *handled = 0;
     if (!dev || !dev->backend || !dev->backend->info) return ACE_OK;
     ace_builtin_entry_t* e = find_builtin(dev->backend->info->name, kernel_name);
@@ -76,7 +77,7 @@ static ace_error_t try_builtin(ace_device_t dev, const char* kernel_name,
     int arg_sizes_i[MAX_INVOKE_ARGS];
     for (int i = 0; i < nargs; i++) arg_sizes_i[i] = (int)sizes[i];
     *handled = 1;
-    return e->fn(dev->handle, dtype, cfg, args, arg_sizes_i, nargs);
+    return e->fn(dev->handle, dtype, cfg, args, arg_sizes_i, nargs, stream);
 }
 
 /* Global kernel templates */
@@ -212,9 +213,10 @@ ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,
 
     /* 后端内置实现优先；内置内核（is_builtin）没有核心侧回退实现。 */
     int handled = 0;
-    ace_error_t builtin_err = try_builtin(actual_dev, tmpl->name, tmpl->is_builtin,
-                                          dtype, &cfg,
-                                          processed_args, arg_sizes, nargs, &handled);
+    ace_error_t builtin_err = ace_engine_try_builtin(actual_dev, tmpl->name, tmpl->is_builtin,
+                                                     dtype, &cfg,
+                                                     processed_args, arg_sizes, nargs,
+                                                     NULL, &handled);
     if (handled) {
         if (builtin_err != ACE_OK) {
             printf("[ACE] builtin kernel failed: err=%d dtype=%d name=%s\n",
@@ -283,9 +285,10 @@ ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
     const ace_launch_config_t* use_cfg = config ? config : &default_cfg;
 
     int handled = 0;
-    ace_error_t builtin_err = try_builtin(actual_dev, tmpl->name, tmpl->is_builtin,
-                                          dtype, use_cfg,
-                                          processed_args, arg_sizes, nargs, &handled);
+    ace_error_t builtin_err = ace_engine_try_builtin(actual_dev, tmpl->name, tmpl->is_builtin,
+                                                     dtype, use_cfg,
+                                                     processed_args, arg_sizes, nargs,
+                                                     NULL, &handled);
     if (handled) return builtin_err;
     if (tmpl->is_builtin || !tmpl->src) {
         fprintf(stderr, "[ACE] builtin kernel '%s' has no backend implementation\n",

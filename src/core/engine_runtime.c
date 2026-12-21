@@ -91,47 +91,65 @@ ace_error_t ace_kernel_invoke_async(ace_device_t dev, ace_kernel_t kernel,
     if (stream->dev != dev) return ACE_ERROR_INVALID;
     if (!dev->backend) return ACE_ERROR_BACKEND;
 
-    /* Prefer the backend's native async launch when available.
-     * Marshalling contract: mirror ace_kernel_invoke's argument processing —
-     * for pointer args (sizes[i] <= 0) unwrap ace_buffer_t to its ptr field
-     * (which holds the backend buffer object), and auto-select the device
-     * from the first buffer so cross-device launches still work. */
-    if (dev->backend->ops.kernel_launch_async) {
-        kernel_template_t* tmpl = engine_get_template(kernel);
-        if (!tmpl) return ACE_ERROR_COMPILE;
+    kernel_template_t* tmpl = engine_get_template(kernel);
+    if (!tmpl) return ACE_ERROR_COMPILE;
+    if (nargs < 0 || nargs > 32) return ACE_ERROR_INVALID;
+    if (nargs > 0 && (!args || !sizes)) return ACE_ERROR_INVALID;
 
-        if (nargs < 0 || nargs > 32) return ACE_ERROR_INVALID;
-        if (nargs > 0 && (!args || !sizes)) return ACE_ERROR_INVALID;
+    /* 参数编组与 ace_kernel_invoke 相同：sizes[i] <= 0 表示 buffer，解包为后端
+     * buffer 对象；标量参数保持指针。 */
+    void* processed_args[32];
+    size_t arg_sizes[32];
+    ace_device_t actual_dev = dev;
 
-        void* processed_args[32];
-        size_t arg_sizes[32];
-        ace_device_t actual_dev = dev;
-
-        for (int i = 0; i < nargs; i++) {
-            if (sizes[i] <= 0) {
-                struct ace_buffer_* buf = (struct ace_buffer_*)args[i];
-                processed_args[i] = buf ? buf->ptr : NULL;
-                arg_sizes[i] = 0;
-                if (buf && buf->dev && actual_dev == dev) {
-                    actual_dev = buf->dev;
-                }
-            } else {
-                processed_args[i] = args[i];
-                arg_sizes[i] = (size_t)sizes[i];
+    for (int i = 0; i < nargs; i++) {
+        if (sizes[i] <= 0) {
+            struct ace_buffer_* buf = (struct ace_buffer_*)args[i];
+            processed_args[i] = buf ? buf->ptr : NULL;
+            arg_sizes[i] = 0;
+            if (buf && buf->dev && actual_dev == dev) {
+                actual_dev = buf->dev;
             }
+        } else {
+            processed_args[i] = args[i];
+            arg_sizes[i] = (size_t)sizes[i];
         }
+    }
 
-        ace_kernel_def_t kernel_def;
-        kernel_def.id = (int)(intptr_t)kernel;
-        kernel_def.name = tmpl->name;
-        kernel_def.src = tmpl->src;
-        kernel_def.dtype = (int)dtype;
-        kernel_def.cpu_launch = tmpl->cpu_launch;
-        /* 与同步 ace_kernel_invoke 保持一致：传递编译配置。
-         * 缺少此初始化会让后端读到栈上野指针 config，在 NVRTC 编译时崩溃。 */
-        kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
+    ace_kernel_def_t kernel_def;
+    kernel_def.id = (int)(intptr_t)kernel;
+    kernel_def.name = tmpl->name;
+    kernel_def.src = tmpl->src;
+    kernel_def.dtype = (int)dtype;
+    kernel_def.cpu_launch = tmpl->cpu_launch;
+    /* 与同步 ace_kernel_invoke 保持一致：传递编译配置。
+     * 缺少此初始化会让后端读到栈上野指针 config，在 NVRTC 编译时崩溃。 */
+    kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
 
-        ace_launch_config_t cfg = ace_launch_1d(n, 256);
+    ace_launch_config_t cfg = ace_launch_1d(n, 256);
+
+    /* 内置内核优先：所有后端都实现内置内核，stream 透传给后端启动函数
+     * （CUDA/HIP 真正异步入队，OpenCL 入队到流队列，其余后端同步/降级）。 */
+    int handled = 0;
+    ace_error_t builtin_err = ace_engine_try_builtin(actual_dev, tmpl->name, tmpl->is_builtin,
+                                                     dtype, &cfg,
+                                                     processed_args, arg_sizes, nargs,
+                                                     stream->handle, &handled);
+    if (handled) {
+        if (builtin_err != ACE_OK) {
+            printf("[ACE] async builtin kernel failed: err=%d dtype=%d name=%s\n",
+                   builtin_err, dtype, tmpl->name);
+        }
+        return builtin_err;
+    }
+    if (tmpl->is_builtin || !tmpl->src) {
+        fprintf(stderr, "[ACE] builtin kernel '%s' has no backend implementation\n",
+                tmpl->name);
+        return ACE_ERROR_BACKEND;
+    }
+
+    /* Prefer the backend's native async launch when available. */
+    if (actual_dev->backend->ops.kernel_launch_async) {
         return actual_dev->backend->ops.kernel_launch_async(actual_dev->handle, &kernel_def, &cfg,
                                                             processed_args, arg_sizes, nargs,
                                                             stream->handle);

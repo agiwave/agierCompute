@@ -38,7 +38,7 @@ extern "C" {
  * Stream - 异步执行队列
  * ============================================================================ */
 
-typedef struct ace_stream_* ace_stream_t;
+/* ace_stream_t 与 ace_kernel_invoke_async 在 ace.h 中声明（基础内核 API 需要）。 */
 
 /* 创建设备上的异步流 */
 ACE_API ace_error_t ace_stream_create(ace_device_t dev, ace_stream_t* stream);
@@ -49,12 +49,6 @@ ACE_API void ace_stream_destroy(ace_stream_t stream);
 /* 等待流上所有已入队任务完成 */
 ACE_API ace_error_t ace_stream_sync(ace_stream_t stream);
 
-/* 在流上执行内核（异步；与 ace_kernel_invoke 相同的参数模型）。
- * 后端不支持时返回 ACE_ERROR_NOT_SUPPORTED。 */
-ACE_API ace_error_t ace_kernel_invoke_async(ace_device_t dev, ace_kernel_t kernel,
-                                            ace_dtype_t dtype, size_t n,
-                                            void** args, size_t* sizes, int nargs,
-                                            ace_stream_t stream);
 
 /* ============================================================================
  * Event - 流间同步点
@@ -211,6 +205,77 @@ ACE_API ace_error_t ace_device_native_handle(ace_device_t dev, void** native_han
 
 /* 触达 buffer 的原生设备指针（CUdeviceptr / hipDevicePtrmem_t 等） */
 ACE_API ace_error_t ace_buffer_native_ptr(ace_buffer_t buf, void** native_ptr);
+
+/* ============================================================================
+ * 内置内核的异步封装（等价于 ACE_INVOKE_ASYNC，stream 由调用方同步）
+ * ============================================================================ */
+
+static inline ace_error_t ace_builtin_gdn_step_async(ace_device_t dev, ace_dtype_t dtype,
+                                                     int S, int h_k, int h_v, int pair_mode,
+                                                     ace_buffer_t q, ace_buffer_t k,
+                                                     ace_buffer_t v, ace_buffer_t gate,
+                                                     ace_buffer_t beta, ace_buffer_t state,
+                                                     ace_buffer_t o, ace_stream_t stream) {
+    int aS = S, aHK = h_k, aHV = h_v, aPair = pair_mode;
+    void* args[] = {&aS, &aHK, &aHV, &aPair, q, k, v, gate, beta, state, o};
+    size_t sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                      0, 0, 0, 0, 0, 0, 0};
+    return ace_kernel_invoke_async(dev, _ace_get_builtin_gdn_step(), dtype,
+                                   (size_t)h_v * (size_t)S, args, sizes, 11, stream);
+}
+
+static inline ace_error_t ace_builtin_gemv_async(ace_device_t dev, ace_dtype_t dtype,
+                                                 ace_dtype_t fmt,
+                                                 ace_buffer_t x, ace_buffer_t w,
+                                                 ace_buffer_t sc, ace_buffer_t y,
+                                                 int N, int K, ace_stream_t stream) {
+    int aN = N, aK = K, aFmt = (int)fmt;
+    void* args[] = {x, w, sc, y, &aN, &aK, &aFmt};
+    size_t sizes[] = {0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int)};
+    return ace_kernel_invoke_async(dev, _ace_get_builtin_gemv(), dtype,
+                                   (size_t)N, args, sizes, 7, stream);
+}
+
+static inline ace_error_t ace_builtin_gemv_batch_async(ace_device_t dev, ace_dtype_t dtype,
+                                                       ace_dtype_t fmt,
+                                                       ace_buffer_t x, ace_buffer_t w,
+                                                       ace_buffer_t y,
+                                                       int N, int K, int M,
+                                                       ace_stream_t stream) {
+    int aN = N, aK = K, aM = M, aFmt = (int)fmt;
+    void* args[] = {x, w, y, &aN, &aK, &aM, &aFmt};
+    size_t sizes[] = {0, 0, 0, sizeof(int), sizeof(int), sizeof(int), sizeof(int)};
+    return ace_kernel_invoke_async(dev, _ace_get_builtin_gemv_batch(), dtype,
+                                   (size_t)N * (size_t)M, args, sizes, 7, stream);
+}
+
+static inline ace_error_t ace_builtin_attention_async(ace_device_t dev, ace_dtype_t dtype,
+                                                      int M, int N, int H, int Hkv, int D,
+                                                      float scale, int causal, int winsz,
+                                                      ace_buffer_t Q, ace_buffer_t Kq,
+                                                      ace_buffer_t Vq, ace_buffer_t Ksc,
+                                                      ace_buffer_t Vsc, ace_buffer_t O,
+                                                      ace_stream_t stream) {
+    int aM = M, aN = N, aH = H, aHkv = Hkv, aD = D, aCausal = causal, aWin = winsz;
+    void* args[] = {&aM, &aN, &aH, &aHkv, &aD, &scale, &aCausal, &aWin,
+                    Q, Kq, Vq, Ksc, Vsc, O};
+    size_t sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                      sizeof(float), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+    return ace_kernel_invoke_async(dev, _ace_get_builtin_attention(), dtype,
+                                   (size_t)M * (size_t)H, args, sizes, 14, stream);
+}
+
+static inline ace_error_t ace_builtin_topk_softmax_async(ace_device_t dev,
+                                                         int T, int E, int K, int normalize,
+                                                         ace_buffer_t logits, ace_buffer_t idx,
+                                                         ace_buffer_t weights,
+                                                         ace_stream_t stream) {
+    int aT = T, aE = E, aK = K, aN = normalize;
+    void* args[] = {&aT, &aE, &aK, &aN, logits, idx, weights};
+    size_t sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
+    return ace_kernel_invoke_async(dev, _ace_get_builtin_topk_softmax(), ACE_DTYPE_FLOAT32,
+                                   (size_t)T, args, sizes, 7, stream);
+}
 
 #ifdef __cplusplus
 }

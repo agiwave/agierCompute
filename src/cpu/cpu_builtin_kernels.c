@@ -45,9 +45,11 @@ static void cpu_gdn_store_elem(void* base, size_t idx, ace_dtype_t dtype, float 
 
 static ace_error_t cpu_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                                const ace_launch_config_t* cfg,
-                                               void** args, int* sizes, int nargs) {
+                                               void** args, int* sizes, int nargs,
+                                               void* stream) {
     (void)dev;
     (void)cfg;
+    (void)stream;
     (void)sizes;
     if (!args || nargs != 11) return ACE_ERROR_INVALID;
     int S = *(const int*)args[0];
@@ -198,8 +200,9 @@ static cpu_wfn_t cpu_wfn_for(ace_dtype_t fmt) {
  * Q8_PACKED 使用 sc[N][ceil(K/32)]，其余格式忽略 sc。 */
 static ace_error_t cpu_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                            const ace_launch_config_t* cfg,
-                                           void** args, int* sizes, int nargs) {
-    (void)dev; (void)cfg; (void)sizes;
+                                           void** args, int* sizes, int nargs,
+                                           void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
     if (!args || nargs != 7) return ACE_ERROR_INVALID;
     const void* x = args[0];
     const unsigned int* w = (const unsigned int*)args[1];
@@ -244,8 +247,9 @@ static ace_error_t cpu_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 /* small-M：x[M][K] -> y[M][N]（每行输出共享同一份权重解码）。 */
 static ace_error_t cpu_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                                  const ace_launch_config_t* cfg,
-                                                 void** args, int* sizes, int nargs) {
-    (void)dev; (void)cfg; (void)sizes;
+                                                 void** args, int* sizes, int nargs,
+                                                 void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
     if (!args || nargs != 7) return ACE_ERROR_INVALID;
     const void* x = args[0];
     const unsigned int* w = (const unsigned int*)args[1];
@@ -278,8 +282,9 @@ static ace_error_t cpu_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
  * args: (M, N, H, Hkv, D, float scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, O) */
 static ace_error_t cpu_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                                 const ace_launch_config_t* cfg,
-                                                void** args, int* sizes, int nargs) {
-    (void)dev; (void)cfg; (void)sizes;
+                                                void** args, int* sizes, int nargs,
+                                                void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
     if (!args || nargs != 14) return ACE_ERROR_INVALID;
     int M = *(const int*)args[0];
     int N = *(const int*)args[1];
@@ -346,9 +351,67 @@ static ace_error_t cpu_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     return ACE_OK;
 }
 
+/* MoE 路由 top-k softmax（与 GPU 内置内核语义一致）。
+ * args: (int T, int E, int K, int normalize, float* logits, int* idx, float* weights) */
+static ace_error_t cpu_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
+                                                   const ace_launch_config_t* cfg,
+                                                   void** args, int* sizes, int nargs,
+                                                   void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream; (void)dtype;
+    if (!args || nargs != 7) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int E = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    int normalize = *(const int*)args[3];
+    const float* logits = (const float*)args[4];
+    int* idx = (int*)args[5];
+    float* weights = (float*)args[6];
+    if (T <= 0 || E <= 0 || K <= 0 || K > E) return ACE_ERROR_INVALID;
+    if (!logits || !idx || !weights) return ACE_ERROR_INVALID;
+
+    for (int t = 0; t < T; t++) {
+        const float* row = logits + (size_t)t * (size_t)E;
+        int* irow = idx + (size_t)t * (size_t)K;
+        float* wrow = weights + (size_t)t * (size_t)K;
+        float mx = -3.402823466e+38f;
+        for (int e = 0; e < E; e++) {
+            float v = row[e];
+            if (v > mx) mx = v;
+        }
+        float den = 0.0f;
+        for (int e = 0; e < E; e++) den += expf(row[e] - mx);
+        float inv = (den > 0.0f) ? (1.0f / den) : 0.0f;
+        float prev_v = 3.402823466e+38f;
+        int prev_e = -1;
+        float wsum = 0.0f;
+        for (int k = 0; k < K; k++) {
+            float bv = -3.402823466e+38f;
+            int be = 0;
+            for (int e = 0; e < E; e++) {
+                float v = row[e];
+                int avail = (v < prev_v) || (v == prev_v && e > prev_e);
+                if (!avail) continue;
+                if (v > bv) { bv = v; be = e; }
+            }
+            irow[k] = be;
+            float w = expf(bv - mx) * inv;
+            wrow[k] = w;
+            wsum += w;
+            prev_v = bv;
+            prev_e = be;
+        }
+        if (normalize != 0 && wsum > 0.0f) {
+            float wi = 1.0f / wsum;
+            for (int k = 0; k < K; k++) wrow[k] *= wi;
+        }
+    }
+    return ACE_OK;
+}
+
 void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gdn_step", cpu_builtin_gdn_step_launch);
     ace_builtin_register("CPU", "builtin_gemv", cpu_builtin_gemv_launch);
     ace_builtin_register("CPU", "builtin_gemv_batch", cpu_builtin_gemv_batch_launch);
     ace_builtin_register("CPU", "builtin_attention", cpu_builtin_attention_launch);
+    ace_builtin_register("CPU", "builtin_topk_softmax", cpu_builtin_topk_softmax_launch);
 }

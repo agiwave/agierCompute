@@ -100,9 +100,13 @@ typedef struct {
  * 实现全部内置内核，不存在按设备查询或按设备回退的接口。
  * ============================================================================ */
 
+/* stream == NULL 表示同步语义（返回前完成）；非 NULL 为后端原生流句柄
+ * （CUstream / hipStream_t / cl_command_queue / Vulkan stream / CPU 忽略），
+ * 表示异步提交到该流，由调用方负责同步（ace_stream_sync / ace_finish）。 */
 typedef ace_error_t (*ace_builtin_launch_fn_t)(void* dev, ace_dtype_t dtype,
                                                const ace_launch_config_t* cfg,
-                                               void** args, int* sizes, int nargs);
+                                               void** args, int* sizes, int nargs,
+                                               void* stream);
 
 /* 后端注册入口（由核心导出，后端在 ace_backend_init_extra() 中调用）。 */
 ACE_API ace_error_t ace_builtin_register(const char* backend_name,

@@ -38,6 +38,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("OpenCL", "builtin_gemv", ocl_builtin_gemv_launch);
     ace_builtin_register("OpenCL", "builtin_gemv_batch", ocl_builtin_gemv_batch_launch);
     ace_builtin_register("OpenCL", "builtin_attention", ocl_builtin_attention_launch);
+    ace_builtin_register("OpenCL", "builtin_topk_softmax", ocl_builtin_topk_softmax_launch);
 }
 
 ACE_DEFINE_BACKEND(ACE_BACKEND_DEVICE_OPENCL, "OpenCL", &ocl_ops)

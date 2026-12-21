@@ -141,4 +141,170 @@ __device__ __forceinline__ void ace_attention_body(
     }
 }
 
+
+/* ============================================================================
+ * decode split-KV 路径
+ *
+ * 当 M*H 较小（decode：M=1，H 个 block 填不满 GPU）且 N 较大时，把每个
+ * (m, h) 的可见 KV 区间 [lo, hi) 切成 nsplit 段，每个 block 负责一段，
+ * grid = (M*H, nsplit)。split kernel 把各段的部分 online-softmax 状态
+ * (mx, den, acc[D]) 写入 scratch[split][bid][D + 2]（float），combine kernel
+ * （block=128，一线程一维）归约各段并写回 O。
+ *
+ * 数值上等价于单 pass：combine 用 gmax = max_s mx_s，权重 exp(mx_s - gmax)。
+ * ============================================================================ */
+
+template <typename T>
+__device__ __forceinline__ void ace_attention_split_body(
+    int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+    const T* Q, const signed char* Kq, const signed char* Vq,
+    const float* Ksc, const float* Vsc, float* scratch, int nsplit) {
+    int bid = (int)blockIdx.x;
+    int split = (int)blockIdx.y;
+    int m = bid / H;
+    int h = bid - m * H;
+    if (m >= M) return;
+
+    int ws = ACE_ATT_WARP_SIZE();
+    int lid = (int)threadIdx.x;
+    int warp = lid / ws;
+    int lane = lid - warp * ws;
+    int nwarps = (int)blockDim.x / ws;
+
+    int gq = H / Hkv;
+    int hk = h / gq;
+
+    int cur = N - M + m;
+    int lo = 0;
+    int hi = N;
+    if (causal && hi > cur + 1) hi = cur + 1;
+    if (winsz > 0) {
+        int wl = cur - winsz + 1;
+        if (wl > lo) lo = wl;
+    }
+    if (lo < 0) lo = 0;
+
+    int len = hi - lo;
+    if (len < 0) len = 0;
+    int chunk = (len + nsplit - 1) / nsplit;
+    int slo = lo + split * chunk;
+    int shi = slo + chunk;
+    if (slo > hi) slo = hi;
+    if (shi > hi) shi = hi;
+    if (shi < slo) shi = slo;
+
+    int qbase = (m * H + h) * D;
+    float qv[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int d = lane + j * ws;
+        qv[j] = (d < D) ? ace_to_f32(Q[qbase + d]) : 0.0f;
+    }
+
+    float mx = -3.402823466e+38f;
+    float den = 0.0f;
+    float acc[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) acc[j] = 0.0f;
+
+    for (int n = slo + warp; n < shi; n += nwarps) {
+        int kvbase = (n * Hkv + hk) * D;
+        float ks = Ksc[n * Hkv + hk];
+        float vs = Vsc[n * Hkv + hk];
+        float score = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int d = lane + j * ws;
+            if (d < D) score += qv[j] * (float)Kq[kvbase + d] * ks;
+        }
+        for (int off = ws >> 1; off > 0; off >>= 1)
+            score += ACE_ATT_SHFL_XOR(score, off);
+        score *= scale;
+
+        float nmx = (score > mx) ? score : mx;
+        float alpha = expf(mx - nmx);
+        float p = expf(score - nmx);
+        den = den * alpha + p;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int d = lane + j * ws;
+            if (d < D) acc[j] = acc[j] * alpha + p * ((float)Vq[kvbase + d] * vs);
+        }
+        mx = nmx;
+    }
+
+    __shared__ float sh_acc[4096];
+    __shared__ float sh_mx[32];
+    __shared__ float sh_den[32];
+    if (lane == 0) {
+        sh_mx[warp] = mx;
+        sh_den[warp] = den;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; j++) sh_acc[(warp * 4 + j) * ws + lane] = acc[j];
+    __syncthreads();
+
+    if (warp == 0) {
+        float gmax = -3.402823466e+38f;
+        for (int w = 0; w < nwarps; w++) {
+            if (sh_mx[w] > gmax) gmax = sh_mx[w];
+        }
+        float gden = 0.0f;
+        float gacc[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) gacc[j] = 0.0f;
+        for (int w = 0; w < nwarps; w++) {
+            float wgt = (sh_den[w] > 0.0f) ? expf(sh_mx[w] - gmax) : 0.0f;
+            gden += sh_den[w] * wgt;
+            #pragma unroll
+            for (int j = 0; j < 4; j++)
+                gacc[j] += sh_acc[(w * 4 + j) * ws + lane] * wgt;
+        }
+        size_t sb = ((size_t)split * (size_t)(M * H) + (size_t)bid) * (size_t)(D + 2);
+        if (lane == 0) {
+            scratch[sb + D] = gmax;
+            scratch[sb + D + 1] = gden;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int d = lane + j * ws;
+            if (d < D) scratch[sb + d] = gacc[j];
+        }
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void ace_attention_combine_body(
+    int M, int H, int D, int nsplit, const float* scratch, T* O) {
+    int bid = (int)blockIdx.x;
+    int m = bid / H;
+    if (m >= M) return;
+    int lid = (int)threadIdx.x;
+    if (lid >= D) return;
+
+    size_t stride = (size_t)(D + 2);
+    size_t base = (size_t)bid * stride;
+
+    float gmax = -3.402823466e+38f;
+    for (int s = 0; s < nsplit; s++) {
+        size_t sb = (size_t)s * (size_t)(M * H) * stride + base;
+        float mx = scratch[sb + D];
+        float den = scratch[sb + D + 1];
+        if (den > 0.0f && mx > gmax) gmax = mx;
+    }
+    float gden = 0.0f;
+    float gacc = 0.0f;
+    for (int s = 0; s < nsplit; s++) {
+        size_t sb = (size_t)s * (size_t)(M * H) * stride + base;
+        float mx = scratch[sb + D];
+        float den = scratch[sb + D + 1];
+        if (den <= 0.0f) continue;
+        float wgt = expf(mx - gmax);
+        gden += den * wgt;
+        gacc += scratch[sb + lid] * wgt;
+    }
+    float inv = (gden > 0.0f) ? (1.0f / gden) : 0.0f;
+    ace_store_f32(&O[(size_t)bid * (size_t)D + (size_t)lid], gacc * inv);
+}
+
 #endif /* ACE_ATTENTION_DEVICE_H */

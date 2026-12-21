@@ -103,20 +103,32 @@ ace_error_t ocl_finish(void* dev);
 
 ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
                                ace_launch_config_t* cfg, void** args, size_t* sizes, int n);
+/* 异步提交到指定 cl_command_queue（不 clFinish）；stream 为流队列句柄。 */
+ace_error_t ocl_kernel_launch_stream(void* dev, ace_kernel_def_t* kernel_def,
+                                     ace_launch_config_t* cfg, void** args, size_t* sizes,
+                                     int n, void* stream);
 
 /* 后端内置内核入口（opencl_builtin_kernels.c） */
 ace_error_t ocl_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
-                                        void** args, int* sizes, int nargs);
+                                        void** args, int* sizes, int nargs,
+                                        void* stream);
 ace_error_t ocl_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                     const ace_launch_config_t* cfg,
-                                    void** args, int* sizes, int nargs);
+                                    void** args, int* sizes, int nargs,
+                                    void* stream);
 ace_error_t ocl_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                           const ace_launch_config_t* cfg,
-                                          void** args, int* sizes, int nargs);
+                                          void** args, int* sizes, int nargs,
+                                          void* stream);
 ace_error_t ocl_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
-                                         void** args, int* sizes, int nargs);
+                                         void** args, int* sizes, int nargs,
+                                         void* stream);
+ace_error_t ocl_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
+                                            const ace_launch_config_t* cfg,
+                                            void** args, int* sizes, int nargs,
+                                            void* stream);
 
 #endif /* OPENCL_AVAILABLE */
 

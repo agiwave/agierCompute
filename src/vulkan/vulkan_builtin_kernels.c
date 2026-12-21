@@ -89,9 +89,24 @@ static const char* VK_BUILTIN_GDN_STEP_SERIAL_SRC =
     "    o[h * S + j] = k_from_float(ov * krsqrt((float)S)); \n"
     "} \n";
 
+/* 提交封装：Vulkan 内置路径为同步提交；若传入流，先等待流上先前工作完成
+ * （保证与流内先前操作顺序一致；无异步重叠，语义正确）。 */
+static ace_error_t vk_builtin_submit(void* dev, ace_kernel_def_t* def,
+                                     ace_launch_config_t* c,
+                                     void** args, int* sizes, int nargs, void* stream) {
+    if (stream) {
+        ace_error_t se = vk_runtime_stream_sync(stream);
+        if (se != ACE_OK) return se;
+    }
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    return vk_kernel_launch(dev, def, c, args, arg_sizes, nargs);
+}
+
 ace_error_t vk_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                        const ace_launch_config_t* cfg,
-                                       void** args, int* sizes, int nargs) {
+                                       void** args, int* sizes, int nargs,
+                                       void* stream) {
     (void)cfg;
     if (!dev || nargs != 11 || !args || !sizes) return ACE_ERROR_INVALID;
 
@@ -126,9 +141,7 @@ ace_error_t vk_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
         c = ace_launch_1d((size_t)h_v * (size_t)S, 256);
     }
 
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return vk_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 /* ----------------------------------------------------------------------------
@@ -154,7 +167,8 @@ static const char* VK_BUILTIN_GEMV_BATCH_SRC =
 
 ace_error_t vk_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                    const ace_launch_config_t* cfg,
-                                   void** args, int* sizes, int nargs) {
+                                   void** args, int* sizes, int nargs,
+                                   void* stream) {
     (void)cfg;
     if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
     int N = *(const int*)args[4];
@@ -176,20 +190,17 @@ ace_error_t vk_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
     } else {
         c = (ace_launch_config_t){{(size_t)((N + 15) / 16), 1, 1}, {256, 1, 1}, 0};
     }
-    size_t arg_sizes[32];
     void* arg_ptrs[32];
-    for (int i = 0; i < nargs; i++) {
-        arg_sizes[i] = (size_t)sizes[i];
-        arg_ptrs[i] = args[i];
-    }
+    for (int i = 0; i < nargs; i++) arg_ptrs[i] = args[i];
     /* 非 Q8_PACKED 格式内核不会访问 sc；绑定一个有效缓冲区以通过参数校验。 */
     if (sizes[2] <= 0 && !arg_ptrs[2]) arg_ptrs[2] = arg_ptrs[1];
-    return vk_kernel_launch(dev, &def, &c, arg_ptrs, arg_sizes, nargs);
+    return vk_builtin_submit(dev, &def, &c, arg_ptrs, sizes, nargs, stream);
 }
 
 ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
-                                         void** args, int* sizes, int nargs) {
+                                         void** args, int* sizes, int nargs,
+                                         void* stream) {
     (void)cfg;
     if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
     int N = *(const int*)args[3];
@@ -211,9 +222,7 @@ ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
         {256, 1, 1},
         0
     };
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return vk_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 /* ----------------------------------------------------------------------------
@@ -272,7 +281,8 @@ static const char* VK_BUILTIN_ATTENTION_SRC =
 
 ace_error_t vk_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
-                                        void** args, int* sizes, int nargs) {
+                                        void** args, int* sizes, int nargs,
+                                        void* stream) {
     (void)cfg;
     if (!dev || nargs != 14 || !args || !sizes) return ACE_ERROR_INVALID;
     int M = *(const int*)args[0];
@@ -294,9 +304,71 @@ ace_error_t vk_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     def.config = NULL;
 
     ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)H, 64);
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return vk_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
+ * 内置 MoE 路由 top-k softmax（builtin_topk_softmax）
+ *
+ * 自包含源码：一工作项处理一个 token（串行扫描 E 个专家 + K 轮 argmax）。
+ * 参数 ABI：
+ *   (int T, int E, int K, int normalize,
+ *    float* logits, int* idx, float* weights)
+ * ---------------------------------------------------------------------------- */
+
+static const char* VK_BUILTIN_TOPK_SOFTMAX_SRC =
+    "void builtin_topk_softmax(int nt, int ne, int nk, int normalize, \n"
+    "                          float* logits, int* idx, float* weights) { \n"
+    "    int t = GID; \n"
+    "    if (t >= nt) return; \n"
+    "    int base = t * ne; \n"
+    "    float mx = -1e30f; \n"
+    "    for (int e = 0; e < ne; e++) { float v = logits[base + e]; if (v > mx) mx = v; } \n"
+    "    float den = 0.0f; \n"
+    "    for (int e = 0; e < ne; e++) den += kexp(logits[base + e] - mx); \n"
+    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n"
+    "    float prev_v = 1e30f; int prev_e = -1; \n"
+    "    float wsum = 0.0f; \n"
+    "    for (int k = 0; k < nk; k++) { \n"
+    "        float bv = -1e30f; int be = 0; \n"
+    "        for (int e = 0; e < ne; e++) { \n"
+    "            float v = logits[base + e]; \n"
+    "            if (!(v < prev_v || (v == prev_v && e > prev_e))) continue; \n"
+    "            if (v > bv) { bv = v; be = e; } \n"
+    "        } \n"
+    "        idx[t * nk + k] = be; \n"
+    "        float w = kexp(bv - mx) * inv; \n"
+    "        weights[t * nk + k] = w; \n"
+    "        wsum += w; \n"
+    "        prev_v = bv; prev_e = be; \n"
+    "    } \n"
+    "    if (normalize != 0 && wsum > 0.0f) { \n"
+    "        float wi = 1.0f / wsum; \n"
+    "        for (int k = 0; k < nk; k++) weights[t * nk + k] *= wi; \n"
+    "    } \n"
+    "} \n";
+
+ace_error_t vk_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
+                                           const ace_launch_config_t* cfg,
+                                           void** args, int* sizes, int nargs,
+                                           void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int E = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    if (T <= 0 || E <= 0 || K <= 0 || K > E) return ACE_ERROR_INVALID;
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -3006;
+    def.name = "builtin_topk_softmax";
+    def.src = VK_BUILTIN_TOPK_SOFTMAX_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)T, 64);
+    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 #endif /* VULKAN_AVAILABLE */

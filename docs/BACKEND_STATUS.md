@@ -296,7 +296,26 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.3 (最新)
+### v1.8.4 (最新)
+- ✅ 内置内核异步执行与 stream 支持：内置启动回调增加 `void* stream`（`NULL` 同步，
+  非空后端原生流）；`ace_kernel_invoke_async` 支持 builtin 分发；新增 `ACE_INVOKE_ASYNC`
+  与 `ace_builtin_{gdn_step,gemv,gemv_batch,attention,topk_softmax}_async`。CUDA/HIP
+  真正异步入队（非空 stream 不 `cuCtxSynchronize`/`hipDeviceSynchronize`），OpenCL 入队
+  流队列不 `clFinish`，Vulkan 先同步流内先前工作再提交，CPU 同步语义。
+- ✅ decode split-KV 注意力（CUDA/HIP）：`M*H < 64 && N >= 256` 时按每片 256 token
+  （最多 16 片）拆分 KV，split 内核写部分 `(max, den, acc)` 到 scratch，combine 内核
+  合并；新增 `ace_attention_split_body` / `ace_attention_combine_body` 与 6 个静态入口。
+  `bench_attention HIP` decode FLOAT32 0.270→0.094 ms（约 2.9x）。
+- ✅ 新增内置内核 `builtin_topk_softmax`（MoE 路由）：ABI `(T, E, K, normalize,
+  logits, idx, weights)`，数值稳定 softmax + top-K（同分小下标优先）+ 可选 top-K 内
+  归一化；CUDA/HIP 静态编译（`src/moe_device.h`，一 block 一 token，block=128），
+  CPU 等价模拟，OpenCL/Vulkan 自包含源码（一工作项一 token）。使用端
+  `ace_builtin_topk_softmax(...)` 或 `ACE_INVOKE(dev, builtin_topk_softmax, ...)`。
+- ✅ 修复 Vulkan `vk_stream_destroy` 对未提交 fence 的无限等待（仅 `in_use` 时等待）。
+- ✅ 验证：`ctest` 22/22 通过；新增 `MoE_TopK_Test`（64/64）与 `Async_Stream_Test`
+  （8/8）；`ACE_DEBUG_KERNEL=1` 确认 CUDA/HIP topk 走静态 fatbin/hsaco。
+
+### v1.8.3
 - ✅ 新增内置内核 `builtin_attention`（GQA + int8 KV cache 注意力）：
   `ace_builtin_attention(dev, dtype, M, N, H, Hkv, D, scale, causal, winsz,
   Q, Kq, Vq, Ksc, Vsc, O)` 或 `ACE_INVOKE(dev, builtin_attention, ...)`。

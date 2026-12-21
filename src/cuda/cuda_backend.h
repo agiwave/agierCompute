@@ -93,16 +93,24 @@ ace_error_t cuda_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
 /* 后端内置内核入口（由 core 的 builtin 注册表调用） */
 ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
-                                         void** args, int* sizes, int nargs);
+                                         void** args, int* sizes, int nargs,
+                                         void* stream);
 ace_error_t cuda_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                      const ace_launch_config_t* cfg,
-                                     void** args, int* sizes, int nargs);
+                                     void** args, int* sizes, int nargs,
+                                         void* stream);
 ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                            const ace_launch_config_t* cfg,
-                                           void** args, int* sizes, int nargs);
+                                           void** args, int* sizes, int nargs,
+                                         void* stream);
 ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                           const ace_launch_config_t* cfg,
-                                          void** args, int* sizes, int nargs);
+                                          void** args, int* sizes, int nargs,
+                                         void* stream);
+ace_error_t cuda_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
+                                             const ace_launch_config_t* cfg,
+                                             void** args, int* sizes, int nargs,
+                                             void* stream);
 ace_error_t cuda_kernel_launch_async(void* dev, ace_kernel_def_t* kernel_def,
                                       ace_launch_config_t* cfg, void** args, size_t* sizes,
                                       int n, void* stream);

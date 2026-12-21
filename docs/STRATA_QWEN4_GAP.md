@@ -493,3 +493,45 @@ D=16/64/128、inline 封装与 `ACE_INVOKE` × 8 设备 × 3 dtype）；`ACE_DEB
    分块递推，切碎长 prefill 的 token 串行链）、ab gate 与 out_norm 融合、
    launch bounds/寄存器上限与 wave32/64 自适应。
 6. **每内核编译控制**：launch bounds/寄存器上限，避免 GDN 类内核 spill。
+
+## 3.10 内置内核异步/流、decode split-KV 与 MoE 路由 `builtin_topk_softmax`（v1.8.4）
+
+**异步执行与 stream**：后端内置启动回调签名扩展为 `(dev, dtype, cfg, args, sizes,
+nargs, void* stream)`；`stream == NULL` 为同步语义，非空为后端原生流句柄（CUstream /
+hipStream_t / cl_command_queue / Vulkan stream / CPU 忽略）。`ace_kernel_invoke_async`
+先尝试 builtin 分发，否则走后端 `kernel_launch_async`；新增 `ACE_INVOKE_ASYNC(dev,
+kernel_name, dtype, n, stream, ...)` 与 5 个 `ace_builtin_*_async` inline 封装。
+CUDA/HIP 非空 stream 时直接入队不等待（调用方 `ace_stream_sync` 同步），OpenCL 入队到
+流队列不 `clFinish`，Vulkan 先等待流内先前工作再同步提交以保持顺序，CPU 同步执行。
+
+**decode split-KV 注意力**：CUDA/HIP 静态路径在 `M*H < 64 && N >= 256` 时启用，
+每片 256 token、最多 16 片：`builtin_attention_split_{f32,f16,bf16}` 以 grid
+`(M*H, nsplit)` 计算每片可见 KV 的部分 `(max, den, acc[D])` 写入 scratch，
+`builtin_attention_combine_{f32,f16,bf16}` 以 grid `M*H` 合并输出；scratch 按设备
+按需分配缓存，分配失败自动回退单 pass。`bench_attention HIP` decode FLOAT32
+0.270→0.094 ms（约 2.9x），prefill/window 不变；`LLM_Kernel_Test` 新增 N=512/1024
+长序列 decode 用例。
+
+**MoE 路由 `builtin_topk_softmax`**：
+
+```cpp
+ace_builtin_topk_softmax(dev, T, E, K, normalize, logits, idx, weights);
+// 或 ACE_INVOKE(dev, builtin_topk_softmax, ACE_DTYPE_FLOAT32, (size_t)T,
+//               T, E, K, normalize, logits, idx, weights);
+```
+
+- ABI：`(int T, int E, int K, int normalize, float* logits, int* idx, float* weights)`；
+  `logits[T, E]`（float）→ `idx[T, K]`（int）+ `weights[T, K]`（float）。
+- 语义：每 token 对 E 个 logits 做数值稳定 softmax；取 top-K（分数降序，同分时较小
+  专家下标优先）；`normalize != 0` 时在 top-K 内重新归一化使权重和为 1。
+- CUDA/HIP：`src/moe_device.h` 共享设备实现，一 block 一 token、block=128，
+  块内 max/sum 归约 + K 轮块内 argmax（排除已选 `(value, index)`）；构建期 nvcc
+  fatbin / hipcc hsaco 嵌入后端库，无编译器时回退后端自有源码。
+- CPU：`cpu_builtin_kernels.c` 等价模拟；OpenCL/Vulkan：自包含源码（一工作项一
+  token，`def.id = -2006 / -3006`）。
+- 验证：`MoE_TopK_Test` 覆盖 `(T,E,K)` = (1,8,1)/(4,16,4)/(8,64,8)/(3,256,32)、
+  normalize 0/1、tie（含全同分 token）、K==E 与 `ACE_INVOKE` 路径，8 设备共 64/64；
+  `Async_Stream_Test` 在 stream 上异步提交 topk/gemv/attention 并校验，8/8。
+
+**Vulkan 流销毁修复**：`vk_stream_destroy` 原先无条件 `vkWaitForFences`，流上从未
+提交过工作时 fence 未触发会永久阻塞；改为仅 `in_use` 时等待。

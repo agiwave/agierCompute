@@ -727,7 +727,7 @@ static int run_attention_gqa_i8(ace_device_t dev, const llm_cfg_t* cfg,
         if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
         for (int h = 0; h < H && !failed; h++) {
             int hk = h / gq;
-            float scores[64]; /* N <= 64 */
+            float scores[1024]; /* N <= 1024 */
             float mx = -1e30f;
             for (int n = lo; n < hi; n++) {
                 float s = 0.0f;
@@ -1151,6 +1151,12 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     rc = run_attention_gqa_i8(dev, cfg, 1, 24, 4, 2, 64, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention_gqa_i8(dev, cfg, 2, 20, 4, 1, 128, 1, 0, 2);
+    if (rc != ACE_TEST_PASS) return rc;
+    /* 长序列 decode：CUDA/HIP 走 split-KV 多 block 归约路径（M*H<64 且 N>=256），
+     * 其余后端为等价单 pass；结果应与 host 参考一致。 */
+    rc = run_attention_gqa_i8(dev, cfg, 1, 512, 4, 2, 64, 1, 0, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 1, 1024, 4, 2, 128, 1, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
 
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */

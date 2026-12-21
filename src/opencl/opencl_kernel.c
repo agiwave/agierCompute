@@ -158,4 +158,29 @@ ace_error_t ocl_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
     return (cerr == CL_SUCCESS) ? ACE_OK : ACE_ERROR_LAUNCH;
 }
 
+/* 异步提交到指定流队列（stream 为 cl_command_queue，不 clFinish）。
+ * 供内置内核的 stream 路径复用，与 ocl_kernel_launch 共用编译/参数缓存。 */
+ace_error_t ocl_kernel_launch_stream(void* dev, ace_kernel_def_t* kernel_def,
+                                     ace_launch_config_t* cfg, void** args, size_t* sizes,
+                                     int n, void* stream) {
+    ocl_device_t* d = (ocl_device_t*)dev;
+    if (!d || !stream) return ACE_ERROR_INVALID;
+
+    cl_kernel k = NULL;
+    ace_error_t err = ocl_prepare_kernel(d, kernel_def, args, sizes, n, &k);
+    if (err != ACE_OK) return err;
+
+    size_t global[3] = {
+        (size_t)cfg->grid[0] * (size_t)cfg->block[0],
+        (size_t)cfg->grid[1] * (size_t)cfg->block[1],
+        (size_t)cfg->grid[2] * (size_t)cfg->block[2]
+    };
+    size_t local[3] = { (size_t)cfg->block[0], (size_t)cfg->block[1],
+                        (size_t)cfg->block[2] };
+
+    cl_int cerr = clEnqueueNDRangeKernel((cl_command_queue)stream, k, 3, NULL,
+                                         global, local, 0, NULL, NULL);
+    return (cerr == CL_SUCCESS) ? ACE_OK : ACE_ERROR_LAUNCH;
+}
+
 #endif /* OPENCL_AVAILABLE */

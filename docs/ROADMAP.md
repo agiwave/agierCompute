@@ -2,6 +2,37 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.8.4）
+
+- 内置内核异步执行与 stream 支持：
+  - 后端内置启动回调签名增加 `void* stream`（`NULL` 为同步语义，非空为后端原生流句柄）；
+    `ace_kernel_invoke_async` 支持 builtin 分发；新增 `ACE_INVOKE_ASYNC` 宏与
+    `ace_builtin_{gdn_step,gemv,gemv_batch,attention,topk_softmax}_async` inline 封装。
+  - CUDA/HIP：非空 stream 直接 `cuLaunchKernel` / `hipModuleLaunchKernel` 入队，不同步
+    （真正异步重叠）；OpenCL：`ocl_kernel_launch_stream` 入队到流队列不 `clFinish`；
+    Vulkan：先等待流内先前工作再同步提交（顺序一致）；CPU：同步语义。
+- decode split-KV 注意力（CUDA/HIP 静态路径）：当 `M*H < 64 && N >= 256` 时按每片
+  256 token、最多 16 片拆分 KV，`builtin_attention_split_*` 将部分 `(max, den, acc)`
+  写入 scratch，再由 `builtin_attention_combine_*` 合并；设备模板新增
+  `ace_attention_split_body` / `ace_attention_combine_body` 与 6 个静态入口。
+  `bench_attention HIP` decode FLOAT32 0.270→0.094 ms（约 2.9x）；新增 N=512/1024
+  长序列 decode 测试。
+- 新增内置内核 `builtin_topk_softmax`（MoE 路由 top-k softmax）：
+  - 参数 ABI：`(int T, int E, int K, int normalize, float* logits, int* idx,
+    float* weights)`；每 token 一行 `logits[T,E]` → `idx[T,K]`（降序，同分小下标优先）
+    + `weights[T,K]`（数值稳定 softmax 概率；`normalize != 0` 时在 top-K 内重新归一化）。
+  - 使用端：`ace_builtin_topk_softmax(dev, T, E, K, normalize, logits, idx, weights)`
+    或 `ACE_INVOKE(dev, builtin_topk_softmax, ACE_DTYPE_FLOAT32, (size_t)T, ...)`。
+  - CUDA/HIP：构建期静态编译 `builtin_topk_softmax`（`src/moe_device.h`，一 block 一
+    token、block=128、块内归约 + K 轮 argmax；nvcc fatbin / hipcc hsaco），无
+    nvcc/hipcc 时回退后端自有源码；CPU 等价模拟；OpenCL/Vulkan 自包含源码
+    （一工作项一 token）。
+  - 修复 Vulkan `vk_stream_destroy` 在流未提交过工作时无条件等待未触发 fence 的
+    挂起问题（仅 `in_use` 时等待）。
+- 验证：`ctest` 22/22 通过；新增 `MoE_TopK_Test`（8 组形状/normalize/tie/ACE_INVOKE
+  × 8 设备，64/64）与 `Async_Stream_Test`（topk/gemv/attention 异步提交与同步，8/8）；
+  `ACE_DEBUG_KERNEL=1` 确认 CUDA/HIP `builtin_topk_softmax` 走静态 fatbin/hsaco。
+
 ## 已完成（v1.8.3）
 
 - 新增内置内核 `builtin_attention`（GQA + int8 KV cache 注意力，Qwen4 decode/prefill 热点）：

@@ -22,6 +22,18 @@
  * 参数 ABI 与 ACE_KERNEL(builtin_gdn_step, ...) 完全一致：
  *   S, h_k, h_v, pair_mode, q, k, v, gate, beta, state, o
  */
+/* 回退路径提交：stream == NULL 同步（保持 ace_kernel_invoke 语义），
+ * stream != NULL 异步提交到流（调用方负责同步）。 */
+static ace_error_t cuda_builtin_submit(void* dev, ace_kernel_def_t* def,
+                                       ace_launch_config_t* c,
+                                       void** args, int* sizes, int nargs, void* stream) {
+    size_t arg_sizes[32];
+    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
+    if (stream)
+        return cuda_kernel_launch_async(dev, def, c, args, arg_sizes, nargs, stream);
+    return cuda_kernel_launch(dev, def, c, args, arg_sizes, nargs);
+}
+
 static const char* CUDA_BUILTIN_GDN_STEP_SRC =
     "void builtin_gdn_step(int S, int h_k, int h_v, int pair_mode, \n"
     "                      T* q, T* k, T* v, \n"
@@ -138,7 +150,8 @@ static CUfunction cuda_static_gdn_func(void* dev, ace_dtype_t dtype) {
 
 ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
-                                         void** args, int* sizes, int nargs) {
+                                         void** args, int* sizes, int nargs,
+                                         void* stream) {
     (void)cfg;
     if (!dev || nargs != 11 || !args || !sizes) return ACE_ERROR_INVALID;
 
@@ -166,11 +179,13 @@ ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
         }
         CUresult r = cuLaunchKernel(fn,
             (unsigned int)h_v, (unsigned int)((S + 31) / 32), 1,
-            32, 8, 1, 0, CU_STREAM_LEGACY, kargs, NULL);
+            32, 8, 1, 0,
+            stream ? (CUstream)stream : CU_STREAM_LEGACY, kargs, NULL);
         if (r != CUDA_SUCCESS) {
             printf("[CUDA] static builtin cuLaunchKernel failed: %d\n", r);
             return ACE_ERROR_LAUNCH;
         }
+        if (stream) return ACE_OK;   /* 异步：调用方同步流 */
         return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
     }
 #endif
@@ -189,9 +204,7 @@ ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
         {32, 4, 1},                 /* 4 warps = 4 columns / block, 32 lanes/col */
         0
     };
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 /* ----------------------------------------------------------------------------
@@ -269,7 +282,7 @@ static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch)
 
 static ace_error_t cuda_static_launch_gemv(CUfunction fn, int N, int K, int fmt,
                                            void** args, int* sizes, int nargs,
-                                           int is_batch) {
+                                           int is_batch, void* stream) {
     (void)is_batch;
     (void)K;
     void* kargs[32];
@@ -290,18 +303,21 @@ static ace_error_t cuda_static_launch_gemv(CUfunction fn, int N, int K, int fmt,
         int rows_per_block = (256 / 32) * 4;  /* CUDA wave32：每 block 32 行 */
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
     }
-    CUresult r = cuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, CU_STREAM_LEGACY,
+    CUresult r = cuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0,
+                                stream ? (CUstream)stream : CU_STREAM_LEGACY,
                                 kargs, NULL);
     if (r != CUDA_SUCCESS) {
         printf("[CUDA] static builtin GEMV cuLaunchKernel failed: %d\n", r);
         return ACE_ERROR_LAUNCH;
     }
+    if (stream) return ACE_OK;   /* 异步：调用方同步流 */
     return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
 }
 
 ace_error_t cuda_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                      const ace_launch_config_t* cfg,
-                                     void** args, int* sizes, int nargs) {
+                                     void** args, int* sizes, int nargs,
+                                     void* stream) {
     (void)cfg;
     if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
     int N = *(const int*)args[4];
@@ -314,7 +330,7 @@ ace_error_t cuda_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 
 #ifdef ACE_CUDA_STATIC_BUILTIN
     CUfunction fn = cuda_static_gemv_func(dev, dtype, 0);
-    if (fn) return cuda_static_launch_gemv(fn, N, K, fmt, args, sizes, nargs, 0);
+    if (fn) return cuda_static_launch_gemv(fn, N, K, fmt, args, sizes, nargs, 0, stream);
 #endif
 
     ace_kernel_def_t def;
@@ -331,14 +347,13 @@ ace_error_t cuda_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
     } else {
         c = (ace_launch_config_t){{(size_t)((N + 15) / 16), 1, 1}, {256, 1, 1}, 0};
     }
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                            const ace_launch_config_t* cfg,
-                                           void** args, int* sizes, int nargs) {
+                                           void** args, int* sizes, int nargs,
+                                           void* stream) {
     (void)cfg;
     if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
     int N = *(const int*)args[3];
@@ -352,7 +367,7 @@ ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
 
 #ifdef ACE_CUDA_STATIC_BUILTIN
     CUfunction fn = cuda_static_gemv_func(dev, dtype, 1);
-    if (fn) return cuda_static_launch_gemv(fn, N, K, fmt, args, sizes, nargs, 1);
+    if (fn) return cuda_static_launch_gemv(fn, N, K, fmt, args, sizes, nargs, 1, stream);
 #endif
 
     ace_kernel_def_t def;
@@ -368,9 +383,7 @@ ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
         {256, 1, 1},
         0
     };
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 /* ----------------------------------------------------------------------------
@@ -436,40 +449,56 @@ typedef struct {
     void* dev;
     CUmodule module;
     CUfunction fn[3];
+    CUfunction split[3];
+    CUfunction combine[3];
+    CUdeviceptr scratch;
+    size_t scratch_bytes;
 } cuda_static_attn_t;
 
 #define MAX_CUDA_STATIC_ATTN_DEVS 16
 static cuda_static_attn_t g_cuda_static_attn[MAX_CUDA_STATIC_ATTN_DEVS];
 static int g_cuda_static_attn_count = 0;
 
-static CUfunction cuda_static_attn_func(void* dev, ace_dtype_t dtype) {
-    int slot = cuda_dtype_slot(dtype);
-    if (slot < 0) return NULL;
-    cuda_static_attn_t* e = NULL;
+static cuda_static_attn_t* cuda_static_attn_entry(void* dev) {
     for (int i = 0; i < g_cuda_static_attn_count; i++) {
-        if (g_cuda_static_attn[i].dev == dev) { e = &g_cuda_static_attn[i]; break; }
+        if (g_cuda_static_attn[i].dev == dev) return &g_cuda_static_attn[i];
     }
-    if (!e) {
-        if (g_cuda_static_attn_count >= MAX_CUDA_STATIC_ATTN_DEVS) return NULL;
-        e = &g_cuda_static_attn[g_cuda_static_attn_count];
-        memset(e, 0, sizeof(*e));
-        if (cuModuleLoadData(&e->module, g_cuda_builtin_attention_fatbin) != CUDA_SUCCESS) {
-            printf("[CUDA] static builtin attention module load failed\n");
-            return NULL;
-        }
-        cuModuleGetFunction(&e->fn[0], e->module, "builtin_attention_f32");
-        cuModuleGetFunction(&e->fn[1], e->module, "builtin_attention_f16");
-        cuModuleGetFunction(&e->fn[2], e->module, "builtin_attention_bf16");
-        e->dev = dev;
-        g_cuda_static_attn_count++;
+    if (g_cuda_static_attn_count >= MAX_CUDA_STATIC_ATTN_DEVS) return NULL;
+    cuda_static_attn_t* e = &g_cuda_static_attn[g_cuda_static_attn_count];
+    memset(e, 0, sizeof(*e));
+    if (cuModuleLoadData(&e->module, g_cuda_builtin_attention_fatbin) != CUDA_SUCCESS) {
+        printf("[CUDA] static builtin attention module load failed\n");
+        return NULL;
     }
-    return e->fn[slot];
+    cuModuleGetFunction(&e->fn[0], e->module, "builtin_attention_f32");
+    cuModuleGetFunction(&e->fn[1], e->module, "builtin_attention_f16");
+    cuModuleGetFunction(&e->fn[2], e->module, "builtin_attention_bf16");
+    cuModuleGetFunction(&e->split[0], e->module, "builtin_attention_split_f32");
+    cuModuleGetFunction(&e->split[1], e->module, "builtin_attention_split_f16");
+    cuModuleGetFunction(&e->split[2], e->module, "builtin_attention_split_bf16");
+    cuModuleGetFunction(&e->combine[0], e->module, "builtin_attention_combine_f32");
+    cuModuleGetFunction(&e->combine[1], e->module, "builtin_attention_combine_f16");
+    cuModuleGetFunction(&e->combine[2], e->module, "builtin_attention_combine_bf16");
+    e->dev = dev;
+    g_cuda_static_attn_count++;
+    return e;
 }
 #endif /* ACE_CUDA_STATIC_BUILTIN */
 
+/* decode 低并行度时按 KV 切分：M*H < 64 且 N >= 256，每片约 256 token，
+ * 最多 16 片（填满 GPU 同时控制 scratch 大小与 combine 开销）。 */
+static int cuda_attn_split_count(int M, int N, int H) {
+    if (M * H >= 64 || N < 256) return 1;
+    int ns = (N + 255) / 256;
+    if (ns > 16) ns = 16;
+    if (ns < 1) ns = 1;
+    return ns;
+}
+
 ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                           const ace_launch_config_t* cfg,
-                                          void** args, int* sizes, int nargs) {
+                                          void** args, int* sizes, int nargs,
+                                          void* stream) {
     (void)cfg;
     if (!dev || nargs != 14 || !args || !sizes) return ACE_ERROR_INVALID;
     int M = *(const int*)args[0];
@@ -486,8 +515,29 @@ ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     cuCtxSetCurrent(d->context);
 
 #ifdef ACE_CUDA_STATIC_BUILTIN
-    CUfunction fn = cuda_static_attn_func(dev, dtype);
-    if (fn) {
+    int slot = cuda_dtype_slot(dtype);
+    cuda_static_attn_t* e = (slot >= 0) ? cuda_static_attn_entry(dev) : NULL;
+    if (e && e->fn[slot]) {
+        CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
+        int nsplit = cuda_attn_split_count(M, N, H);
+        if (nsplit > 1 && e->split[slot] && e->combine[slot]) {
+            size_t need = (size_t)nsplit * (size_t)M * (size_t)H *
+                          (size_t)(D + 2) * sizeof(float);
+            if (e->scratch_bytes < need) {
+                if (e->scratch) cuMemFree(e->scratch);
+                e->scratch = 0;
+                e->scratch_bytes = 0;
+                if (cuMemAlloc(&e->scratch, need) != CUDA_SUCCESS) {
+                    printf("[CUDA] attention scratch alloc failed, fallback single-pass\n");
+                    nsplit = 1;
+                } else {
+                    e->scratch_bytes = need;
+                }
+            }
+        } else {
+            nsplit = 1;
+        }
+
         void* kargs[32];
         CUdeviceptr ptrs[32];
         for (int i = 0; i < nargs; i++) {
@@ -499,13 +549,41 @@ ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                 kargs[i] = args[i];
             }
         }
-        CUresult r = cuLaunchKernel(fn,
+
+        if (nsplit > 1) {
+            CUdeviceptr scratch = e->scratch;
+            /* split 内核参数：前 13 个与原 ABI 相同（到 Vsc），随后 scratch、nsplit */
+            kargs[13] = &scratch;         /* float* scratch（替换 O） */
+            kargs[14] = &nsplit;          /* int nsplit */
+            CUresult r = cuLaunchKernel(e->split[slot],
+                (unsigned int)(M * H), (unsigned int)nsplit, 1,
+                1024, 1, 1, 0, s, kargs, NULL);
+            if (r != CUDA_SUCCESS) {
+                printf("[CUDA] static builtin attention split launch failed: %d\n", r);
+                return ACE_ERROR_LAUNCH;
+            }
+            int cM = M, cH = H, cD = D, cns = nsplit;
+            CUdeviceptr o_ptr = ptrs[13];
+            void* cargs[6] = {&cM, &cH, &cD, &cns, &scratch, &o_ptr};
+            r = cuLaunchKernel(e->combine[slot],
+                (unsigned int)(M * H), 1, 1,
+                128, 1, 1, 0, s, cargs, NULL);
+            if (r != CUDA_SUCCESS) {
+                printf("[CUDA] static builtin attention combine launch failed: %d\n", r);
+                return ACE_ERROR_LAUNCH;
+            }
+            if (stream) return ACE_OK;
+            return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
+        }
+
+        CUresult r = cuLaunchKernel(e->fn[slot],
             (unsigned int)(M * H), 1, 1,
-            1024, 1, 1, 0, CU_STREAM_LEGACY, kargs, NULL);
+            1024, 1, 1, 0, s, kargs, NULL);
         if (r != CUDA_SUCCESS) {
             printf("[CUDA] static builtin attention cuLaunchKernel failed: %d\n", r);
             return ACE_ERROR_LAUNCH;
         }
+        if (stream) return ACE_OK;   /* 异步：调用方同步流 */
         return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
     }
 #endif
@@ -519,9 +597,134 @@ ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     def.config = NULL;
 
     ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)H, 64);
-    size_t arg_sizes[32];
-    for (int i = 0; i < nargs; i++) arg_sizes[i] = (size_t)sizes[i];
-    return cuda_kernel_launch(dev, &def, &c, args, arg_sizes, nargs);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
+ * 内置 MoE 路由 top-k softmax（builtin_topk_softmax）
+ *
+ * 参数 ABI：(int T, int E, int K, int normalize, float* logits, int* idx, float* weights)
+ * 首选构建期 nvcc 静态编译 fatbin（一 block 一 token，block=128，块内归约 +
+ * K 轮 argmax）；回退 NVRTC 源码为一工作项一 token 的串行实现。
+ * ---------------------------------------------------------------------------- */
+
+static const char* CUDA_BUILTIN_TOPK_SOFTMAX_SRC =
+    "void builtin_topk_softmax(int nt, int ne, int nk, int normalize, \n"
+    "                          float* logits, int* idx, float* weights) { \n"
+    "    int t = GID; \n"
+    "    if (t >= nt) return; \n"
+    "    int base = t * ne; \n"
+    "    float mx = -1e30f; \n"
+    "    for (int e = 0; e < ne; e++) { float v = logits[base + e]; if (v > mx) mx = v; } \n"
+    "    float den = 0.0f; \n"
+    "    for (int e = 0; e < ne; e++) den += kexp(logits[base + e] - mx); \n"
+    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n"
+    "    float prev_v = 1e30f; int prev_e = -1; \n"
+    "    float wsum = 0.0f; \n"
+    "    for (int k = 0; k < nk; k++) { \n"
+    "        float bv = -1e30f; int be = 0; \n"
+    "        for (int e = 0; e < ne; e++) { \n"
+    "            float v = logits[base + e]; \n"
+    "            if (!(v < prev_v || (v == prev_v && e > prev_e))) continue; \n"
+    "            if (v > bv) { bv = v; be = e; } \n"
+    "        } \n"
+    "        idx[t * nk + k] = be; \n"
+    "        float w = kexp(bv - mx) * inv; \n"
+    "        weights[t * nk + k] = w; \n"
+    "        wsum += w; \n"
+    "        prev_v = bv; prev_e = be; \n"
+    "    } \n"
+    "    if (normalize != 0 && wsum > 0.0f) { \n"
+    "        float wi = 1.0f / wsum; \n"
+    "        for (int k = 0; k < nk; k++) weights[t * nk + k] *= wi; \n"
+    "    } \n"
+    "} \n";
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+#include "cuda_builtin_moe_fatbin.h"
+
+typedef struct {
+    void* dev;
+    CUmodule module;
+    CUfunction fn;
+} cuda_static_moe_t;
+
+#define MAX_CUDA_STATIC_MOE_DEVS 16
+static cuda_static_moe_t g_cuda_static_moe[MAX_CUDA_STATIC_MOE_DEVS];
+static int g_cuda_static_moe_count = 0;
+
+static CUfunction cuda_static_moe_func(void* dev) {
+    for (int i = 0; i < g_cuda_static_moe_count; i++) {
+        if (g_cuda_static_moe[i].dev == dev) return g_cuda_static_moe[i].fn;
+    }
+    if (g_cuda_static_moe_count >= MAX_CUDA_STATIC_MOE_DEVS) return NULL;
+    cuda_static_moe_t* e = &g_cuda_static_moe[g_cuda_static_moe_count];
+    memset(e, 0, sizeof(*e));
+    if (cuModuleLoadData(&e->module, g_cuda_builtin_moe_fatbin) != CUDA_SUCCESS) {
+        printf("[CUDA] static builtin MoE module load failed\n");
+        return NULL;
+    }
+    if (cuModuleGetFunction(&e->fn, e->module, "builtin_topk_softmax") != CUDA_SUCCESS) {
+        printf("[CUDA] static builtin MoE symbol not found\n");
+        return NULL;
+    }
+    e->dev = dev;
+    g_cuda_static_moe_count++;
+    return e->fn;
+}
+#endif /* ACE_CUDA_STATIC_BUILTIN */
+
+ace_error_t cuda_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
+                                             const ace_launch_config_t* cfg,
+                                             void** args, int* sizes, int nargs,
+                                             void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int T = *(const int*)args[0];
+    int E = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    if (T <= 0 || E <= 0 || K <= 0 || K > E) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    CUfunction fn = cuda_static_moe_func(dev);
+    if (fn) {
+        void* kargs[16];
+        CUdeviceptr ptrs[16];
+        for (int i = 0; i < nargs; i++) {
+            if (sizes[i] <= 0) {
+                cuda_buffer_t* buf = (cuda_buffer_t*)args[i];
+                ptrs[i] = buf ? buf->ptr : 0;
+                kargs[i] = &ptrs[i];
+            } else {
+                kargs[i] = args[i];
+            }
+        }
+        CUresult r = cuLaunchKernel(fn,
+            (unsigned int)T, 1, 1,
+            128, 1, 1, 0,
+            stream ? (CUstream)stream : CU_STREAM_LEGACY, kargs, NULL);
+        if (r != CUDA_SUCCESS) {
+            printf("[CUDA] static builtin topk_softmax cuLaunchKernel failed: %d\n", r);
+            return ACE_ERROR_LAUNCH;
+        }
+        if (stream) return ACE_OK;   /* 异步：调用方同步流 */
+        return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
+    }
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1005;
+    def.name = "builtin_topk_softmax";
+    def.src = CUDA_BUILTIN_TOPK_SOFTMAX_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)T, 128);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 #endif /* CUDA_AVAILABLE */

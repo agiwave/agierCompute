@@ -119,8 +119,11 @@ static ace_error_t vk_stream_create(void* dev, void** stream) {
 static void vk_stream_destroy(void* stream) {
     vk_stream_t* s = (vk_stream_t*)stream;
     if (!s) return;
-    /* Wait for outstanding work before destroying pool/fence. */
-    vkWaitForFences(s->dev->device, 1, &s->fence, VK_TRUE, UINT64_MAX);
+    /* Wait for outstanding work before destroying pool/fence. Fence 初始未提交，
+     * 只有流上确有已提交工作时才等待（否则会永久阻塞）。 */
+    if (s->in_use) {
+        vkWaitForFences(s->dev->device, 1, &s->fence, VK_TRUE, UINT64_MAX);
+    }
     vkDestroyFence(s->dev->device, s->fence, NULL);
     vkFreeCommandBuffers(s->dev->device, s->pool, 1, &s->cmd);
     vkDestroyCommandPool(s->dev->device, s->pool, NULL);
@@ -170,6 +173,11 @@ static ace_error_t vk_stream_begin_record(vk_stream_t* s) {
     };
     return (vkBeginCommandBuffer(s->cmd, &bi) == VK_SUCCESS)
                ? ACE_OK : ACE_ERROR_LAUNCH;
+}
+
+/* 供内置内核同步路径使用：若调用方传入流，先等待流上先前工作完成。 */
+ace_error_t vk_runtime_stream_sync(void* stream) {
+    return vk_stream_sync(stream);
 }
 
 static const ace_stream_ops_t g_vk_stream_ops = {

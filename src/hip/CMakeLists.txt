@@ -175,6 +175,31 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
             VERBATIM
         )
         target_sources(ace_be_hip PRIVATE "${HIP_ATTN_HEADER}")
+
+        # 内置 MoE 路由 top-k softmax（builtin_topk_softmax）：静态编译为 hsaco。
+        set(HIP_MOE_HSACO "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_moe.hsaco")
+        set(HIP_MOE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_moe_hsaco.h")
+        add_custom_command(
+            OUTPUT "${HIP_MOE_HEADER}"
+            COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
+                --offload-arch=gfx906
+                --offload-arch=gfx908
+                --offload-arch=gfx90a
+                -o "${HIP_MOE_HSACO}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_moe.cpp"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${HIP_MOE_HSACO}"
+                "-DOUTPUT=${HIP_MOE_HEADER}"
+                "-DSYMBOL=g_hip_builtin_moe_hsaco"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_moe.cpp"
+                "${PROJECT_SOURCE_DIR}/src/moe_device.h"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling HIP builtin MoE kernel (hsaco)"
+            VERBATIM
+        )
+        target_sources(ace_be_hip PRIVATE "${HIP_MOE_HEADER}")
     else()
         message(STATUS "hipcc not found - HIP builtin kernels use HIPRTC source path")
     endif()
