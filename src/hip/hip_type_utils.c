@@ -97,8 +97,14 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
 
     size_t body_len = body_end - body_start - 1;
 
-    size_t total_len = strlen(name) + body_len + 24576 +
-                       strlen(type->headers) + strlen(type->k_zero) + 8192;
+    size_t total_len = strlen(name) + body_len + 4096 +
+                       strlen(type->headers) + strlen(type->k_zero) +
+                       strlen(type->k_one) + strlen(type->k_neg_one) +
+                       strlen(type->name) + strlen(HIP_ATOMIC_PREFIX) +
+                       strlen(HIP_WAVE_PREFIX) + strlen(HIP_GEMM_PREFIX) +
+                       strlen((dtype == ACE_DTYPE_FLOAT16) ? ACE_GEMM_DSL_HIP_F16 : ACE_GEMM_DSL_GPU) +
+                       strlen(ACE_GEMV_Q8_DSL_C) + strlen(ACE_GEMV_Q4K_DSL_C) +
+                       strlen(ACE_GEMV_QUANT_DSL_C);
     char* out = (char*)malloc(total_len);
 
     char conv_macros[512];

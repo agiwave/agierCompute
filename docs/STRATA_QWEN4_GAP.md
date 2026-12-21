@@ -90,9 +90,21 @@ Q4_K 原始权重块（每 256 元素 144 字节 = 36 个 unsigned int，小端�
 k_gemv_quant(x, wq, fmt, y, N, K, work);
 ```
 
-目前 `fmt` 支持 `ACE_QUANT_Q4_K`（后续 Q6_K/IQ4_XS 等作为新格式在 ACE 内部扩展）。
+量化格式已统一进 `ace_dtype_t`：`ACE_DTYPE_Q4_K`（Q4_K，144 字节 / 256 元素）与
+`ACE_DTYPE_Q8_PACKED`（Q8 packed，36 字节 / 32 元素）；`ace_quant_format_t` 已移除。
+`k_gemv_quant(x, w, fmt, y, N, K, work)` 的 `fmt` 为 `ace_dtype_t` 值，使用端无需接触具体布局。
+`k_gemv_q4k_batch(x, wq, y, N, K, M, work)` 提供 small-M（M=4~8）投机解码路径；
+小 M 批处理在 HIP 上已优化至 M=4 约 0.13 ms、M=8 约 0.19 ms（FLOAT16）。
 `k_gemv_q8` 与 `k_gemv_q4k` 保留为低级原语；`GEMV_Q4K_Test` 覆盖 3 种 dtype ×
-8 设备，包含 `K=256/300/512/768`。
+8 设备，包含 `K=256/300/512/768` 与 `M=1/2/4/8`。
+
+CPU 重型原语（`k_gemv_*`、`k_reduce_*`、`k_prefix_scan`、`k_gemm_tile`）已从 `include/ace.h`
+迁出，头文件仅保留 `ace_cpu_gemv` / `ace_cpu_gemv_batch` / `ace_cpu_reduce` /
+`ace_cpu_prefix_scan` / `ace_cpu_gemm_tile` 转发；CPU 入口支持 `act_dtype` 与 `weight_dtype`
+两个 dtype 参数。
+
+打包尺寸查询：`ace_dtype_pack_info(dtype)` 返回 `{bytes, elems}`；`ace_dtype_packed_size` /
+`ace_dtype_packed_count` 分别取字节数与元素数；`ace_dtype_size` 兼容旧接口返回字节数。
 
 ## 4. 建议的下一步顺序
 

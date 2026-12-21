@@ -84,8 +84,17 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
     size_t body_len = body_end - body_start - 1;
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 49152 + 8192 +
-                       strlen(type->headers) + strlen(type->k_zero);
+    size_t total_len = strlen(name) + body_len + 4096 +
+                       strlen(type->headers) + strlen(type->k_zero) +
+                       strlen(type->k_one) + strlen(type->k_neg_one) +
+                       strlen(type->name) + strlen(CUDA_ATOMIC_PREFIX) +
+                       strlen(CUDA_WAVE_PREFIX) + strlen(CUDA_GEMM_PREFIX) +
+                       strlen(((dtype == ACE_DTYPE_FLOAT16 && dev->compute_major >= 7) ||
+                               (dtype == ACE_DTYPE_BFLOAT16 &&
+                                (dev->compute_major > 8 || (dev->compute_major == 8 && dev->compute_minor >= 0))))
+                                   ? ACE_GEMM_DSL_CUDA_TC : ACE_GEMM_DSL_GPU) +
+                       strlen(ACE_GEMV_Q8_DSL_C) + strlen(ACE_GEMV_Q4K_DSL_C) +
+                       strlen(ACE_GEMV_QUANT_DSL_C);
     char* out = (char*)malloc(total_len);
 
     char conv_macros[512];

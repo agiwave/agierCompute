@@ -123,7 +123,15 @@ static int test_dtype_metadata(ace_device_t dev, void* user_data) {
         ACE_TEST_CHECK_MSG(strcmp(ace_dtype_name(cases[i].dtype), cases[i].name) == 0,
                            "wrong name for dtype %d: %s",
                            (int)cases[i].dtype, ace_dtype_name(cases[i].dtype));
+        ACE_TEST_CHECK_MSG(ace_dtype_packed_size(cases[i].dtype) == cases[i].size,
+                           "wrong packed size for dtype %d", (int)cases[i].dtype);
+        ACE_TEST_CHECK_MSG(ace_dtype_packed_count(cases[i].dtype) == 1,
+                           "wrong packed count for scalar dtype %d", (int)cases[i].dtype);
     }
+    ACE_TEST_CHECK_MSG(ace_dtype_packed_size(ACE_DTYPE_Q4_K) == 144, "Q4_K packed size");
+    ACE_TEST_CHECK_MSG(ace_dtype_packed_count(ACE_DTYPE_Q4_K) == 256, "Q4_K packed count");
+    ACE_TEST_CHECK_MSG(ace_dtype_packed_size(ACE_DTYPE_Q8_PACKED) == 36, "Q8 packed size");
+    ACE_TEST_CHECK_MSG(ace_dtype_packed_count(ACE_DTYPE_Q8_PACKED) == 32, "Q8 packed count");
     return ACE_TEST_PASS;
 }
 

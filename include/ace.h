@@ -272,23 +272,52 @@ typedef enum {
     ACE_DTYPE_UINT8   = 7,  /* UINT8 - 8 位无符号整数 */
     ACE_DTYPE_INT16   = 8,  /* INT16 - 16 位整数 */
     ACE_DTYPE_BOOL    = 9,  /* BOOL - 布尔值 */
+    /* 量化块格式（权重存储类型；元素大小按块计算，后续可扩展为分子/分母描述） */
+    ACE_DTYPE_Q8_PACKED = 10, /* 打包 int8 权重 + 每 32 元素 float 缩放（k_gemv_q8 布局） */
+    ACE_DTYPE_Q4_K      = 11, /* GGUF Q4_K 原始块（144 字节 / 256 元素） */
 } ace_dtype_t;
 
-/* 数据类型大小辅助函数 */
-static inline size_t ace_dtype_size(ace_dtype_t dtype) {
+/* 数据类型打包布局：一个打包块由 bytes 字节表示 elems 个逻辑元素。
+ * 普通标量类型 bytes=sizeof(T), elems=1；量化块类型如 Q4_K 为 144 字节 / 256 元素。
+ * 总字节数 = ceil(num_elems / elems) * bytes（行/张量步长由调用方另行给出）。 */
+typedef struct {
+    size_t bytes; /* 每个打包块的字节数 */
+    size_t elems; /* 每个打包块包含的逻辑元素数 */
+} ace_dtype_pack_t;
+
+static inline ace_dtype_pack_t ace_dtype_pack_info(ace_dtype_t dtype) {
     switch (dtype) {
-        case ACE_DTYPE_FLOAT32:  return 4;
-        case ACE_DTYPE_FLOAT64:  return 8;
-        case ACE_DTYPE_INT32:    return 4;
-        case ACE_DTYPE_INT64:    return 8;
-        case ACE_DTYPE_FLOAT16:  return 2;
-        case ACE_DTYPE_BFLOAT16: return 2;
-        case ACE_DTYPE_INT8:     return 1;
-        case ACE_DTYPE_UINT8:    return 1;
-        case ACE_DTYPE_INT16:    return 2;
-        case ACE_DTYPE_BOOL:     return 1;
-        default:                 return 4;
+        case ACE_DTYPE_FLOAT32:    return (ace_dtype_pack_t){4, 1};
+        case ACE_DTYPE_FLOAT64:    return (ace_dtype_pack_t){8, 1};
+        case ACE_DTYPE_INT32:      return (ace_dtype_pack_t){4, 1};
+        case ACE_DTYPE_INT64:      return (ace_dtype_pack_t){8, 1};
+        case ACE_DTYPE_FLOAT16:    return (ace_dtype_pack_t){2, 1};
+        case ACE_DTYPE_BFLOAT16:   return (ace_dtype_pack_t){2, 1};
+        case ACE_DTYPE_INT8:       return (ace_dtype_pack_t){1, 1};
+        case ACE_DTYPE_UINT8:      return (ace_dtype_pack_t){1, 1};
+        case ACE_DTYPE_INT16:      return (ace_dtype_pack_t){2, 1};
+        case ACE_DTYPE_BOOL:       return (ace_dtype_pack_t){1, 1};
+        /* 打包 int8 权重（32 字节）+ 每 32 元素一个 float 缩放（4 字节） */
+        case ACE_DTYPE_Q8_PACKED:  return (ace_dtype_pack_t){36, 32};
+        /* GGUF Q4_K 块：144 字节 / 256 元素（4 位量化 + d/dmin/子块 scale） */
+        case ACE_DTYPE_Q4_K:       return (ace_dtype_pack_t){144, 256};
+        default:                   return (ace_dtype_pack_t){4, 1};
     }
+}
+
+/* 打包字节数（每块） */
+static inline size_t ace_dtype_packed_size(ace_dtype_t dtype) {
+    return ace_dtype_pack_info(dtype).bytes;
+}
+
+/* 打包元素数量（每块） */
+static inline size_t ace_dtype_packed_count(ace_dtype_t dtype) {
+    return ace_dtype_pack_info(dtype).elems;
+}
+
+/* 兼容旧接口：普通标量返回字节数；量化类型返回每个打包块的字节数。 */
+static inline size_t ace_dtype_size(ace_dtype_t dtype) {
+    return ace_dtype_packed_size(dtype);
 }
 
 /* 获取数据类型名称 */
@@ -303,8 +332,10 @@ static inline const char* ace_dtype_name(ace_dtype_t dtype) {
         case ACE_DTYPE_INT8:     return "int8";
         case ACE_DTYPE_UINT8:    return "uint8";
         case ACE_DTYPE_INT16:    return "int16";
-        case ACE_DTYPE_BOOL:     return "bool";
-        default:                 return "float32";
+        case ACE_DTYPE_BOOL:       return "bool";
+        case ACE_DTYPE_Q8_PACKED:  return "q8_packed";
+        case ACE_DTYPE_Q4_K:       return "q4_k";
+        default:                   return "float32";
     }
 }
 
@@ -478,11 +509,6 @@ static inline ace_launch_config_t ace_launch_gemv_q8(int N) {
 
 /* 量化 GEMV 语义原语 k_gemv_q4k 的块大小与启动配置：每个 block 计算一行输出。
  * Q4_K 每个 256 元素块占 144 字节（36 个 unsigned int），布局与 GGUF Q4_K 一致。 */
-typedef enum {
-    ACE_QUANT_Q8_PACKED = 0,  /* 打包 int8 权重 + 每 32 元素 float 缩放（k_gemv_q8 布局） */
-    ACE_QUANT_Q4_K = 1        /* GGUF Q4_K 原始块（144 字节 / 256 元素） */
-} ace_quant_format_t;
-
 #define ACE_GEMV_Q4K_BLOCK 256
 static inline ace_launch_config_t ace_launch_gemv_q4k(int N) {
     ace_launch_config_t cfg = {
@@ -503,6 +529,25 @@ static inline ace_launch_config_t ace_launch_gemv_q4k(int N) {
 
 #ifdef __cplusplus
 
+/* CPU 块级原语实现（位于 src/core/engine_cpu_ops.c；头文件只保留转发层） */
+ACE_API void ace_cpu_reduce(ace_dtype_t dtype, void* work, int op, int bsize, int lid);
+ACE_API void ace_cpu_prefix_scan(ace_dtype_t dtype, void* work, int bsize, int lid);
+ACE_API void ace_cpu_gemm_tile(ace_dtype_t dtype, const void* A, const void* B, void* C,
+                               int M, int N, int K, int lda, int ldb, int ldc, int tb,
+                               int bid_x, int bid_y, int lid, int bsize,
+                               void* shared_a, void* shared_b);
+
+/* CPU 量化 GEMV 原语（仅两个入口；act_dtype 为激活/输出类型，weight_dtype 为权重类型，
+ * 可以是标量类型或 ACE_DTYPE_Q4_K / ACE_DTYPE_Q8_PACKED 等量化块类型）。 */
+ACE_API void ace_cpu_gemv(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
+                          const void* x, const unsigned int* w, const float* aux,
+                          void* y, int N, int K, int row, int lid, int bsize, float* work);
+ACE_API void ace_cpu_gemv_batch(ace_dtype_t act_dtype, ace_dtype_t weight_dtype,
+                                const void* x, const unsigned int* w,
+                                void* y, int N, int K, int M,
+                                int row, int lid, int bsize, float* work);
+
+
 /* CPU 内核类模板内的内核符号定义 */
 #define _ACE_CPU_KERNEL_MEMBERS \
     inline static thread_local int GID = 0, GID_X = 0, GID_Y = 0, GID_Z = 0; \
@@ -510,6 +555,7 @@ static inline ace_launch_config_t ace_launch_gemv_q4k(int N) {
     inline static thread_local int BID = 0, BID_X = 0, BID_Y = 0, BID_Z = 0; \
     inline static thread_local int BSIZE = 1, BSIZE_X = 1, BSIZE_Y = 1, BSIZE_Z = 1; \
     inline static thread_local int NBLOCKS = 1, GRID_X = 1, GRID_Y = 1, GRID_Z = 1; \
+    ace_dtype_t _ace_dtype = ACE_DTYPE_FLOAT32; \
     inline static thread_local void* _ace_shared_base = nullptr; \
     inline static thread_local size_t _ace_shared_offset = 0; \
     inline static thread_local size_t _ace_shared_capacity = 0; \
@@ -593,180 +639,53 @@ static inline ace_launch_config_t ace_launch_gemv_q4k(int N) {
         int o = i * 4; p[o] = v; p[o+1] = v; p[o+2] = v; p[o+3] = v; } \
     /* ---- 块级语义化归约（五端统一；结果写入 work[0]，对所有线程可见） ---- \
      * 使用端只需 ACE_SHARED(T, work, N) 声明工作区（N >= BSIZE）后调用本函数。 \
-     * 内部用共享内存 + 屏障完成树形归约，使用端不接触 shuffle/barrier 机制。 */ \
+     * 具体算法位于 src/core/engine_cpu_ops.c，头文件只保留转发层。 */ \
     template<typename X> void k_reduce_sum(X v, X* work) { \
-        work[LID] = v; BARRIER(); \
-        for (int _n = BSIZE; _n > 1; ) { int _h = (_n + 1) >> 1; \
-            if (LID < _h && LID + _h < _n) work[LID] = work[LID] + work[LID + _h]; \
-            BARRIER(); _n = _h; \
-        } \
+        work[LID] = v; ace_cpu_reduce(_ace_dtype, work, 0, BSIZE, LID); \
     } \
     template<typename X> void k_reduce_max(X v, X* work) { \
-        work[LID] = v; BARRIER(); \
-        for (int _n = BSIZE; _n > 1; ) { int _h = (_n + 1) >> 1; \
-            if (LID < _h && LID + _h < _n && work[LID] < work[LID + _h]) work[LID] = work[LID + _h]; \
-            BARRIER(); _n = _h; \
-        } \
+        work[LID] = v; ace_cpu_reduce(_ace_dtype, work, 1, BSIZE, LID); \
     } \
     template<typename X> void k_reduce_min(X v, X* work) { \
-        work[LID] = v; BARRIER(); \
-        for (int _n = BSIZE; _n > 1; ) { int _h = (_n + 1) >> 1; \
-            if (LID < _h && LID + _h < _n && work[LID + _h] < work[LID]) work[LID] = work[LID + _h]; \
-            BARRIER(); _n = _h; \
-        } \
+        work[LID] = v; ace_cpu_reduce(_ace_dtype, work, 2, BSIZE, LID); \
     } \
-    /* ---- 块级语义化前缀扫描（inclusive scan，五端统一） ---- \
-     * k_prefix_scan(v, work)：结束后 work[LID] = v[0] op v[1] op ... op v[LID]。 \
-     * 使用端需 ACE_SHARED(T, work, BSIZE) 提供工作区（N >= BSIZE）。 \
-     * Hillis-Steele 并行扫描，对任意 block size 正确；使用端不接触 barrier 机制。 \
-     * 每步 in-place：work[LID] += work[LID-offset]，步后一个屏障分隔。 */ \
+    /* ---- 块级语义化前缀扫描（inclusive scan，五端统一）；实现位于 engine_cpu_ops.c ---- */ \
     template<typename X> void k_prefix_scan(X v, X* work) { \
-        work[LID] = v; BARRIER(); \
-        for (int _o = 1; _o < BSIZE; _o <<= 1) { \
-            X _t = (LID >= _o) ? work[LID - _o] : X(0); \
-            BARRIER(); \
-            if (LID >= _o) work[LID] = work[LID] + _t; \
-            BARRIER(); \
-        } \
+        work[LID] = v; ace_cpu_prefix_scan(_ace_dtype, work, BSIZE, LID); \
     } \
-    /* ---- 可移植 tiled GEMM 语义原语（五端统一） ---- \
-     * k_gemm_tile(A, B, C, M, N, K, lda, ldb, ldc, tb)： \
-     * 工作组整体计算一个 64x64 输出块（grid.x 为 N 块、grid.y 为 M 块）。 \
-     * 块内 256 线程（16x16），每线程 4x4 寄存器块，K 方向 16 宽共享内存分块； \
-     * 线程块内坐标交错布局以降低共享内存 bank 冲突。 \
-     * 内部 FP32 累加，写回时转成 T。tb!=0 时 B 为 [N,K]（即 B^T）。 \
-     * 使用端无需区分后端。 */ \
+    /* ---- 可移植 tiled GEMM 语义原语（五端统一）；实现位于 engine_cpu_ops.c ---- */ \
     void k_gemm_tile(const T* _acegA, const T* _acegB, T* _acegC, \
                      int _acegM, int _acegN, int _acegK, \
                      int _acegLda, int _acegLdb, int _acegLdc, int _acegTb) { \
         T* _acegAs = static_cast<T*>(_ace_shared_alloc(sizeof(T) * (size_t)(64 * 17))); \
         T* _acegBs = static_cast<T*>(_ace_shared_alloc(sizeof(T) * (size_t)(16 * 65))); \
         if (!_acegAs || !_acegBs) return; \
-        int _acegTx = LID & 15, _acegTy = LID >> 4; \
-        int _acegBm = BID_Y * 64, _acegBn = BID_X * 64; \
-        float _acegAcc[4][4]; \
-        for (int _acegi = 0; _acegi < 4; _acegi++) \
-            for (int _acegj = 0; _acegj < 4; _acegj++) _acegAcc[_acegi][_acegj] = 0.0f; \
-        for (int _acegk0 = 0; _acegk0 < _acegK; _acegk0 += 16) { \
-            for (int _acege = 0; _acege < 4; _acege++) { \
-                int _acegix = LID + _acege * 256; \
-                int _acegr = _acegix >> 4, _acegc = _acegix & 15; \
-                int _aceggm = _acegBm + _acegr, _aceggk = _acegk0 + _acegc; \
-                _acegAs[_acegr * 17 + _acegc] = \
-                    (_aceggm < _acegM && _aceggk < _acegK) \
-                        ? _acegA[_aceggm * _acegLda + _aceggk] : K_ZERO; \
-            } \
-            if (_acegTb) { \
-                for (int _acege = 0; _acege < 4; _acege++) { \
-                    int _acegix = LID + _acege * 256; \
-                    int _acegcn = _acegix >> 4, _acegrk = _acegix & 15; \
-                    int _aceggk = _acegk0 + _acegrk, _aceggn = _acegBn + _acegcn; \
-                    T _acegv = K_ZERO; \
-                    if (_aceggk < _acegK && _aceggn < _acegN) \
-                        _acegv = _acegB[_aceggn * _acegLdb + _aceggk]; \
-                    _acegBs[_acegrk * 65 + _acegcn] = _acegv; \
-                } \
-            } else { \
-                for (int _acege = 0; _acege < 4; _acege++) { \
-                    int _acegix = LID + _acege * 256; \
-                    int _acegrk = _acegix >> 6, _acegcn = _acegix & 63; \
-                    int _aceggk = _acegk0 + _acegrk, _aceggn = _acegBn + _acegcn; \
-                    T _acegv = K_ZERO; \
-                    if (_aceggk < _acegK && _aceggn < _acegN) \
-                        _acegv = _acegB[_aceggk * _acegLdb + _aceggn]; \
-                    _acegBs[_acegrk * 65 + _acegcn] = _acegv; \
-                } \
-            } \
-            BARRIER(); \
-            for (int _acegkk = 0; _acegkk < 16; _acegkk++) { \
-                float _acega[4], _acegb[4]; \
-                for (int _acegi = 0; _acegi < 4; _acegi++) \
-                    _acega[_acegi] = k_to_float(_acegAs[(_acegTy * 4 + _acegi) * 17 + _acegkk]); \
-                for (int _acegj = 0; _acegj < 4; _acegj++) \
-                    _acegb[_acegj] = k_to_float(_acegBs[_acegkk * 65 + (_acegTx * 4 + _acegj)]); \
-                for (int _acegi = 0; _acegi < 4; _acegi++) \
-                    for (int _acegj = 0; _acegj < 4; _acegj++) \
-                        _acegAcc[_acegi][_acegj] += _acega[_acegi] * _acegb[_acegj]; \
-            } \
-            BARRIER(); \
-        } \
-        for (int _acegi = 0; _acegi < 4; _acegi++) \
-            for (int _acegj = 0; _acegj < 4; _acegj++) { \
-                int _aceggm = _acegBm + _acegTy * 4 + _acegi; \
-                int _aceggn = _acegBn + _acegTx * 4 + _acegj; \
-                if (_aceggm < _acegM && _aceggn < _acegN) \
-                    _acegC[_aceggm * _acegLdc + _aceggn] = k_from_float(_acegAcc[_acegi][_acegj]); \
-            } \
+        ace_cpu_gemm_tile(_ace_dtype, _acegA, _acegB, _acegC, _acegM, _acegN, _acegK, \
+                          _acegLda, _acegLdb, _acegLdc, _acegTb, \
+                          BID_X, BID_Y, LID, BSIZE, _acegAs, _acegBs); \
     } \
-    /* ---- 量化 Q8 GEMV 语义原语（五端统一） ---- \
-     * k_gemv_q8(x, wq, sc, y, N, K, work)： \
-     * 每 block 计算一行输出；wq 为按 uint 打包的 4 个有符号 int8（低字节在前）， \
-     * 行步长 kw=(K+3)/4；sc 为每 32 个 K 元素一个 float 缩放，行步长 scw=(K+31)/32； \
-     * work 为至少 256 个 float 的块内归约工作区。 */ \
+    /* ---- 量化 GEMV 语义原语的 CPU 转发层 ---- \
+     * 具体实现位于 src/core/engine_cpu_ops.c（按 dtype 参数分派）， \
+     * 头文件只保留接口，避免实现膨胀。 */ \
     void k_gemv_q8(const T* _acegX, const unsigned int* _acegWq, const float* _acegSc, \
                    T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        int _acegRow = BID_X; \
-        if (_acegRow >= _acegN) return; \
-        int _acegKw = (_acegK + 3) >> 2; \
-        int _acegScw = (_acegK + 31) >> 5; \
-        float _acegSum = 0.0f; \
-        for (int _acegk = LID; _acegk < _acegK; _acegk += BSIZE) { \
-            unsigned int _acegw = _acegWq[_acegRow * _acegKw + (_acegk >> 2)]; \
-            int _acegq = (int)((_acegw >> ((_acegk & 3) * 8)) & 0xFFu); \
-            if (_acegq >= 128) _acegq -= 256; \
-            float _acegsc = _acegSc[_acegRow * _acegScw + (_acegk >> 5)]; \
-            _acegSum += k_to_float(_acegX[_acegk]) * (float)_acegq * _acegsc; \
-        } \
-        k_reduce_sum(_acegSum, _acegWork); \
-        if (LID == 0) _acegY[_acegRow] = k_from_float(_acegWork[0]); \
+        ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q8_PACKED, _acegX, _acegWq, _acegSc, _acegY, \
+                     _acegN, _acegK, BID_X, LID, BSIZE, _acegWork); \
     } \
-    /* ---- 量化 Q4_K GEMV 语义原语（五端统一） ---- \
-     * k_gemv_q4k(x, wq, y, N, K, work)： \
-     * wq 为 GGUF Q4_K 原始权重块（每 256 元素 144 字节 = 36 个 unsigned int， \
-     * 小端），行块数 nb=(K+255)/256；K 非 256 倍数时末尾元素忽略。 \
-     * work 为至少 256 个 float 的块内归约工作区。 */ \
     void k_gemv_q4k(const T* _acegX, const unsigned int* _acegWq, \
                     T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        int _acegRow = BID_X; \
-        if (_acegRow >= _acegN) return; \
-        int _acegNb = (_acegK + 255) >> 8; \
-        float _acegSum = 0.0f; \
-        for (int _acegk = LID; _acegk < _acegK; _acegk += BSIZE) { \
-            int _acegB = _acegk >> 8; \
-            int _acegKk = _acegk & 255; \
-            int _acegBase = (_acegRow * _acegNb + _acegB) * 36; \
-            auto _acegByte = [&](int _off) -> int { \
-                return (int)((_acegWq[_acegBase + (_off >> 2)] >> ((_off & 3) * 8)) & 255u); \
-            }; \
-            int _acegJ = _acegKk >> 5; \
-            int _acegSc, _acegMn; \
-            if (_acegJ < 4) { \
-                _acegSc = _acegByte(4 + _acegJ) & 63; \
-                _acegMn = _acegByte(8 + _acegJ) & 63; \
-            } else { \
-                _acegSc = (_acegByte(8 + _acegJ) & 15) | ((_acegByte(_acegJ) >> 6) << 4); \
-                _acegMn = (_acegByte(8 + _acegJ) >> 4) | ((_acegByte(4 + _acegJ) >> 6) << 4); \
-            } \
-            int _acegG = _acegKk >> 6; \
-            int _acegL = _acegKk & 31; \
-            int _acegQ = _acegByte(16 + 32 * _acegG + _acegL); \
-            _acegQ = (_acegJ & 1) ? (_acegQ >> 4) : (_acegQ & 15); \
-            unsigned int _acegDb = (unsigned int)(_acegByte(0) | (_acegByte(1) << 8)); \
-            unsigned int _acegMb = (unsigned int)(_acegByte(2) | (_acegByte(3) << 8)); \
-            float _acegD = float16_to_float((ace_float16_t)_acegDb); \
-            float _acegDm = float16_to_float((ace_float16_t)_acegMb); \
-            float _acegWgt = _acegD * (float)_acegSc * (float)_acegQ - _acegDm * (float)_acegMn; \
-            _acegSum += k_to_float(_acegX[_acegk]) * _acegWgt; \
-        } \
-        k_reduce_sum(_acegSum, _acegWork); \
-        if (LID == 0) _acegY[_acegRow] = k_from_float(_acegWork[0]); \
+        ace_cpu_gemv(_ace_dtype, ACE_DTYPE_Q4_K, _acegX, _acegWq, 0, _acegY, \
+                     _acegN, _acegK, BID_X, LID, BSIZE, _acegWork); \
     } \
-    /* ---- 统一量化 GEMV 入口：k_gemv_quant(x, w, fmt, y, N, K, work) ---- */ \
     void k_gemv_quant(const T* _acegX, const unsigned int* _acegW, int _acegFmt, \
                       T* _acegY, int _acegN, int _acegK, float* _acegWork) { \
-        if (_acegFmt == ACE_QUANT_Q4_K) { \
-            k_gemv_q4k(_acegX, _acegW, _acegY, _acegN, _acegK, _acegWork); \
-        } \
+        ace_cpu_gemv(_ace_dtype, (ace_dtype_t)_acegFmt, _acegX, _acegW, 0, _acegY, \
+                     _acegN, _acegK, BID_X, LID, BSIZE, _acegWork); \
+    } \
+    void k_gemv_q4k_batch(const T* _acegX, const unsigned int* _acegWq, \
+                          T* _acegY, int _acegN, int _acegK, int _acegM, float* _acegWork) { \
+        ace_cpu_gemv_batch(_ace_dtype, ACE_DTYPE_Q4_K, _acegX, _acegWq, _acegY, \
+                           _acegN, _acegK, _acegM, BID_X, LID, BSIZE, _acegWork); \
     }
 
 #define ACE_SHARED(type, name, count) \
@@ -799,42 +718,52 @@ static inline ace_launch_config_t ace_launch_gemv_q4k(int N) {
         switch (dtype) { \
             case ACE_DTYPE_FLOAT32: { \
                 _AceKernel_##name<float> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<float>); \
             } \
             case ACE_DTYPE_FLOAT64: { \
                 _AceKernel_##name<double> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<double>); \
             } \
             case ACE_DTYPE_INT32: { \
                 _AceKernel_##name<int32_t> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<int32_t>); \
             } \
             case ACE_DTYPE_INT64: { \
                 _AceKernel_##name<int64_t> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<int64_t>); \
             } \
             case ACE_DTYPE_FLOAT16: { \
                 _AceKernel_##name<ace::fp16> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<ace::fp16>); \
             } \
             case ACE_DTYPE_BFLOAT16: { \
                 _AceKernel_##name<ace::bf16> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<ace::bf16>); \
             } \
             case ACE_DTYPE_INT8: { \
                 _AceKernel_##name<int8_t> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<int8_t>); \
             } \
             case ACE_DTYPE_UINT8: { \
                 _AceKernel_##name<uint8_t> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<uint8_t>); \
             } \
             case ACE_DTYPE_INT16: { \
                 _AceKernel_##name<int16_t> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<int16_t>); \
             } \
             case ACE_DTYPE_BOOL: { \
                 _AceKernel_##name<uint8_t> obj; \
+                obj._ace_dtype = dtype; \
                 return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<uint8_t>); \
             } \
             default: \
@@ -949,6 +878,7 @@ ACE_API ace_error_t ace_cpu_dispatch(const ace_launch_config_t* cfg, void* kerne
 
 /* CPU 块内屏障（由 CPU 后端的块级调度实现；用户代码通过 BARRIER() 调用） */
 ACE_API void ace_cpu_barrier(void);
+
 
 /* 注册内核 */
 ACE_API ace_kernel_t ace_kernel_register(const char* name, const char* src);

@@ -19,6 +19,13 @@ ACE_KERNEL(bench_gemv_q4k_tiled,
     }
 )
 
+ACE_KERNEL(bench_gemv_q4k_batch_tiled,
+    void bench_gemv_q4k_batch_tiled(int N, int K, int M, T* x, unsigned int* wq, T* y) {
+        ACE_SHARED(float, work, 256);
+        k_gemv_q4k_batch(x, wq, y, N, K, M, work);
+    }
+)
+
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -38,17 +45,17 @@ static const char* dev_type_name(ace_device_type_t t) {
 
 static int run_case(ace_device_t dev, const char* dev_name,
                     ace_dtype_t dtype, const char* dname, size_t esize,
-                    int N, int K, int iters) {
+                    int N, int K, int iters, int M) {
     const int nb = (K + 255) / 256;
     const int kw = nb * 36;
-    size_t xbytes = (size_t)K * esize;
+    size_t xbytes = (size_t)M * K * esize;
     size_t wbytes = (size_t)N * kw * sizeof(unsigned int);
-    size_t ybytes = (size_t)N * esize;
+    size_t ybytes = (size_t)M * N * esize;
 
     unsigned char* hx = (unsigned char*)calloc(1, xbytes);
     unsigned int* hw = (unsigned int*)calloc(1, wbytes);
     if (!hx || !hw) { free(hx); free(hw); return 1; }
-    for (int k = 0; k < K; k++) {
+    for (int k = 0; k < M * K; k++) {
         if (dtype == ACE_DTYPE_FLOAT32) { float v = 0.25f; memcpy(hx + (size_t)k * 4, &v, 4); }
         else {
             uint16_t h = dtype == ACE_DTYPE_FLOAT16 ? float_to_float16(0.25f)
@@ -68,12 +75,15 @@ static int run_case(ace_device_t dev, const char* dev_name,
     ace_buffer_write(bx, hx, xbytes);
     ace_buffer_write(bw, hw, wbytes);
 
-    int aN = N, aK = K;
-    void* args[] = {&aN, &aK, bx, bw, by};
-    int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0};
+    int aN = N, aK = K, aM = M;
+    void* args[] = {&aN, &aK, &aM, bx, bw, by};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
     ace_launch_config_t launch = ace_launch_gemv_q4k(N);
-    ace_kernel_t kern = _ace_get_bench_gemv_q4k_tiled();
-    if (ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 5) != ACE_OK) {
+    ace_kernel_t kern = (M > 1) ? _ace_get_bench_gemv_q4k_batch_tiled() : _ace_get_bench_gemv_q4k_tiled();
+    int nargs = (M > 1) ? 6 : 5;
+    void* args1[] = {&aN, &aK, bx, bw, by};
+    int sizes1[] = {sizeof(int), sizeof(int), 0, 0, 0};
+    if (ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs) != ACE_OK) {
         printf("  %-8s %-4s N=%d K=%d SETUP_FAIL\n", dev_name, dname, N, K);
         ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
         free(hx); free(hw);
@@ -81,19 +91,19 @@ static int run_case(ace_device_t dev, const char* dev_name,
     }
     ace_finish(dev);
     for (int i = 0; i < 20; i++)
-        ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 5);
+        ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs);
     ace_finish(dev);
 
     double t0 = now_ms();
     for (int i = 0; i < iters; i++)
-        ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 5);
+        ace_kernel_launch(dev, kern, dtype, &launch, (M > 1) ? args : args1, (M > 1) ? sizes : sizes1, nargs);
     ace_finish(dev);
     double elapsed = (now_ms() - t0) / (double)iters;
     double bytes = (double)wbytes + (double)xbytes + (double)ybytes;
     double gbs = (bytes / 1e9) / (elapsed / 1000.0);
     double gflops = (2.0 * (double)N * (double)K / 1e9) / (elapsed / 1000.0);
-    printf("  %-8s %-8s N=%-5d K=%-5d %8.2f GB/s  %8.2f GFLOPS  %7.3f ms\n",
-           dev_name, dname, N, K, gbs, gflops, elapsed);
+    printf("  %-8s %-8s N=%-5d K=%-5d M=%d %8.2f GB/s  %8.2f GFLOPS  %7.3f ms\n",
+           dev_name, dname, N, K, M, gbs, gflops, elapsed);
 
     ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
     free(hx); free(hw);
@@ -122,8 +132,10 @@ int main(int argc, char** argv) {
         }
         printf("\n[%s] %s\n", dn, props.name);
         for (size_t d = 0; d < sizeof(dts) / sizeof(dts[0]); d++) {
-            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 4096, 4096, 20);
-            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 8192, 4096, 10);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 4096, 4096, 20, 1);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 4096, 4096, 20, 4);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 4096, 4096, 20, 8);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 8192, 4096, 10, 1);
         }
         ace_device_release(dev);
     }

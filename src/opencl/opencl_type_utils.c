@@ -116,8 +116,14 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
     size_t body_len = body_end - body_start - 1;
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 16384 +
-                       strlen(type->extension) + strlen(type->k_zero) + 8192;
+    size_t total_len = strlen(name) + body_len + 8192 +
+                       strlen(type->extension) + strlen(type->k_zero) +
+                       strlen(type->k_one) + strlen(type->k_neg_one) +
+                       strlen(type->name) + strlen(OCL_ATOMIC_PREFIX) +
+                       strlen(dev->dtype_table.exts.has_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK) +
+                       strlen(OCL_GEMM_PREFIX) + strlen(ACE_GEMM_DSL_GPU) +
+                       strlen(ACE_GEMV_Q8_DSL_C) + strlen(ACE_GEMV_Q4K_DSL_C) +
+                       strlen(ACE_GEMV_QUANT_DSL_C);
     char* out = (char*)malloc(total_len);
 
     char conv_macros[512];
