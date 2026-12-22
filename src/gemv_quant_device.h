@@ -9,8 +9,10 @@
  *   - 每个 wave 处理 4 行输出（batch 路径 2 行），lane 负责 K 维上 8 元素分块
  *     c = lane, lane + wave, ...；x 的 8 元素块只加载一次、被 4 行共享。
  *   - 权重按格式做 8 元素向量化解码（Q4_K/Q5_K 一次 uint4+uint2 加载，
- *     Q6_K/Q4_0/Q8_0 用非对齐 32 位拼字），块缩放/最小值在寄存器内线性化
+ *     Q6_K/Q4_0 用非对齐 32 位拼字），块缩放/最小值在寄存器内线性化
  *     w = A*q + C。
+ *   - Q8_0 与 Q8_PACKED 另有专用快路径：lane 一次处理 16 个元素，Q8_0 的
+ *     34 字节块用 2 字节对齐的 32 位读，wavefront 内按行组复用激活。
  *   - wave 内用 shuffle 归约，无共享内存、无块屏障（Q8_PACKED 每 block 一行，
  *     用共享内存做块内归约）。
  *   - K 末尾不足 8 元素的尾部由 lane 0 标量解码补齐。
@@ -800,13 +802,8 @@ __device__ __forceinline__ float ace_q8_0_dot16(const unsigned short* p, const f
     return ace_q8_dot8(a0, a1, xv) + ace_q8_dot8(a2, a3, xv + 8);
 }
 
-/* 每个 wavefront 处理的行数（RQ）：与 Q8_PACKED 同一套规则。实测 RQ=4 在
- * fp16/bf16 上因寄存器压力反而慢 30%（MI50 8192x2048 F16 32.5 -> 44.6 us），
- * fp32 只快 5%，因此上限保持 2。 */
-__device__ __forceinline__ int ace_gemv_q8_0_rows_per_wave(int N, int K) {
-    return ace_gemv_q8_rows_per_wave(N, K);
-}
-
+/* 每 wavefront 处理 RQ 行，RQ 由 ace_gemv_q8_rows_per_wave 选定（上限 2：
+ * 实测 RQ=4 在 fp16/bf16 上因寄存器压力反而慢 30%，fp32 只快 5%）。 */
 template <typename T, int RQ>
 __device__ __forceinline__ void ace_gemv_q8_0_fast(const T* x, const unsigned int* wq,
                                                    T* y, int N, int K, int lane,
@@ -864,7 +861,7 @@ __device__ __forceinline__ void ace_gemv_q8_0_body(const T* x, const unsigned in
     int gstart = (int)blockIdx.x * nwaves + wave;
 
     if ((K & 15) == 0 && K >= 32 && ((((size_t)x) & 15u) == 0u)) {
-        int rq = ace_gemv_q8_0_rows_per_wave(N, K);
+        int rq = ace_gemv_q8_rows_per_wave(N, K);
         if (rq == 2)
             ace_gemv_q8_0_fast<T, 2>(x, wq, y, N, K, lane, gstart, gstride);
         else
