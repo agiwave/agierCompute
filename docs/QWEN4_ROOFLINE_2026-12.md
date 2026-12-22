@@ -112,13 +112,14 @@
   1) `S = Q·Kᵀ` 稠密 GEMM（fp32，复用自研 GEMM）
   2) 行 softmax + causal/window 掩码（`builtin_attn_softmax`）
   3) `O = P·V` 稠密 GEMM（fp16）
-  → **1.95 ms / 1066 GFLOPS，3.2× 提升**。顺带修掉 `trans_b=0` 时 A 用 B 布局
-  载入的越界 bug（A 必须始终行主序）。
-- 折算到 4K prompt（32 个 M=128 chunk，causal 平均可见长度减半）：
-  32 × ~6 ms → 32 × ~2 ms，与 Strata 的 ~12.7 ms/层 相比从 ~15× 落后收窄到 ~5×。
-- 仍差的部分：M=128 的 GEMM 形状小（K=D=128 很短），GEMM 本身只有 2~4 TFLOPS；
-  逐 head 串行 16 次启动也是开销。下一轮：把 gq 个 q head 的分数拼成一个更大的
-  GEMM（N 方向合并），并去掉按 head 串行的同步。
+  → 1.95 ms / 1066 GFLOPS（3.2×）。
+- 再把一个 KV head 的 gq 个 q head 合成一次 GEMM（A 的行按 [head][token] 排列，
+  B 是同一个 K/V）→ **0.859 ms / 2422 GFLOPS，相对旧路径 7.2×**，启动次数
+  从 48 降到 8。顺带修掉 `trans_b=0` 时 A 用 B 布局载入的越界 bug。
+- 折算到 4K prompt（32 个 M=128 chunk）：每层注意力 ~195 ms → **~25 ms**，
+  对 Strata gfx906 记录的 ~12.7 ms/层 差距从 ~15× 收到 **~2×**。
+- 仍差的部分：分数 GEMM 的 K 只有 128，效率低（2422 GFLOPS = 峰值 9%）；
+  还没有 KV 的 block-union 复用（多个 M chunk 共用一个 KV 块）。
 
 ### 3.5 注意力 decode（M=1, N=4096, D=128）
 

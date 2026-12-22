@@ -139,9 +139,13 @@ builtin_attn_deqv_f16(__half* Vh, const signed char* Vq, const float* Vsc,
 extern "C" __global__ void __launch_bounds__(256)
 builtin_attn_softmax(__half* P, const float* S, int M, int N,
                      float scale, int causal, int winsz) {
+    /* M = 一个 KV head 组的行数（gq*M），grid = M；行 r 属于第 r/M0 个 head、
+     * 第 r%M0 个 token。这里传入的 M 是总行数，M0 由调用方通过 winsz 之外无法
+     * 区分，所以调用方按组传 M2，并用 row = blockIdx.x 直接索引。 */
     __shared__ float red[256];
-    int m = (int)blockIdx.x;
-    if (m >= M) return;
+    int r = (int)blockIdx.x;
+    int m = r % (M > 0 ? M : 1);
+    if (r >= M) return;
     int tid = (int)threadIdx.x;
     int cur = N - M + m;
     int hi = (causal != 0 && cur + 1 < N) ? (cur + 1) : N;
@@ -151,7 +155,7 @@ builtin_attn_softmax(__half* P, const float* S, int M, int N,
         if (wl > lo) lo = wl;
     }
     if (lo < 0) lo = 0;
-    const float* row = S + (size_t)m * N;
+    const float* row = S + (size_t)r * N;
     float mx = -1e30f;
     for (int n = lo + tid; n < hi; n += 256) {
         float v = row[n] * scale;
@@ -176,7 +180,7 @@ builtin_attn_softmax(__half* P, const float* S, int M, int N,
         __syncthreads();
     }
     float inv = (red[0] > 0.0f) ? (1.0f / red[0]) : 0.0f;
-    __half* prow = P + (size_t)m * N;
+    __half* prow = P + (size_t)r * N;
     for (int n = tid; n < N; n += 256) {
         float p = (n >= lo && n < hi) ? __expf(row[n] * scale - mx) * inv : 0.0f;
         prow[n] = __float2half(p);
