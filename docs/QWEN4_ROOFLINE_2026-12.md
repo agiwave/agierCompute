@@ -317,9 +317,15 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
 ## 4. 与 Strata 的整体位置
 
 - Strata 参考（MI50、Qwen4-35B-A3B、UD-Q4_K_M、KV int8、全调优开关）：
-  prefill 1K/4K/16K = 1088/1396/1474 tok/s，decode 中位 115.9 tok/s；
-  4K prefill 墙钟 ≈2.93 s（48 层），按全部 prefill FLOPs（≈9.9 TFLOP）折算
-  端到端只有 **≈3.4 TFLOPS**。
+  prefill 1K/4K/16K = 1088/1396/1474 tok/s，decode 中位 115.9 tok/s（含 DFlash2
+  投机，一次前向验证 2~3 token）；4K prefill 墙钟 ≈2.93 s（48 层），按全部
+  prefill FLOPs（≈9.9 TFLOP）折算端到端只有 **≈3.4 TFLOPS**。
+- **decode 端到端（实测，v1.24.0 `bench_qwen4_decode HIP`）**：
+  10.54~10.56 ms/token = **94.7~94.8 tok/s**，每 token 读 3.75 GB 权重，
+  有效权重带宽 355 GB/s。Strata 的 115.9 tok/s 是投机窗口，按 2.5 token/前向
+  折算约 21 ms/前向；同一口径（都不投机、一次前向一个 token）AgierCompute
+  快约 2 倍。阶段分布：投影 32%、路由专家 MoE 31%、注意力 7%、共享专家 6%、
+  残差+归一化 7%，其余为 gdn/router/rope/head。
 - 本轮之后，AgierCompute 的 MoE gate/up 单个 GEMM 已达 **3.56 TFLOPS**
   （Strata 最热的一项），MoE 量化激活路径 5.47 TFLOPS——**在这一项上已到/超过
   Strata 的整体水平**。
@@ -327,26 +333,44 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
   已不再独占端到端预算；Strata 整个 4K prefill 墙钟 ≈ 2.93 s。剩余差距主要在
   MoE decode 单行带宽与稠密 GEMM 的窄形状；注意力的 4-wave 占用率优化仍待做。
 
-## 5. 下一轮优先级（建议）
+## 5. 下一轮优先级（v1.24.0 之后的实际状态）
 
-1. **P0 注意力结构改造**：一个块覆盖一个 (m, KV head) 的全部 gq=8 个 q head
-   （qv/acc 按 head 展开），KV 流量直接除以 8；内存下限 0.39 ms，预计 3~5× 收益。
-   同一次改造顺带解决 decode 的 GQA 重复读取。
-2. **P0 decode MoE 单行内核**：每专家 1 行的专用路径（列并行 + `__ldcg` 流式 +
-   8 行以内不分配 LDS），目标 159 → 400+ GB/s。
-3. **P1 rocBLAS 互操作**：大 K 稠密 GEMM（attention proj、shared expert）交给
+1. **已做：注意力结构改造**（gqa2 + KV 分片）。decode 注意力现在 0.72~0.75
+   ms/token（12 层，KV 51 MB），分片数已扫到最优（`ACE_ATTN_GQA_NS` 1~60 里
+   30 最好）。距离 §3 的内存下限还有约 2 倍，但最近的实验只找到分片维度，
+   再往下要动 block 内的 tile 与反量化。
+2. **已做：decode MoE 单行内核**（`ace_llm_moe_gu` / `_down`，159 → 569 /
+   447 GB/s）。下一步只能靠提高在途读（多行/更多元素每 lane）或 int8 dp4a，
+   收益不确定。
+3. **已做：固定开销**（`ace_set_active_stream`，逐次同步 10 us → 流上排队）。
+   再往上要减少内核数量：投影矩阵拼成一个大矩阵（需要 buffer 视图，
+   见下）能省掉 60 次小发射，代码成本高。
+4. **P1 rocBLAS 互操作**：大 K 稠密 GEMM（attention proj、shared expert）交给
    rocBLAS + 解表，与 `k_gemm_tile` 并存。
-4. **P1 TM=16 MoE tile**：在 LDS 允许的前提下把 prefill 权重流量再减半。
-5. **P2 单行 GEMV**：Q8_PACKED 已达 ~531-570 GB/s（N=8192，§3.6b、v1.23.0）；剩余 Q4_K 单行约
-   168 GB/s，需要同样做对齐向量加载与多行共享激活。
-6. **P2 batch GEMV 指令密度**：small-M 已到 64~72 GB/s（§3.6c），fp32 指令下限
-   约 1.5 条/MAC；要再上一档需 int8 dp4a（激活量化预扫 + 精度评估）。
+5. **P1 TM=16 MoE tile**：在 LDS 允许的前提下把 prefill 权重流量再减半。
+6. **P2 单行 GEMV**：Q8_PACKED 已达 ~531-570 GB/s（N=8192，§3.6b、v1.23.0）；
+   剩余 Q4_K 单行约 168 GB/s，需要同样做对齐向量加载与多行共享激活。
+7. **P2 投机解码**：这是 tok/s 这个数字上追平 Strata 115.9 的唯一途径
+   （它的窗口里一次前向验证 2~3 token）。可行性数字已测：Q8_PACKED 批量
+   GEMV 的 M=2 权重流 36.3 us 对 M=1 28.8 us（每 token 0.63 倍），但 MoE 侧
+   2 token 最多 16 个专家、专家权重流量翻倍，端到端倍率会低不少。真正实施
+   需要批量 GEMV 的 ABI（缺 sc）、MoE 的 M>1 slot 布局、KV 接受/回滚。
+8. **P2 buffer 视图**：`ace_buffer_t` 目前没有 slice/view，fused QKV 权重
+   （真实 checkpoint 就是一个张量）只能靠拷贝拆开，投影的小形状因此多付
+   60 次发射的地板（每次约 2.5 us，合计约 0.15 ms）。
 
 ## 6. 局限说明
 
-- 以上都是单内核基准（`bench_strata`/`bench_moe_gemm`），**没有跑完整模型**；
-  端到端 tok/s 是按 Strata 公开的分层占比与本文单核数据推算，不是实测。
-- Strata 的数字来自其仓库文档（不同日期、同一台 MI50），不是同场 A/B。
+- §1~§3 的单核数字来自 `bench_strata`/`bench_moe_gemm`；**端到端已有实测**
+  （v1.18.0 起 `tests/bench_qwen4_decode.c`：48 层 + LM head + 采样按真实数据流
+  串起来，v1.24.0 为 10.54~10.56 ms/token = 94.7~94.8 tok/s、有效权重带宽
+  355 GB/s，见 docs/BACKEND_STATUS.md 的端到端小节）。端到端用合成权重，
+  只对时间/字节负责；每 token 读 3.75 GB 权重，与真实 UD-Q4_K_M 同量级但不是
+  同一个 checkpoint。
+- Strata 的数字来自其仓库文档（不同日期、同一台 MI50），不是同场 A/B；
+  它的 115.9 tok/s 含 DFlash2 投机（一次前向验证 2~3 token），按 2.5 token/前向
+  折算约 21 ms/前向。**同工况（都不投机）的前向时间 AgierCompute 现在快约 2 倍，
+  但 tok/s 这个数字上仍不如它——要把两者对齐必须先做投机解码。**
 - bench 的 GB/s 列按「每 tile 读取量」计，不等于 DRAM 实际流量；本文 §3 的内存
   下限按「实际权重/KV 字节数」重算过。MoE 的流量现按有效 tile 数（而非全部 E 个
   专家）统计，decode 窗口已去掉重复专家造成的虚高。
