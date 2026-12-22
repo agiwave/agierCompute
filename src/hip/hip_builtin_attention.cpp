@@ -139,6 +139,8 @@ builtin_attn_deqv_f16(__half* Vh, const signed char* Vq, const float* Vsc,
 extern "C" __global__ void __launch_bounds__(256)
 builtin_attn_softmax(__half* P, const float* S, int M, int N,
                      float scale, int causal, int winsz) {
+    __shared__ float cache[4096];
+    const int use_cache = (N <= 4096);
     /* M = 一个 KV head 组的行数（gq*M），grid = M；行 r 属于第 r/M0 个 head、
      * 第 r%M0 个 token。这里传入的 M 是总行数，M0 由调用方通过 winsz 之外无法
      * 区分，所以调用方按组传 M2，并用 row = blockIdx.x 直接索引。 */
@@ -172,7 +174,11 @@ builtin_attn_softmax(__half* P, const float* S, int M, int N,
     }
     mx = red[0];
     float sum = 0.0f;
-    for (int n = lo + tid; n < hi; n += 256) sum += __expf(row[n] * scale - mx);
+    for (int n = lo + tid; n < hi; n += 256) {
+        float e = __expf(row[n] * scale - mx);
+        if (use_cache) cache[n] = e;
+        sum += e;
+    }
     red[tid] = sum;
     __syncthreads();
     for (int off = 128; off > 0; off >>= 1) {
@@ -217,6 +223,8 @@ template <typename TOUT>
 __device__ __forceinline__ void attn_softmax_tpl(TOUT* P, const float* S, int M, int N,
                                                  float scale, int causal, int winsz) {
     __shared__ float red[256];
+    __shared__ float cache[4096];
+    const int use_cache = (N <= 4096);
     int r = (int)blockIdx.x;
     if (r >= M) return;
     int m = r % (M > 0 ? M : 1);
@@ -237,14 +245,22 @@ __device__ __forceinline__ void attn_softmax_tpl(TOUT* P, const float* S, int M,
     }
     mx = red[0];
     float sum = 0.0f;
-    for (int n = lo + tid; n < hi; n += 256) sum += __expf(row[n] * scale - mx);
+    for (int n = lo + tid; n < hi; n += 256) {
+        float e = __expf(row[n] * scale - mx);
+        if (use_cache) cache[n] = e;
+        sum += e;
+    }
     red[tid] = sum;
     __syncthreads();
     for (int off = 128; off > 0; off >>= 1) { if (tid < off) red[tid] += red[tid + off]; __syncthreads(); }
     float inv = (red[0] > 0.0f) ? (1.0f / red[0]) : 0.0f;
     TOUT* prow = P + (size_t)r * N;
     for (int n = tid; n < N; n += 256) {
-        float p = (n >= lo && n < hi) ? __expf(row[n] * scale - mx) * inv : 0.0f;
+        float p = 0.0f;
+        if (n >= lo && n < hi) {
+            float e = use_cache ? cache[n] : __expf(row[n] * scale - mx);
+            p = e * inv;
+        }
         prow[n] = (TOUT)p;
     }
 }
@@ -327,6 +343,9 @@ extern "C" __global__ void __launch_bounds__(256)
 builtin_attn_softmax_h(__half* P, const __half* S, int M, int N,
                        float scale, int causal, int winsz) {
     __shared__ float red[256];
+    /* N <= 4096 时把 exp 值缓存到 LDS，省掉第三遍的重复 expf（N 更大则重算）。 */
+    __shared__ float cache[4096];
+    const int use_cache = (N <= 4096);
     int r = (int)blockIdx.x;
     if (r >= M) return;
     int m = r % (M > 0 ? M : 1);
@@ -350,17 +369,23 @@ builtin_attn_softmax_h(__half* P, const __half* S, int M, int N,
     }
     mx = red[0];
     float sum = 0.0f;
-    for (int n = lo + tid; n < hi; n += 256)
-        sum += __expf(__half2float(row[n]) * scale - mx);
+    for (int n = lo + tid; n < hi; n += 256) {
+        float e = __expf(__half2float(row[n]) * scale - mx);
+        if (use_cache) cache[n] = e;
+        sum += e;
+    }
     red[tid] = sum;
     __syncthreads();
     for (int off = 128; off > 0; off >>= 1) { if (tid < off) red[tid] += red[tid + off]; __syncthreads(); }
     float inv = (red[0] > 0.0f) ? (1.0f / red[0]) : 0.0f;
     __half* prow = P + (size_t)r * N;
     for (int n = tid; n < N; n += 256) {
-        float p = (n >= lo && n < hi)
-                      ? __expf(__half2float(row[n]) * scale - mx) * inv
-                      : 0.0f;
+        float p = 0.0f;
+        if (n >= lo && n < hi) {
+            float e = use_cache ? cache[n]
+                                : __expf(__half2float(row[n]) * scale - mx);
+            p = e * inv;
+        }
         prow[n] = __float2half(p);
     }
 }
