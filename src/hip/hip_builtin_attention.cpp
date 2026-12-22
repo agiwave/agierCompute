@@ -199,3 +199,98 @@ builtin_attn_unpack_f16(__half* O, const __half* Oh, int M, int H, int D) {
     int m = r / H;
     O[id] = Oh[((size_t)h * M + m) * D + d];
 }
+
+/* ---- 宽精度变体（f32 / bf16）：P、V、O 全部用 float，PV 用 f32 GEMM ---- */
+template <typename TIN>
+__device__ __forceinline__ void attn_cvtq_tpl(float* Qf, const TIN* Q, int M, int H, int D) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = H * M * D;
+    if (id >= total) return;
+    int d = id % D;
+    int r = id / D;
+    int m = r % M;
+    int h = r / M;
+    Qf[id] = (float)Q[((size_t)m * H + h) * D + d];
+}
+
+template <typename TOUT>
+__device__ __forceinline__ void attn_softmax_tpl(TOUT* P, const float* S, int M, int N,
+                                                 float scale, int causal, int winsz) {
+    __shared__ float red[256];
+    int r = (int)blockIdx.x;
+    if (r >= M) return;
+    int m = r % (M > 0 ? M : 1);
+    int tid = (int)threadIdx.x;
+    int cur = N - M + m;
+    int hi = (causal != 0 && cur + 1 < N) ? (cur + 1) : N;
+    int lo = 0;
+    if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
+    if (lo < 0) lo = 0;
+    const float* row = S + (size_t)r * N;
+    float mx = -1e30f;
+    for (int n = lo + tid; n < hi; n += 256) { float v = row[n] * scale; if (v > mx) mx = v; }
+    red[tid] = mx;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) { float o = red[tid + off]; if (o > red[tid]) red[tid] = o; }
+        __syncthreads();
+    }
+    mx = red[0];
+    float sum = 0.0f;
+    for (int n = lo + tid; n < hi; n += 256) sum += __expf(row[n] * scale - mx);
+    red[tid] = sum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) { if (tid < off) red[tid] += red[tid + off]; __syncthreads(); }
+    float inv = (red[0] > 0.0f) ? (1.0f / red[0]) : 0.0f;
+    TOUT* prow = P + (size_t)r * N;
+    for (int n = tid; n < N; n += 256) {
+        float p = (n >= lo && n < hi) ? __expf(row[n] * scale - mx) * inv : 0.0f;
+        prow[n] = (TOUT)p;
+    }
+}
+
+template <typename TOUT>
+__device__ __forceinline__ void attn_unpack_tpl(TOUT* O, const float* Oh, int M, int H, int D) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = M * H * D;
+    if (id >= total) return;
+    int d = id % D;
+    int r = id / D;
+    int h = r % H;
+    int m = r / H;
+    O[id] = (TOUT)Oh[((size_t)h * M + m) * D + d];
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_cvtq_f32(float* Qf, const float* Q, int M, int H, int D) {
+    attn_cvtq_tpl<float>(Qf, Q, M, H, D);
+}
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_cvtq_bf16(float* Qf, const __hip_bfloat16* Q, int M, int H, int D) {
+    attn_cvtq_tpl<__hip_bfloat16>(Qf, Q, M, H, D);
+}
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_deqv_f32(float* Vf, const signed char* Vq, const float* Vsc,
+                      int N, int Hkv, int D) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = N * Hkv * D;
+    if (id >= total) return;
+    int d = id % D;
+    int r = id / D;
+    int n = r % N;
+    int hk = r / N;
+    Vf[id] = (float)Vq[((size_t)n * Hkv + hk) * D + d] * Vsc[(size_t)n * Hkv + hk];
+}
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_softmax_f32(float* P, const float* S, int M, int N,
+                         float scale, int causal, int winsz) {
+    attn_softmax_tpl<float>(P, S, M, N, scale, causal, winsz);
+}
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_unpack_f32(float* O, const float* Oh, int M, int H, int D) {
+    attn_unpack_tpl<float>(O, Oh, M, H, D);
+}
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_unpack_bf16(__hip_bfloat16* O, const float* Oh, int M, int H, int D) {
+    attn_unpack_tpl<__hip_bfloat16>(O, Oh, M, H, D);
+}
