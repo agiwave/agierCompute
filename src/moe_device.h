@@ -1555,7 +1555,10 @@ __device__ __forceinline__ void ace_moe_dec_gu_body(
     }
 }
 
-template <typename T>
+/* KFIX > 0 时把 top-K 循环上界变成编译期常量，编译器才能展开这 8 次
+ * "读权重行 + 点积"并把 8 个加载交错发射；否则 Ktop 是运行时值，每次
+ * 都要等一次内存延迟（MI50 上 down 只有 190 GB/s 的主因）。 */
+template <typename T, int KFIX = 0>
 __device__ __forceinline__ void ace_moe_dec_down_body(
     int Ktop, int H, int I, const T* act, const int* idx, const float* wt,
     const unsigned int* down_w, const float* down_sc, T* out) {
@@ -1568,9 +1571,10 @@ __device__ __forceinline__ void ace_moe_dec_down_body(
     const int hstride = (int)gridDim.x * nw;
     const int nfull = (I >> 3) << 3;
 
+    const int ks = (KFIX > 0) ? KFIX : Ktop;
     for (int h = (int)blockIdx.x * nw + wid; h < H; h += hstride) {
         float dsum = 0.0f;
-        for (int s = 0; s < Ktop; s++) {
+        for (int s = 0; s < ks; s++) {
             const int e = idx ? idx[s] : 0;
             if (e < 0) continue;
             const size_t wrow = (size_t)e * H + h;
@@ -1582,7 +1586,7 @@ __device__ __forceinline__ void ace_moe_dec_down_body(
                 const int wi = k0 >> 2;
                 const float f = sc[k0 >> 5];
                 float xv[8];
-                for (int t = 0; t < 8; t++) xv[t] = ace_to_f32(av[k0 + t]);
+                AceXLoader<T>::load_aligned(av, k0, xv);
                 unsigned int w0 = p[wi], w1 = p[wi + 1];
                 for (int j = 0; j < 4; j++) {
                     const int js = j << 3;
@@ -1602,5 +1606,67 @@ __device__ __forceinline__ void ace_moe_dec_down_body(
         if (lane == 0) ace_store_f32(&out[h], dsum);
     }
 }
+
+
+/* down + combine 的 16 元素/lane 版本（I 为 16 的倍数、wave >= 64 时用）。
+ *
+ * 为什么：8 元素/lane 版每个 wavefront 只处理一行输出，每 lane 每次只读 8 字节
+ * 权重；同一专家的相邻两行在内存里连续，所以让 32 个 lane 负责一行、wavefront
+ * 的另外 32 个 lane 负责下一行，就能把每个 slot 的读写变成 1 KB 连续（两行
+ * 相邻），同时每 lane 用一条 16 字节读。MI50 实测 190 -> 见文档。
+ * 语义与 8 元素版逐位一致（同一缩放块内的 16 个元素一起累加）。 */
+template <typename T, int KFIX = 0>
+__device__ __forceinline__ void ace_moe_dec_down16_body(
+    int Ktop, int H, int I, const T* act, const int* idx, const float* wt,
+    const unsigned int* down_w, const float* down_sc, T* out) {
+    const int ws = (int)warpSize;
+    const int lane = (int)threadIdx.x % ws;
+    const int wid = (int)threadIdx.x / ws;
+    const int nw = (int)blockDim.x / ws;
+    const int kw = (I + 3) >> 2;
+    const int scw = (I + 31) >> 5;
+    const int ks = (KFIX > 0) ? KFIX : Ktop;
+    const int half = (lane >= 32) ? 1 : 0;   /* 每个 wavefront 处理 2 行 */
+    const int lid32 = lane & 31;
+    const int nlp = I / (32 * 16);           /* 每 lane 16 元素、32 lane 一行 */
+    const int hstep = (int)gridDim.x * nw * 2;
+
+    for (int h0 = (int)blockIdx.x * nw * 2 + wid * 2; h0 < H; h0 += hstep) {
+        const int h = h0 + half;
+        if (h >= H) continue;
+        float dsum = 0.0f;
+        for (int s = 0; s < ks; s++) {
+            const int e = idx ? idx[s] : 0;
+            if (e < 0) continue;
+            const size_t wrow = (size_t)e * H + h;
+            const unsigned int* p = down_w + wrow * kw;
+            const float* sc = down_sc + wrow * scw;
+            const T* av = act + s * I;
+            float d = 0.0f;
+            for (int it = 0; it < nlp; it++) {
+                const int k0 = (it * 32 + lid32) << 4;
+                const uint4 wv = *(const uint4*)(p + (k0 >> 2));
+                float xv[16];
+                AceXLoader<T>::load_aligned(av, k0, xv);
+                AceXLoader<T>::load_aligned(av, k0 + 8, xv + 8);
+                float dd = 0.0f;
+                for (int j = 0; j < 4; j++) {
+                    const int js = j << 3;
+                    int q0 = (int)((wv.x >> js) & 255u); if (q0 > 127) q0 -= 256;
+                    int q1 = (int)((wv.y >> js) & 255u); if (q1 > 127) q1 -= 256;
+                    int q2 = (int)((wv.z >> js) & 255u); if (q2 > 127) q2 -= 256;
+                    int q3 = (int)((wv.w >> js) & 255u); if (q3 > 127) q3 -= 256;
+                    dd += xv[j] * (float)q0 + xv[4 + j] * (float)q1;
+                    dd += xv[8 + j] * (float)q2 + xv[12 + j] * (float)q3;
+                }
+                d += dd * sc[k0 >> 5];
+            }
+            dsum += (wt ? wt[s] : 1.0f) * d;
+        }
+        for (int off = 16; off > 0; off >>= 1) dsum += ACE_SHDN(dsum, off);
+        if (lid32 == 0) ace_store_f32(&out[h], dsum);
+    }
+}
+
 
 #endif /* ACE_MOE_DEVICE_H */

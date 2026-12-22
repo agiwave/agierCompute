@@ -104,3 +104,31 @@ ace_llm_moe_down_##SFX(int Ktop, int H, int I, const DT* act, const int* idx, \
 ACE_MOE_DEC_ENTRIES(float, f32)
 ACE_MOE_DEC_ENTRIES(__half, f16)
 ACE_MOE_DEC_ENTRIES(ace_bf16_t, bf16)
+
+/* down 的 16 元素/lane 版本（I % 16 == 0 时用，见 ace_moe_dec_down16_body） */
+extern "C" __global__ void __launch_bounds__(256)
+ace_llm_moe_down16_f16(int Ktop, int H, int I, const __half* act, const int* idx,
+                       const float* wt, const unsigned int* dw, const float* dsc,
+                       __half* out) {
+    ace_moe_dec_down16_body<__half, 8>(Ktop, H, I, act, idx, wt, dw, dsc, out);
+}
+extern "C" __global__ void __launch_bounds__(256)
+ace_llm_moe_down16_f32(int Ktop, int H, int I, const float* act, const int* idx,
+                       const float* wt, const unsigned int* dw, const float* dsc,
+                       float* out) {
+    ace_moe_dec_down16_body<float, 8>(Ktop, H, I, act, idx, wt, dw, dsc, out);
+}
+
+/* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
+extern "C" __global__ void __launch_bounds__(256)
+ace_llm_moe_down8_f16(int Ktop, int H, int I, const __half* act, const int* idx,
+                      const float* wt, const unsigned int* dw, const float* dsc,
+                      __half* out) {
+    ace_moe_dec_down_body<__half, 8>(Ktop, H, I, act, idx, wt, dw, dsc, out);
+}
+extern "C" __global__ void __launch_bounds__(256)
+ace_llm_moe_down8_f32(int Ktop, int H, int I, const float* act, const int* idx,
+                      const float* wt, const unsigned int* dw, const float* dsc,
+                      float* out) {
+    ace_moe_dec_down_body<float, 8>(Ktop, H, I, act, idx, wt, dw, dsc, out);
+}

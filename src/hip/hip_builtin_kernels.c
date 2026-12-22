@@ -245,7 +245,7 @@ ace_error_t hip_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
  * FFN 的两段之一；不可用时返回 ACE_ERROR_NOT_SUPPORTED 由调用方走 RTC。 */
 static ace_error_t hip_try_static_moe_dec(void* dev, ace_dtype_t dtype, int is_down,
                                           unsigned blocks, void** args, int* sizes,
-                                          int nargs, void* stream);
+                                          int nargs, void* stream, int ktop);
 #endif
 
 static ace_error_t hip_moe_dec_launch(void* dev, ace_dtype_t dtype,
@@ -272,8 +272,9 @@ static ace_error_t hip_moe_dec_launch(void* dev, ace_dtype_t dtype,
     {
         /* "ace_llm_moe_down" vs "ace_llm_moe_gu"：第 12 个字符区分 */
         int is_down = (name[12] == 'd');
+        int ktop_arg = *(const int*)args[0];
         ace_error_t rc = hip_try_static_moe_dec(dev, dtype, is_down, (unsigned)blocks,
-                                                args, sizes, nargs, stream);
+                                                args, sizes, nargs, stream, ktop_arg);
         if (rc != ACE_ERROR_NOT_SUPPORTED) return rc;
     }
 #endif
@@ -1408,6 +1409,8 @@ typedef struct {
     hipFunction_t moe_gemm_dec2[3];  /* v1.11.0 整 wave 一列 + LDS 量化 */
     hipFunction_t moe_dec_gu[3];     /* v1.20.0 T=1 gate/up + SwiGLU */
     hipFunction_t moe_dec_down[3];   /* v1.20.0 T=1 down + combine */
+    hipFunction_t moe_dec_down8[3];  /* v1.20.1 top-K 固定 8（可展开循环） */
+    hipFunction_t moe_dec_dn16[3];   /* v1.20.1 16 元素/lane（I%16==0） */
 } hip_static_moe_t;
 
 #define MAX_HIP_STATIC_MOE_DEVS 16
@@ -1453,6 +1456,10 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_dec_down[0], e->module, "ace_llm_moe_down_f32");
     hipModuleGetFunction(&e->moe_dec_down[1], e->module, "ace_llm_moe_down_f16");
     hipModuleGetFunction(&e->moe_dec_down[2], e->module, "ace_llm_moe_down_bf16");
+    hipModuleGetFunction(&e->moe_dec_down8[0], e->module, "ace_llm_moe_down8_f32");
+    hipModuleGetFunction(&e->moe_dec_down8[1], e->module, "ace_llm_moe_down8_f16");
+    hipModuleGetFunction(&e->moe_dec_dn16[0], e->module, "ace_llm_moe_down16_f32");
+    hipModuleGetFunction(&e->moe_dec_dn16[1], e->module, "ace_llm_moe_down16_f16");
     e->dev = dev;
     g_hip_static_moe_count++;
     return e;
@@ -2071,13 +2078,23 @@ ace_error_t hip_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
  * __launch_bounds__(256)，与内置 GEMV 同一 VGPR 预算。 */
 static ace_error_t hip_try_static_moe_dec(void* dev, ace_dtype_t dtype, int is_down,
                                           unsigned blocks, void** args, int* sizes,
-                                          int nargs, void* stream) {
+                                          int nargs, void* stream, int ktop) {
     hip_device_t* d = (hip_device_t*)dev;
     int slot = hip_dtype_slot(dtype);
     if (slot < 0) return ACE_ERROR_NOT_SUPPORTED;
     hip_static_moe_t* me = hip_static_moe_entry(dev, d);
     if (!me) return ACE_ERROR_NOT_SUPPORTED;
     hipFunction_t fn = is_down ? me->moe_dec_down[slot] : me->moe_dec_gu[slot];
+    if (is_down && slot <= 1) {
+        int I = *(const int*)args[2];
+        if (ktop == 8 && (I % 16) == 0 && 1 /* AMD wave64 */) {
+            hipFunction_t f16 = me->moe_dec_dn16[slot];
+            if (f16) fn = f16;
+        } else if (ktop == 8) {
+            hipFunction_t f8 = me->moe_dec_down8[slot];
+            if (f8) fn = f8;
+        }
+    }
     if (!fn) return ACE_ERROR_NOT_SUPPORTED;
     return hip_static_launch_moe(fn, blocks, 1, 256, args, sizes, nargs, stream,
                                  is_down ? "moe_dec_down" : "moe_dec_gu", 0);
