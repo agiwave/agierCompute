@@ -4,12 +4,25 @@
  */
 #include "ace_test.h"
 #include <ctype.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static char g_failure[1024];
+
+/* 用例耗时（单调时钟，毫秒）：把"哪个用例、在哪个后端慢"直接打出来，
+ * 免得靠猜。 */
+double ace_test_ms(void) {
+#if defined(_WIN32)
+    return (double)clock() * 1000.0 / (double)CLOCKS_PER_SEC;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
 
 /* 设备矩阵的收敛规则（否则 llvmpipe 这类软件实现会把每套测试拖到分钟级）：
  *   1) 跳过软件实现（llvmpipe / SwiftShader / softpipe / "software" 等）——
@@ -37,14 +50,7 @@ static int ace_test_type_enabled(const char* type_name) {
     char cur[16];
     ace_test_lower(type_name, cur, sizeof(cur));
     const char* only = getenv("ACE_TEST_DEVICES");
-    if (!only || !only[0]) {
-        /* 默认只跑 HIP 与 CPU：CUDA / Vulkan / OpenCL 是运行期编译后端（NVRTC、
-         * GLSL→SPIR-V），每个用例都要现场编译内核。同样 50 个用例实测（本机
-         * MI50 + RTX A3000 + RADV + llvmpipe）：HIP 0.7 s、CPU 0.6 s、CUDA 25 s
-         * 以上、全套 90 s 以上跑不完。需要覆盖它们时给 ACE_TEST_DEVICES=ALL
-         * 或指定后端名（如 ACE_TEST_DEVICES=CUDA,VULKAN）。 */
-        return strcmp(cur, "hip") == 0 || strcmp(cur, "cpu") == 0;
-    }
+    if (!only || !only[0]) return 1;
     char want[256];
     ace_test_lower(only, want, sizeof(want));
     if (strstr(want, "all")) return 1;
@@ -172,10 +178,7 @@ int ace_test_run_devices(const char* suite, ace_test_case_t* cases, size_t count
         free(devices);
         return 1;
     }
-    if (!getenv("ACE_TEST_DEVICES")) {
-        printf("  （默认只跑 HIP 与 CPU；CUDA/Vulkan/OpenCL 是运行期编译后端，"
-               "需要 ACE_TEST_DEVICES=ALL 或指定后端名）\n");
-    }
+    (void)0;
 
     int passed = 0, failed = 0, skipped = 0;
 
@@ -185,16 +188,18 @@ int ace_test_run_devices(const char* suite, ace_test_case_t* cases, size_t count
             discovered_device_t* dd = &devices[d];
             const char* type_name = ace_test_type_name(dd->type);
             g_failure[0] = '\0';
+            double t_start = ace_test_ms();
             int rc = tc->run(dd->dev, tc->user_data);
+            double t_ms = ace_test_ms() - t_start;
             if (rc == ACE_TEST_PASS) {
                 passed++;
-                printf("  PASS %-22s [%s]\n", tc->name, type_name);
+                printf("  PASS %-22s [%s] %8.1f ms\n", tc->name, type_name, t_ms);
             } else if (rc == ACE_TEST_SKIP) {
                 skipped++;
                 printf("  SKIP %-22s [%s]\n", tc->name, type_name);
             } else {
                 failed++;
-                printf("  FAIL %-22s [%s]\n", tc->name, type_name);
+                printf("  FAIL %-22s [%s] %8.1f ms\n", tc->name, type_name, t_ms);
                 if (g_failure[0]) {
                     printf("       %s\n", g_failure);
                 }

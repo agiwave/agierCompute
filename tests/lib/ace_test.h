@@ -34,6 +34,9 @@ void ace_test_failf(const char* file, int line, const char* fmt, ...);
 /* Last recorded failure message for the currently running case. */
 const char* ace_test_last_failure(void);
 
+/* Monotonic clock in milliseconds (per-case timing in the runner). */
+double ace_test_ms(void);
+
 /* Run every case once for every available device. Returns 0 if all passed. */
 int ace_test_run_devices(const char* suite, ace_test_case_t* cases, size_t count);
 
