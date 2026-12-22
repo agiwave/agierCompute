@@ -12,6 +12,20 @@ builtin_topk_softmax(int T, int E, int K, int normalize,
     ace_topk_softmax_body(T, E, K, normalize, logits, idx, weights);
 }
 
+/* v1.21.0：大词表两段式 top-K（见 moe_device.h 的注释）。T=1 专用。 */
+extern "C" __global__ void __launch_bounds__(128)
+builtin_topk_softmax_p1(int E, int K, int nblk, const float* logits,
+                        float* pmax, float* psum, float* pval, int* pidx) {
+    ace_topk_softmax_p1_body(E, K, nblk, logits, pmax, psum, pval, pidx);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+builtin_topk_softmax_p2(int K, int nblk, int normalize, const float* pmax,
+                        const float* psum, const float* pval, const int* pidx,
+                        int* idx, float* weights) {
+    ace_topk_softmax_p2_body(K, nblk, normalize, pmax, psum, pval, pidx, idx, weights);
+}
+
 extern "C" __global__ void __launch_bounds__(128)
 builtin_moe_route(int T, int K, int E, const int* idx, int* offsets, int* slot_map) {
     ace_moe_route_body(T, K, E, idx, offsets, slot_map);

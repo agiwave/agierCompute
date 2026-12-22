@@ -1411,6 +1411,8 @@ typedef struct {
     hipFunction_t moe_dec_down[3];   /* v1.20.0 T=1 down + combine */
     hipFunction_t moe_dec_down8[3];  /* v1.20.1 top-K 固定 8（可展开循环） */
     hipFunction_t moe_dec_dn16[3];   /* v1.20.1 16 元素/lane（I%16==0） */
+    hipFunction_t topk_p1;           /* v1.21.0 大词表两段式 top-K 的第一段 */
+    hipFunction_t topk_p2;           /* v1.21.0 归并段 */
 } hip_static_moe_t;
 
 #define MAX_HIP_STATIC_MOE_DEVS 16
@@ -1430,6 +1432,8 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
         return NULL;
     }
     hipModuleGetFunction(&e->topk, e->module, "builtin_topk_softmax");
+    hipModuleGetFunction(&e->topk_p1, e->module, "builtin_topk_softmax_p1");
+    hipModuleGetFunction(&e->topk_p2, e->module, "builtin_topk_softmax_p2");
     hipModuleGetFunction(&e->route, e->module, "builtin_moe_route");
     hipModuleGetFunction(&e->tile_alloc, e->module, "builtin_moe_tile_alloc");
     hipModuleGetFunction(&e->gather[0], e->module, "builtin_moe_gather_f32");
@@ -1480,8 +1484,58 @@ static int hip_moe_decode_pick(int E, int TM, int cap) {
     return (rows_ub <= 2L * (long)E) ? 1 : 0;
 }
 
-/* 静态 MoE/GEMM 内核统一启动：组装参数、按 stream 同步或异步。 */
-static ace_error_t hip_static_launch_moe(hipFunction_t fn, unsigned gx,
+/* v1.21.0：大词表两段式 top-K 的分段数、候选上限与每设备暂存区。
+ *
+ * 单 block 版（builtin_topk_softmax）对 E=248320 的 head 采样要 1.38 ms（MI50
+ * 实测，见 docs/BACKEND_STATUS.md），两段式把它压到几十微秒：分段结果
+ * [pmax nblk][psum nblk][pval nblk*K][pidx nblk*K] 放在一块每设备只分配一次的
+ * 暂存区里（按 KMAX 预留，K 变化不再重分配，避免运行期同步）。 */
+#define ACE_TOPK_SPLIT_MIN_E 8192   /* 小于此值单 block 版已经很快 */
+#define ACE_TOPK_SPLIT_KMAX 64      /* 候选上限；更大的 K 走单 block 版 */
+#define ACE_TOPK_SPLIT_BD 128       /* 与内核 __launch_bounds__ 一致 */
+#define ACE_TOPK_SPLIT_SH 256       /* moe_device.h 的 ACE_TOPK_SH */
+
+typedef struct {
+    void* dev;
+    float* buf;
+    size_t bytes;
+} hip_topk_split_t;
+
+static hip_topk_split_t g_hip_topk_split[MAX_HIP_STATIC_MOE_DEVS];
+static int g_hip_topk_split_count = 0;
+
+/* 每设备暂存区（首次用到时分配一次）。容量不够或分配失败返回 NULL，
+ * 调用方退回单 block 版。 */
+static float* hip_topk_split_scratch(void* dev, hip_device_t* d,
+                                     int nblk, int K) {
+    size_t need = (size_t)nblk * (size_t)(2 + 2 * K) * sizeof(float);
+    hip_topk_split_t* e = NULL;
+    for (int i = 0; i < g_hip_topk_split_count; i++) {
+        if (g_hip_topk_split[i].dev == dev) { e = &g_hip_topk_split[i]; break; }
+    }
+    if (!e) {
+        if (g_hip_topk_split_count >= MAX_HIP_STATIC_MOE_DEVS) return NULL;
+        e = &g_hip_topk_split[g_hip_topk_split_count];
+        memset(e, 0, sizeof(*e));
+        e->dev = dev;
+        g_hip_topk_split_count++;
+    }
+    if (e->buf && e->bytes >= need) return e->buf;
+    if (e->buf) {
+        hipFree(e->buf);
+        e->buf = NULL;
+        e->bytes = 0;
+    }
+    hipSetDevice(d->device_id);
+    if (hipMalloc((void**)&e->buf, need) != hipSuccess) {
+        e->buf = NULL;
+        return NULL;
+    }
+    e->bytes = need;
+    return e->buf;
+}
+
+/* 静态 MoE/GEMM 内核统一启动：组装参数、按 stream 同步或异步。 */static ace_error_t hip_static_launch_moe(hipFunction_t fn, unsigned gx,
                                          unsigned gy, unsigned bx, void** args,
                                          int* sizes, int nargs, void* stream,
                                          const char* tag, unsigned shmem) {
@@ -1526,6 +1580,58 @@ ace_error_t hip_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     hip_static_moe_t* me = hip_static_moe_entry(dev, d);
     hipFunction_t fn = me ? me->topk : NULL;
     if (fn) {
+        int normalize = *(const int*)args[3];
+        hipFunction_t p1 = me->topk_p1;
+        hipFunction_t p2 = me->topk_p2;
+        /* v1.21.0：大词表（head 采样）走两段式，见 hip_topk_split_scratch。
+         * 单 block 版在 E=248320 时是 1.38 ms，两段式只需几十微秒。 */
+        if (p1 && p2 && T == 1 && E >= ACE_TOPK_SPLIT_MIN_E &&
+            K <= ACE_TOPK_SPLIT_KMAX) {
+            int cu = (d->compute_units > 0) ? d->compute_units : 60;
+            int stride = ACE_TOPK_SPLIT_BD * 8;   /* 每 lane 约 8 个 logit */
+            int nblk = (E + stride - 1) / stride;
+            if (nblk > 2 * cu) nblk = 2 * cu;
+            if (nblk > ACE_TOPK_SPLIT_SH) nblk = ACE_TOPK_SPLIT_SH;
+            float* scratch = hip_topk_split_scratch(dev, d, nblk, K);
+            if (nblk > 0 && scratch) {
+                float* pmax = scratch;
+                float* psum = pmax + nblk;
+                float* pval = psum + nblk;
+                int* pidx = (int*)(pval + (size_t)nblk * (size_t)K);
+                hip_buffer_t* lb = (hip_buffer_t*)args[4];
+                hip_buffer_t* ib = (hip_buffer_t*)args[5];
+                hip_buffer_t* wb = (hip_buffer_t*)args[6];
+                const float* logits = lb ? (const float*)lb->ptr : NULL;
+                int* oidx = ib ? (int*)ib->ptr : NULL;
+                float* oweight = wb ? (float*)wb->ptr : NULL;
+                if (logits && oidx && oweight) {
+                    void* a1[8];
+                    a1[0] = &E; a1[1] = &K; a1[2] = &nblk;
+                    a1[3] = &logits; a1[4] = &pmax; a1[5] = &psum;
+                    a1[6] = &pval; a1[7] = &pidx;
+                    void* a2[9];
+                    a2[0] = &K; a2[1] = &nblk; a2[2] = &normalize;
+                    a2[3] = &pmax; a2[4] = &psum; a2[5] = &pval;
+                    a2[6] = &pidx; a2[7] = &oidx; a2[8] = &oweight;
+                    hipStream_t hs = stream ? (hipStream_t)stream : 0;
+                    hipError_t r = hipModuleLaunchKernel(
+                        p1, (unsigned)nblk, 1, 1, ACE_TOPK_SPLIT_BD, 1, 1, 0, hs,
+                        a1, NULL);
+                    if (r == hipSuccess) {
+                        r = hipModuleLaunchKernel(p2, 1, 1, 1, ACE_TOPK_SPLIT_BD, 1,
+                                                  1, 0, hs, a2, NULL);
+                    }
+                    if (r != hipSuccess) {
+                        printf("[HIP] static builtin topk_softmax split launch "
+                               "failed: %s\n", hipGetErrorString(r));
+                        return ACE_ERROR_LAUNCH;
+                    }
+                    if (stream) return ACE_OK;
+                    return hipDeviceSynchronize() == hipSuccess
+                               ? ACE_OK : ACE_ERROR_LAUNCH;
+                }
+            }
+        }
         void* kargs[16];
         void* ptrs[16];
         for (int i = 0; i < nargs; i++) {

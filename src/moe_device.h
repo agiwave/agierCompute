@@ -188,6 +188,201 @@ __device__ __forceinline__ void ace_moe_route_body(
 }
 
 /* ============================================================================
+ * 大词表两段式 top-K softmax（builtin_topk_softmax_p1 / _p2）
+ *
+ * 单 block 版（ace_topk_softmax_body）对 E=248320 的 LM head 采样在 MI50 上要
+ * 1.38 ms：一个 block 的 128 个 lane 把 3 遍全词表扫描都串在一处，纯粹被内存
+ * 延迟绑住（一次 248 KB 的读，但只有 128 个 lane 在等）。大词表采样其实只需要
+ * 三件事，且都能按块并行：
+ *
+ *   P1（grid = nblk，block = BD）：每块只看自己那一段 logits（段内跨步）：
+ *     pmax[b]  = 段 max
+ *     psum[b]  = 段内 sum(exp(x - 段max))
+ *     pval[b*K + k] / pidx[b*K + k] = 段内第 k 大（值降序、同值小下标优先）
+ *   P2（grid = 1，block = BD）：
+ *     gmax = max_b pmax[b]
+ *     gsum = Σ_b psum[b] * exp(pmax[b] - gmax)   （数值上等于对全词表求和）
+ *     在 nblk*K 个候选上做 K 轮归并，写 idx / weights；normalize 时再在 top-K 内
+ *     重新归一化。
+ *
+ * 与单 block 版逐位一致：段内选候选与全局归并用同一个比较器（值降序、同值
+ * 小下标优先），全局 top-K 必然落在各段的段内 top-K 里，归并后顺序不变。
+ * 尾部空段（E 不是 nblk*BD 的整数倍）写 pmax=-FLT_MAX、psum=0、pval=-FLT_MAX、
+ * pidx=INT_MAX，参与归并时贡献 0（exp(pmax-gmax) 下溢为 0）。
+ * K <= E 与 T == 1 由调用方保证；K 很大时（> 64）仍走单 block 版。
+ * ============================================================================ */
+#define ACE_TOPK_SH 256   /* 两段的 block 上界（共享内存树归约） */
+
+/* 段 max / 段 sumexp / 段内 top-K 的块内归约公共部分：
+ * 写 sh_val[lid]、sh_idx[lid] 后调用，结果在 sh_val[0] / sh_idx[0]。 */
+__device__ __forceinline__ void ace_topk_p1_reduce_max(
+    int lid, int bdim, float* sh_val) {
+    __syncthreads();
+    for (int s = bdim >> 1; s > 0; s >>= 1) {
+        if (lid < s) {
+            float o = sh_val[lid + s];
+            if (o > sh_val[lid]) sh_val[lid] = o;
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void ace_topk_p1_reduce_sum(
+    int lid, int bdim, float* sh_val) {
+    __syncthreads();
+    for (int s = bdim >> 1; s > 0; s >>= 1) {
+        if (lid < s) sh_val[lid] += sh_val[lid + s];
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void ace_topk_p1_reduce_argmax(
+    int lid, int bdim, float* sh_val, int* sh_idx) {
+    __syncthreads();
+    for (int s = bdim >> 1; s > 0; s >>= 1) {
+        if (lid < s) {
+            float ov = sh_val[lid + s];
+            int oe = sh_idx[lid + s];
+            if (ov > sh_val[lid] || (ov == sh_val[lid] && oe < sh_idx[lid])) {
+                sh_val[lid] = ov;
+                sh_idx[lid] = oe;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/* ABI：(int E, int K, int nblk, const float* logits,
+ *       float* pmax, float* psum, float* pval, int* pidx) */
+__device__ __forceinline__ void ace_topk_softmax_p1_body(
+    int E, int K, int nblk, const float* logits,
+    float* pmax, float* psum, float* pval, int* pidx) {
+    const int b = (int)blockIdx.x;
+    const int lid = (int)threadIdx.x;
+    const int bdim = (int)blockDim.x;
+    const int stride = nblk * bdim;
+    const int base = b * bdim;
+
+    __shared__ float sh_val[ACE_TOPK_SH];
+    __shared__ int sh_idx[ACE_TOPK_SH];
+
+    /* 1) 段 max */
+    float lmax = -3.402823466e+38f;
+    for (int e = base + lid; e < E; e += stride) {
+        float v = logits[e];
+        if (v > lmax) lmax = v;
+    }
+    sh_val[lid] = lmax;
+    ace_topk_p1_reduce_max(lid, bdim, sh_val);
+    const float bmax = sh_val[0];
+    __syncthreads();   /* 读完 sh_val[0] 再复用共享内存 */
+
+    /* 2) 段 sum(exp(x - 段max)) */
+    float lsum = 0.0f;
+    for (int e = base + lid; e < E; e += stride) lsum += expf(logits[e] - bmax);
+    sh_val[lid] = lsum;
+    ace_topk_p1_reduce_sum(lid, bdim, sh_val);
+    const float bsum = sh_val[0];
+    __syncthreads();
+
+    /* 3) 段内 top-K（比较器与全局一致） */
+    float prev_v = 3.402823466e+38f;
+    int prev_e = -1;
+    for (int k = 0; k < K; k++) {
+        float bv = -3.402823466e+38f;
+        int be = 0x7fffffff;
+        for (int e = base + lid; e < E; e += stride) {
+            float v = logits[e];
+            int avail = (v < prev_v) || (v == prev_v && e > prev_e);
+            if (!avail) continue;
+            if (v > bv || (v == bv && e < be)) { bv = v; be = e; }
+        }
+        sh_val[lid] = bv;
+        sh_idx[lid] = be;
+        ace_topk_p1_reduce_argmax(lid, bdim, sh_val, sh_idx);
+        if (lid == 0) {
+            pval[(size_t)b * (size_t)K + (size_t)k] = sh_val[0];
+            pidx[(size_t)b * (size_t)K + (size_t)k] = sh_idx[0];
+        }
+        prev_v = sh_val[0];
+        prev_e = sh_idx[0];
+        __syncthreads();
+    }
+
+    if (lid == 0) {
+        pmax[b] = bmax;
+        psum[b] = bsum;
+    }
+}
+
+/* ABI：(int K, int nblk, int normalize, const float* pmax, const float* psum,
+ *       const float* pval, const int* pidx, int* idx, float* weights) */
+__device__ __forceinline__ void ace_topk_softmax_p2_body(
+    int K, int nblk, int normalize, const float* pmax, const float* psum,
+    const float* pval, const int* pidx, int* idx, float* weights) {
+    const int lid = (int)threadIdx.x;
+    const int bdim = (int)blockDim.x;
+    __shared__ float sh_val[ACE_TOPK_SH];
+    __shared__ int sh_idx[ACE_TOPK_SH];
+
+    /* 1) 全局 max */
+    float lmax = -3.402823466e+38f;
+    for (int b = lid; b < nblk; b += bdim) {
+        float v = pmax[b];
+        if (v > lmax) lmax = v;
+    }
+    sh_val[lid] = lmax;
+    ace_topk_p1_reduce_max(lid, bdim, sh_val);
+    const float gmax = sh_val[0];
+    __syncthreads();
+
+    /* 2) 全局 sum：各段按自己的段 max 算的和，乘 exp(段max - 全局max) 折算 */
+    float lsum = 0.0f;
+    for (int b = lid; b < nblk; b += bdim) lsum += psum[b] * expf(pmax[b] - gmax);
+    sh_val[lid] = lsum;
+    ace_topk_p1_reduce_sum(lid, bdim, sh_val);
+    const float gsum = sh_val[0];
+    const float inv_den = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+    __syncthreads();
+
+    /* 3) K 轮归并 nblk*K 个候选 */
+    const int ncand = nblk * K;
+    float prev_v = 3.402823466e+38f;
+    int prev_e = -1;
+    for (int k = 0; k < K; k++) {
+        float bv = -3.402823466e+38f;
+        int be = 0x7fffffff;
+        for (int c = lid; c < ncand; c += bdim) {
+            float v = pval[c];
+            int e = pidx[c];
+            int avail = (v < prev_v) || (v == prev_v && e > prev_e);
+            if (!avail) continue;
+            if (v > bv || (v == bv && e < be)) { bv = v; be = e; }
+        }
+        sh_val[lid] = bv;
+        sh_idx[lid] = be;
+        ace_topk_p1_reduce_argmax(lid, bdim, sh_val, sh_idx);
+        if (lid == 0) {
+            idx[k] = sh_idx[0];
+            weights[k] = expf(sh_val[0] - gmax) * inv_den;
+        }
+        prev_v = sh_val[0];
+        prev_e = sh_idx[0];
+        __syncthreads();
+    }
+
+    /* 4) 可选在 top-K 内重新归一化 */
+    if (normalize) {
+        float s = 0.0f;
+        for (int k = lid; k < K; k += bdim) s += weights[k];
+        sh_val[lid] = s;
+        ace_topk_p1_reduce_sum(lid, bdim, sh_val);
+        float inv = (sh_val[0] > 0.0f) ? (1.0f / sh_val[0]) : 0.0f;
+        for (int k = lid; k < K; k += bdim) weights[k] *= inv;
+    }
+}
+
+/* ============================================================================
  * 专家 tile 动态分配（builtin_moe_tile_alloc）
  *
  * 参数 ABI：(int E, int TM, const int* offsets,
