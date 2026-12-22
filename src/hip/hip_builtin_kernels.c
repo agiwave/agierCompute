@@ -560,6 +560,7 @@ typedef struct {
     hipModule_t module;
     hipFunction_t gemv[3];
     hipFunction_t batch[3];
+    hipFunction_t bq8[3];      /* v1.25.0：Q8_PACKED 的 small-M batch（带缩放） */
     hipFunction_t kfmt[3][3];  /* [1..2][dtype]：Q5_K / Q6_K 单列专用入口 */
 } hip_static_gemv_t;
 
@@ -574,7 +575,8 @@ static int hip_dtype_slot(ace_dtype_t dtype) {
     return -1;
 }
 
-/* group：0 = 主入口（含 Q4_K/Q8 系列），1 = Q5_K 专用入口，2 = Q6_K 专用入口 */
+/* group：0 = 主入口（含 Q4_K/Q8 系列），1 = Q5_K 专用入口，2 = Q6_K 专用入口，
+ * 3 = Q8_PACKED small-M batch（v1.25.0） */
 static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
                                           ace_dtype_t dtype, int batch, int group) {
     int slot = hip_dtype_slot(dtype);
@@ -598,6 +600,9 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
         hipModuleGetFunction(&e->batch[0], e->module, "builtin_gemv_batch_f32");
         hipModuleGetFunction(&e->batch[1], e->module, "builtin_gemv_batch_f16");
         hipModuleGetFunction(&e->batch[2], e->module, "builtin_gemv_batch_bf16");
+        hipModuleGetFunction(&e->bq8[0], e->module, "builtin_gemv_batch_q8_f32");
+        hipModuleGetFunction(&e->bq8[1], e->module, "builtin_gemv_batch_q8_f16");
+        hipModuleGetFunction(&e->bq8[2], e->module, "builtin_gemv_batch_q8_bf16");
         hipModuleGetFunction(&e->kfmt[0][0], e->module, "builtin_gemv_q5k_f32");
         hipModuleGetFunction(&e->kfmt[0][1], e->module, "builtin_gemv_q5k_f16");
         hipModuleGetFunction(&e->kfmt[0][2], e->module, "builtin_gemv_q5k_bf16");
@@ -607,6 +612,7 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
         e->dev = dev;
         g_hip_static_gemv_count++;
     }
+    if (group == 3) return e->bq8[slot];
     if (batch) return e->batch[slot];
     if (group > 0) return e->kfmt[group - 1][slot];
     return e->gemv[slot];
@@ -759,6 +765,50 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     def.id = -1003;
     def.name = "builtin_gemv_batch";
     def.src = ACE_BUILTIN_GEMV_BATCH_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {
+        {(size_t)((N + 15) / 16), 1, 1},
+        {256, 1, 1},
+        0
+    };
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* v1.25.0：Q8_PACKED 的 small-M batch（投机解码验证窗口）。
+ * ABI：(T* x, unsigned int* w, float* sc, T* y, int N, int K, int M)
+ * 与 builtin_gemv_batch 同几何（每 wave ACE_GEMV_BATCH_ROWS=2 行，LDS 分块），
+ * 只是多带一份行缩放。 */
+ace_error_t hip_builtin_gemv_batch_q8_launch(void* dev, ace_dtype_t dtype,
+                                             const ace_launch_config_t* cfg,
+                                             void** args, int* sizes, int nargs,
+                                             void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int M = *(const int*)args[6];
+    if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    hipSetDevice(d->device_id);
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0, 3);
+    if (fn) {
+        /* fmt 只用于选 grid 规则；这里固定传 Q8_PACKED 之外的值，让 launch
+         * 走 batch 分支（每 wave 2 行、持久 grid 上限 1024）。 */
+        return hip_static_launch_gemv(fn, N, K, 0, ws, 0, args, sizes, nargs, stream, 1);
+    }
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1004;
+    def.name = "builtin_gemv_batch_q8";
+    def.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 

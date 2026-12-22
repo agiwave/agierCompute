@@ -55,6 +55,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("HIP", "ace_llm_kv_quantize", hip_builtin_kvq_launch);
     ace_builtin_register("HIP", "builtin_gemv", hip_builtin_gemv_launch);
     ace_builtin_register("HIP", "builtin_gemv_batch", hip_builtin_gemv_batch_launch);
+    ace_builtin_register("HIP", "builtin_gemv_batch_q8", hip_builtin_gemv_batch_q8_launch);
     ace_builtin_register("HIP", "builtin_attention", hip_builtin_attention_launch);
     ace_builtin_register("HIP", "builtin_topk_softmax", hip_builtin_topk_softmax_launch);
     ace_builtin_register("HIP", "builtin_moe_route", hip_builtin_moe_route_launch);

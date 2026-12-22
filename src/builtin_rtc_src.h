@@ -74,6 +74,14 @@
     "    k_gemv_quant_batch(x, w, fmt, y, N, K, M, work);\n" \
     "}\n"
 
+/* GEMV_BATCH_Q8（v1.25.0：Q8_PACKED 的 small-M，投机解码验证窗口）。
+ * 与 builtin_gemv_batch 分开是因为 batch ABI 里没有 sc；这一条自带缩放。 */
+#define ACE_BUILTIN_GEMV_BATCH_Q8_SRC \
+    "void builtin_gemv_batch_q8(T* x, unsigned int* w, float* sc, T* y, int N, int K, int M) {\n" \
+    "    ACE_SHARED(float, work, 256);\n" \
+    "    k_gemv_q8_batch(x, w, sc, y, N, K, M, work);\n" \
+    "}\n"
+
 /* TOPK_SOFTMAX */
 #define ACE_BUILTIN_TOPK_SOFTMAX_SRC \
     "void builtin_topk_softmax(int nt, int ne, int nk, int normalize, \n" \

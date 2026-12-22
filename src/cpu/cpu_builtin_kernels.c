@@ -337,6 +337,45 @@ static ace_error_t cpu_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     return ACE_OK;
 }
 
+/* v1.25.0：Q8_PACKED 的 small-M（投机解码验证窗口）。
+ * args: (x, w, sc, y, N, K, M)；y[m*N + row]，权重每行 kw=(K+3)/4 个 unsigned int，
+ * 缩放每行 scw=(K+31)/32 个 float。 */
+static ace_error_t cpu_builtin_gemv_batch_q8_launch(void* dev, ace_dtype_t dtype,
+                                                    const ace_launch_config_t* cfg,
+                                                    void** args, int* sizes, int nargs,
+                                                    void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
+    if (!args || nargs != 7) return ACE_ERROR_INVALID;
+    const void* x = args[0];
+    const unsigned int* w = (const unsigned int*)args[1];
+    const float* sc = (const float*)args[2];
+    void* y = args[3];
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int M = *(const int*)args[6];
+    if (!sc || N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int row = 0; row < N; row++) {
+        for (int m = 0; m < M; m++) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; k++) {
+                unsigned int word = w[row * kw + (k >> 2)];
+                int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                if (q >= 128) q -= 256;
+                float xv = cpu_gdn_load_elem(x, (size_t)m * K + k, dtype);
+                sum += xv * (float)q * sc[row * scw + (k >> 5)];
+            }
+            cpu_gdn_store_elem(y, (size_t)m * N + row, dtype, sum);
+        }
+    }
+    return ACE_OK;
+}
+
 /* GQA + int8 KV cache 注意力（与 GPU 内置内核语义一致）。
  * args: (M, N, H, Hkv, D, float scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, O) */
 static ace_error_t cpu_builtin_attention_launch(void* dev, ace_dtype_t dtype,
@@ -813,6 +852,7 @@ void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gdn_scan", cpu_builtin_gdn_scan_launch);
     ace_builtin_register("CPU", "builtin_gemv", cpu_builtin_gemv_launch);
     ace_builtin_register("CPU", "builtin_gemv_batch", cpu_builtin_gemv_batch_launch);
+    ace_builtin_register("CPU", "builtin_gemv_batch_q8", cpu_builtin_gemv_batch_q8_launch);
     ace_builtin_register("CPU", "builtin_attention", cpu_builtin_attention_launch);
     ace_builtin_register("CPU", "builtin_topk_softmax", cpu_builtin_topk_softmax_launch);
     ace_builtin_register("CPU", "builtin_moe_route", cpu_builtin_moe_route_launch);

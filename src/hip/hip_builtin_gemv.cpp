@@ -101,3 +101,26 @@ builtin_gemv_batch_bf16(const ace_bf16_t* x, const unsigned int* w, ace_bf16_t* 
     __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
     ace_gemv_batch_dispatch<ace_bf16_t>(x, w, y, N, K, M, fmt, xs);
 }
+
+/* v1.25.0：Q8_PACKED 的 small-M batch 入口（投机解码验证窗口）。单列
+ * builtin_gemv 的 batch ABI 没有 sc，这里单独一个入口，参数里带上缩放。 */
+extern "C" __global__ void __launch_bounds__(256, 4)
+builtin_gemv_batch_q8_f32(const float* x, const unsigned int* w, const float* sc, float* y,
+                          int N, int K, int M) {
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_batch_q8_dispatch<float>(x, w, sc, y, N, K, M, xs);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+builtin_gemv_batch_q8_f16(const __half* x, const unsigned int* w, const float* sc, __half* y,
+                          int N, int K, int M) {
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_batch_q8_dispatch<__half>(x, w, sc, y, N, K, M, xs);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+builtin_gemv_batch_q8_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc,
+                           ace_bf16_t* y, int N, int K, int M) {
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_batch_q8_dispatch<ace_bf16_t>(x, w, sc, y, N, K, M, xs);
+}

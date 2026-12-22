@@ -738,6 +738,27 @@ static const char* ACE_GEMV_Q8_DSL_C =
     "        } \\\n"
     "        _ACEG_REDUCE_STORE(_acegSum, _acegRow, y, work); \\\n"
     "    } \\\n"
+    "} while(0)\n"
+    /* v1.25.0：small-M（投机解码验证窗口）。一个 block 一行输出，M 行激活在
+     * 循环里复用同一份权重解码（每 byte 只读一次），结果写 y[m*N + row]。 */
+    "#define k_gemv_q8_batch(x, wq, sc, y, N, K, M, work) do { \\\n"
+    "    int _acegN = (int)(N); int _acegK = (int)(K); int _acegM = (int)(M); \\\n"
+    "    int _acegRow = BID_X; \\\n"
+    "    if (_acegRow < _acegN) { \\\n"
+    "        int _acegKw = (_acegK + 3) >> 2; \\\n"
+    "        int _acegScw = (_acegK + 31) >> 5; \\\n"
+    "        for (int _acegMb = 0; _acegMb < _acegM; _acegMb++) { \\\n"
+    "            float _acegSum = 0.0f; \\\n"
+    "            for (int _acegKk = LID; _acegKk < _acegK; _acegKk += BSIZE) { \\\n"
+    "                unsigned int _acegWord = (wq)[_acegRow * _acegKw + (_acegKk >> 2)]; \\\n"
+    "                int _acegQ = (int)((_acegWord >> ((_acegKk & 3) * 8)) & 255u); \\\n"
+    "                if (_acegQ >= 128) _acegQ -= 256; \\\n"
+    "                float _acegSc = (sc)[_acegRow * _acegScw + (_acegKk >> 5)]; \\\n"
+    "                _acegSum += k_to_float((x)[_acegMb * _acegK + _acegKk]) * (float)_acegQ * _acegSc; \\\n"
+    "            } \\\n"
+    "            _ACEG_REDUCE_STORE(_acegSum, _acegMb * _acegN + _acegRow, y, work); \\\n"
+    "        } \\\n"
+    "    } \\\n"
     "} while(0)\n";
 
 static const char* ACE_GEMV_Q4K_DSL_C =
@@ -863,6 +884,26 @@ static const char* ACE_GEMV_Q8_DSL_GLSL =
     "        } \\\n"
     "        k_reduce_sum(_acegSum, work); \\\n"
     "        if (LID == 0) (y)[_acegRow] = k_from_float(work[0]); \\\n"
+    "    } \\\n"
+    "} while(false)\n"
+    /* v1.25.0：Q8_PACKED 的 small-M（投机解码验证窗口），一个工作项块一行、
+     * M 行共享同一份权重解码，结果写 y[m*N + row]。 */
+    "#define k_gemv_q8_batch(x, wq, sc, y, N, K, M, work) do { \\\n"
+    "    int _acegN = int(N); int _acegK = int(K); int _acegM = int(M); \\\n"
+    "    int _acegRow = BID_X; \\\n"
+    "    if (_acegRow < _acegN) { \\\n"
+    "        int _acegKw = (_acegK + 3) >> 2; int _acegScw = (_acegK + 31) >> 5; \\\n"
+    "        for (int _acegMb = 0; _acegMb < _acegM; _acegMb++) { \\\n"
+    "            float _acegSum = 0.0; \\\n"
+    "            for (int _acegKk = LID; _acegKk < _acegK; _acegKk += BSIZE) { \\\n"
+    "                uint _acegWord = (wq)[_acegRow * _acegKw + (_acegKk >> 2)]; \\\n"
+    "                int _acegQ = int((_acegWord >> uint((_acegKk & 3) * 8)) & 255u); \\\n"
+    "                if (_acegQ >= 128) _acegQ -= 256; \\\n"
+    "                _acegSum += k_to_float((x)[_acegMb * _acegK + _acegKk]) * float(_acegQ) * (sc)[_acegRow * _acegScw + (_acegKk >> 5)]; \\\n"
+    "            } \\\n"
+    "            k_reduce_sum(_acegSum, work); \\\n"
+    "            if (LID == 0) (y)[_acegMb * _acegN + _acegRow] = k_from_float(work[0]); \\\n"
+    "        } \\\n"
     "    } \\\n"
     "} while(false)\n";
 

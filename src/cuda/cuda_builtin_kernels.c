@@ -415,6 +415,7 @@ typedef struct {
     CUmodule module;
     CUfunction gemv[3];
     CUfunction batch[3];
+    CUfunction bq8[3];      /* v1.25.0：Q8_PACKED 的 small-M batch（带缩放） */
     CUfunction kfmt[3][3];  /* [1..2][dtype]：Q5_K / Q6_K 单列专用入口 */
 } cuda_static_gemv_t;
 
@@ -450,6 +451,9 @@ static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch,
         cuModuleGetFunction(&e->batch[0], e->module, "builtin_gemv_batch_f32");
         cuModuleGetFunction(&e->batch[1], e->module, "builtin_gemv_batch_f16");
         cuModuleGetFunction(&e->batch[2], e->module, "builtin_gemv_batch_bf16");
+        cuModuleGetFunction(&e->bq8[0], e->module, "builtin_gemv_batch_q8_f32");
+        cuModuleGetFunction(&e->bq8[1], e->module, "builtin_gemv_batch_q8_f16");
+        cuModuleGetFunction(&e->bq8[2], e->module, "builtin_gemv_batch_q8_bf16");
         cuModuleGetFunction(&e->kfmt[0][0], e->module, "builtin_gemv_q5k_f32");
         cuModuleGetFunction(&e->kfmt[0][1], e->module, "builtin_gemv_q5k_f16");
         cuModuleGetFunction(&e->kfmt[0][2], e->module, "builtin_gemv_q5k_bf16");
@@ -459,6 +463,7 @@ static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch,
         e->dev = dev;
         g_cuda_static_gemv_count++;
     }
+    if (group == 3) return e->bq8[slot];
     if (batch) return e->batch[slot];
     if (group > 0) return e->kfmt[group - 1][slot];
     return e->gemv[slot];
@@ -586,6 +591,43 @@ ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     def.id = -1003;
     def.name = "builtin_gemv_batch";
     def.src = ACE_BUILTIN_GEMV_BATCH_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {
+        {(size_t)((N + 15) / 16), 1, 1},
+        {256, 1, 1},
+        0
+    };
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* v1.25.0：Q8_PACKED 的 small-M batch（投机解码验证窗口）。
+ * ABI：(T* x, unsigned int* w, float* sc, T* y, int N, int K, int M) */
+ace_error_t cuda_builtin_gemv_batch_q8_launch(void* dev, ace_dtype_t dtype,
+                                              const ace_launch_config_t* cfg,
+                                              void** args, int* sizes, int nargs,
+                                              void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int M = *(const int*)args[6];
+    if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    CUfunction fn = cuda_static_gemv_func(dev, dtype, 0, 3);
+    if (fn) return cuda_static_launch_gemv(fn, N, K, 0, args, sizes, nargs, 1, stream);
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1004;
+    def.name = "builtin_gemv_batch_q8";
+    def.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 

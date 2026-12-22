@@ -162,6 +162,35 @@ ace_error_t ocl_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
+/* v1.25.0：Q8_PACKED 的 small-M（投机解码验证窗口），ABI 带 sc。
+ * 一个工作项块一行输出，M 行共享同一份权重解码。 */
+ace_error_t ocl_builtin_gemv_batch_q8_launch(void* dev, ace_dtype_t dtype,
+                                             const ace_launch_config_t* cfg,
+                                             void** args, int* sizes, int nargs,
+                                             void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int M = *(const int*)args[6];
+    if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2005;
+    def.name = "builtin_gemv_batch_q8";
+    def.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {
+        {(size_t)N, 1, 1},
+        {256, 1, 1},
+        0
+    };
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
 /* ----------------------------------------------------------------------------
  * 内置 GQA+int8-KV 注意力（builtin_attention）
  *

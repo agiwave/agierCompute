@@ -1042,6 +1042,24 @@ static inline ace_error_t ace_builtin_gemv_batch(ace_device_t dev, ace_dtype_t d
                              (size_t)N * (size_t)M, args, sizes, 7);
 }
 
+/* 内置内核：Q8_PACKED 的 small-M 量化 GEMV（v1.25.0，投机解码验证窗口）。
+ * x 形状 (M, K)，y 形状 (M, N)，M 行激活共享同一份权重解码；
+ * w 每行 kw=(K+3)/4 个 unsigned int，sc 每行 scw=(K+31)/32 个 float。
+ * 与 ace_builtin_gemv_batch 的区别只是带上了行缩放：后者的 ABI 没有 sc，
+ * 所以 Q8_PACKED 只能用这一条。所有后端都有实现，调用方不区分设备。 */
+#define _ace_get_builtin_gemv_batch_q8() ace_builtin_kernel("builtin_gemv_batch_q8")
+
+static inline ace_error_t ace_builtin_gemv_batch_q8(ace_device_t dev, ace_dtype_t dtype,
+                                                    ace_buffer_t x, ace_buffer_t w,
+                                                    ace_buffer_t sc, ace_buffer_t y,
+                                                    int N, int K, int M) {
+    int aN = N, aK = K, aM = M;
+    void* args[] = {x, w, sc, y, &aN, &aK, &aM};
+    int sizes[] = {0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int)};
+    return ace_kernel_invoke(dev, _ace_get_builtin_gemv_batch_q8(), dtype,
+                             (size_t)N * (size_t)M, args, sizes, 7);
+}
+
 /* 内置内核：GQA + int8 KV cache 注意力（decode / prefill 共用，Qwen4 热点）。
  *   Q/O 形状 (M, H, D)（dtype = T），Kq/Vq 形状 (N, Hkv, D)（signed char），
  *   Ksc/Vsc 形状 (N, Hkv)（float，逐 (token, head) 缩放）。
