@@ -1135,6 +1135,11 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     rc = run_attention_gqa_i8(dev, cfg, 1, 16, 4, 2, 16, 1, 0, 0);   /* decode */
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention_gqa_i8(dev, cfg, 8, 8, 4, 2, 16, 1, 0, 0);    /* prefill causal */
+    /* M>=16 才会走 GEMM 式 prefill 路径（分数 GEMM + softmax + PV GEMM），
+     * 覆盖 f32/f16/bf16 三种精度与 causal/window 掩码。 */
+    rc = run_attention_gqa_i8(dev, cfg, 32, 40, 4, 2, 16, 1, 0, 0);
+    rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 2, 16, 0, 8, 0);
+    rc = run_attention_gqa_i8(dev, cfg, 20, 36, 4, 4, 16, 1, 0, 0);
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention_gqa_i8(dev, cfg, 4, 12, 4, 2, 16, 0, 3, 0); /* sliding window, 非 causal */
     if (rc != ACE_TEST_PASS) return rc;
