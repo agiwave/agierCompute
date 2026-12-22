@@ -465,8 +465,10 @@ typedef struct {
     hipFunction_t split[3];
     hipFunction_t combine[3];
     hipFunction_t flash[3];
-    hipFunction_t gqa[3];     /* v1.11.0：decode GQA 合并（gq 个 q head 共享 KV） */
-    hipFunction_t gqa2[3];    /* v1.14.0：同一条路径的 D<=256 变体（Qwen4 QSA） */
+    hipFunction_t gqa[3];     /* v1.11.0：decode GQA 合并（gq 个 q head 共享 KV，D<=128） */
+    hipFunction_t gqa256[3];  /* v1.14.0：同上，D<=256 的宽 tile 变体（Qwen4 QSA） */
+    hipFunction_t gqa2[3];    /* v1.15.0：decode 第二代（D=128，M=1） */
+    hipFunction_t gqa2w[3];   /* v1.15.0：decode 第二代（D=256，M=1） */
     void* scratch;
     size_t scratch_bytes;
     /* prefill 的 GEMM 式路径 */
@@ -518,9 +520,15 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->gqa[0], e->module, "builtin_attention_gqa_f32");
     hipModuleGetFunction(&e->gqa[1], e->module, "builtin_attention_gqa_f16");
     hipModuleGetFunction(&e->gqa[2], e->module, "builtin_attention_gqa_bf16");
-    hipModuleGetFunction(&e->gqa2[0], e->module, "builtin_attention_gqa256_f32");
-    hipModuleGetFunction(&e->gqa2[1], e->module, "builtin_attention_gqa256_f16");
-    hipModuleGetFunction(&e->gqa2[2], e->module, "builtin_attention_gqa256_bf16");
+    hipModuleGetFunction(&e->gqa256[0], e->module, "builtin_attention_gqa256_f32");
+    hipModuleGetFunction(&e->gqa256[1], e->module, "builtin_attention_gqa256_f16");
+    hipModuleGetFunction(&e->gqa256[2], e->module, "builtin_attention_gqa256_bf16");
+    hipModuleGetFunction(&e->gqa2[0], e->module, "builtin_attention_gqa2_128_f32");
+    hipModuleGetFunction(&e->gqa2[1], e->module, "builtin_attention_gqa2_128_f16");
+    hipModuleGetFunction(&e->gqa2[2], e->module, "builtin_attention_gqa2_128_bf16");
+    hipModuleGetFunction(&e->gqa2w[0], e->module, "builtin_attention_gqa2_256_f32");
+    hipModuleGetFunction(&e->gqa2w[1], e->module, "builtin_attention_gqa2_256_f16");
+    hipModuleGetFunction(&e->gqa2w[2], e->module, "builtin_attention_gqa2_256_bf16");
     hipModuleGetFunction(&e->cvtq, e->module, "builtin_attn_cvtq_f16");
     hipModuleGetFunction(&e->deqk, e->module, "builtin_attn_deqk_f16");
     hipModuleGetFunction(&e->deqv, e->module, "builtin_attn_deqv_f16");
@@ -609,10 +617,20 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
         int gq = (H % Hkv == 0) ? (H / Hkv) : 1;
         int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
         long bdim = (long)(M * gq) * (long)ws;
-        /* v1.14.0：D<=128 用窄 tile 版本，D<=256 用宽 tile 版本（Qwen4 QSA）。 */
+        /* v1.14.0：D<=128 用窄 tile 版本，D<=256 用宽 tile 版本（Qwen4 QSA）。
+         * v1.15.0：M=1 且 D == NC*waveSize 时优先走第二代（tile 内反量化 +
+         * tile 级 softmax + 无分支内循环），ACE_ATTN_GQA2=0 可回退。 */
         hipFunction_t gfn = NULL;
-        if (e->gqa[slot] && D <= 128) gfn = e->gqa[slot];
-        else if (e->gqa2[slot] && D <= 256) gfn = e->gqa2[slot];
+        const char* gq2e = getenv("ACE_ATTN_GQA2");
+        int gq2_on = !(gq2e && gq2e[0] == '0');
+        if (gq2_on && M == 1 && gq >= 2) {
+            if (D == 2 * ws && e->gqa2[slot]) gfn = e->gqa2[slot];
+            else if (D == 4 * ws && e->gqa2w[slot]) gfn = e->gqa2w[slot];
+        }
+        if (!gfn) {
+            if (e->gqa[slot] && D <= 128) gfn = e->gqa[slot];
+            else if (e->gqa256[slot] && D <= 256) gfn = e->gqa256[slot];
+        }
         if (gq_on && gfn && gq >= 2 && (D % 16) == 0 &&
             bdim >= 128 && bdim <= 512) {
             void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
@@ -641,7 +659,7 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
             }
             int nsplit = nse ? atoi(nse) : hip_attn_gqa_split(vis_len, Hkv, gq);
             if (nsplit < 1) nsplit = 1;
-            if (nsplit > 32) nsplit = 32;
+            if (nsplit > 64) nsplit = 64;
             size_t need = (size_t)nsplit * (size_t)M * (size_t)H *
                           (size_t)(D + 2) * sizeof(float);
             if (pQ && pKq && pVq && pKs && pVs && pO) {

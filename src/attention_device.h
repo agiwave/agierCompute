@@ -564,6 +564,191 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
     }
 }
 
+/* ============================================================================
+ * decode GQA 合并 第二代（v1.15.0）
+ *
+ * 第一代（ace_attention_gqa_decode_body）在 MI50 上实测 D=256 decode
+ * 93 us（KV 只有 4 MB，对应 43 GB/s），反汇编统计每个 token 约 156 条指令，
+ * 其中真正做 MAC 的不到两成：剩下的是一次 8 个 ds_read_i8 + 8 次 int8→float
+ * 转换（每个 q head 都重复付）、每 token 一次 6 步 shuffle 归约、每 token 一次
+ * acc = acc*alpha + p*v 的在线 softmax 以及大量掩码分支（s_and_saveexec /
+ * s_cbranch_execz / v_cndmask）和寄存器搬运（v_mov）。
+ *
+ * 这一代改了四件事：
+ *  1. tile 搬入时就把 K、V 反量化成 fp32 存进 LDS（量化缩放留到 score 和 p 上，
+ *     所以搬入只做符号扩展 + int→float 转换）。gq 个 q head 复用同一份结果，
+ *     每元素只付一次转换。
+ *  2. 内循环完全按 TK（编译期）展开且没有 per-token 分支：无效 token 的 K/V
+ *     搬入时写 0，score 掩码用 -inf，exp(-inf)=0 自然把 p 归零。
+ *  3. softmax 改成 tile 级：一个 tile 只算一次 max、一次 exp、一次 acc 缩放，
+ *     不是每个 token 都做一遍在线更新。
+ *  4. 每 lane 负责的维度是 lane + j*ws（连续 lane 读连续地址），LDS 无 bank
+ *     冲突；行宽 DCAP+4 让不同 token 的行错开。
+ *
+ * 限制（host 侧保证）：M == 1（所有 head 的可见区间相同）、D == NC*ws、
+ * D % 16 == 0、gq >= 2。其它形状仍走第一代 / split 路径。
+ * ========================================================================== */
+
+template <typename T, int NC, int DCAP, int TK>
+__device__ __forceinline__ void ace_attention_gqa2_decode_body(
+    int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+    const T* Q, const signed char* Kq, const signed char* Vq,
+    const float* Ksc, const float* Vsc, float* scratch, int nsplit) {
+    const int ws = ACE_ATT_WARP_SIZE();
+    const int lid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    const int wave = lid / ws;
+    const int lane = lid - wave * ws;
+
+    const int hk = (int)blockIdx.x;
+    const int split = (int)blockIdx.y;
+    const int gq = H / Hkv;
+    const int m = wave / gq;
+    const int h = hk * gq + (wave - m * gq);
+
+    /* M == 1：所有 head 的可见区间相同（cur = N-1）。 */
+    int lo = 0, hi = N;
+    {
+        int cur = N - 1;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) {
+            int wl = cur - winsz + 1;
+            if (wl > lo) lo = wl;
+        }
+        if (lo < 0) lo = 0;
+        if (hi < lo) hi = lo;
+    }
+    int len = hi - lo;
+    int chunk = (len > 0) ? ((len + nsplit - 1) / nsplit) : 0;
+    int slo = lo + split * chunk;
+    int shi = slo + chunk;
+    if (slo > hi) slo = hi;
+    if (shi > hi) shi = hi;
+    if (shi < slo) shi = slo;
+
+    /* LDS：K/V 各 TK 行，行宽 DCAP+4（float）——尾 4 个 float 只是让下一行的
+     * 起始字在不同 bank 上，同时保证 16 字节对齐（DCAP 是 16 的倍数）。 */
+    __shared__ __align__(16) float sh_k[TK * (DCAP + 4)];
+    __shared__ __align__(16) float sh_v[TK * (DCAP + 4)];
+
+    const int krow = DCAP + 4;
+    constexpr int nq = DCAP / 4;          /* 每个 token 的 4 元素组数（2 的幂） */
+    const int nquad = TK * nq;
+
+    float qv[NC];
+    int qbase = (m * H + h) * D;
+    #pragma unroll
+    for (int j = 0; j < NC; j++) {
+        int d = lane + j * ws;
+        qv[j] = (d < D) ? ace_to_f32(Q[qbase + d]) : 0.0f;
+    }
+
+    float mx = -3.402823466e+38f;
+    float den = 0.0f;
+    float acc[NC];
+    #pragma unroll
+    for (int j = 0; j < NC; j++) acc[j] = 0.0f;
+
+    for (int kt0 = slo; kt0 < shi; kt0 += TK) {
+        int ntok = shi - kt0;
+        if (ntok > TK) ntok = TK;
+
+        /* ---- tile 搬入 + 反量化（K、V 各付一次，gq 个 head 共用） ----
+         * K 乘上 (Ksc*scale)、V 乘上 Vsc，于是内循环里 score 和 p 都不再需要
+         * 逐 token 的乘法。t 由常量 nq 求商（2 的幂，编译成移位）。 */
+        for (int i = lid; i < nquad; i += nthreads) {
+            int t = i / nq;
+            int q = i - t * nq;
+            float4 kf, vf;
+            if (t < ntok) {
+                size_t b = ((size_t)(kt0 + t) * Hkv + hk) * (size_t)D +
+                           (size_t)q * 4;
+                unsigned int kw = *(const unsigned int*)(Kq + b);
+                unsigned int vw = *(const unsigned int*)(Vq + b);
+                /* 缩放直接从全局读（同 token 的线程读同一地址，L1 广播），
+                 * 省掉“先写 LDS 再屏障再读”的一轮屏障。 */
+                float ks = Ksc[(size_t)(kt0 + t) * Hkv + hk] * scale;
+                float vs = Vsc[(size_t)(kt0 + t) * Hkv + hk];
+                kf.x = (float)((int)(kw << 24) >> 24) * ks;
+                kf.y = (float)((int)(kw << 16) >> 24) * ks;
+                kf.z = (float)((int)(kw << 8) >> 24) * ks;
+                kf.w = (float)((int)kw >> 24) * ks;
+                vf.x = (float)((int)(vw << 24) >> 24) * vs;
+                vf.y = (float)((int)(vw << 16) >> 24) * vs;
+                vf.z = (float)((int)(vw << 8) >> 24) * vs;
+                vf.w = (float)((int)vw >> 24) * vs;
+            } else {
+                /* 尾 tile 的空槽写 0，避免把上一 tile 的残值以 NaN 带进累加。 */
+                kf.x = 0.0f; kf.y = 0.0f; kf.z = 0.0f; kf.w = 0.0f;
+                vf = kf;
+            }
+            *((float4*)(sh_k + t * krow + q * 4)) = kf;
+            *((float4*)(sh_v + t * krow + q * 4)) = vf;
+        }
+        __syncthreads();
+
+        /* ---- 本 tile 的 TK 个 score：q·k 后波内归约 ---- */
+        float s[TK];
+        #pragma unroll
+        for (int t = 0; t < TK; t++) {
+            float a = 0.0f;
+            const float* kp = sh_k + t * krow + lane;
+            #pragma unroll
+            for (int j = 0; j < NC; j++) a += qv[j] * kp[j * ws];
+            for (int off = ws >> 1; off > 0; off >>= 1)
+                a += ACE_ATT_SHFL_XOR(a, off);
+            s[t] = a;
+        }
+
+        /* ---- tile 级 softmax：一次 max、一次 exp、一次 acc 缩放 ----
+         * 有效 token 已经是 -inf（exp 后为 0），不需要分支；exp 用硬件
+         * v_exp_f32（__expf）—— 精确 expf 在 gfx906 上展开成 10 条指令，
+         * 而这里每个 tile 有 TK+1 次 exp。 */
+        float tmax = -3.402823466e+38f;
+        #pragma unroll
+        for (int t = 0; t < TK; t++) {
+            float v = (t < ntok) ? s[t] : -3.402823466e+38f;
+            s[t] = v;
+            if (v > tmax) tmax = v;
+        }
+        float nmx = (tmax > mx) ? tmax : mx;
+        float alpha = __expf(mx - nmx);      /* 不需要更新时恰为 exp(0)=1 */
+        float psum = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < TK; t++) {
+            float p = __expf(s[t] - nmx);
+            s[t] = p;
+            psum += p;
+        }
+        den = den * alpha + psum;
+        #pragma unroll
+        for (int j = 0; j < NC; j++) acc[j] *= alpha;
+        mx = nmx;
+
+        /* ---- P·V：把本 tile 的 TK 个 token 累加进 acc ---- */
+        #pragma unroll
+        for (int t = 0; t < TK; t++) {
+            float pv = s[t];
+            const float* vp = sh_v + t * krow + lane;
+            #pragma unroll
+            for (int j = 0; j < NC; j++) acc[j] += pv * vp[j * ws];
+        }
+        __syncthreads();
+    }
+
+    size_t sb = ((size_t)split * (size_t)(M * H) + (size_t)(m * H + h)) *
+                (size_t)(D + 2);
+    #pragma unroll
+    for (int j = 0; j < NC; j++) {
+        int d = lane + j * ws;
+        if (d < D) scratch[sb + d] = acc[j];
+    }
+    if (lane == 0) {
+        scratch[sb + D] = mx;
+        scratch[sb + D + 1] = den;
+    }
+}
+
 template <typename T>
 __device__ __forceinline__ void ace_attention_combine_body(
     int M, int H, int D, int nsplit, const float* scratch, T* O) {
