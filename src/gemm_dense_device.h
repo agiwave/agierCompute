@@ -159,10 +159,10 @@ __device__ __forceinline__ void ace_gemm_dense_body(
 #define ACE_GD_LOAD(buf, kk0)                                                   \
     do {                                                                        \
         if (full) {                                                             \
-            ace_gd_load_full<T>(&As[buf][0], lid, A, bm, lda, ACE_GD_BM, (kk0), trans_b); \
+            ace_gd_load_full<T>(&As[buf][0], lid, A, bm, lda, ACE_GD_BM, (kk0), 1); \
             ace_gd_load_full<T>(&Bs[buf][0], lid, Bm, bn, ldb, ACE_GD_BN, (kk0), trans_b); \
         } else {                                                                \
-            ace_gd_load_edge<T>(&As[buf][0], lid, A, bm, lda, ACE_GD_BM, M, (kk0), K, trans_b); \
+            ace_gd_load_edge<T>(&As[buf][0], lid, A, bm, lda, ACE_GD_BM, M, (kk0), K, 1); \
             ace_gd_load_edge<T>(&Bs[buf][0], lid, Bm, bn, ldb, ACE_GD_BN, N, (kk0), K, trans_b); \
         }                                                                       \
     } while (0)
@@ -257,10 +257,10 @@ __device__ __forceinline__ void ace_gemm_dense_split_body(
 #define ACE_GD_SPLIT_LOAD(buf, kk0)                                             \
     do {                                                                        \
         if (full) {                                                             \
-            ace_gd_load_full<T>(&As[buf][0], lid, A, bm, lda, ACE_GD_BM, (kk0), trans_b); \
+            ace_gd_load_full<T>(&As[buf][0], lid, A, bm, lda, ACE_GD_BM, (kk0), 1); \
             ace_gd_load_full<T>(&Bs[buf][0], lid, Bm, bn, ldb, ACE_GD_BN, (kk0), trans_b); \
         } else {                                                                \
-            ace_gd_load_edge<T>(&As[buf][0], lid, A, bm, lda, ACE_GD_BM, M, (kk0), K, trans_b); \
+            ace_gd_load_edge<T>(&As[buf][0], lid, A, bm, lda, ACE_GD_BM, M, (kk0), K, 1); \
             ace_gd_load_edge<T>(&Bs[buf][0], lid, Bm, bn, ldb, ACE_GD_BN, N, (kk0), K, trans_b); \
         }                                                                       \
     } while (0)

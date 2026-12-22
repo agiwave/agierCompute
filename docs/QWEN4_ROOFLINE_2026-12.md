@@ -104,19 +104,21 @@
   （可达带宽 49%）。**已经把「读权重」压到接近上限**，继续提速只能靠提高
   每字节权重的 MAC 数（更大 TM）或更宽的 tile。
 
-### 3.4 注意力 prefill（M=128, N=4096, H=16, Hkv=2, D=128）
+### 3.4 注意力 prefill（bench_attention 形状：M=128, N=2048, H=16, Hkv=4, D=128）
 
-- 12.30 ms → 349 GFLOPS = FP32 峰值 2.6%。计算量 4.29 GFLOP 显然不是瓶颈。
-- 访存：块按 (m, h) 划分，共 2048 块，每块读它那个 KV head 的完整可见 KV
-  ≈1.03 MB → 合计 **2.1 GB**，即 171 GB/s（可达带宽 25%）。
-- 关键点：GQA 让 **8 个 q head 共享 1 个 KV head**，同一份 KV 被 8 个块各读一遍。
-  唯一 KV 数据只有 264 MB，内存下限 **0.39 ms**，即当前 31× 之外。
-- 与 Strata 对比：`docs/KERNEL_TIMING_BREAKDOWN.md` 记录 4K prefill 的 QSA 注意力
-  610 ms（48 层合计，≈12.7 ms/层）。我们用同一形状估算：4K prompt 分成 32 个
-  M=128 chunk，causal 平均可见长度减半 → 32 × 6.1 ms ≈ 195 ms/层 → **约 15× 落后**。
-  这已经是当前最大单点差距（Strata 侧注意力占 prefill 的 18.5%，16K 时 20.6%）。
-- 结论：注意力必须做**块级结构改造**（一个块覆盖 gq=8 个 q head，或对 m 做 tile
-  复用 KV），只调循环展开（本轮 NU=4 只有 8%）不够。
+- 旧路径（一个 (m,h) 一块 + 逐 token wave 内 shuffle 归约）：**6.22 ms**，
+  334 GFLOPS。真正瓶颈是 shuffle 归约/指令延迟，不是带宽（171 GB/s）。
+- 新路径（v1.9.7 默认开启，`ACE_ATTN_LEGACY=1` 可回退）：prefill 拆成
+  1) `S = Q·Kᵀ` 稠密 GEMM（fp32，复用自研 GEMM）
+  2) 行 softmax + causal/window 掩码（`builtin_attn_softmax`）
+  3) `O = P·V` 稠密 GEMM（fp16）
+  → **1.95 ms / 1066 GFLOPS，3.2× 提升**。顺带修掉 `trans_b=0` 时 A 用 B 布局
+  载入的越界 bug（A 必须始终行主序）。
+- 折算到 4K prompt（32 个 M=128 chunk，causal 平均可见长度减半）：
+  32 × ~6 ms → 32 × ~2 ms，与 Strata 的 ~12.7 ms/层 相比从 ~15× 落后收窄到 ~5×。
+- 仍差的部分：M=128 的 GEMM 形状小（K=D=128 很短），GEMM 本身只有 2~4 TFLOPS；
+  逐 head 串行 16 次启动也是开销。下一轮：把 gq 个 q head 的分数拼成一个更大的
+  GEMM（N 方向合并），并去掉按 head 串行的同步。
 
 ### 3.5 注意力 decode（M=1, N=4096, D=128）
 

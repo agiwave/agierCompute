@@ -536,8 +536,8 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
          * S = Q*K^T（稠密 GEMM f32）→ softmax（含 causal 掩码）→ O = P*V（f16 GEMM）。
          * 相比逐 token 的 wave 内 shuffle 归约：8 个 q head 共享的 KV 只读一次，
          * 且直接用上稠密 GEMM 的 9~12 TFLOPS。 */
-        const char* leg = getenv("ACE_ATTN_GEMM");
-        if (slot == 1 && D <= 128 && M >= 16 && (leg && leg[0] == '1') &&
+        const char* leg = getenv("ACE_ATTN_LEGACY");
+        if (slot == 1 && D <= 128 && M >= 16 && !(leg && leg[0] == '1') &&
             e->cvtq && e->deqk && e->deqv && e->softmax && e->unpack) {
             void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
             void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
@@ -578,33 +578,55 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                         int g1 = (int)((nq + 255) / 256);
                         int g2 = (int)((nk + 255) / 256);
                         int g3 = (int)(((size_t)M * H * D + 255) / 256);
+                        if (getenv("ACE_ATTN_DBG")) {
+                            hipError_t r1 = hipModuleLaunchKernel(e->cvtq, (unsigned)g1, 1, 1, 256, 1, 1, 0, hs, cq, NULL);
+                            printf("[attn] cvtq %d\n", (int)r1);
+                            hipError_t r2 = hipModuleLaunchKernel(e->deqk, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, ck, NULL);
+                            printf("[attn] deqk %d\n", (int)r2);
+                            hipError_t r3 = hipModuleLaunchKernel(e->deqv, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, cv, NULL);
+                            printf("[attn] deqv %d\n", (int)r3);
+                            hipDeviceSynchronize();
+                        } else {
                         hipModuleLaunchKernel(e->cvtq, (unsigned)g1, 1, 1, 256, 1, 1,
                                               0, hs, cq, NULL);
                         hipModuleLaunchKernel(e->deqk, (unsigned)g2, 1, 1, 256, 1, 1,
                                               0, hs, ck, NULL);
                         hipModuleLaunchKernel(e->deqv, (unsigned)g2, 1, 1, 256, 1, 1,
                                               0, hs, cv, NULL);
+                        }
                         int ok = 1;
                         void* Sarg = (void*)Sf;
                         for (int h = 0; h < H && ok; h++) {
                             int hk = (int)(h / gq);
-                            void* qp = (void*)(Qf + (size_t)h * M * D);
-                            void* kp = (void*)(Kf + (size_t)hk * N * D);
-                            void* vp = (void*)(Vh + (size_t)hk * N * D);
-                            void* op = (void*)(Oh + (size_t)h * M * D);
+                            /* dense_gemm_launch 要的是 hip_buffer_t*，不是裸指针 */
+                            hip_buffer_t qb, kb, sb, pb, vb, ob;
+                            memset(&qb, 0, sizeof(qb));
+                            memset(&kb, 0, sizeof(kb));
+                            memset(&sb, 0, sizeof(sb));
+                            memset(&pb, 0, sizeof(pb));
+                            memset(&vb, 0, sizeof(vb));
+                            memset(&ob, 0, sizeof(ob));
+                            qb.ptr = Qf + (size_t)h * M * D;
+                            kb.ptr = Kf + (size_t)hk * N * D;
+                            sb.ptr = Sf;
+                            pb.ptr = Ph;
+                            vb.ptr = Vh + (size_t)hk * N * D;
+                            ob.ptr = Oh + (size_t)h * M * D;
+                            void* op = ob.ptr;
                             void* Po = (void*)Ph;
                             if (hip_builtin_dense_gemm_launch(dev, ACE_DTYPE_FLOAT32,
-                                                              M, N, D, 1, qp, kp,
-                                                              Sarg, hs) != ACE_OK) {
+                                                              M, N, D, 1, &qb, &kb,
+                                                              &sb, hs) != ACE_OK) {
                                 ok = 0;
                                 break;
                             }
                             void* sa[7] = {&Po, &Sarg, &aM, &aN, &sc, &kcausal, &kwinsz};
                             hipModuleLaunchKernel(e->softmax, (unsigned)M, 1, 1, 256,
                                                   1, 1, 0, hs, sa, NULL);
+                            (void)op;
                             if (hip_builtin_dense_gemm_launch(dev, ACE_DTYPE_FLOAT16,
-                                                              M, D, N, 0, Po, vp,
-                                                              op, hs) != ACE_OK) {
+                                                              M, D, N, 0, &pb, &vb,
+                                                              &ob, hs) != ACE_OK) {
                                 ok = 0;
                                 break;
                             }
