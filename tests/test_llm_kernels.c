@@ -1175,6 +1175,10 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention_gqa_i8(dev, cfg, 1, 1024, 4, 2, 128, 1, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
+    /* D=256（Qwen4 head_dim）：combine 一线程一维，D>128 时 block 必须给够
+     * 线程，否则 128..D-1 维不会被写回（v1.11.0 修复）。 */
+    rc = run_attention_gqa_i8(dev, cfg, 1, 512, 4, 2, 256, 1, 0, 1);
+    if (rc != ACE_TEST_PASS) return rc;
 
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */
     rc = run_rope(dev, cfg, 0);

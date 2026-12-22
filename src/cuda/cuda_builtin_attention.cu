@@ -95,19 +95,19 @@ ACE_FA_CUDA_ENTRY(f32, float, float)
 ACE_FA_CUDA_ENTRY(f16, __half, __half)
 ACE_FA_CUDA_ENTRY(bf16, ace_bf16_t, ace_bf16_t)
 
-extern "C" __global__ void __launch_bounds__(128)
+extern "C" __global__ void __launch_bounds__(256)
 builtin_attention_combine_f32(int M, int H, int D, int nsplit,
                               const float* scratch, float* O) {
     ace_attention_combine_body<float>(M, H, D, nsplit, scratch, O);
 }
 
-extern "C" __global__ void __launch_bounds__(128)
+extern "C" __global__ void __launch_bounds__(256)
 builtin_attention_combine_f16(int M, int H, int D, int nsplit,
                               const float* scratch, __half* O) {
     ace_attention_combine_body<__half>(M, H, D, nsplit, scratch, O);
 }
 
-extern "C" __global__ void __launch_bounds__(128)
+extern "C" __global__ void __launch_bounds__(256)
 builtin_attention_combine_bf16(int M, int H, int D, int nsplit,
                                const float* scratch, ace_bf16_t* O) {
     ace_attention_combine_body<ace_bf16_t>(M, H, D, nsplit, scratch, O);

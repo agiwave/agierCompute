@@ -339,7 +339,8 @@ static ace_error_t cpu_builtin_attention_launch(void* dev, ace_dtype_t dtype,
         for (int h = 0; h < H; h++) {
             int hk = h / gq;
             size_t qbase = ((size_t)m * H + h) * D;
-            float acc[128];
+            /* v1.11.0：原来只有 128，D=256（Qwen4 head_dim）会写穿栈。 */
+            float acc[256];
             for (int d = 0; d < D; d++) acc[d] = 0.0f;
             float mx = -3.402823466e+38f;
             float den = 0.0f;

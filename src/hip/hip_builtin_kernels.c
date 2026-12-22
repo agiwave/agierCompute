@@ -945,9 +945,12 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
             int cM = M, cH = H, cD = D, cns = nsplit;
             void* o_ptr = ptrs[13];
             void* cargs[6] = {&cM, &cH, &cD, &cns, &scratch, &o_ptr};
+            /* combine 是一线程一维：D>128（Qwen4 head_dim=256）时必须给够
+             * 线程，否则 128..D-1 维不会被写回（v1.11.0 修复）。 */
+            unsigned cbd = (D > 128) ? 256u : 128u;
             r = hipModuleLaunchKernel(e->combine[slot],
                 (unsigned int)(M * H), 1, 1,
-                128, 1, 1, 0, s, cargs, NULL);
+                cbd, 1, 1, 0, s, cargs, NULL);
             if (r != hipSuccess) {
                 printf("[HIP] static builtin attention combine launch failed: %s\n",
                        hipGetErrorString(r));
