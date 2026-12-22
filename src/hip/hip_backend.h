@@ -89,6 +89,11 @@ ace_error_t hip_kernel_launch(void* dev, ace_kernel_def_t* kernel_def,
                                ace_launch_config_t* cfg, void** args, size_t* sizes, int n);
 
 /* 后端内置内核入口（由 core 的 builtin 注册表调用） */
+/* RMSNorm：同名覆盖 include/ace_llm.h 的 ace_llm_rmsnorm（一块一行、块内归约） */
+ace_error_t hip_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
+                                       const ace_launch_config_t* cfg,
+                                       void** args, int* sizes, int nargs,
+                                       void* stream);
 ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,

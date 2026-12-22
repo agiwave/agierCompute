@@ -39,7 +39,13 @@
  * 可移植算子内核
  * ============================================================================ */
 
-/* RMSNorm：每行独立（一工作项一行）。 */
+/* RMSNorm：每行独立（一工作项一行）。
+ *
+ * 这是可移植回退实现：decode 时 rows=1，整行的两遍循环只有一个线程跑。
+ * MI50 实测 2048 维一次 754 us（每 token 97 次 = 73 ms，占总 118 ms 的 62%），
+ * 因为单 lane 循环里每次加载都等满内存延迟。HIP/CUDA 后端注册了同名内置内核
+ * （src/builtin_rtc_src.h 的 ACE_BUILTIN_RMSNORM_SRC，一个线程块一行、块内
+ * 归约），经 ace_engine_try_builtin 优先命中；CPU/OpenCL/Vulkan 走这份源码。 */
 ACE_KERNEL(ace_llm_rmsnorm,
     void ace_llm_rmsnorm(int rows, int dim, float eps, T* x, T* weight, T* out) {
         int row = GID;
@@ -228,6 +234,7 @@ ACE_KERNEL(ace_llm_kv_quantize,
  * Host 内联封装（参数/启动配置固定，调用方无需手写 args/sizes）
  * ============================================================================ */
 
+/* 宿主按"一行一个工作项"启动可移植路径；GPU 后端的同名内置内核自己算几何。 */
 static inline ace_error_t ace_llm_rmsnorm(ace_device_t dev, ace_dtype_t dtype,
                                           int rows, int dim, float eps,
                                           ace_buffer_t x, ace_buffer_t weight,

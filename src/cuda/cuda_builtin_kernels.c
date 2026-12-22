@@ -149,6 +149,40 @@ static CUfunction cuda_static_gdn_func(void* dev, ace_dtype_t dtype) {
 }
 #endif /* ACE_CUDA_STATIC_BUILTIN */
 
+/* ----------------------------------------------------------------------------
+ * 内置 RMSNorm（同名覆盖 ace_llm_rmsnorm）
+ *
+ * 一个 block 一行，block=256：decode 时 rows=1，256 个线程把整行（dim=2048
+ * 时每线程 8 个元素）一次读完，warp 内 shuffle 归约后每个线程拿到整行平方和。
+ * DSL 版是"一工作项一行"，rows=1 时整行两遍循环只有单 lane 在跑，每次加载
+ * 都等满内存延迟。源码与 HIP 共用 ACE_BUILTIN_RMSNORM_SRC。
+ * args 布局：rows, dim, eps, x, weight, out
+ * -------------------------------------------------------------------------- */
+ace_error_t cuda_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs,
+                                        void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 6 || !args || !sizes) return ACE_ERROR_INVALID;
+    int rows = *(const int*)args[0];
+    int dim = *(const int*)args[1];
+    if (rows <= 0 || dim <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1010;
+    def.name = "ace_llm_rmsnorm";
+    def.src = ACE_BUILTIN_RMSNORM_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {{(size_t)rows, 1, 1}, {256, 1, 1}, 0};
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
 ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
                                          void** args, int* sizes, int nargs,

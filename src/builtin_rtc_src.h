@@ -240,4 +240,41 @@
     "    } \n" \
     "} \n"
 
+/* RMSNorm：一个线程块处理一行（块内按 LID 分块累加，wave 内 shuffle 归约，
+ * 每个 wave 的部分和进 shared，最后每个线程读同一份得到整行总和）。
+ *
+ * 为什么需要它：DSL 版是"一工作项一行"，decode（rows=1）时整行两遍循环只有
+ * 单 lane 在跑，每次加载都要等满内存延迟。MI50 实测 dim=2048 一次 754 us，
+ * 每 token 97 次 = 73 ms（端到端 118 ms 的 62%）。本内核同样 2048 维由 256
+ * 个线程分摊（每线程 8 个元素，一轮加载），实测见 docs/BACKEND_STATUS.md。
+ *
+ * 只用 GPU 后端可靠的 wave 原语；Vulkan 的 k_wave_size()/shuffle 不保证与硬件
+ * lane 一致，所以那份仍走 DSL 的可移植实现（ace_llm_rmsnorm）。 */
+#define ACE_BUILTIN_RMSNORM_SRC \
+    "void ace_llm_rmsnorm(int rows, int dim, float eps, T* x, T* weight, T* out) { \n" \
+    "    __shared__ float red[32]; \n" \
+    "    int row = BID; \n" \
+    "    if (row >= rows) return; \n" \
+    "    int ws = k_wave_size(); \n" \
+    "    int lid = LID; \n" \
+    "    int lane = lid & (ws - 1); \n" \
+    "    int wid = lid / ws; \n" \
+    "    int nw = BSIZE / ws; \n" \
+    "    if (nw > 32) nw = 32; \n" \
+    "    int base = row * dim; \n" \
+    "    float s = 0.0f; \n" \
+    "    for (int j = lid; j < dim; j += BSIZE) { \n" \
+    "        float v = k_to_float(x[base + j]); \n" \
+    "        s += v * v; \n" \
+    "    } \n" \
+    "    for (int off = ws / 2; off > 0; off >>= 1) s += k_shuffle_down(s, off); \n" \
+    "    if (lane == 0) red[wid] = s; \n" \
+    "    BARRIER(); \n" \
+    "    float tot = 0.0f; \n" \
+    "    for (int i = 0; i < nw; i++) tot += red[i]; \n" \
+    "    float inv = krsqrt(tot / (float)dim + eps); \n" \
+    "    for (int j = lid; j < dim; j += BSIZE) \n" \
+    "        out[base + j] = k_from_float(k_to_float(x[base + j]) * inv * k_to_float(weight[j])); \n" \
+    "} \n"
+
 #endif /* ACE_BUILTIN_RTC_SRC_H */

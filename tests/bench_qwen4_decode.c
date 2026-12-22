@@ -38,6 +38,9 @@
  *     DFlash2 投机（一次前向验证 2~3 token），不是等价工况。
  *
  * Usage: bench_qwen4_decode [device_type] [iters]   e.g. bench_qwen4_decode HIP 3
+ *   QWEN4_ABLATE=1   逐个关掉一类阶段重跑整 token，打印差值（该阶段的真实代价）
+ *   QWEN4_SKIP=a,b   手动关掉指定阶段（norm/proj/gdn/attn/ropekv/router/moe/sh/resid）
+ *   QWEN4_PROFILE=1  打印单次调用耗时（每次同步，含同步开销，仅供定位量级）
  */
 #include <math.h>
 #include <stdint.h>
@@ -117,12 +120,23 @@ typedef struct {
 /* 阶段编号（与输出表一致） */
 enum { ST_NORM, ST_PROJ, ST_GDN, ST_ATTN, ST_ROPEKV, ST_ROUTER, ST_MOE, ST_SH, ST_RESID, ST_N };
 
-/* 计时包装：prof 时在调用前后各同步一次（会略高估单核耗时，但能定位瓶颈） */
+static const char* const ST_NAME[ST_N] = {"norm", "proj", "gdn", "attn", "ropekv",
+                                          "router", "moe", "sh", "resid"};
+
+/* 阶段开关：消融测量用（QWEN4_SKIP=norm,ropekv）。关掉的阶段整段不提交，
+ * 与基线相比的差值就是该阶段在整 token 链路里的真实代价——不受单次调用
+ * 同步开销干扰（一次 token 有 776 次调用，逐次同步会把总时间放大 2.5 倍）。 */
+static int g_skip[ST_N];
+
+/* 计时包装：prof 时在调用前后各同步一次（含同步开销，只用于看单次量级） */
 #define ST(q, idx, call, what)                                    \
     do {                                                          \
-        if ((q)->prof) { ace_finish((q)->dev); (q)->st_t0 = ace_bench_ms(); } \
-        ace_error_t _rc = (call);                                 \
-        if ((q)->prof) { ace_finish((q)->dev); (q)->st_ms[idx] += ace_bench_ms() - (q)->st_t0; } \
+        ace_error_t _rc = ACE_OK;                                 \
+        if (!g_skip[idx]) {                                       \
+            if ((q)->prof) { ace_finish((q)->dev); (q)->st_t0 = ace_bench_ms(); } \
+            _rc = (call);                                         \
+            if ((q)->prof) { ace_finish((q)->dev); (q)->st_ms[idx] += ace_bench_ms() - (q)->st_t0; } \
+        }                                                         \
         CK(_rc == ACE_OK, what);                                  \
     } while (0)
 
@@ -350,7 +364,7 @@ static int q4_token(q4_t* q) {
     for (int l = 0; l < NLAYER; l++) {
         if (q4_layer(q, l) != 0) return -1;
     }
-    CK(ace_llm_rmsnorm(q->dev, q->dt, 1, NW, 1e-5f, q->x, q->norm_w, q->xn) == ACE_OK,
+    ST(q, ST_NORM, ace_llm_rmsnorm(q->dev, q->dt, 1, NW, 1e-5f, q->x, q->norm_w, q->xn),
        "final norm");
     CK(ace_builtin_gemv(q->dev, q->dt, ACE_DTYPE_Q8_PACKED, q->xn, q->h_w, q->h_s,
                         q->h_logits, VOCAB, NW) == ACE_OK, "head");
@@ -359,10 +373,40 @@ static int q4_token(q4_t* q) {
     return 0;
 }
 
+/* 跑 iters 个 token 的墙钟均值（prof 必须为 0，否则每次调用都同步） */
+static double q4_run(q4_t* q, int iters) {
+    if (q4_token(q) != 0) return -1.0;   /* 预热 */
+    ace_finish(q->dev);
+    double t0 = ace_bench_ms();
+    for (int it = 0; it < iters; it++) {
+        if (q4_token(q) != 0) return -1.0;
+    }
+    ace_finish(q->dev);
+    return (ace_bench_ms() - t0) / (double)iters;
+}
+
+/* QWEN4_SKIP=norm,ropekv：解析阶段名到开关 */
+static void parse_skip(const char* s) {
+    memset(g_skip, 0, sizeof(g_skip));
+    if (!s) return;
+    char buf[128];
+    size_t n = strlen(s);
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    for (char* p = strtok(buf, ","); p; p = strtok(NULL, ",")) {
+        for (int i = 0; i < ST_N; i++) {
+            if (strcmp(p, ST_NAME[i]) == 0) g_skip[i] = 1;
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     const char* filter = (argc > 1) ? argv[1] : NULL;
     int iters = (argc > 2) ? atoi(argv[2]) : 3;
     if (iters < 1) iters = 1;
+    parse_skip(getenv("QWEN4_SKIP"));
+    const int ablate = (getenv("QWEN4_ABLATE") != NULL);
 
     int count = 0;
     ace_device_count(ACE_DEVICE_ALL, &count);
@@ -394,20 +438,10 @@ int main(int argc, char** argv) {
             ace_device_release(dev);
             continue;
         }
-        if (q4_token(&q) != 0) {
-            printf("[QWEN4] 前向失败\n");
-            ace_device_release(dev);
-            continue;
-        }
-        ace_finish(dev);
-        double t0 = ace_bench_ms();
-        int ok = 1;
-        for (int it = 0; it < iters; it++) {
-            if (q4_token(&q) != 0) { ok = 0; break; }
-        }
-        ace_finish(dev);
-        double ms = (ace_bench_ms() - t0) / (double)iters;
-        if (!ok) {
+        const int want_prof = q.prof;
+        q.prof = 0;   /* 计时阶段绝不能逐次同步 */
+        double ms = q4_run(&q, iters);
+        if (ms < 0.0) {
             printf("[QWEN4] 前向失败\n");
             ace_device_release(dev);
             continue;
@@ -428,30 +462,45 @@ int main(int argc, char** argv) {
                (double)q.moe_bytes / 1e6, NLAYER, (double)q.expert_bytes / 1e6);
         printf("  %-7s KV（ctx=%d，%d 层 QSA，int8）：%5.2f MB；每层平均 %6.3f ms\n",
                dn, CTX, NQSA_LAYER, kvmb, ms / (double)NLAYER);
-        if (q.prof) {
-            static const char* names[ST_N] = {"norm", "投影 gemv", "gdn_step", "注意力",
-                                              "rope+kv量化", "router", "MoE 专家", "共享专家",
-                                              "残差/归一"};
-            printf("  -- 逐阶段（每次调用前后同步，含同步开销）--\n");
-            double sum = 0.0;
-            for (int i = 0; i < ST_N; i++) sum += q.st_ms[i];
+        /* 消融：逐个关掉一类阶段，与基线之差即该阶段在整 token 链路里的真实代价
+         * （不含逐次同步开销，也不含被跳过调用之间的重叠）。 */
+        if (ablate) {
+            printf("  -- 消融（QWEN4_ABLATE：关掉一类阶段后重跑整 token，差值=该阶段实际代价）--\n");
+            printf("     %-10s %9s %9s %9s\n", "阶段", "ms/token", "占比", "去掉后 tok/s");
             for (int i = 0; i < ST_N; i++) {
-                printf("     %-12s %8.2f ms / token  (%2d 次调用, 每次 %7.1f us)\n",
-                       names[i], q.st_ms[i] / (double)iters,
-                       (i == ST_GDN || i == ST_ATTN || i == ST_ROPEKV) ? NLAYER
-                           : (i == ST_MOE || i == ST_SH || i == ST_ROUTER) ? NLAYER
-                           : (i == ST_NORM) ? NLAYER * 2 + 1
-                           : (i == ST_PROJ) ? (NLAYER - NQSA_LAYER) * 7 + NQSA_LAYER * 4
-                           : NLAYER * 3,
-                       q.st_ms[i] / (double)iters * 1000.0 /
-                           ((i == ST_GDN || i == ST_ATTN) ? NLAYER
-                            : (i == ST_MOE || i == ST_SH || i == ST_ROUTER) ? NLAYER
-                            : (i == ST_NORM) ? (NLAYER * 2 + 1)
-                            : (i == ST_PROJ) ? ((NLAYER - NQSA_LAYER) * 7 + NQSA_LAYER * 4)
-                            : (i == ST_ROPEKV) ? (NQSA_LAYER * 2)
-                            : (NLAYER * 3)));
+                memset(g_skip, 0, sizeof(g_skip));
+                g_skip[i] = 1;
+                double mi = q4_run(&q, iters);
+                if (mi < 0.0) {
+                    printf("     %-10s      失败\n", ST_NAME[i]);
+                    continue;
+                }
+                double d = ms - mi;
+                printf("     %-10s %9.3f %8.1f%% %9.2f\n", ST_NAME[i], d, 100.0 * d / ms,
+                       1000.0 / mi);
             }
-            printf("     合计 %.2f ms/token\n", sum / (double)iters);
+            memset(g_skip, 0, sizeof(g_skip));
+        }
+        if (want_prof) {
+            /* 逐次同步能看出单次调用的量级，但会放大总时间，只作定位参考 */
+            memset(q.st_ms, 0, sizeof(q.st_ms));
+            q.prof = 1;
+            if (q4_token(&q) != 0) {
+                printf("[QWEN4] 前向失败\n");
+                ace_device_release(dev);
+                continue;
+            }
+            q.prof = 0;
+            printf("  -- 单次调用耗时（每次调用前后同步，含同步开销，仅供定位）--\n");
+            for (int i = 0; i < ST_N; i++) {
+                int ncalls = (i == ST_NORM)                        ? NLAYER * 2 + 1
+                             : (i == ST_PROJ)                      ? (NLAYER - NQSA_LAYER) * 7 + NQSA_LAYER * 4
+                             : (i == ST_ROPEKV)                    ? NQSA_LAYER * 2
+                             : (i == ST_RESID)                     ? NLAYER * 3
+                                                                   : NLAYER;
+                printf("     %-10s %2d 次调用, 每次 %7.1f us\n", ST_NAME[i], ncalls,
+                       q.st_ms[i] * 1000.0 / (double)ncalls);
+            }
         }
         printf("  说明：1 token 前向，不含投机解码与 embedding 查表；权重为合成数据。\n");
         printf("        Strata-gfx906 公开的 decode 中位 115.9 tok/s 是 DFlash2 投机\n"

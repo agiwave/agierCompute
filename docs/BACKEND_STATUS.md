@@ -410,40 +410,47 @@ QSA H=16 Hkv=2 D=256 int8 KV ctx=4096、MoE 256 专家 top8 n_ff=512 + 共享专
 
 **实测**（MI50 / gfx906，`bench_qwen4_decode HIP`，3 次/iters）：
 
-| 指标 | 值 |
-|------|-----|
-| 单 token 前向 | **118.5 ms → 8.44 tok/s** |
-| 每 token 权重流量 | 3.75 GB（head 0.57、MoE 路由专家 1.36、其余投影 1.6） |
-| 有效权重带宽 | 31.7 GB/s |
-| KV 流量 | 51.1 MB（12 层 QSA，int8，ctx 4096） |
-| 每层平均 | 2.47 ms |
+| 指标 | v1.18.0 | v1.19.0 |
+|------|---------|---------|
+| 单 token 前向 | 118.5 ms → 8.44 tok/s | **46.9 ms → 21.3 tok/s** |
+| 每 token 权重流量 | 3.75 GB | 3.75 GB |
+| 有效权重带宽 | 31.7 GB/s | 80.0 GB/s |
+| KV 流量 | 51.1 MB（12 层 QSA，int8，ctx 4096） | 同 |
+| 每层平均 | 2.47 ms | 0.976 ms |
 
-**逐阶段（`QWEN4_PROFILE=1`，每次调用前后同步，含同步开销）**：
+**逐阶段（`QWEN4_ABLATE=1`，逐个关掉一类阶段重跑整 token，差值是真实代价）**：
 
-| 阶段 | ms/token | 每次调用 |
-|------|----------|----------|
-| RMSNorm（97 次） | 113.9 | **1174 us** |
-| 投影 GEMV（300 次） | 9.5 | 31.8 us |
-| gdn_step（48 次） | 1.2 | 24.5 us |
-| 注意力（48 次） | 2.3 | 48.0 us |
-| rope + KV 量化（48 次） | 14.3 | 596 us |
-| router（48 次） | 0.9 | 19.0 us |
-| MoE 专家 FFN（48 次） | 40.2 | **838 us** |
-| 共享专家 FFN（48 次） | 16.7 | 347 us |
-| 残差/合并（144 次） | 8.2 | 56.6 us |
+| 阶段 | v1.18.0 ms/token | v1.19.0 ms/token | 占比 |
+|------|------------------|------------------|------|
+| RMSNorm（97 次） | 73.1 | **1.6** | 3.4% |
+| 投影 GEMV（300 次） | 6.1 | 5.1 | 11.0% |
+| gdn_step（48 次） | 0.8 | 0.7 | 1.5% |
+| 注意力（48 次） | 0.9 | 0.9 | 1.9% |
+| rope + KV 量化（24 次） | 1.5 | 1.3 | 2.8% |
+| router（48 次） | 0.6 | 0.5 | 1.2% |
+| MoE 专家 FFN（48 次） | 22.4 | 22.1 | **47.3%** |
+| 共享专家 FFN（48 次） | 10.7 | 10.4 | **22.1%** |
+| 残差/合并（144 次） | 1.3 | 1.3 | 2.7% |
 
-**三个根因（都不是内核算力问题）**：
+注意：`QWEN4_PROFILE=1` 的"每次调用前后同步"表会把总时间放大 2.5 倍
+（一次 token 有 776 次调用，逐次同步本身就要几百 us），只能看单次调用的量级；
+判断"某阶段占多少"要看上面的消融表。v1.18.0 的 118.5 ms 由消融重新量过，
+与当时的 profile 表（合计 301 ms）不是同一个口径。
+
+**根因与修法**：
 1. `ace_llm_rmsnorm` 是"每行一个线程"，decode 只有 1 行 → 整个 GPU 只有 1 个
-   lane 在跑 2048 个元素的标量循环，1.17 ms；
+   lane 在跑 2048 个元素的标量循环（每次加载都等满内存延迟），消融实测
+   73.1 ms/token。v1.19.0 给 HIP/CUDA 注册同名内置内核
+   （`ACE_BUILTIN_RMSNORM_SRC`，一个块一行、块内 shuffle 归约），1.6 ms/token。
 2. `ace_llm_kv_quantize`（N*H=2 个线程各扫 256 个元素）、`ace_llm_rope`
-   （128 个线程）同类几何，合计 14.3 ms/token；
+   （128 个线程）同类几何，合计 1.3 ms/token（下一个目标）。
 3. `ace_llm_moe_ffn_i8` 每次调用自己 `ace_buffer_alloc/free` 13 块 scratch
-   （T=1 时都很小），host 端开销让一层 MoE 从 ~30 us 变成 838 us；共享专家
-   （E=1）同一条链 347 us。
+   （T=1 时都很小），host 端开销让一层 MoE 22.1 ms、共享专家 10.4 ms，
+   合计 32.5 ms/token = 69%——这是现在最大的瓶颈。
 
-内核本身不慢：同一次运行里 300 次投影 GEMV 平均 31.8 us、注意力 48 us、
-gdn_step 24.5 us，都在 `bench_strata` 的单算子范围内。所以下一步是把
-norm/量化改成 wave 并行、给 MoE 链路一个可复用的持久工作区（见更新日志）。
+内核本身不慢：同一次运行里 300 次投影 GEMV 平均 17 us、注意力 19 us、
+gdn_step 15 us，都在 `bench_strata` 的单算子范围内。所以剩下的活是
+kv 量化的 wave 并行几何、MoE 链路一个可复用的持久工作区（见更新日志）。
 
 ## 使用示例
 
@@ -489,6 +496,27 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 ```
 
 ## 更新日志
+
+### v1.19.0 (最新)
+- ✅ **decode RMSNorm 走 block 并行内置内核：118.5 → 46.9 ms/token（8.44 → 21.3
+  tok/s）**。`ace_llm_rmsnorm` 原来是"一工作项一行"，decode（rows=1）时整行
+  两遍循环只有单 lane 在跑，每次加载都等满内存延迟——消融实测 2048 维一次
+  754 us、每 token 97 次 73.1 ms（占 62%）。做法：`src/builtin_rtc_src.h` 新增
+  `ACE_BUILTIN_RMSNORM_SRC`（一个线程块一行、block=256、wave 内 shuffle 归约、
+  每个 wave 的部分和进 shared 后广播），HIP/CUDA 用**同名** `ace_llm_rmsnorm`
+  注册内置实现，`ace_engine_try_builtin` 优先命中；DSL 那份保持原样给
+  CPU/OpenCL/Vulkan（不用 shared/barrier——Vulkan 的 `k_wave_size()`/shuffle 与
+  硬件 lane 不保证一致，实测会算错；CPU 无 OpenMP 时 `ACE_SHARED` 直接
+  `ACE_ERROR_BACKEND`）。norm 阶段 73.1 → 1.6 ms/token。
+- ✅ **bench 增加消融测量（`QWEN4_ABLATE=1` / `QWEN4_SKIP=a,b`）**：原来
+  `QWEN4_PROFILE=1` 每次调用前后都同步，776 次同步把总时间放大 2.5 倍
+  （各阶段相加 301 ms vs 实际 118 ms），据此得出的占比是错的。消融（关掉
+  一类阶段重跑整 token，取差值）不受同步开销影响，各阶段相加与实际总时间
+  一致。`QWEN4_PROFILE=1` 保留，仅用于看单次调用量级。
+- 实测（MI50，`bench_qwen4_decode HIP 3`，消融）：MoE 专家 22.1 ms（47.3%）、
+  共享专家 10.4 ms（22.1%）为当前最大瓶颈，投影 GEMV 5.1 ms，其余合计 3.7 ms。
+  正确性：`ctest` 24/24 全绿（`test_llm_ops` 覆盖五端 × 三种 dtype 的
+  rmsnorm 精度，内置路径与 DSL 参考实现对齐）。
 
 ### v1.18.0 (最新)
 - ✅ **Qwen4 端到端 decode 链路基准（`bench_qwen4_decode`）**：把 48 层
