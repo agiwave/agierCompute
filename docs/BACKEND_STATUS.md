@@ -636,6 +636,19 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   专家权重按 token 线性增长（每 token 8 个专家，占单 token 的 37%），batch
   摊不掉这部分。投机要在本机成立，得先做 MoE 的多 token 合并（同专家复用）
   与 M=1 的 batch 小 N 地板，这两项都还没做。
+- ✅ **`builtin_gdn_scan` 支持跨 token 的 qkv 跨度**（`qkv_stride`，0 = 按段长）。
+  多 token 的 GDN 投影在一个融合张量里，q/k/v 只是它的三段，以前只能按段拆成
+  5 次小 N 的 batch GEMV（N=2048/4096 时 batch 只有 130~250 GB/s）。现在一次
+  12352 行的大 N + 基址切片交给扫描。
+  MTP 基准实测（MI50 F16，iters=3）：基线 14.62 → 13.99 ms（71.48 tok/s），
+  验证 2 token 20.48 → 20.11 ms（1.44× 基线），3 token 26.93 → 26.32 ms
+  （1.88× 基线），MTP head 一次草稿 1.45 ms，盈亏平衡接受率 0.54。
+  同时修掉 HIP 落地路径（S≠128 逐 token 调 step）里硬编码的参数下标——插入
+  stride 后 `args[5]` 变成 int 指针被当成缓冲区解引用，S=32 的用例直接
+  aperture violation。
+- ✅ **内核模块缓存键冲突**：`builtin_gemv_batch_q8` 与 `builtin_attention`
+  （HIP/CUDA）、以及 OpenCL/Vulkan 的 `builtin_gemv` 与 `builtin_gdn_scan`
+  共用同一个 id，模块按 id 缓存时会互相串用。改成未占用的号。
 - 验证：ctest 24/24 全绿；`bench_qwen4_decode HIP 3` 仍 9.534 ms /
   104.89 tok/s（单 token 路径无回归）；`test_gemv_q8` 覆盖 batch 的快路径与
   回退路径（三档 dtype × 全部后端）。
