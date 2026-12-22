@@ -649,9 +649,22 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ **内核模块缓存键冲突**：`builtin_gemv_batch_q8` 与 `builtin_attention`
   （HIP/CUDA）、以及 OpenCL/Vulkan 的 `builtin_gemv` 与 `builtin_gdn_scan`
   共用同一个 id，模块按 id 缓存时会互相串用。改成未占用的号。
+- ✅ **Q8 batch 按 N 选分块**（v1.26.0）。中小 N 慢的因子是 LDS 分块的屏障
+  次数，不是并行度：R=1 与 blockDim 128/512 都无改善（512 还因
+  `launch_bounds(256)` 直接失败），每 lane 16 元素（一次 `uint4`）因寄存器
+  压力全面退步（12352×2048 M=1 360→268 GB/s、head 527→374，路径保留但默认
+  不用）。SLAB 512→1024 后 K=2048 只剩 2 次屏障，但 32KB 静态 LDS 把每 CU 的
+  block 数压到 2，大 N 反而慢（head 1.085→1.365 ms），所以 N≤4096 用
+  `builtin_gemv_batch_q8s_*`（SLAB=1024），否则用原入口。
+  实测（MI50 F16，权重字节只算一次，M=1/2/3/4）：N=256 0.023/0.023/0.025/
+  0.028 → 0.017/0.018/0.021/0.022 ms；N=2048×4096 0.060/0.058/0.071/0.065 →
+  0.052/0.055/0.068/0.072；N=5120 与 12352 持平；head 持平。
+  MTP 窗口：基线 13.99→13.38 ms（74.75 tok/s），2 token 20.11→20.07 ms
+  （1.50× 基线），盈亏平衡接受率 0.61。**小 N 的改善同时落在基线与窗口上，
+  投机比值没变**——窗口时间主要花在按 token 线性增长的 MoE 上。
 - 验证：ctest 24/24 全绿；`bench_qwen4_decode HIP 3` 仍 9.534 ms /
   104.89 tok/s（单 token 路径无回归）；`test_gemv_q8` 覆盖 batch 的快路径与
-  回退路径（三档 dtype × 全部后端）。
+  回退路径（三档 dtype × 全部后端），并补 N=8192 K=256 M=2 覆盖 SLAB=512 分支。
 
 ### v1.24.0
 - ✅ **共享专家并入路由专家的 gu 内核**（−0.24 ms）：专家张量多留一个槽给
