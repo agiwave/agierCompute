@@ -163,6 +163,8 @@ ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
     /* 首选：构建期 hipcc 静态编译的 hsaco（无 HIPRTC 运行时编译开销）。 */
     hipFunction_t fn = hip_static_gdn_func(dev, d, dtype);
     if (fn) {
+
+attn_legacy:;
         void* kargs[32];
         void* ptrs[32];
         for (int i = 0; i < nargs; i++) {
@@ -450,6 +452,14 @@ typedef struct {
     hipFunction_t combine[3];
     void* scratch;
     size_t scratch_bytes;
+    /* prefill 的 GEMM 式路径 */
+    hipFunction_t cvtq;
+    hipFunction_t deqk;
+    hipFunction_t deqv;
+    hipFunction_t softmax;
+    hipFunction_t unpack;
+    void* gs;                 /* GEMM 路径 scratch（只增不减） */
+    size_t gs_bytes;
 } hip_static_attn_t;
 
 #define MAX_HIP_STATIC_ATTN_DEVS 16
@@ -477,6 +487,11 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->combine[0], e->module, "builtin_attention_combine_f32");
     hipModuleGetFunction(&e->combine[1], e->module, "builtin_attention_combine_f16");
     hipModuleGetFunction(&e->combine[2], e->module, "builtin_attention_combine_bf16");
+    hipModuleGetFunction(&e->cvtq, e->module, "builtin_attn_cvtq_f16");
+    hipModuleGetFunction(&e->deqk, e->module, "builtin_attn_deqk_f16");
+    hipModuleGetFunction(&e->deqv, e->module, "builtin_attn_deqv_f16");
+    hipModuleGetFunction(&e->softmax, e->module, "builtin_attn_softmax");
+    hipModuleGetFunction(&e->unpack, e->module, "builtin_attn_unpack_f16");
     e->dev = dev;
     g_hip_static_attn_count++;
     return e;
@@ -517,6 +532,94 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     hip_static_attn_t* e = (slot >= 0) ? hip_static_attn_entry(dev, d) : NULL;
     if (e && e->fn[slot]) {
         hipStream_t s = stream ? (hipStream_t)stream : 0;
+        /* ---- prefill 走 GEMM 式路径（f16 / D<=128 / M>=16）----
+         * S = Q*K^T（稠密 GEMM f32）→ softmax（含 causal 掩码）→ O = P*V（f16 GEMM）。
+         * 相比逐 token 的 wave 内 shuffle 归约：8 个 q head 共享的 KV 只读一次，
+         * 且直接用上稠密 GEMM 的 9~12 TFLOPS。 */
+        const char* leg = getenv("ACE_ATTN_GEMM");
+        if (slot == 1 && D <= 128 && M >= 16 && (leg && leg[0] == '1') &&
+            e->cvtq && e->deqk && e->deqv && e->softmax && e->unpack) {
+            void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
+            void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
+            void* pVq = (hip_buffer_t*)args[10] ? ((hip_buffer_t*)args[10])->ptr : NULL;
+            void* pKs = (hip_buffer_t*)args[11] ? ((hip_buffer_t*)args[11])->ptr : NULL;
+            void* pVs = (hip_buffer_t*)args[12] ? ((hip_buffer_t*)args[12])->ptr : NULL;
+            void* pO = (hip_buffer_t*)args[13] ? ((hip_buffer_t*)args[13])->ptr : NULL;
+            if (pQ && pKq && pVq && pKs && pVs && pO) {
+                long gq = (H % Hkv == 0) ? (H / Hkv) : 1;
+                size_t nq = (size_t)H * M * D;      /* Qf  float */
+                size_t nk = (size_t)Hkv * N * D;    /* Kf  float，Vh half 复用大小 */
+                size_t nS = (size_t)M * N;          /* S   float，P half 复用大小 */
+                size_t need = (nq + nk + nS) * sizeof(float) +
+                              (nk + nS + nq) * 2u;
+                if (need <= (size_t)1024 * 1024 * 1024) {
+                    if (e->gs_bytes < need) {
+                        if (e->gs) hipFree(e->gs);
+                        e->gs = NULL;
+                        e->gs_bytes = 0;
+                        if (hipMalloc(&e->gs, need) == hipSuccess) e->gs_bytes = need;
+                    }
+                    if (e->gs) {
+                        char* base = (char*)e->gs;
+                        float* Qf = (float*)base;
+                        float* Kf = Qf + nq;
+                        float* Sf = Kf + nk;
+                        short* Vh = (short*)(Sf + nS);
+                        short* Ph = Vh + nk;
+                        short* Oh = Ph + nS;
+                        hipStream_t hs = stream ? (hipStream_t)stream : 0;
+                        float sc = *(const float*)args[5];
+                        int kcausal = *(const int*)args[6];
+                        int kwinsz = *(const int*)args[7];
+                        int aM = M, aN = N, aH = H, aHkv = Hkv, aD = D;
+                        void* cq[5] = {&Qf, &pQ, &aM, &aH, &aD};
+                        void* ck[6] = {&Kf, &pKq, &pKs, &aN, &aHkv, &aD};
+                        void* cv[6] = {&Vh, &pVq, &pVs, &aN, &aHkv, &aD};
+                        int g1 = (int)((nq + 255) / 256);
+                        int g2 = (int)((nk + 255) / 256);
+                        int g3 = (int)(((size_t)M * H * D + 255) / 256);
+                        hipModuleLaunchKernel(e->cvtq, (unsigned)g1, 1, 1, 256, 1, 1,
+                                              0, hs, cq, NULL);
+                        hipModuleLaunchKernel(e->deqk, (unsigned)g2, 1, 1, 256, 1, 1,
+                                              0, hs, ck, NULL);
+                        hipModuleLaunchKernel(e->deqv, (unsigned)g2, 1, 1, 256, 1, 1,
+                                              0, hs, cv, NULL);
+                        int ok = 1;
+                        void* Sarg = (void*)Sf;
+                        for (int h = 0; h < H && ok; h++) {
+                            int hk = (int)(h / gq);
+                            void* qp = (void*)(Qf + (size_t)h * M * D);
+                            void* kp = (void*)(Kf + (size_t)hk * N * D);
+                            void* vp = (void*)(Vh + (size_t)hk * N * D);
+                            void* op = (void*)(Oh + (size_t)h * M * D);
+                            void* Po = (void*)Ph;
+                            if (hip_builtin_dense_gemm_launch(dev, ACE_DTYPE_FLOAT32,
+                                                              M, N, D, 1, qp, kp,
+                                                              Sarg, hs) != ACE_OK) {
+                                ok = 0;
+                                break;
+                            }
+                            void* sa[7] = {&Po, &Sarg, &aM, &aN, &sc, &kcausal, &kwinsz};
+                            hipModuleLaunchKernel(e->softmax, (unsigned)M, 1, 1, 256,
+                                                  1, 1, 0, hs, sa, NULL);
+                            if (hip_builtin_dense_gemm_launch(dev, ACE_DTYPE_FLOAT16,
+                                                              M, D, N, 0, Po, vp,
+                                                              op, hs) != ACE_OK) {
+                                ok = 0;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            void* ua[4] = {&pO, &Oh, &aM, &aH};
+                            hipModuleLaunchKernel(e->unpack, (unsigned)g3, 1, 1, 256,
+                                                  1, 1, 0, hs, ua, NULL);
+                            if (!stream) hipDeviceSynchronize();
+                            return ACE_OK;
+                        }
+                    }
+                }
+            }
+        }
         int nsplit = hip_attn_split_count(M, N, H);
         if (nsplit > 1 && e->split[slot] && e->combine[slot]) {
             size_t need = (size_t)nsplit * (size_t)M * (size_t)H *

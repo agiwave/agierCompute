@@ -83,3 +83,115 @@ builtin_attention_combine_bf16(int M, int H, int D, int nsplit,
                                const float* scratch, ace_bf16_t* O) {
     ace_attention_combine_body<ace_bf16_t>(M, H, D, nsplit, scratch, O);
 }
+
+/* ============================================================================
+ * prefill 的 GEMM 式路径：把注意力拆成两次稠密 GEMM（复用自研稠密 GEMM）
+ *   1) S = Q[M,D] * K[N,D]^T           （复用 builtin_gemm_dense_f32）
+ *   2) P = softmax(S*scale, causal)     （attn_softmax）
+ *   3) O = P[M,N] * V[N,D]             （复用 builtin_gemm_dense_f16）
+ * 好处：去掉逐 token 的 wave 内 shuffle 归约，8 个 q head 共享的 KV 只读一次，
+ * 并且直接吃到稠密 GEMM 的 9~12 TFLOPS。下面 5 个小内核只在路径入口用。
+ * ========================================================================== */
+
+/* Q[m][h][d] (half) → Qf[h][m][d] (float) */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_cvtq_f16(float* Qf, const __half* Q, int M, int H, int D) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = H * M * D;
+    if (id >= total) return;
+    int d = id % D;
+    int r = id / D;
+    int m = r % M;
+    int h = r / M;
+    Qf[id] = __half2float(Q[((size_t)m * H + h) * D + d]);
+}
+
+/* Kq/Ksc → Kf[hk][n][d] (float) */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_deqk_f16(float* Kf, const signed char* Kq, const float* Ksc,
+                      int N, int Hkv, int D) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = N * Hkv * D;
+    if (id >= total) return;
+    int d = id % D;
+    int r = id / D;
+    int n = r % N;
+    int hk = r / N;
+    Kf[id] = (float)Kq[((size_t)n * Hkv + hk) * D + d] * Ksc[(size_t)n * Hkv + hk];
+}
+
+/* Vq/Vsc → Vh[hk][n][d] (half)，给 PV 的 GEMM 用 */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_deqv_f16(__half* Vh, const signed char* Vq, const float* Vsc,
+                      int N, int Hkv, int D) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = N * Hkv * D;
+    if (id >= total) return;
+    int d = id % D;
+    int r = id / D;
+    int n = r % N;
+    int hk = r / N;
+    Vh[id] = __float2half((float)Vq[((size_t)n * Hkv + hk) * D + d] *
+                          Vsc[(size_t)n * Hkv + hk]);
+}
+
+/* 行 softmax + causal/window 掩码：S[M,N] float → P[M,N] half */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_softmax(__half* P, const float* S, int M, int N,
+                     float scale, int causal, int winsz) {
+    __shared__ float red[256];
+    int m = (int)blockIdx.x;
+    if (m >= M) return;
+    int tid = (int)threadIdx.x;
+    int cur = N - M + m;
+    int hi = (causal != 0 && cur + 1 < N) ? (cur + 1) : N;
+    int lo = 0;
+    if (winsz > 0) {
+        int wl = cur - winsz + 1;
+        if (wl > lo) lo = wl;
+    }
+    if (lo < 0) lo = 0;
+    const float* row = S + (size_t)m * N;
+    float mx = -1e30f;
+    for (int n = lo + tid; n < hi; n += 256) {
+        float v = row[n] * scale;
+        if (v > mx) mx = v;
+    }
+    red[tid] = mx;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            float o = red[tid + off];
+            if (o > red[tid]) red[tid] = o;
+        }
+        __syncthreads();
+    }
+    mx = red[0];
+    float sum = 0.0f;
+    for (int n = lo + tid; n < hi; n += 256) sum += __expf(row[n] * scale - mx);
+    red[tid] = sum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float inv = (red[0] > 0.0f) ? (1.0f / red[0]) : 0.0f;
+    __half* prow = P + (size_t)m * N;
+    for (int n = tid; n < N; n += 256) {
+        float p = (n >= lo && n < hi) ? __expf(row[n] * scale - mx) * inv : 0.0f;
+        prow[n] = __float2half(p);
+    }
+}
+
+/* Oh[h][m][d] (half) → O[m][h][d] */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_unpack_f16(__half* O, const __half* Oh, int M, int H, int D) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = M * H * D;
+    if (id >= total) return;
+    int d = id % D;
+    int r = id / D;
+    int h = r % H;
+    int m = r / H;
+    O[id] = Oh[((size_t)h * M + m) * D + d];
+}

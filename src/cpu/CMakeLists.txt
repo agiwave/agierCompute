@@ -21,7 +21,7 @@ target_include_directories(ace_be_cpu
 
 target_compile_definitions(ace_be_cpu PRIVATE ACE_BACKEND_EXPORTS)
 
-target_link_libraries(ace_be_cpu PRIVATE ace_core)
+target_link_libraries(ace_be_cpu PRIVATE ace_core m)
 
 if(ACE_CPU_ENABLE_OPENMP)
     find_package(OpenMP COMPONENTS C)
