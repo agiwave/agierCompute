@@ -398,14 +398,22 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
     (void)E; (void)cap;
     int n = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
     int tile = (int)blockIdx.y;
-    if (n >= N) return;
-    if (tile >= num_tiles[0]) return;
-    int e = tile_expert[tile];
-    int row0 = tile_row0[tile];
-    int row_end = row0 + TM;
-    int lim = offsets[e + 1];
-    if (row_end > lim) row_end = lim;
-    if (row0 >= row_end) return;
+    int nt = num_tiles[0];
+
+    /* v1.9.1 修复：移除所有提前退出，确保所有线程一致参与 __syncthreads()。
+     * AMD gfx906 上部分线程提前退出会导致屏障未定义行为（量化写入不可见）。
+     * 改为：所有线程都到达屏障，仅在写输出时守卫 n < N 和 tile/row 有效性。 */
+    int valid = 1;
+    if (tile >= nt) valid = 0;
+    int e = 0, row0 = 0, row_end = 0;
+    if (valid) {
+        e = tile_expert[tile];
+        row0 = tile_row0[tile];
+        row_end = row0 + TM;
+        int lim = offsets[e + 1];
+        if (row_end > lim) row_end = lim;
+        if (row0 >= row_end) valid = 0;
+    }
 
     int kw = (K + 3) >> 2;
     int scw = (K + 31) >> 5;
@@ -416,97 +424,217 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
     const int BM = 4;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 300) || \
     defined(__HIP_DEVICE_COMPILE__)
-    /* v1.8.9 staging 路径（仅 CUDA/HIP 设备编译；blockDim.x == 128 时生效，
+    /* v1.9.0 staging 路径（仅 CUDA/HIP 设备编译；blockDim.x == 128 时生效，
      * 即静态模板几何 grid=(ceil(N/128), cap) x 128 线程）。
-     * 静态共享内存大小与 TM/scw 无关：BM 个量化单元 x 32 个 int8 + BM 个缩放。
-     * 行组循环：每次 staging BM 行，支持任意 TM（修复 v1.8.9 初版 TM>BM 行丢弃）。 */
+     *
+     * v1.8.9 每次 32 元素块都要：BM 线程串行量化 + 两次 __syncthreads，
+     * 128 线程中 124 个纯等待 —— prefill（每专家 ~128 行）下量化成本被
+     * 放大 32 倍，实测仅 0.18 TFLOPS。
+     *
+     * v1.9.0 重写：
+     *   1) 一次性量化整个 tile：量化单元 (行, 32 块) 共 TM*scw 个，按
+     *      128 线程分摊（每单元 = 一次 amax/127 对称量化，与 v1.8.8 逐位
+     *      一致，量化顺序不变 -> 结果逐位一致）。共享内存 = TM*scw*32 int8
+     *      + TM*scw float（TM=8/scw=64 时 2 KB）。
+     *   2) 权重行块 staging：每线程把整列权重 8 字节字 + 缩放一次性读入
+     *      寄存器（TM 行组循环间复用，替代 TM/BM 次重复全局加载）。
+     *   3) 计算循环零 __syncthreads：sdot4 int32 点积 + 块末 float 反量化。
+     * TM > TM_MAX 时按 TM_MAX 分块重复 staging（正确性不变）。 */
     if ((int)blockDim.x == 128) {
-        __shared__ signed char sx_q[BM * 32];    /* 量化激活 int8 值（BM 个单元） */
-        __shared__ float sx_s[BM];               /* 对应 (行, 32 块) 的缩放 */
-        for (int rb = 0; rb < TM; rb += BM) {
-            int nr = row_end - (row0 + rb);
-            if (nr > BM) nr = BM;
-            float acc[BM];
-            for (int r = 0; r < BM; r++) acc[r] = 0.0f;
-            for (int kb = 0; kb < scw; kb++) {
-                /* 阶段 1：协作量化。每次 kb 迭代只 staging 当前 32 元素块的
-                 * BM 个行单元。128 线程中前 BM 个线程各负责一个行单元
-                 * （rr = threadIdx.x < BM 时），其余线程空闲。
-                 * 每单元 = 一次 amax/127 对称量化（与 ace_llm_quantize_q8 /
-                 * v1.8.8 逐位一致）。共享内存布局：sx_q[rr*32 .. rr*32+31]，
-                 * sx_s[rr]。 */
-                /* 有效线程数：N 不是 128 倍数时最后一个 block 只有部分
-                 * 线程有效（n < N）。量化单元按有效线程数分摊，确保
-                 * 任意几何下 BM 行都被量化（修复 v1.8.9 尾块协作缺口）。 */
-                int active = N - (int)blockIdx.x * 128;
-                if (active > 128) active = 128;
-                for (int rr = (int)threadIdx.x; rr < BM; rr += active) {
-                    int gr = row0 + rb + rr;
+        const int TM_MAX = 16;
+        const int SCW_MAX = 64;                 /* 64*16*32 + 64*16 = 33.8 KB */
+        __shared__ signed char sx_q[TM_MAX * SCW_MAX * 32];
+        __shared__ float sx_s[TM_MAX * SCW_MAX];
+
+        int kw_l = kw;
+        int scw_l = scw;
+        /* scw_l > SCW_MAX（K > 2048）时共享内存放不下整个 tile 的量化结果，
+         * 退回 v1.8.9 的逐块 staging 语义（正确性优先）。 */
+        if (scw_l > SCW_MAX) {
+            __shared__ signed char sx_q2[BM * 32];
+            __shared__ float sx_s2[BM];
+            if (!valid) {
+                /* v1.9.1: 所有线程参与屏障，避免 AMD UB */
+                for (int kb = 0; kb < scw_l; kb++) {
+                    __syncthreads();
+                    __syncthreads();
+                }
+            } else
+            for (int rb = 0; rb < TM; rb += BM) {
+                int nr = row_end - (row0 + rb);
+                if (nr > BM) nr = BM;
+                float acc[BM];
+                for (int r = 0; r < BM; r++) acc[r] = 0.0f;
+                for (int kb = 0; kb < scw_l; kb++) {
+                    int active = N - (int)blockIdx.x * 128;
+                    if (active > 128) active = 128;
+                    for (int rr = (int)threadIdx.x; rr < BM; rr += active) {
+                        int gr = row0 + rb + rr;
+                        int k0 = kb << 5;
+                        int k1 = k0 + 32;
+                        if (k1 > K) k1 = K;
+                        int base = rr << 5;
+                        if (gr < row_end) {
+                            float amax = 0.0f;
+                            for (int k = k0; k < k1; k++) {
+                                float v = ace_to_f32(sorted_x[(size_t)gr * (size_t)K + k]);
+                                float av = v < 0.0f ? -v : v;
+                                if (av > amax) amax = av;
+                            }
+                            float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                            float inv = 1.0f / scale;
+                            sx_s2[rr] = scale;
+                            for (int k = k0; k < k1; k++)
+                                sx_q2[base + (k - k0)] = (signed char)ace_q8_from_scaled(
+                                    ace_to_f32(sorted_x[(size_t)gr * (size_t)K + k]),
+                                    inv);
+                        } else {
+                            sx_s2[rr] = 1.0f;
+                        }
+                    }
+                    __syncthreads();
+                    float s = srow[kb];
                     int k0 = kb << 5;
                     int k1 = k0 + 32;
                     if (k1 > K) k1 = K;
-                    int base = rr << 5;
-                    if (gr < row_end) {
-                        float amax = 0.0f;
-                        for (int k = k0; k < k1; k++) {
-                            float v = ace_to_f32(sorted_x[(size_t)gr * (size_t)K + k]);
-                            float av = v < 0.0f ? -v : v;
-                            if (av > amax) amax = av;
+                    int idot[BM];
+                    for (int r = 0; r < BM; r++) idot[r] = 0;
+                    int k = k0;
+                    for (; k + 4 <= k1; k += 4) {
+                        unsigned int ww = wrow[k >> 2];
+                        for (int r = 0; r < nr; r++) {
+                            int bb = r << 5;
+                            unsigned int xw = (unsigned int)((unsigned char)sx_q2[bb + (k - k0)] & 0xFFu)
+                                | ((unsigned int)((unsigned char)sx_q2[bb + (k - k0) + 1] & 0xFFu) << 8)
+                                | ((unsigned int)((unsigned char)sx_q2[bb + (k - k0) + 2] & 0xFFu) << 16)
+                                | ((unsigned int)((unsigned char)sx_q2[bb + (k - k0) + 3] & 0xFFu) << 24);
+                            idot[r] = ace_dp4a_i8((int)xw, (int)ww, idot[r]);
                         }
-                        float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f;
-                        float inv = 1.0f / scale;
-                        sx_s[rr] = scale;
-                        for (int k = k0; k < k1; k++)
-                            sx_q[base + (k - k0)] = (signed char)ace_q8_from_scaled(
-                                ace_to_f32(sorted_x[(size_t)gr * (size_t)K + k]),
-                                inv);
-                    } else {
-                        sx_s[rr] = 1.0f;
                     }
+                    for (; k < k1; k++) {
+                        int qw = (int)((wrow[k >> 2] >> ((k & 3) * 8)) & 0xFFu);
+                        if (qw >= 128) qw -= 256;
+                        for (int r = 0; r < nr; r++) {
+                            int bb = r << 5;
+                            idot[r] += (int)sx_q2[bb + (k - k0)] * qw;
+                        }
+                    }
+                    __syncthreads();
+                    for (int r = 0; r < nr; r++)
+                        acc[r] += (float)idot[r] * sx_s2[r] * s;
                 }
-                __syncthreads();
-                /* 阶段 2：dp4a/sdot4 点积。每线程读自己列 n 的权重字与共享
-                 * 量化激活，int32 累加顺序与 v1.8.8 回退路径一致。
-                 * 共享内存索引：sx_q[r*32 + (k-k0)]，sx_s[r]。 */
-                float s = srow[kb];
-                int k0 = kb << 5;
-                int k1 = k0 + 32;
-                if (k1 > K) k1 = K;
-                int idot[BM];
-                for (int r = 0; r < BM; r++) idot[r] = 0;
-                int k = k0;
-                for (; k + 4 <= k1; k += 4) {
-                    unsigned int ww = wrow[k >> 2];
+                if (n < N) {
                     for (int r = 0; r < nr; r++) {
-                        int bb = r << 5;
-                        unsigned int xw = (unsigned int)((unsigned char)sx_q[bb + (k - k0)] & 0xFFu)
-                            | ((unsigned int)((unsigned char)sx_q[bb + (k - k0) + 1] & 0xFFu) << 8)
-                            | ((unsigned int)((unsigned char)sx_q[bb + (k - k0) + 2] & 0xFFu) << 16)
-                            | ((unsigned int)((unsigned char)sx_q[bb + (k - k0) + 3] & 0xFFu) << 24);
-                        idot[r] = ace_dp4a_i8((int)xw, (int)ww, idot[r]);
+                        ace_store_f32(&sorted_y[(size_t)(row0 + rb + r) * (size_t)N + n], acc[r]);
                     }
                 }
-                for (; k < k1; k++) {
-                    int qw = (int)((wrow[k >> 2] >> ((k & 3) * 8)) & 0xFFu);
-                    if (qw >= 128) qw -= 256;
+            }
+            return;
+        }
+        if (!valid) {
+            /* v1.9.1: 所有线程参与一次屏障，避免 AMD UB；然后直接返回 */
+            __syncthreads();
+            return;
+        }
+        for (int tb = row0; tb < row_end; tb += TM_MAX) {
+            int rend = tb + TM_MAX;
+            if (rend > row_end) rend = row_end;
+            int rows = rend - tb;
+
+            /* ---- 阶段 1：一次性量化整个 tile（128 线程分摊量化单元） ---- */
+            {
+                int units = rows * scw_l;       /* (行, 32 块) 单元数 */
+                for (int u = (int)threadIdx.x; u < units; u += 128) {
+                    int rr = u / scw_l;
+                    int kb = u - rr * scw_l;
+                    int k0 = kb << 5;
+                    int k1 = k0 + 32;
+                    if (k1 > K) k1 = K;
+                    int base = u << 5;
+                    float amax = 0.0f;
+                    for (int k = k0; k < k1; k++) {
+                        float v = ace_to_f32(sorted_x[(size_t)(tb + rr) * (size_t)K + k]);
+                        float av = v < 0.0f ? -v : v;
+                        if (av > amax) amax = av;
+                    }
+                    float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                    float inv = 1.0f / scale;
+                    sx_s[u] = scale;
+                    for (int k = k0; k < k1; k++)
+                        sx_q[base + (k - k0)] = (signed char)ace_q8_from_scaled(
+                            ace_to_f32(sorted_x[(size_t)(tb + rr) * (size_t)K + k]),
+                            inv);
+                }
+            }
+            __syncthreads();
+
+            /* ---- 阶段 2：整列权重 staging（寄存器复用，TM 行组共享） ----
+             * kw_l/scw_l 超过寄存器容量时不 staging，直接读全局内存
+             * （wreg/swreg 是固定大小数组，越界写会破坏共享内存/栈）。 */
+            unsigned int wreg[32];              /* 最多 32 字 = K <= 128 */
+            float swreg[16];                    /* 最多 16 缩放 = K <= 512 */
+            int wfull = (kw_l <= 32);
+            int sfull = (scw_l <= 16);
+            if (wfull) {
+                for (int i = 0; i < kw_l; i++) wreg[i] = wrow[i];
+            }
+            if (sfull) {
+                for (int i = 0; i < scw_l; i++) swreg[i] = srow[i];
+            }
+
+            /* ---- 阶段 3：计算（零 __syncthreads） ---- */
+            for (int rb = 0; rb < rows; rb += BM) {
+                int nr = rows - rb;
+                if (nr > BM) nr = BM;
+                float acc[BM];
+                for (int r = 0; r < BM; r++) acc[r] = 0.0f;
+                for (int kb = 0; kb < scw_l; kb++) {
+                    float s = sfull ? swreg[kb] : srow[kb];
+                    int k0 = kb << 5;
+                    int k1 = k0 + 32;
+                    if (k1 > K) k1 = K;
+                    int idot[BM];
+                    for (int r = 0; r < BM; r++) idot[r] = 0;
+                    int k = k0;
+                    for (; k + 4 <= k1; k += 4) {
+                        unsigned int ww = wfull ? wreg[k >> 2] : wrow[k >> 2];
+                        for (int r = 0; r < nr; r++) {
+                            int bb = ((rb + r) * scw_l + kb) << 5;
+                            int ko = k - k0;
+                            unsigned int xw = (unsigned int)((unsigned char)sx_q[bb + ko] & 0xFFu)
+                                | ((unsigned int)((unsigned char)sx_q[bb + ko + 1] & 0xFFu) << 8)
+                                | ((unsigned int)((unsigned char)sx_q[bb + ko + 2] & 0xFFu) << 16)
+                                | ((unsigned int)((unsigned char)sx_q[bb + ko + 3] & 0xFFu) << 24);
+                            idot[r] = ace_dp4a_i8((int)xw, (int)ww, idot[r]);
+                        }
+                    }
+                    for (; k < k1; k++) {
+                        unsigned int ww = wfull ? wreg[k >> 2] : wrow[k >> 2];
+                        int qw = (int)((ww >> ((k & 3) * 8)) & 0xFFu);
+                        if (qw >= 128) qw -= 256;
+                        for (int r = 0; r < nr; r++) {
+                            int bb = ((rb + r) * scw_l + kb) << 5;
+                            idot[r] += (int)sx_q[bb + (k - k0)] * qw;
+                        }
+                    }
+                    for (int r = 0; r < nr; r++)
+                        acc[r] += (float)idot[r] * sx_s[(rb + r) * scw_l + kb] * s;
+                }
+                if (n < N) {
                     for (int r = 0; r < nr; r++) {
-                        int bb = r << 5;
-                        idot[r] += (int)sx_q[bb + (k - k0)] * qw;
+                        ace_store_f32(&sorted_y[(size_t)(tb + rb + r) * (size_t)N + n], acc[r]);
                     }
                 }
-                __syncthreads();   /* 下一 chunk 覆盖共享内存前等待本块读完 */
-                for (int r = 0; r < nr; r++)
-                    acc[r] += (float)idot[r] * sx_s[r] * s;
             }
-            for (int r = 0; r < nr; r++) {
-                ace_store_f32(&sorted_y[(size_t)(row0 + rb + r) * (size_t)N + n], acc[r]);
-            }
+            __syncthreads();   /* 下一 TM_MAX 块覆盖共享内存前等待本块读完 */
         }
         return;
     }
 #endif
     /* 回退路径：任意 blockDim（如四端回退的 64 线程扁平几何），
-     * 每线程独立量化，语义与 staging 路径逐位一致。 */
+     * 每线程独立量化，语义与 staging 路径逐位一致。
+     * v1.9.1: 仅在 valid 且 n < N 时执行计算与写入。 */
+    if (valid && n < N) {
     for (int r0 = row0; r0 < row_end; r0 += BM) {
         int nr = row_end - r0;
         if (nr > BM) nr = BM;
@@ -562,6 +690,7 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
             ace_store_f32(&sorted_y[(size_t)(r0 + r) * (size_t)N + n], acc[r]);
         }
     }
+    } /* end if (valid && n < N) */
 }
 
 /* ============================================================================
