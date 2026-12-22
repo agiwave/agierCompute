@@ -303,8 +303,11 @@ A/B 与回退记录：
 - 专用 Q8 静态内核（把 Q8 从通用静态模板拆出）实测严重退化：反汇编显示它每 2 条
   权重 load 就 `s_waitcnt vmcnt(1)`，缺乏通用模板的 MLP，已整体回退。
 - Q8 主循环 `#pragma unroll 2` 实测退化，已回退。
-- 有符号字节解包两种写法（左移+算术右移 vs 掩码+条件减法）在 3 次重复中后者
-  F16/BF16 N=4096 稳定 ~373~378 GB/s（前者 ~364），F32 基本持平，保留掩码形式。
+- 有符号字节解包两种写法（左移+算术右移 vs 掩码+条件减法）：v1.10 时代后者
+  F16/BF16 N=4096 稳定 ~373~378 GB/s（前者 ~364），当时保留掩码形式；v1.23.0
+  在加了 LDS 激活暂存与新的 RQ 规则之后复测结论反转——移位形式 N=8192
+  F16 470 → 531、BF16 460 → 570、F32 452 → 537 GB/s，N=4096 也全面更快，
+  已改成移位形式（见 docs/BACKEND_STATUS.md 的 v1.23.0）。
 - MoE tile 256 线程实验：decode 退化、I8 部分 prefill 退化，已回退（见 §3.2）。
 
 Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ 实测解表，
@@ -334,7 +337,7 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
 3. **P1 rocBLAS 互操作**：大 K 稠密 GEMM（attention proj、shared expert）交给
    rocBLAS + 解表，与 `k_gemm_tile` 并存。
 4. **P1 TM=16 MoE tile**：在 LDS 允许的前提下把 prefill 权重流量再减半。
-5. **P2 单行 GEMV**：Q8_PACKED 已达 ~440-470 GB/s（§3.6b）；剩余 Q4_K 单行约
+5. **P2 单行 GEMV**：Q8_PACKED 已达 ~531-570 GB/s（N=8192，§3.6b、v1.23.0）；剩余 Q4_K 单行约
    168 GB/s，需要同样做对齐向量加载与多行共享激活。
 6. **P2 batch GEMV 指令密度**：small-M 已到 64~72 GB/s（§3.6c），fp32 指令下限
    约 1.5 条/MAC；要再上一档需 int8 dp4a（激活量化预扫 + 精度评估）。
