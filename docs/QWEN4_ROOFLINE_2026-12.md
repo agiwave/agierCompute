@@ -1,0 +1,176 @@
+# Qwen4 后端性能差距分析（2026-12-22，gfx906）
+
+本文记录本轮为「把 AgierCompute 作为 Qwen4-35B-A3B 推理后端」所做的深度调优结果，
+并用 roofline 方法给出每个热点离设备理论上限还有多远、离 Strata-gfx906 还有多远。
+
+## 0. 测量条件
+
+- 设备：AMD Instinct MI50 32GB（gfx906，60 CU，HBM2 4096-bit）。
+  实测坐标：`amd-smi static --vram` = 32752 MB，`gfx906`。
+- 理论峰值（MI50 规格）：HBM2 1024 GB/s、FP32 13.3 TFLOPS、FP16 26.5 TFLOPS、
+  INT8 53 TOPS（= 26.5 TMAC/s）、LDS 64 KB/CU。
+  本仓库文档记录的 HBM 稳态实测约 685 GB/s，本文以 685 GB/s 作为**可达**带宽上限。
+- 工具：`bin/bench_strata HIP`（与 Strata 同形状：E=256、K_top=8、n_ff=512、
+  n_embd=2048、H=16、Hkv=2、D=128/256）、`bin/bench_moe_gemm HIP`、
+  `bin/bench_gemv_q8|q4k HIP`、`bin/bench_gemm HIP`。
+- 正确性：`ctest` 24/24 通过；`test_moe_ops` 336/336、`test_llm_kernels` 24/24。
+  同一份 `src/moe_device.h` / `src/attention_device.h` 同时供 CUDA 与 HIP 静态内核使用，
+  两个后端都能构建并全绿。
+
+## 1. 本轮改动与实测收益
+
+| 项目 | 改动 | 改前 | 改后 | 倍数 |
+|---|---|---|---|---|
+| MoE gate/up prefill（rows=4096） | 见 §2.1 | 28.62 ms / 0.30 TFLOPS | **2.41 ms / 3.56 TFLOPS** | **11.9×** |
+| MoE decode 窗口（rows=64） | 同上 | 2.01 ms | **0.40 ms** | 5.0× |
+| MoE afmt=INT8（N=2048 K=768 rows=2048） | 见 §2.2 | 11.45 ms / 0.56 TFLOPS | **1.18 ms / 5.47 TFLOPS** | 9.7× |
+| MoE ffn 全链路（T=512, FP16） | 组合收益 | 11.03 ms | **7.27 ms**（2.66 TFLOPS） | 1.5× |
+| Attention prefill（M=128 N=4096 D=128） | 见 §2.3 | 13.37 ms / 322 GFLOPS | **12.30 ms / 349 GFLOPS** | 1.09× |
+| Attention decode（M=1 N=4096 D=128） | 同上 | 0.216 ms | 0.215 ms | ≈1 |
+| CUDA 后端构建 | 见 §2.4 | 构建失败 | 构建成功，MoE 用例全绿 | — |
+
+## 2. 每项改动的根因与做法
+
+### 2.1 MoE 分组 GEMM（`ace_moe_gemm_i8_body`，afmt=T）
+
+三个叠加的根因，按影响排序：
+
+1. **权重每次只取 32 字节**。每 lane 负责一列输出，按 32 元素缩放块推进，每次从
+   `wrow[k>>2]` 取 8 个 32 位字中的一部分。同一 128 字节 cache line 被分 4 次取，
+   L1 装不下时 DRAM 流量放大 4 倍。改为 **一次取满 128 字节（4 个 32 元素块 = 8 个
+   `int4`）并保持 4 个独立 int32 累积器**，行循环外只有一次取数。
+2. **只有 4 行共享一次权重读取**（BM=4）。改为 **8 行（BM=8）**，同一 tile 只读一遍权重。
+3. **共享内存 36 KB，1 block/CU**。`TM_MAX` 16→8、量化激活按 32 字节对齐存放，
+   LDS 降到 18 KB，gfx906 每 CU 可放 3 个 block。
+
+另外把每 lane 的激活读取从「4 次字节加载 + 移位拼接」改成从 LDS 直接读 32 位字
+（wave 内同址广播）。量化语义与顺序未变，因此结果与旧版逐位一致。
+
+同时修掉一个**真实 bug**：通用路径尾部元素的权重下标 `wbase[k >> 2]` 未减去 `k0`
+的字偏移，K 非 32 倍数（测试里 K=45）时读到错位的权重——这正是此前 `test_moe_ops`
+两条 CUDA 用例失败的根因。
+
+### 2.2 MoE 量化激活 GEMM（`ace_moe_gemm_q8_a8_body`，afmt=INT8）
+
+原来是最朴素实现：每 32 元素取 32 字节权重、每 4 行重读一次、逐字节拼激活。
+按 §2.1 同构重写后 **0.56 → 5.47 TFLOPS（9.7×）**，现在比 afmt=T 路径更快
+（因为不需要在 kernel 内重量化激活）。这对 Qwen4 有意义：一次量化激活、gate/up/down
+三个 GEMM 复用同一份 int8 激活，是下一步端到端提速的正路。
+
+### 2.3 注意力（`ace_attention_body` / split 路径）
+
+一次性改了三处：
+
+- `DMAX` 由 `(ws == 64) ? 4 : 8` 改成后端编译期常量 `ACE_ATT_DMAX`
+  （HIP wave64 = 4，warp32 = 8）。原写法是变量长度数组，nvcc 直接拒绝编译，
+  CUDA 后端因此构建失败；真正的 D≤256 覆盖能力保留。
+- KV 循环 **4 路展开**（`NU=4`）：先发 4 个 token 的取数，再对 4 条 score 链并行做
+  wave shuffle 归约。
+- 在线 softmax 每 token 由 2 次 `expf` 降为 1 次：`score <= mx` 时 `alpha` 恰为
+  `exp(0)=1`，反之 `p` 恰为 1，可以直接写字面量（逐位等价）。
+
+只有 8% 收益，说明**注意力不是「单 token 依赖链」一个原因**，详见 §3.4。
+
+### 2.4 其它
+
+- `attention_device.h` 的变量长度数组导致 CUDA fatbin 无法生成（v1.9.2 回归），已修。
+- `test_moe_ops` 两条既有失败（T=5 K=3 E=8 N=7 KD=45）由 §2.1 的尾部下标 bug 修复，
+  现在 336/336 全绿。
+
+## 3. Roofline：每个热点离上限还有多远
+
+### 3.1 MoE gate/up prefill（E=256, N=512, K=2048, rows=4096）
+
+- 有效计算量：M×N×K = 4.30 GMAC = 8.59 GFLOP。
+- 现测 2.41 ms → 3.56 TFLOPS = **INT8 峰值的 6.7%**、FP32 峰值的 27%。
+- 该形状下每个 tile 必须读满一个专家的 N×K = 1 MB 权重（rows/专家=16、TM=8 →
+  512 个 tile）→ 实际权重流量 512 MB，即 **212 GB/s（可达带宽的 31%）**。
+- 内存下限：512 MB / 685 GB/s = **0.75 ms**（≈11.5 TFLOPS）。当前离它 3.2×。
+- 下一步杠杆（按收益）：TM 16（权重流量再减半，但 LDS 回到 32 KB，需要权衡）；
+  K 方向 split 提升并行度；把 down 投影一起做 tile 融合以减少重读。
+
+### 3.2 MoE decode 窗口（rows=64）
+
+- 0.40 ms。每 token top-8 专家、每专家只有 1 行 → 权重必须全读：
+  64 个专家 × 1 MB = 64 MB → **159 GB/s**。
+- 内存下限 0.093 ms，当前离它 4.3×。decode 的 MoE 是纯带宽题，
+  下一步应做「每专家 1 行」专用 GEMV 化内核（更多列并行 + 权重流式 `__ldcg`），
+  而不是复用 prefill 的 tile 结构。
+
+### 3.3 MoE afmt=INT8（N=2048, K=768, rows=2048）
+
+- 5.47 TFLOPS = INT8 峰值 10.3%。权重流量：E=64 专家、每专家 rows/64=32 行、
+  TM=8 → 4 tile/专家 → 256 tile × (2048×768 B = 1.5 MB) = 393 MB → 333 GB/s
+  （可达带宽 49%）。**已经把「读权重」压到接近上限**，继续提速只能靠提高
+  每字节权重的 MAC 数（更大 TM）或更宽的 tile。
+
+### 3.4 注意力 prefill（M=128, N=4096, H=16, Hkv=2, D=128）
+
+- 12.30 ms → 349 GFLOPS = FP32 峰值 2.6%。计算量 4.29 GFLOP 显然不是瓶颈。
+- 访存：块按 (m, h) 划分，共 2048 块，每块读它那个 KV head 的完整可见 KV
+  ≈1.03 MB → 合计 **2.1 GB**，即 171 GB/s（可达带宽 25%）。
+- 关键点：GQA 让 **8 个 q head 共享 1 个 KV head**，同一份 KV 被 8 个块各读一遍。
+  唯一 KV 数据只有 264 MB，内存下限 **0.39 ms**，即当前 31× 之外。
+- 与 Strata 对比：`docs/KERNEL_TIMING_BREAKDOWN.md` 记录 4K prefill 的 QSA 注意力
+  610 ms（48 层合计，≈12.7 ms/层）。我们用同一形状估算：4K prompt 分成 32 个
+  M=128 chunk，causal 平均可见长度减半 → 32 × 6.1 ms ≈ 195 ms/层 → **约 15× 落后**。
+  这已经是当前最大单点差距（Strata 侧注意力占 prefill 的 18.5%，16K 时 20.6%）。
+- 结论：注意力必须做**块级结构改造**（一个块覆盖 gq=8 个 q head，或对 m 做 tile
+  复用 KV），只调循环展开（本轮 NU=4 只有 8%）不够。
+
+### 3.5 注意力 decode（M=1, N=4096, D=128）
+
+- 0.215 ms（含 host 侧同步）。`rocprofv3` 分解：split 主核 0.073 ms、
+  combine 0.008 ms，其余是每次调用的启动/同步开销。
+- 唯一 KV 2 MB；因 8 个 q head 各读一份，实际 16 MB → 74 GB/s。
+- 下限（合并 GQA 后）：2 MB / 685 GB/s ≈ 3 µs + 启动开销。差距主要来自
+  **每块 1024 线程 × 16 块 = 并行度太低** 与 GQA 重复读取。
+- 实用建议：decode 走异步流（`ace_builtin_attention_async`），把
+  启动/同步开销摊到层间流水里。
+
+### 3.6 其它热点（本轮未动）
+
+| 热点 | 现测 | 上限/参照 | 差距 |
+|---|---|---|---|
+| 稠密 GEMM 512×4096×4096 FP16 | 4.58 TFLOPS | FP16 峰值 26.5 | 5.8× |
+| 稠密 GEMM 512×4096×4096 INT8 | 5.97 TFLOPS（tb=0） | INT8 峰值 53 | 8.9× |
+| 单行 GEMV Q8（N=8192 K=4096） | 225 GB/s | 685 GB/s | 3.0× |
+| 批量 GEMV M=7（bench_strata） | 462~535 GB/s | 685 GB/s | ≈1.3× |
+| Q4_K GEMV M=1（N=4096） | 168 GB/s | 685 GB/s | 4.1× |
+
+Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ 实测解表，
+这是它 4K prefill 能达到 1396 tok/s 的重要一环；AgierCompute 目前没有 BLAS 互操作，
+大 K 稠密 GEMM 仍是 P1 差距。
+
+## 4. 与 Strata 的整体位置
+
+- Strata 参考（MI50、Qwen4-35B-A3B、UD-Q4_K_M、KV int8、全调优开关）：
+  prefill 1K/4K/16K = 1088/1396/1474 tok/s，decode 中位 115.9 tok/s；
+  4K prefill 墙钟 ≈2.93 s（48 层），按全部 prefill FLOPs（≈9.9 TFLOP）折算
+  端到端只有 **≈3.4 TFLOPS**。
+- 本轮之后，AgierCompute 的 MoE gate/up 单个 GEMM 已达 **3.56 TFLOPS**
+  （Strata 最热的一项），MoE 量化激活路径 5.47 TFLOPS——**在这一项上已到/超过
+  Strata 的整体水平**。
+- 但端到端仍无法匹配：只算注意力，我们 4K prefill 约 195 ms/层 × 48 层 ≈ 9.4 s，
+  已超过 Strata 整个 4K prefill 的 2.93 s。**注意力是现在唯一挡在端到端对标前面的
+  P0 项**；其次是稠密 GEMM（无 BLAS 互操作）与 decode MoE 的单行带宽。
+
+## 5. 下一轮优先级（建议）
+
+1. **P0 注意力结构改造**：一个块覆盖一个 (m, KV head) 的全部 gq=8 个 q head
+   （qv/acc 按 head 展开），KV 流量直接除以 8；内存下限 0.39 ms，预计 3~5× 收益。
+   同一次改造顺带解决 decode 的 GQA 重复读取。
+2. **P0 decode MoE 单行内核**：每专家 1 行的专用路径（列并行 + `__ldcg` 流式 +
+   8 行以内不分配 LDS），目标 159 → 400+ GB/s。
+3. **P1 rocBLAS 互操作**：大 K 稠密 GEMM（attention proj、shared expert）交给
+   rocBLAS + 解表，与 `k_gemm_tile` 并存。
+4. **P1 TM=16 MoE tile**：在 LDS 允许的前提下把 prefill 权重流量再减半。
+5. **P2 单行 GEMV**：wave 级并行 + `float4` 激活读取，目标 225 → 400 GB/s。
+
+## 6. 局限说明
+
+- 以上都是单内核基准（`bench_strata`/`bench_moe_gemm`），**没有跑完整模型**；
+  端到端 tok/s 是按 Strata 公开的分层占比与本文单核数据推算，不是实测。
+- Strata 的数字来自其仓库文档（不同日期、同一台 MI50），不是同场 A/B。
+- bench 的 GB/s 列按「每 tile 读取量」计，不等于 DRAM 实际流量；本文 §3 的内存
+  下限按「实际权重/KV 字节数」重算过。

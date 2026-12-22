@@ -781,3 +781,16 @@ ace_builtin_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_INT8,
 **验证**：`MoE_Ops_Test` 扩展至 296/296（新增 `moe_gemm_i8` 5 组形状含非对齐
 N/K 与 F16/BF16、`gemm_i8_a8` 5 组形状、异步流用例）；新增 `LLM_Ops_Test`
 48/48（全部算子 + `ace_llm_moe_ffn_i8` 端到端）；全量 `ctest` 24/24 通过。
+
+## 3.16 2026-12-22 调优：MoE 分组 GEMM 11.9×、注意力块结构差距定位
+
+本轮针对 MoE 分组 GEMM 的访存根因（每 lane 每次只取 32 字节权重、每 4 行重读、
+36 KB LDS 限制到 1 block/CU）做了三项改造，并对注意力做了构建修复与 4 路展开。
+实测（MI50）：MoE prefill 28.62 ms / 0.30 TFLOPS → **2.41 ms / 3.56 TFLOPS**，
+MoE decode 2.01 → **0.40 ms**，afmt=INT8 0.56 → **5.47 TFLOPS**，
+MoE ffn 全链路 T=512 FP16 11.03 → **7.27 ms**；注意力 prefill 13.37 → 12.30 ms。
+同时修掉 `attention_device.h` 的变量长度数组（CUDA 后端构建失败）与 MoE 通用路径
+尾部权重下标 bug（此前两条 CUDA 用例失败的根因）。
+
+逐热点 roofline、与 Strata 的分层对比、以及下一轮 P0（GQA head 合并、decode MoE
+单行内核、rocBLAS 互操作）见 [Qwen4 性能差距与 roofline 分析](QWEN4_ROOFLINE_2026-12.md)。

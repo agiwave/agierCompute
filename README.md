@@ -253,6 +253,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 - [后端状态](docs/BACKEND_STATUS.md) - 各后端实现状态和测试报告
 - [GEMM 设计与 Tensor Core 路线](docs/GEMM_DESIGN.md) - `k_gemm_tile` 接口、各后端实现与性能数据
 - [Strata/Qwen4 支持差距与改进路线](docs/STRATA_QWEN4_GAP.md) - 对照 Strata-gfx906 热点的 AgierCompute 能力差距与 `builtin_gemv` 说明
+- [Qwen4 性能差距与 roofline 分析](docs/QWEN4_ROOFLINE_2026-12.md) - Mi50 上各热点的实测值、设备上限与 Strata 对比
 
 ## 许可证
 
