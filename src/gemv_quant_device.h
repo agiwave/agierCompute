@@ -25,12 +25,14 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 typedef __hip_bfloat16 ace_bf16_t;
+typedef __hip_bfloat162 ace_bf16x2_t;
 #define ACE_SHDN(v, d) __shfl_down((v), (d))
 #else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 typedef __nv_bfloat16 ace_bf16_t;
+typedef __nv_bfloat162 ace_bf16x2_t;
 #define ACE_SHDN(v, d) __shfl_down_sync(0xffffffffu, (v), (d))
 #endif
 
@@ -59,6 +61,13 @@ __device__ __forceinline__ float ace_bf16bits_to_f32(unsigned short u) {
     ace_bf16_t v;
     __builtin_memcpy(&v, &u, 2);
     return __bfloat162float(v);
+}
+
+/* 一次转换两个 bf16（bf16 只有 2 字节，逐元素调用时编译器难以把两个转换打包） */
+__device__ __forceinline__ float2 ace_bf16x2_to_f32x2(unsigned int u) {
+    ace_bf16x2_t v;
+    __builtin_memcpy(&v, &u, 4);
+    return __bfloat1622float2(v);
 }
 
 /* ---- 字节/半精度读取（与 DSL 的 _acegByteAt / _acegHalfAt 一致） ---- */
@@ -174,14 +183,14 @@ struct AceXLoader<ace_bf16_t> {
     static __device__ __forceinline__ void load_aligned(const ace_bf16_t* p, int k0, float* x) {
         const ace_bf16_t* q = p + k0;
         uint4 v = *((const uint4*)q);
-        x[0] = ace_bf16bits_to_f32((unsigned short)(v.x & 0xFFFFu));
-        x[1] = ace_bf16bits_to_f32((unsigned short)(v.x >> 16));
-        x[2] = ace_bf16bits_to_f32((unsigned short)(v.y & 0xFFFFu));
-        x[3] = ace_bf16bits_to_f32((unsigned short)(v.y >> 16));
-        x[4] = ace_bf16bits_to_f32((unsigned short)(v.z & 0xFFFFu));
-        x[5] = ace_bf16bits_to_f32((unsigned short)(v.z >> 16));
-        x[6] = ace_bf16bits_to_f32((unsigned short)(v.w & 0xFFFFu));
-        x[7] = ace_bf16bits_to_f32((unsigned short)(v.w >> 16));
+        float2 f0 = ace_bf16x2_to_f32x2(v.x);
+        float2 f1 = ace_bf16x2_to_f32x2(v.y);
+        float2 f2 = ace_bf16x2_to_f32x2(v.z);
+        float2 f3 = ace_bf16x2_to_f32x2(v.w);
+        x[0] = f0.x; x[1] = f0.y;
+        x[2] = f1.x; x[3] = f1.y;
+        x[4] = f2.x; x[5] = f2.y;
+        x[6] = f3.x; x[7] = f3.y;
     }
 };
 
