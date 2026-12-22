@@ -133,6 +133,21 @@ ACE_MOE_DEC_ENTRIES(float, f32)
 ACE_MOE_DEC_ENTRIES(__half, f16)
 ACE_MOE_DEC_ENTRIES(ace_bf16_t, bf16)
 
+/* gu 的"无尾部补齐"入口（H % 8 == 0 时用，见 moe_device.h 的 TAIL 说明）。
+ * 单独一个符号而不是运行时判断：那段永不执行的尾部循环让寄存器从 59 涨到
+ * 63、主循环变慢 12%（MI50 40.8 → 36.7 us）。 */
+#define ACE_MOE_DEC_GU_NT_ENTRIES(DT, SFX) \
+extern "C" __global__ void __launch_bounds__(256) \
+ace_llm_moe_gu_nt_##SFX(int Ktop, int H, int I, const DT* x, const int* idx, \
+                        const unsigned int* gw, const float* gsc, \
+                        const unsigned int* uw, const float* usc, DT* act) { \
+    ace_moe_dec_gu_body<DT, 0>(Ktop, H, I, x, idx, gw, gsc, uw, usc, act); \
+}
+
+ACE_MOE_DEC_GU_NT_ENTRIES(float, f32)
+ACE_MOE_DEC_GU_NT_ENTRIES(__half, f16)
+ACE_MOE_DEC_GU_NT_ENTRIES(ace_bf16_t, bf16)
+
 /* down 的 16 元素/lane 版本（I % 16 == 0 时用，见 ace_moe_dec_down16_body） */
 extern "C" __global__ void __launch_bounds__(256)
 ace_llm_moe_down16_f16(int Ktop, int H, int I, const __half* act, const int* idx,

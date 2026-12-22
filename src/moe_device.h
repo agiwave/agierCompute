@@ -1804,7 +1804,15 @@ __device__ __forceinline__ void ace_moe_gemm_decode_entry(
  * 权重按 Q8_PACKED 的字节布局当 int8 行主序读。
  * ============================================================================ */
 
-template <typename T>
+/* TAIL = 1（默认）保留"末尾不足 8 个元素"的标量补齐循环，任意 H 都有实现；
+ * TAIL = 0 时省掉它（调用方保证 H % 8 == 0），单独编一个入口符号。
+ *
+ * 为什么值得单独编：H=2048 时那段尾部循环一次都不执行，但它让编译器把两个
+ * 累加器、三个行指针与缩放指针都保活到循环之后，主循环的发射也跟着变差。
+ * MI50 实测（Ktop=8、H=2048、I=512，同一个 hsaco 加载器，300 次×3 轮）：
+ *   保留尾部 40.8 us（63 寄存器）→ 省掉 36.7 us（59 寄存器），后 12%。
+ * 省掉的那份要求 H % 8 == 0，host 只在满足时选它（见 hip/cuda 的入口选择）。 */
+template <typename T, int TAIL = 1>
 __device__ __forceinline__ void ace_moe_dec_gu_body(
     int Ktop, int H, int I, const T* x, const int* idx,
     const unsigned int* gate_w, const float* gate_sc,
@@ -1853,14 +1861,16 @@ __device__ __forceinline__ void ace_moe_dec_gu_body(
             sg += a * mg;
             su += b * mu;
         }
-        for (int k = ((H >> 3) << 3) + lane; k < H; k += ws) {
-            const int sb = k >> 5;
-            const int sh = (k & 3) << 3;
-            int q0 = (int)((gp[k >> 2] >> sh) & 255u); if (q0 > 127) q0 -= 256;
-            int p0 = (int)((up[k >> 2] >> sh) & 255u); if (p0 > 127) p0 -= 256;
-            const float xq = ace_to_f32(x[k]);
-            sg += xq * (float)q0 * fg[sb];
-            su += xq * (float)p0 * fu[sb];
+        if (TAIL) {
+            for (int k = ((H >> 3) << 3) + lane; k < H; k += ws) {
+                const int sb = k >> 5;
+                const int sh = (k & 3) << 3;
+                int q0 = (int)((gp[k >> 2] >> sh) & 255u); if (q0 > 127) q0 -= 256;
+                int p0 = (int)((up[k >> 2] >> sh) & 255u); if (p0 > 127) p0 -= 256;
+                const float xq = ace_to_f32(x[k]);
+                sg += xq * (float)q0 * fg[sb];
+                su += xq * (float)p0 * fu[sb];
+            }
         }
         for (int off = ws >> 1; off > 0; off >>= 1) {
             sg += ACE_SHDN(sg, off);

@@ -1423,6 +1423,7 @@ typedef struct {
     hipFunction_t moe_gemm_dec[3];   /* v1.10.0 MoE decode 快路径 */
     hipFunction_t moe_gemm_dec2[3];  /* v1.11.0 整 wave 一列 + LDS 量化 */
     hipFunction_t moe_dec_gu[3];     /* v1.20.0 T=1 gate/up + SwiGLU */
+    hipFunction_t moe_dec_gu_nt[3];  /* v1.23.0 同上，无尾部补齐（H%8==0） */
     hipFunction_t moe_dec_down[3];   /* v1.20.0 T=1 down + combine */
     hipFunction_t moe_dec_down8[3];  /* v1.20.1 top-K 固定 8（可展开循环） */
     hipFunction_t moe_dec_dn16[3];   /* v1.20.1 16 元素/lane（I%16==0） */
@@ -1478,6 +1479,9 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_dec_gu[0], e->module, "ace_llm_moe_gu_f32");
     hipModuleGetFunction(&e->moe_dec_gu[1], e->module, "ace_llm_moe_gu_f16");
     hipModuleGetFunction(&e->moe_dec_gu[2], e->module, "ace_llm_moe_gu_bf16");
+    hipModuleGetFunction(&e->moe_dec_gu_nt[0], e->module, "ace_llm_moe_gu_nt_f32");
+    hipModuleGetFunction(&e->moe_dec_gu_nt[1], e->module, "ace_llm_moe_gu_nt_f16");
+    hipModuleGetFunction(&e->moe_dec_gu_nt[2], e->module, "ace_llm_moe_gu_nt_bf16");
     hipModuleGetFunction(&e->moe_dec_down[0], e->module, "ace_llm_moe_down_f32");
     hipModuleGetFunction(&e->moe_dec_down[1], e->module, "ace_llm_moe_down_f16");
     hipModuleGetFunction(&e->moe_dec_down[2], e->module, "ace_llm_moe_down_bf16");
@@ -2247,6 +2251,11 @@ static ace_error_t hip_try_static_moe_dec(void* dev, ace_dtype_t dtype, int is_d
     hip_static_moe_t* me = hip_static_moe_entry(dev, d);
     if (!me) return ACE_ERROR_NOT_SUPPORTED;
     hipFunction_t fn = is_down ? me->moe_dec_down[slot] : me->moe_dec_gu[slot];
+    if (!is_down) {
+        /* H % 8 == 0 时用无尾部补齐的入口（MI50 上快 12%，见 moe_device.h） */
+        int Hg = *(const int*)args[1];
+        if ((Hg & 7) == 0 && me->moe_dec_gu_nt[slot]) fn = me->moe_dec_gu_nt[slot];
+    }
     if (is_down && slot <= 1) {
         int I = *(const int*)args[2];
         if (ktop == 8 && (I % 16) == 0 && 1 /* AMD wave64 */) {
