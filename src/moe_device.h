@@ -978,10 +978,13 @@ __device__ __forceinline__ void ace_moe_gemm_decode_body(
     const unsigned int* w, const float* sc, T* sorted_y) {
     (void)E; (void)cap;
     const int GS = 32;      /* 一组的线程数（一个 wave 的子组），负责一列 */
-    /* 一组同时处理的连续输出列数。afmt=T 需要摊薄块量化，取 4；afmt=INT8
-     * 只省激活读，取 1（实测 8 会因同时打开过多 DRAM 行而变慢：
+    /* 一组同时处理的连续输出列数。列数越多，摊薄的块量化越多，但同时打开的
+     * 权重流也越多、互相抢 DRAM 行；两个方向的最优点随激活元素宽度变：
+     * 实测（MI50，E=64 N=768 K=2048 rows=32）F32 用 2 列 0.157 ms（4 列
+     * 0.194、1 列 0.209），F16 用 4 列 0.236（2 列 0.249、1 列 0.360）。
+     * afmt=INT8 只省激活读，取 1（8 会因同时打开过多 DRAM 行变慢：
      * I8 0.120 -> 0.188 ms）。 */
-    const int NC = (AFMT == 1) ? 1 : 4;
+    const int NC = (AFMT == 1) ? 1 : ((sizeof(T) >= 4) ? 2 : 4);
     const int RQ = 2;       /* 一次处理的 tile 行数（权重读取在行间复用） */
     int lane = (int)threadIdx.x & (GS - 1);
     int grp = (int)threadIdx.x / GS;
