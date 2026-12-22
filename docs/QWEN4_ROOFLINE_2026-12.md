@@ -142,6 +142,12 @@ KV 按 BK=32 分块进 LDS，P·V 直接在寄存器累加，P/V 往返与 split
   尝试过把每线程从 4 行降到 2 行 + KV 并行度 16→32 + BK 32→64，
   VGPR 降到 97 但 prefill 反而 0.290 → 0.386 ms（tile 开销盖过收益），
   已回退；4-wave 版本仍待设计。
+- **v1.11.0：CUDA 端也装配了同一条路径**（共用 `attention_flash_device.h`，
+  LDS 约 58 KB 超过 sm_86 的 48 KB 静态上限，CUDA 侧改走动态共享内存 +
+  `cuFuncSetAttribute`）。实测（RTX A3000 Laptop sm_86，`bench_attention
+  CUDA`，M=128 N=2048 H=16 Hkv=4 D=128）：**5.17 → 0.61 ms（3.4 TFLOPS）**。
+  与 HIP 的 0.29 ms / 7.2 TFLOPS 仍差 2×，主要因为 CUDA 没有
+  `v_dot2_f32_f16`，half2 点积退回 2 次 fp32 乘加。
 
 ### 3.5 注意力 decode（M=1, N=4096, D=128）
 
@@ -152,6 +158,21 @@ KV 按 BK=32 分块进 LDS，P·V 直接在寄存器累加，P/V 往返与 split
   **每块 1024 线程 × 16 块 = 并行度太低** 与 GQA 重复读取。
 - 实用建议：decode 走异步流（`ace_builtin_attention_async`），把
   启动/同步开销摊到层间流水里。
+
+**v1.11.0：GQA 合并 + combine 去串行化（已实施）**
+
+- block 改成（KV head, KV 分片），块内一个 wave 一个 (m, h)，gq 个 q head
+  共享 LDS 里同一份 K/V tile，DRAM 只读一遍；tile 用 int4 搬入 + 寄存器
+  双缓冲把下一 tile 的全局读叠到当前 tile 的计算上。
+- combine 只有 M*H 个 block（decode 时 16 个），原来串行读各分片部分状态，
+  每次都要等一次完整 DRAM 延迟：15.0 → 6.3 µs（rocprofv3 单独计时）。
+- 实测（MI50 gfx906，`bin/bench_attention HIP`，H=16 Hkv=4 D=128）：
+  decode M=1 N=2048 **0.123 → 0.057 ms**（有效带宽 70 → 151 GB/s）；
+  window M=1 N=4096 winsz=512 0.073 → 0.039 ms；prefill 不变。
+- 仍剩 ~10× 空间：gqa 主核 39.7 µs 里绝大部分是"每 token 6 次 shuffle 归约"
+  与每 token 的分支掩码（ISA 里 `s_and_saveexec`/`s_cbranch_execz` 占两成）。
+  下一步是换成"lane=token 做点积、lane=dim 做 P·V"的两段式（点积侧 1 条
+  half2 指令/token-head，无 shuffle 归约），预估主核 40 → 6 µs 量级。
 
 ### 3.6 其它热点
 

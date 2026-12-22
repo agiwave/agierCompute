@@ -51,7 +51,10 @@ head 2048→248320 656~719 GB/s（约 0.80~0.87 ms）。
 - **decode 投影**：大中形状已接近 Strata 同形状（2048→8192 ~438 vs ~453 GB/s，
   2048→4096 ~345 vs ~351 GB/s，4096→2048 ~293 vs ~293 GB/s）
 - **batch**：Q8_PACKED batch ABI 缺 `sc`，五端返回 INVALID；Q4_K batch 现测 33~48 GB/s
-- **attention**：D=256 已可运行（bench_strata M=1 N=4096 0.305 ms / 220 GFLOPS）
+- **attention**：D=256 已可运行（bench_strata M=1 N=4096 0.305 ms / 220 GFLOPS）。
+  D=128 的 decode 已做 GQA 合并（v1.11.0，bench_attention HIP M=1 N=2048
+  0.057 ms）；prefill（M>=16）两侧都走融合式 flash 路径，同一形状 HIP
+  0.29 ms / 7.2 TFLOPS、CUDA 0.61 ms / 3.4 TFLOPS。
 
 ## 数据类型支持矩阵
 
@@ -338,7 +341,34 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.8.9 (最新)
+### v1.11.0 (最新)
+- ✅ **decode 注意力 GQA 合并（HIP）**：`builtin_attention` 在 M*H 很小
+  （decode）时新增快路径——一个 block =（KV head, KV 分片），block 内一个
+  wave 负责一个 (m, h)，同一个 KV head 组的 gq 个 q head 共享 LDS 里的同一份
+  K/V tile，DRAM 只读一遍；K/V tile 用 int4 搬入并做寄存器双缓冲（算 tile t
+  的同时把 t+1 的全局读发出去）。原来 split 路径让 gq 个 q head 各读一遍 KV。
+  实测（MI50 gfx906, `bin/bench_attention HIP`, H=16 Hkv=4 D=128）：
+  decode M=1 N=2048 0.123 → 0.057 ms（有效带宽 70 → 151 GB/s），
+  window M=1 N=4096 winsz=512 0.073 → 0.039 ms；prefill 不变。
+  回退开关 `ACE_ATTN_GQA=0`，分片数覆盖 `ACE_ATTN_GQA_NS`。
+- ✅ **combine 内核去串行化**：`ace_attention_combine_body` 改成 4 个一组、
+  去分支地读各分片的部分状态，让组内 3 次读互相独立可流水。它只有 M*H 个
+  block（decode 时 16 个），在 60 CU 上几乎没有并行度，原来每次读都要等一次
+  完整 DRAM 延迟。实测这一核单独 15.0 → 6.3 us（rocprofv3），语义不变。
+- ✅ **CUDA 补齐融合式（flash）prefill 注意力**：CUDA 之前没有 flash 入口，
+  M>=16 的 prefill 只能走"一个工作项一个 (m, h)、逐 token 串行"的朴素实现。
+  现在与 HIP 共用 `src/attention_flash_device.h`，CUDA 侧改用动态共享内存
+  （这套 LDS 约 58 KB，超过 sm_86 的 48 KB 静态上限，host 端用
+  `cuFuncSetAttribute` 放开）。实测（RTX A3000 Laptop sm_86,
+  `bin/bench_attention CUDA`, H=16 Hkv=4 D=128）：prefill M=128 N=2048
+  5.17 → 0.61 ms（0.40 → 3.4 TFLOPS，8.5×）；decode 0.066 ms 不变。
+  仍未对齐 HIP 的 0.29 ms / 7.2 TFLOPS，主要差在 CUDA 没有 `v_dot2_f32_f16`
+  这类 half2 点积累加指令（退回 2 次 fp32 乘加）。
+- ✅ 测试：`test_llm_kernels` 补 M>=16 的内置注意力覆盖（此前 M 最大只到 8，
+  flash 路径完全没被测试到），含 D=64/128、causal/非 causal、多分片(N=512)。
+  全量 `ctest` 24/24、`test_llm_kernels` 24/24（CPU/CUDA/OpenCL/Vulkan/HIP）。
+
+### v1.8.9
 - ✅ `builtin_moe_gemm` afmt=T 路径共享内存分块 staging 优化（CUDA/HIP
   静态内核）：block 内协作量化（每 32 元素块由前 BM 个线程分摊，int8 值 +
   块缩放写共享内存），`__syncthreads` 后所有列线程读共享量化激活做
