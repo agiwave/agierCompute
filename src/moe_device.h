@@ -1267,28 +1267,41 @@ __device__ __forceinline__ void ace_moe_gemm_decode2_body(
                 ssc[u] = sorted_xsc[(size_t)gr * (size_t)scw + kb];
             }
         } else {
-            for (int u4 = (int)threadIdx.x; u4 < units * 4; u4 += bdim) {
+            /* 所有线程走同样的迭代轮数：越界线程只把 amax 置 0 参与 butterfly，
+             * 不做访存/写回。CUDA 的 __shfl_xor_sync(0xffffffff, ...) 要求 mask
+             * 里的 lane 全部到达这条指令，按 u4 < units*4 让部分 lane 提前跳过
+             * 会让整个 warp 卡死在 shuffle 上（实测 CUDA 上 GPU 100% 自旋、同步
+             * 永不返回；AMD 的 sub-warp shuffle 没有这个约束，所以只有 CUDA 挂）。 */
+            int lim4 = units * 4;
+            int iters = (lim4 + bdim - 1) / bdim;
+            for (int it = 0; it < iters; it++) {
+                int u4 = it * bdim + (int)threadIdx.x;
                 int u = u4 >> 2;                  /* 块号 */
                 int g8 = u4 & 3;                  /* 块内第几个 8 元素组 */
-                int r = u / scw;
-                int kb = u - r * scw;
+                bool act = u4 < lim4;
+                int uu = act ? u : 0;
+                int r = uu / scw;
+                int kb = uu - r * scw;
                 int k0 = (kb << 5) + (g8 << 3);
                 int gr = row0 + rb + r;
                 signed char* dst = sq + (size_t)r * (size_t)K + (size_t)k0;
                 const T* srow = sorted_x + (size_t)gr * (size_t)K + (size_t)k0;
                 float xv[8];
                 float amax = 0.0f;
-                for (int i = 0; i < 8; i++) {
-                    float v = ace_to_f32(srow[i]);
-                    xv[i] = v;
-                    float av = v < 0.0f ? -v : v;
-                    if (av > amax) amax = av;
+                if (act) {
+                    for (int i = 0; i < 8; i++) {
+                        float v = ace_to_f32(srow[i]);
+                        xv[i] = v;
+                        float av = v < 0.0f ? -v : v;
+                        if (av > amax) amax = av;
+                    }
                 }
                 /* 32 元素块的 amax：4 个 lane 各 8 个，butterfly 两轮即全部一致 */
                 float o1 = ACE_SHFL_XOR_W(amax, 1, 4);
                 float o2 = ACE_SHFL_XOR_W(amax, 2, 4);
                 float t1 = ACE_SHFL_XOR_W(o1, 2, 4);
                 amax = fmaxf(fmaxf(amax, o1), fmaxf(o2, t1));
+                if (!act) continue;
                 float xs = amax > 0.0f ? (amax / 127.0f) : 1.0f;
                 float inv = 1.0f / xs;
                 if (g8 == 0) ssc[u] = xs;
@@ -1341,13 +1354,14 @@ __device__ __forceinline__ void ace_moe_gemm_decode2_body(
         }
 
         for (int r = 0; r < ACE_MOE_DEC_RQ; r++) {
-            if (r >= rq) continue;
+            if (r >= rq) continue;         /* rq 是 block 内一致量，提前跳过安全 */
             for (int c = 0; c < CPW; c++) {
                 int col = c0 + c * LPW;
-                if (col >= N) break;
+                /* 归约必须所有 lane 一起做（col >= N 的列累加器是 0，不写回即可）：
+                 * 在这里 break 会让 CUDA 的 __shfl_down_sync(0xffffffff) 缺 lane。 */
                 float v = acc[r][c];
                 for (int o = LPC >> 1; o > 0; o >>= 1) v += ACE_SHDN_W(v, o, LPC);
-                if (sl == 0)
+                if (sl == 0 && col < N)
                     ace_store_f32(&sorted_y[(size_t)(row0 + rb + r) * (size_t)N
                                             + (size_t)col], v);
             }
