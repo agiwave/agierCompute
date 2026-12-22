@@ -101,6 +101,7 @@ static const char* HIP_BUILTIN_GDN_STEP_SRC =
 
 #ifdef ACE_HIP_STATIC_BUILTIN
 #include "hip_builtin_gdn_step_hsaco.h"
+#include "hip_builtin_gdn_scan_hsaco.h"
 
 /* 静态编译的 hsaco 按设备缓存模块与函数句柄（hipModule_t 属于创建它的 context）。 */
 typedef struct {
@@ -108,7 +109,6 @@ typedef struct {
     hipModule_t module;
     hipFunction_t f32, f16, bf16;
     hipFunction_t s128_f32, s128_f16, s128_bf16;   /* S==128 快路径 */
-    hipFunction_t scan_f32, scan_f16, scan_bf16;   /* S==128 多 token 扫描 */
 } hip_static_gdn_t;
 
 #define MAX_HIP_STATIC_DEVS 16
@@ -135,13 +135,49 @@ static hip_static_gdn_t* hip_static_gdn_entry(void* dev, hip_device_t* d) {
         hipModuleGetFunction(&e->s128_f32, e->module, "builtin_gdn_step_s128_f32");
         hipModuleGetFunction(&e->s128_f16, e->module, "builtin_gdn_step_s128_f16");
         hipModuleGetFunction(&e->s128_bf16, e->module, "builtin_gdn_step_s128_bf16");
-        hipModuleGetFunction(&e->scan_f32, e->module, "builtin_gdn_scan_s128_f32");
-        hipModuleGetFunction(&e->scan_f16, e->module, "builtin_gdn_scan_s128_f16");
-        hipModuleGetFunction(&e->scan_bf16, e->module, "builtin_gdn_scan_s128_bf16");
         e->dev = dev;
         g_hip_static_gdn_count++;
     }
     return e;
+}
+
+/* S==128 多 token 扫描单独一个 module（单独 TU 编译，见 CMakeLists 注释）。 */
+typedef struct {
+    void* dev;
+    hipModule_t module;
+    hipFunction_t f32, f16, bf16;
+} hip_static_gdn_scan_t;
+
+static hip_static_gdn_scan_t g_hip_static_gdn_scan[MAX_HIP_STATIC_DEVS];
+static int g_hip_static_gdn_scan_count = 0;
+
+static hipFunction_t hip_static_gdn_scan_func(void* dev, hip_device_t* d, ace_dtype_t dtype) {
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) {
+        return NULL;
+    }
+    hip_static_gdn_scan_t* e = NULL;
+    for (int i = 0; i < g_hip_static_gdn_scan_count; i++) {
+        if (g_hip_static_gdn_scan[i].dev == dev) { e = &g_hip_static_gdn_scan[i]; break; }
+    }
+    if (!e) {
+        if (g_hip_static_gdn_scan_count >= MAX_HIP_STATIC_DEVS) return NULL;
+        hipSetDevice(d->device_id);
+        e = &g_hip_static_gdn_scan[g_hip_static_gdn_scan_count];
+        memset(e, 0, sizeof(*e));
+        if (hipModuleLoadData(&e->module, g_hip_builtin_gdn_scan_hsaco) != hipSuccess) {
+            printf("[HIP] static builtin GDN scan module load failed\n");
+            return NULL;
+        }
+        hipModuleGetFunction(&e->f32, e->module, "builtin_gdn_scan_s128_f32");
+        hipModuleGetFunction(&e->f16, e->module, "builtin_gdn_scan_s128_f16");
+        hipModuleGetFunction(&e->bf16, e->module, "builtin_gdn_scan_s128_bf16");
+        e->dev = dev;
+        g_hip_static_gdn_scan_count++;
+    }
+    if (dtype == ACE_DTYPE_FLOAT32) return e->f32;
+    if (dtype == ACE_DTYPE_FLOAT16) return e->f16;
+    return e->bf16;
 }
 
 static hipFunction_t hip_static_gdn_func(void* dev, hip_device_t* d, ace_dtype_t dtype,
@@ -263,11 +299,7 @@ ace_error_t hip_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
     if (S == 128 && ws == 64 &&
         (dtype == ACE_DTYPE_FLOAT32 || dtype == ACE_DTYPE_FLOAT16 ||
          dtype == ACE_DTYPE_BFLOAT16)) {
-        hip_static_gdn_t* e = hip_static_gdn_entry(dev, d);
-        hipFunction_t fn = e ? ((dtype == ACE_DTYPE_FLOAT32) ? e->scan_f32
-                              : (dtype == ACE_DTYPE_FLOAT16) ? e->scan_f16
-                                                             : e->scan_bf16)
-                             : NULL;
+        hipFunction_t fn = hip_static_gdn_scan_func(dev, d, dtype);
         if (fn) {
             void* kargs[32];
             void* ptrs[32];
@@ -281,7 +313,7 @@ ace_error_t hip_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
                 }
             }
             hipError_t r = hipModuleLaunchKernel(fn,
-                (unsigned int)h_v, 8, 1, 64, 1, 1, 0,
+                (unsigned int)h_v, (unsigned int)(S / 8), 1, 64, 1, 1, 0,
                 stream ? (hipStream_t)stream : 0, kargs, NULL);
             if (r != hipSuccess) {
                 printf("[HIP] static builtin hipModuleLaunchKernel failed: %s\n",

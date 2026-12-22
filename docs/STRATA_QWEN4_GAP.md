@@ -829,7 +829,7 @@ ace_builtin_gdn_scan(dev, dtype, S, h_k, h_v, pair_mode, T,
 token 的依赖链（sk 归约 → d → 更新 → o 归约）是纯串行的，对下一个 token 的 k/q/v 做
 乒乓双缓冲预取，把访存延迟藏进本 token 的计算。预取缓冲必须**交替写入两组寄存器**：
 早期版本用"单缓冲 + 每轮结尾把预取值搬回工作缓冲"，那 12 次寄存器拷贝会打断调度，
-同一几何下实测慢 1.8 倍（2.66 → 1.59 us/token，独立原型里同文件对照）。
+同一几何下实测慢 1.8 倍（同一 TU 内两组内核对照）。
 
 五端落地：HIP 在 S==128 且 wave64 时整段一次内核跑完；CPU / CUDA / OpenCL / Vulkan
 用逐 token 等价实现（`ACE_BUILTIN_GDN_SCAN_SRC` 一条源码三端共用 + CPU 直接循环），
@@ -841,19 +841,27 @@ token 的依赖链（sk 归约 → d → 更新 → o 归约）是纯串行的�
 | --- | --- | --- |
 | `builtin_gdn_step` 逐 token | 17.3 us | 含每 token 一次调用的同步开销；内核本体 8.5 us |
 | `builtin_gdn_scan` T=8 | 4.6 us | |
-| `builtin_gdn_scan` T=32 | 2.9 us | |
-| `builtin_gdn_scan` T=64 | 2.8 us（178 us/段） | **6.2x** |
+| `builtin_gdn_scan` T=32 | 2.2 us | |
+| `builtin_gdn_scan` T=64 | 1.8 us（118 us/段） | **9.4x** |
 
-128 token 的 prefill 段：1.09 ms（逐 token 内核本体）→ 0.20 ms。
+128 token 的 prefill 段：1.09 ms（逐 token 内核本体）→ 0.13 ms。
 
 **验证**：`test_llm_kernels` 新增 `run_gdn_scan`（S=128 快路径 + S=32 通用路径，
 FLOAT32/FLOAT16/BFLOAT16），以 host 参考逐 token 递推比对 state 与 o；`ctest` 24/24、
 `test_llm_kernels` 24/24 全绿。
 
-**未解决**：同一份乒乓结构，独立原型（float 特化、`hipcc --genco` + hipModuleLoadData
-走与库内完全相同的加载路径）是 **1.59 us/token**，库内（模板 + dtype 转换封装）是
-**2.53 us/token**，差 1.6 倍。已排除：运行期参数 vs 编译期常量（改成常量后无变化）、
-`__restrict__`（调用方与 body 都加过）、`(size_t)` 地址算术、内核参数个数、缓冲区
-对齐与尺寸、warmup/时钟、多架构 genco、模块加载路径（同一 harness 下 1.59 vs 2.53）。
-剩余嫌疑集中在模板实例化后的指令调度差异，待查反汇编。
+**1.6 倍的"未解决项"已收口：是原型少写了 state 回写**。独立原型（`/tmp/gdnlab2/cmp9.cpp`）
+只把 state 读进寄存器、整段算完不写回，于是那 2 MB 写根本没发生——它的 1.59 us/token
+不能和库内带完整语义的 2.53 比。把原型补上 `sp[...] = s[r]` 之后两边立刻一致
+（同一 harness：2.52 us/token）。教训写在这里：跨实现比对时先对齐语义再比数字。
+此前排除的模板/常量/`__restrict__`/`(size_t)`/缓冲区/多架构 genco 全部是真排除，
+差异只有一个来源。（顺带把 scan 拆成独立 TU + 独立 hsaco：结构更干净，
+但实测无提速，2.45 vs 2.52 us/token，拆与不拆都在测量噪声内。）
+
+**真正的瓶颈是占用率，不是带宽**。列宽 16（grid 只有 256 个 wave，60 CU 上 4.3 个/CU）
+时每 chunk 只搬运 7 MB / 161 us ≈ 43 GB/s，远低于 600 GB/s 地板，说明访存延迟无处
+隐藏。把列宽减半到 8 列（grid (h_v,16)，512 个 wave，每线程只持 4 行 state）：
+**2.49 → 1.69 us/token（1.47x）**；列宽再减到 4（1024 个 wave）反而回升到 2.25，
+因为归约多一级、每 token 的 shuffle 与索引开销占比上升。三种几何输出相对差 1.5e-6
+（纯 float 重结合）。库内已改为列宽 8：**2.8 → 1.8 us/token**。
 

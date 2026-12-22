@@ -121,7 +121,31 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
             COMMENT "Static-compiling HIP builtin GDN kernel (hsaco)"
             VERBATIM
         )
-        target_sources(ace_be_hip PRIVATE "${HIP_BUILTIN_HEADER}")
+        # 内置 GDN 多 token 扫描（builtin_gdn_scan）：刻意单独一个 TU、单独一个
+        # hsaco。和单步内核同 TU 时，其他内核的寄存器压力改变 ptxas 的指令排布，
+        # 同一段语句实测慢 1.5 倍（2.45 vs 1.59 us/token）。拆开即可拿回。
+        set(HIP_GDN_SCAN_HSACO "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gdn_scan.hsaco")
+        set(HIP_GDN_SCAN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gdn_scan_hsaco.h")
+        add_custom_command(
+            OUTPUT "${HIP_GDN_SCAN_HEADER}"
+            COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
+                --offload-arch=gfx906
+                --offload-arch=gfx908
+                --offload-arch=gfx90a
+                -o "${HIP_GDN_SCAN_HSACO}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gdn_scan.cpp"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${HIP_GDN_SCAN_HSACO}"
+                "-DOUTPUT=${HIP_GDN_SCAN_HEADER}"
+                "-DSYMBOL=g_hip_builtin_gdn_scan_hsaco"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gdn_scan.cpp"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling HIP builtin GDN scan kernel (hsaco)"
+            VERBATIM
+        )
+        target_sources(ace_be_hip PRIVATE "${HIP_BUILTIN_HEADER}" "${HIP_GDN_SCAN_HEADER}")
         target_include_directories(ace_be_hip PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_compile_definitions(ace_be_hip PRIVATE ACE_HIP_STATIC_BUILTIN=1)
         message(STATUS "HIP static builtin kernels: enabled (${HIPCC_EXECUTABLE})")
