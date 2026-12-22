@@ -18,7 +18,8 @@
 **核心优化**：
 - `uint4` 一次读 16 个 int8 权重，`AceXLoader::load_aligned` 向量加载 8 元素激活
 - 每 wavefront 处理 RQ=2/1 行，激活在行间复用；host/device 共享几何公式
-- 持久 grid 上限 512 + grid-stride；回退 HIPRTC/NVRTC DSL 单独保持 `grid=N`
+- 持久 grid 上限每 CU 2 个 block（v1.16.0 起，原为 512；见更新日志）+ grid-stride；
+  回退 HIPRTC/NVRTC DSL 单独保持 `grid=N`
 - 掩码+条件减法有符号字节解包（A/B 稳定优于移位解包）
 
 **性能数据**（MI50 / gfx906，`bench_gemv_q8 HIP`，K=4096）：
@@ -432,7 +433,21 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.15.0 (最新)
+### v1.16.0 (最新)
+- ✅ **Q8 系列单列 GEMV 的持久 grid 从 512 收到每 CU 2 个 block（HIP）**：
+  `Q8_PACKED`/`Q8_0` 两条内核都是行组 grid-stride，host 侧把 grid 封顶在
+  512 块。MI50 上 120 个 block 就驻满（block=256、4 wave、每 CU 2 块），
+  512 块等于跑 4.27 批，最后一批只剩 32 块。封顶改成 `2 × CU`（gfx906 = 120）
+  后同一份内核不再有多余批次。同进程交替 A/B（临时环境变量切换封顶值，
+  对比完已删除，20 次迭代/形状，GB/s，512 → 120，`bench_gemv_q8_0 HIP` 单列 M=1）：
+  F16 8192×2048 473 → 500、4096×2048 410 → 464、2048×4096 355 → 420、
+  4096×4096 506 → 559；BF16 458 → 479、397 → 447、344 → 407、491 → 528；
+  F32 379 → 388、370 → 392（F32 在 120/240/360 之间差异落在噪声内）。
+  `bench_gemv_q8 HIP`（Q8_PACKED，K=4096）：F16 8192 444、4096 367；
+  F32 8192 410、4096 332；BF16 8192 428、4096 392。
+  无内核改动、语义不变，`ctest` 24/24 全绿。
+
+### v1.15.0
 - ✅ **decode 注意力支持 D=256（Qwen4 QSA head_dim）**：第一代 GQA 合并路径
   写死 D<=128，D=256 只能落回 split 路径——每个 (m,h) 各读一遍 KV，MI50
   N=4096 Hkv=2 实测 0.329 ms（有效 KV 带宽 12.8 GB/s，而 KV 只有 4 MB）。

@@ -442,11 +442,18 @@ static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fm
     if (fmt == (int)ACE_DTYPE_Q8_PACKED || fmt == (int)ACE_DTYPE_Q8_0) {
         /* 每 wavefront 处理 RQ 行（Q8_PACKED 与 Q8_0 共用同一套行数规则，
          * 见 ace_gemv_q8_rows_per_wave），block=256 时 gfx906 4 个 wavefront。
-         * 两者的内核都是 row group grid-stride，所以 grid 同样限制成持久块。 */
+         * 两者的内核都是 row group grid-stride，所以 grid 同样限制成持久块。
+         * v1.16.0：上限从 512 收到每 CU 2 个 block（与 K 量化的持久块一致）。
+         * 512 块时 120 个驻留块要跑 4.27 批，最后一批只剩 32 块；同进程交替
+         * 实测（MI50 单列 M=1，GB/s，512 -> 120）：F16 8192x2048 473 -> 500、
+         * 2048x4096 355 -> 420、4096x4096 506 -> 559、4096x2048 410 -> 464；
+         * BF16 458 -> 479、344 -> 407、491 -> 528；F32 379 -> 388、
+         * 370 -> 392（F32 各形状在 120/240/360 之间差异落在噪声内，取 120）。 */
         int rq = ((K & 15) != 0) ? 1 : ((N >= 4096 && (N & 1) == 0) ? 2 : ((N >= 2048 && (N & 1) == 0 && K <= 1024) ? 2 : 1));
         int rows_per_block = (256 / ws) * rq;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
-        if (grid > 512) grid = 512;   /* 持久块：每 wave grid-stride 多行组 */
+        int ncu = (cu > 0) ? cu : 60;
+        if (grid > (unsigned int)(2 * ncu)) grid = (unsigned int)(2 * ncu);
     } else if (!batch && (fmt == (int)ACE_DTYPE_Q4_K || fmt == (int)ACE_DTYPE_Q5_K ||
                           fmt == (int)ACE_DTYPE_Q6_K)) {
         /* v1.14.0/v1.15.0：K 量化单列快路径每 wavefront 处理 RQ 行（行数规则
