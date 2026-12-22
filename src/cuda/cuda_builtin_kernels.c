@@ -322,8 +322,9 @@ static ace_error_t cuda_static_launch_gemv(CUfunction fn, int N, int K, int fmt,
         }
     }
     unsigned int grid;
-    if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
-        /* v1.10.0：每 wavefront 一行，block=256 时 CUDA 8 行/block。 */
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED || fmt == (int)ACE_DTYPE_Q8_0) {
+        /* 每 wavefront 处理 RQ 行（Q8_PACKED 与 Q8_0 共用同一套行数规则），
+         * block=256 时 CUDA 8 个 wavefront。两者的内核都是 row group grid-stride。 */
         int rq = ((K & 15) != 0) ? 1 : ((N >= 4096 && (N & 1) == 0) ? 2 : ((N >= 2048 && (N & 1) == 0 && K <= 1024) ? 2 : 1));
         int rows_per_block = (256 / 32) * rq;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);

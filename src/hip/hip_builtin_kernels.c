@@ -429,9 +429,10 @@ static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fm
         }
     }
     unsigned int grid;
-    if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
-        /* v1.10.0：每 wavefront 一行，block=256 时 gfx906 4 行/block、
-         * CUDA 8 行/block（内核内无块屏障）。 */
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED || fmt == (int)ACE_DTYPE_Q8_0) {
+        /* 每 wavefront 处理 RQ 行（Q8_PACKED 与 Q8_0 共用同一套行数规则，
+         * 见 ace_gemv_q8_rows_per_wave），block=256 时 gfx906 4 个 wavefront。
+         * 两者的内核都是 row group grid-stride，所以 grid 同样限制成持久块。 */
         int rq = ((K & 15) != 0) ? 1 : ((N >= 4096 && (N & 1) == 0) ? 2 : ((N >= 2048 && (N & 1) == 0 && K <= 1024) ? 2 : 1));
         int rows_per_block = (256 / ws) * rq;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);

@@ -39,6 +39,7 @@ set_source_files_properties(
     test_gemv_q8_0.c
     bench_gemm.c
     bench_gemv_q8.c
+    bench_gemv_q8_0.c
     bench_gemv_q4k.c
     bench_gdn_step.c
     bench_attention.c
@@ -212,6 +213,14 @@ if(WIN32)
     target_link_libraries(bench_gemv_q8 PRIVATE ace_core)
 else()
     target_link_libraries(bench_gemv_q8 PRIVATE ace_core m)
+endif()
+
+# 9b2. Q8_0 (GGUF block) GEMV throughput benchmark (manual)
+add_executable(bench_gemv_q8_0 bench_gemv_q8_0.c)
+if(WIN32)
+    target_link_libraries(bench_gemv_q8_0 PRIVATE ace_core)
+else()
+    target_link_libraries(bench_gemv_q8_0 PRIVATE ace_core m)
 endif()
 
 # 9c. Q4_K GEMV throughput benchmark (manual)

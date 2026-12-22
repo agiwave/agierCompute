@@ -752,6 +752,137 @@ __device__ __forceinline__ void ace_gemv_q8_fast(const T* x, const unsigned int*
     }
 }
 
+/* ---- Q8_0（GGUF 34 字节块）：与 Q8_PACKED 同几何的对齐读快路径 ----
+ *
+ * 旧路径（ace_gemv_quant_body<AceFmtQ80>）每 8 个元素都要重算 super-block
+ * 基址、用两条非对齐 32 位拼字读 8 个权重、再用两条字节读拼出块头 d，
+ * MI50 实测 2048x8192 F32 只有 201 GB/s，而同形状的 Q8_PACKED 快路径
+ * 532 GB/s。差距来自每 8 元素 ~6 条访存指令与十余条地址/拼装 ALU。
+ *
+ * 新路径（K%16==0 时启用）：
+ *   - 每 lane 一次处理 16 个元素（半个 32 元素块）：一个块内 16 个载荷字节
+ *     正好是 8 个 ushort，全部 2 字节对齐。GGUF 块只有 2 字节对齐保证
+ *     （34 字节步长），4/8/16 字节读会跨块，所以只能用 16 位读；
+ *   - 16 个元素共用一次块头 d 读取（d 在块首，2 字节对齐）；
+ *   - 每 wavefront 处理 RQ 行（行数选择与 Q8_PACKED 共用同一套规则），
+ *     激活 16 个元素只加载一次、在 RQ 行间复用；
+ *   - 无共享内存、无 __syncthreads，只做 wavefront 内 shuffle 归约。
+ * 逐元素语义与 AceFmtQ80 完全一致（d * int8），只有求和顺序不同。 */
+/* GGUF 块内载荷只有 2 字节对齐保证（34 字节步长）。AMD 目标允许非对齐 32 位
+ * 全局读，一次 32 位读顶两次 16 位读（MI50 2048x8192 F16 实测 430 -> 479 GB/s）；
+ * CUDA 硬件要求自然对齐，退回两次 16 位读拼字。 */
+__device__ __forceinline__ unsigned int ace_ld_u32_b2(const unsigned short* p) {
+#if defined(__HIP__) || defined(__HIPCC__)
+    unsigned int v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+#else
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 16);
+#endif
+}
+
+__device__ __forceinline__ float ace_q8_0_dot16(const unsigned short* p, const float* xv) {
+    /* 复用 ace_q8_dot8（同样的符号扩展与逐条 `d +=` 累加形式）：gfx906 上把两项
+     * 乘积写进一个表达式（d += a*q0 + b*q1）会被 hipcc 优化成 0，逐条累加不会。 */
+    unsigned int a0 = ace_ld_u32_b2(p);
+    unsigned int a1 = ace_ld_u32_b2(p + 2);
+    unsigned int a2 = ace_ld_u32_b2(p + 4);
+    unsigned int a3 = ace_ld_u32_b2(p + 6);
+    return ace_q8_dot8(a0, a1, xv) + ace_q8_dot8(a2, a3, xv + 8);
+}
+
+/* 每个 wavefront 处理的行数（RQ）：与 Q8_PACKED 同一套规则。实测 RQ=4 在
+ * fp16/bf16 上因寄存器压力反而慢 30%（MI50 8192x2048 F16 32.5 -> 44.6 us），
+ * fp32 只快 5%，因此上限保持 2。 */
+__device__ __forceinline__ int ace_gemv_q8_0_rows_per_wave(int N, int K) {
+    return ace_gemv_q8_rows_per_wave(N, K);
+}
+
+template <typename T, int RQ>
+__device__ __forceinline__ void ace_gemv_q8_0_fast(const T* x, const unsigned int* wq,
+                                                   T* y, int N, int K, int lane,
+                                                   int gstart, int gstride) {
+    const int W = ACE_WAVEFRONT_SIZE;
+    const int nb = K >> 5;                 /* 每行块数 */
+    const int nhalf = K >> 4;              /* 每行 16 元素组数 */
+    const int ngroups = N / RQ;
+    const size_t rowus = (size_t)nb * 17u; /* 每行 ushort 数（34 字节/块） */
+    const unsigned short* wus = (const unsigned short*)wq;
+    for (int g = gstart; g < ngroups; g += gstride) {
+        int row0 = g * RQ;
+        const unsigned short* wr[RQ];
+#pragma unroll
+        for (int r = 0; r < RQ; r++) wr[r] = wus + (size_t)(row0 + r) * rowus;
+        float sum[RQ];
+#pragma unroll
+        for (int r = 0; r < RQ; r++) sum[r] = 0.0f;
+        for (int qi = lane; qi < nhalf; qi += W) {
+            const int k0 = qi << 4;
+            const int boff = (qi >> 1) * 17;              /* 块首（d）ushort 偏移 */
+            const int poff = boff + 1 + ((qi & 1) << 3);   /* 16 元素载荷起点 */
+            float xv[16];
+            AceXLoader<T>::load_aligned(x, k0, xv);
+            AceXLoader<T>::load_aligned(x, k0 + 8, xv + 8);
+#pragma unroll
+            for (int r = 0; r < RQ; r++) {
+                float s = ace_q8_0_dot16(wr[r] + poff, xv);
+                sum[r] += ace_f16bits_to_f32(wr[r][boff]) * s;
+            }
+        }
+#pragma unroll
+        for (int off = W >> 1; off > 0; off >>= 1) {
+#pragma unroll
+            for (int r = 0; r < RQ; r++) sum[r] += ACE_SHDN(sum[r], off);
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < RQ; r++) ace_store_f32(&y[row0 + r], sum[r]);
+        }
+    }
+}
+
+/* Q8_0 单行 GEMV 主体：快路径（K%16==0）与通用尾路径都按 wave grid-stride
+ * 取行，因此 host 侧可以像 Q8_PACKED 一样把 grid 限制成持久块。 */
+template <typename T>
+__device__ __forceinline__ void ace_gemv_q8_0_body(const T* x, const unsigned int* wq,
+                                                   T* y, int N, int K) {
+    int lid = (int)threadIdx.x;
+    int W = ACE_WAVEFRONT_SIZE;
+    int lane = lid & (W - 1);
+    int wave = lid / W;
+    int nwaves = (int)blockDim.x / W;
+    int gstride = (int)gridDim.x * nwaves;
+    int gstart = (int)blockIdx.x * nwaves + wave;
+
+    if ((K & 15) == 0 && K >= 32 && ((((size_t)x) & 15u) == 0u)) {
+        int rq = ace_gemv_q8_0_rows_per_wave(N, K);
+        if (rq == 2)
+            ace_gemv_q8_0_fast<T, 2>(x, wq, y, N, K, lane, gstart, gstride);
+        else
+            ace_gemv_q8_0_fast<T, 1>(x, wq, y, N, K, lane, gstart, gstride);
+        return;
+    }
+
+    /* 通用路径（K%16!=0）：每 wavefront 一行，8 元素分组 + 标量尾部，
+     * 逐元素解码与 AceFmtQ80 一致。 */
+    int nch = K >> 3;
+    for (int row = gstart; row < N; row += gstride) {
+        float sum = 0.0f;
+        for (int c = lane; c < nch; c += W) {
+            float xv[8];
+            AceXLoader<T>::load(x, c << 3, xv);
+            ace_gemv_row_acc<AceFmtQ80>(sum, wq, row, N, K, c << 3, xv);
+        }
+        if (lane == 0) {
+            for (int kt = nch << 3; kt < K; kt++)
+                sum += ace_to_f32(x[kt]) * AceFmtQ80::tail(wq, row, K, kt);
+        }
+#pragma unroll
+        for (int off = W >> 1; off > 0; off >>= 1) sum += ACE_SHDN(sum, off);
+        if (lane == 0) ace_store_f32(&y[row], sum);
+    }
+}
+
 template <typename T>
 __device__ __forceinline__ void ace_gemv_q8_body(const T* x, const unsigned int* wq,
                                                  const float* sc, T* y, int N, int K) {
@@ -1080,12 +1211,15 @@ __device__ __forceinline__ void ace_gemv_dispatch(const T* x, const unsigned int
         ace_gemv_q8_body<T>(x, wq, sc, y, N, K);
         return;
     }
+    if (fmt == 13) {  /* ACE_DTYPE_Q8_0：块内联布局，走对齐 16 位读快路径 */
+        ace_gemv_q8_0_body<T>(x, wq, y, N, K);
+        return;
+    }
     switch (fmt) {
         case 11: ace_gemv_quant_body<T, AceFmtQ4K>(x, wq, y, N, K); break;
         case 14: ace_gemv_quant_body<T, AceFmtQ5K>(x, wq, y, N, K); break;
         case 15: ace_gemv_quant_body<T, AceFmtQ6K>(x, wq, y, N, K); break;
         case 12: ace_gemv_quant_body<T, AceFmtQ40>(x, wq, y, N, K); break;
-        case 13: ace_gemv_quant_body<T, AceFmtQ80>(x, wq, y, N, K); break;
         default: break;
     }
 }
