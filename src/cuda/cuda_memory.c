@@ -64,6 +64,26 @@ ace_error_t cuda_mem_copy(void* dev, void* dst, const void* src,
         ? ACE_OK : ACE_ERROR_IO;
 }
 
+/* 切片：建立一个新的 cuda_buffer_t 视图对象（不分配设备内存） */
+ace_error_t cuda_mem_slice(void* dev, void* base_ptr, size_t offset, size_t size,
+                           void** out_ptr) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuda_buffer_t* base = (cuda_buffer_t*)base_ptr;
+    if (!d || !base || !base->ptr || !out_ptr) return ACE_ERROR_DEVICE;
+    if (offset > base->size || size > base->size - offset) return ACE_ERROR_INVALID;
+    cuda_buffer_t* v = (cuda_buffer_t*)malloc(sizeof(*v));
+    if (!v) return ACE_ERROR_MEM;
+    v->ptr = (CUdeviceptr)((unsigned long long)base->ptr + (unsigned long long)offset);
+    v->size = size;
+    *out_ptr = v;
+    return ACE_OK;
+}
+
+void cuda_mem_slice_free(void* dev, void* ptr) {
+    (void)dev;
+    free(ptr);
+}
+
 ace_error_t cuda_finish(void* dev) {
     cuda_device_t* d = (cuda_device_t*)dev;
     if (!d) return ACE_ERROR_DEVICE;

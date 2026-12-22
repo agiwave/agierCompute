@@ -73,6 +73,9 @@
 
 #define QSA_Q (QH * QD)  /* 4096 */
 #define QSA_KV (QKVH * QD) /* 512 */
+/* 融合投影的行数：[q; k; v; z; ab] 与 [q; k; v] */
+#define GDN_ROWS (2 * HK * GDN_S + 2 * HV * GDN_S + 2 * HV)  /* 12352 */
+#define QSA_ROWS (QSA_Q + 2 * QSA_KV)                        /* 5120 */
 #define KWH ((NW + 3) / 4)
 #define SCWH ((NW + 31) / 32)
 #define KWI ((IFF + 3) / 4)
@@ -95,9 +98,12 @@ typedef struct {
     /* GDN */
     ace_buffer_t g_wq, g_sq, g_wk, g_sk, g_wv, g_sv;    /* 2048->2048/2048/4096 */
     ace_buffer_t g_wz, g_sz, g_wout, g_sout, g_wab, g_sab;
+    /* 上面 5 个投影的融合张量与输出（下面各段是它的切片，不单独分配） */
+    ace_buffer_t g_wf, g_sf, g_yf;
     ace_buffer_t g_q, g_k, g_v, g_z, g_ab, g_gate, g_beta, g_state, g_o;
     /* QSA */
     ace_buffer_t q_wq, q_sq, q_wk, q_sk, q_wv, q_sv, q_wout, q_sout;
+    ace_buffer_t q_wf, q_sf, q_yf;   /* q/k/v 的融合张量与输出 */
     ace_buffer_t q_q, q_k, q_v, q_o, q_cos, q_sin;
     ace_buffer_t kv_kq, kv_vq, kv_ksc, kv_vsc;
     /* MoE */
@@ -205,43 +211,63 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
     CK(make_fill(dev, NW * es, 7, &q->shared_out, NULL) == ACE_OK, "shared_out");
     CK(make_fill(dev, NW * es, 8, &q->norm_w, NULL) == ACE_OK, "norm_w");
 
-    /* GDN 投影。qkv 在真实引擎里是一个 2048->8192 的矩阵，这里按 q/k/v 三段
-     * 各自一个 gemv 写进各自的缓冲区（权重字节数相同）。 */
-    CK(make_q8p(dev, HK * GDN_S, NW, 11, &q->g_wq, &q->g_sq, &tb) == ACE_OK, "g wq");
+    /* GDN 投影。真实 checkpoint 的 qkv 就是一个 2048->8192 的权重张量，
+     * 输出门控与 decay/beta 也常常拼在一起；这里把 [q; k; v; z; ab] 拼成一个
+     * 张量、用 ace_buffer_slice 切出各段的句柄，一次 GEMV 出全部（少发 4 次
+     * 内核，也让 12352 行的权重流一次排满）。 */
+    CK(make_q8p(dev, GDN_ROWS, NW, 11, &q->g_wf, &q->g_sf, &tb) == ACE_OK, "g fused w");
     q->gdn_bytes += tb;
-    CK(make_q8p(dev, HK * GDN_S, NW, 12, &q->g_wk, &q->g_sk, &tb) == ACE_OK, "g wk");
-    q->gdn_bytes += tb;
-    CK(make_q8p(dev, HV * GDN_S, NW, 13, &q->g_wv, &q->g_sv, &tb) == ACE_OK, "g wv");
-    q->gdn_bytes += tb;
-    CK(make_q8p(dev, HV * GDN_S, NW, 14, &q->g_wz, &q->g_sz, &tb) == ACE_OK, "g wz");
-    q->gdn_bytes += tb;
+    CK(make_fill(dev, (size_t)GDN_ROWS * es, 21, &q->g_yf, NULL) == ACE_OK, "g fused y");
+    {
+        int r = 0;
+        const int rows[5] = {HK * GDN_S, HK * GDN_S, HV * GDN_S, HV * GDN_S, 2 * HV};
+        ace_buffer_t* wp[5] = {&q->g_wq, &q->g_wk, &q->g_wv, &q->g_wz, &q->g_wab};
+        ace_buffer_t* sp[5] = {&q->g_sq, &q->g_sk, &q->g_sv, &q->g_sz, &q->g_sab};
+        ace_buffer_t* yp[5] = {&q->g_q, &q->g_k, &q->g_v, &q->g_z, &q->g_ab};
+        for (int i = 0; i < 5; i++) {
+            CK(ace_buffer_slice(q->g_wf, (size_t)r * KWH * sizeof(unsigned int),
+                                (size_t)rows[i] * KWH * sizeof(unsigned int), wp[i]) == ACE_OK,
+               "g fused w slice");
+            CK(ace_buffer_slice(q->g_sf, (size_t)r * SCWH * sizeof(float),
+                                (size_t)rows[i] * SCWH * sizeof(float), sp[i]) == ACE_OK,
+               "g fused sc slice");
+            CK(ace_buffer_slice(q->g_yf, (size_t)r * es, (size_t)rows[i] * es, yp[i]) == ACE_OK,
+               "g fused y slice");
+            r += rows[i];
+        }
+    }
     CK(make_q8p(dev, NW, HV * GDN_S, 15, &q->g_wout, &q->g_sout, &tb) == ACE_OK, "g wout");
     q->gdn_bytes += tb;
-    CK(make_q8p(dev, 2 * HV, NW, 16, &q->g_wab, &q->g_sab, &tb) == ACE_OK, "g wab");
-    q->gdn_bytes += tb;
-    CK(make_fill(dev, (size_t)HK * GDN_S * es, 21, &q->g_q, NULL) == ACE_OK, "g q");
-    CK(make_fill(dev, (size_t)HK * GDN_S * es, 22, &q->g_k, NULL) == ACE_OK, "g k");
-    CK(make_fill(dev, (size_t)HV * GDN_S * es, 23, &q->g_v, NULL) == ACE_OK, "g v");
-    CK(make_fill(dev, (size_t)HV * GDN_S * es, 24, &q->g_z, NULL) == ACE_OK, "g z");
-    CK(make_fill(dev, (size_t)2 * HV * es, 25, &q->g_ab, NULL) == ACE_OK, "g ab");
     CK(make_fill(dev, (size_t)HV * sizeof(float), 26, &q->g_gate, NULL) == ACE_OK, "g gate");
     CK(make_fill(dev, (size_t)HV * sizeof(float), 27, &q->g_beta, NULL) == ACE_OK, "g beta");
     CK(make_fill(dev, (size_t)GDN_S * HV * GDN_S * sizeof(float), 28, &q->g_state, NULL) == ACE_OK,
        "g state");
     CK(make_fill(dev, (size_t)HV * GDN_S * es, 29, &q->g_o, NULL) == ACE_OK, "g o");
 
-    /* QSA 投影 */
-    CK(make_q8p(dev, QSA_Q, NW, 31, &q->q_wq, &q->q_sq, &tb) == ACE_OK, "q wq");
+    /* QSA 投影：同样是 q/k/v 一个张量 */
+    CK(make_q8p(dev, QSA_ROWS, NW, 31, &q->q_wf, &q->q_sf, &tb) == ACE_OK, "q fused w");
     q->qsa_bytes += tb;
-    CK(make_q8p(dev, QSA_KV, NW, 32, &q->q_wk, &q->q_sk, &tb) == ACE_OK, "q wk");
-    q->qsa_bytes += tb;
-    CK(make_q8p(dev, QSA_KV, NW, 33, &q->q_wv, &q->q_sv, &tb) == ACE_OK, "q wv");
-    q->qsa_bytes += tb;
+    CK(make_fill(dev, (size_t)QSA_ROWS * es, 41, &q->q_yf, NULL) == ACE_OK, "q fused y");
+    {
+        int r = 0;
+        const int rows[3] = {QSA_Q, QSA_KV, QSA_KV};
+        ace_buffer_t* wp[3] = {&q->q_wq, &q->q_wk, &q->q_wv};
+        ace_buffer_t* sp[3] = {&q->q_sq, &q->q_sk, &q->q_sv};
+        ace_buffer_t* yp[3] = {&q->q_q, &q->q_k, &q->q_v};
+        for (int i = 0; i < 3; i++) {
+            CK(ace_buffer_slice(q->q_wf, (size_t)r * KWH * sizeof(unsigned int),
+                                (size_t)rows[i] * KWH * sizeof(unsigned int), wp[i]) == ACE_OK,
+               "q fused w slice");
+            CK(ace_buffer_slice(q->q_sf, (size_t)r * SCWH * sizeof(float),
+                                (size_t)rows[i] * SCWH * sizeof(float), sp[i]) == ACE_OK,
+               "q fused sc slice");
+            CK(ace_buffer_slice(q->q_yf, (size_t)r * es, (size_t)rows[i] * es, yp[i]) == ACE_OK,
+               "q fused y slice");
+            r += rows[i];
+        }
+    }
     CK(make_q8p(dev, NW, QSA_Q, 34, &q->q_wout, &q->q_sout, &tb) == ACE_OK, "q wout");
     q->qsa_bytes += tb;
-    CK(make_fill(dev, (size_t)QSA_Q * es, 41, &q->q_q, NULL) == ACE_OK, "q q buf");
-    CK(make_fill(dev, (size_t)QSA_KV * es, 42, &q->q_k, NULL) == ACE_OK, "q k buf");
-    CK(make_fill(dev, (size_t)QSA_KV * es, 43, &q->q_v, NULL) == ACE_OK, "q v buf");
     CK(make_fill(dev, (size_t)QSA_Q * es, 44, &q->q_o, NULL) == ACE_OK, "q o buf");
     CK(make_fill(dev, (size_t)(QD / 2) * sizeof(float), 45, &q->q_cos, NULL) == ACE_OK, "cos");
     CK(make_fill(dev, (size_t)(QD / 2) * sizeof(float), 46, &q->q_sin, NULL) == ACE_OK, "sin");
@@ -319,29 +345,17 @@ static int q4_layer(q4_t* q, int layer, int norm_ready) {
     }
 
     if (!is_qsa) {
-        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wq, q->g_sq,
-                                        q->g_q, HK * GDN_S, NW), "gdn q");
-        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wk, q->g_sk,
-                                        q->g_k, HK * GDN_S, NW), "gdn k");
-        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wv, q->g_sv,
-                                        q->g_v, HV * GDN_S, NW), "gdn v");
-        /* 输出门控 z（2048->4096）与 decay/beta 小投影（2048->64） */
-        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wz, q->g_sz,
-                                        q->g_z, HV * GDN_S, NW), "gdn z");
-        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wab, q->g_sab,
-                                        q->g_ab, 2 * HV, NW), "gdn ab");
+        /* q/k/v/z/ab 一个张量、一次 GEMV（输出落在 g_yf 的对应切片上） */
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wf, q->g_sf,
+                                        q->g_yf, GDN_ROWS, NW), "gdn qkvz+ab");
         ST(q, ST_GDN, ace_builtin_gdn_step(dev, dt, GDN_S, HK, HV, 0, q->g_q, q->g_k, q->g_v,
                                            q->g_gate, q->g_beta, q->g_state, q->g_o),
            "gdn step");
         ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->g_o, q->g_wout,
                                         q->g_sout, q->attn_out, NW, HV * GDN_S), "gdn out");
     } else {
-        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->q_wq, q->q_sq,
-                                        q->q_q, QSA_Q, NW), "qsa q");
-        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->q_wk, q->q_sk,
-                                        q->q_k, QSA_KV, NW), "qsa k");
-        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->q_wv, q->q_sv,
-                                        q->q_v, QSA_KV, NW), "qsa v");
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->q_wf, q->q_sf,
+                                        q->q_yf, QSA_ROWS, NW), "qsa qkv");
         ST(q, ST_ROPEKV, ace_llm_rope(dev, dt, 1, QD, 0, q->q_q, q->q_cos, q->q_sin, q->q_q),
            "qsa rope");
         /* 新 token 的 K/V 量化进 cache 第 0 槽（位置无关，只计每 token 开销） */

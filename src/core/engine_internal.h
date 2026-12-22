@@ -63,6 +63,9 @@ struct ace_buffer_ {
     ace_device_t dev;
     void* ptr;
     size_t size;
+    /* 0 = ace_buffer_slice 产生的切片：句柄本身要 free，底层分配由 base 释放 */
+    int owns_mem;
+    struct ace_buffer_* base;   /* 切片指向的根分配（非切片为 NULL） */
 };
 
 struct backend_entry_s {

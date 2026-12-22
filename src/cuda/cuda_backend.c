@@ -21,6 +21,8 @@ static void cuda_ops_init(void) {
     cuda_ops.mem_write = cuda_mem_write;
     cuda_ops.mem_read = cuda_mem_read;
     cuda_ops.mem_copy = cuda_mem_copy;
+    cuda_ops.mem_slice = cuda_mem_slice;
+    cuda_ops.mem_slice_free = cuda_mem_slice_free;
     cuda_ops.finish = cuda_finish;
     cuda_ops.kernel_launch = cuda_kernel_launch;
     cuda_ops.kernel_launch_async = cuda_kernel_launch_async;

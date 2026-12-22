@@ -157,6 +157,20 @@ static ace_error_t cpu_mem_copy(void* dev, void* dst, const void* src,
     return ACE_OK;
 }
 
+/* 切片：CPU 的 buf->ptr 就是裸地址，视图对象里只存偏移后的地址。
+ * size 由 core 另外保存，这里留 0。 */
+static ace_error_t cpu_mem_slice(void* dev, void* base_ptr, size_t offset, size_t size,
+                                 void** out_ptr) {
+    (void)dev; (void)size;
+    if (!base_ptr || !out_ptr) return ACE_ERROR_INVALID;
+    *out_ptr = (unsigned char*)base_ptr + offset;
+    return ACE_OK;
+}
+
+static void cpu_mem_slice_free(void* dev, void* ptr) {
+    (void)dev; (void)ptr;   /* 切片地址不是分配起点，不能 free */
+}
+
 static ace_error_t cpu_finish(void* dev) {
     (void)dev;
     /* CPU 执行是同步的 */
@@ -240,6 +254,8 @@ static ace_backend_ops_t cpu_ops = {
     .mem_write = cpu_mem_write,
     .mem_read = cpu_mem_read,
     .mem_copy = cpu_mem_copy,
+    .mem_slice = cpu_mem_slice,
+    .mem_slice_free = cpu_mem_slice_free,
     .finish = cpu_finish,
     .kernel_launch = cpu_kernel_launch,
     .streams = &cpu_stream_ops,

@@ -246,6 +246,13 @@ typedef struct {
                             size_t dst_offset, size_t src_offset, size_t size);
     ace_error_t (*finish)(void* dev);  /* 同步等待 */
 
+    /* 缓冲区切片（可选）：为已有分配建立子视图，返回后端自己的缓冲对象；
+     * 释放视图走 mem_slice_free（只释放对象，不释放底层分配）。
+     * OpenCL/Vulkan 的缓冲区是不透明对象，留 NULL。 */
+    ace_error_t (*mem_slice)(void* dev, void* base_ptr, size_t offset, size_t size,
+                             void** out_ptr);
+    void (*mem_slice_free)(void* dev, void* ptr);
+
     /* 内核执行：后端负责编译和缓存 */
     ace_error_t (*kernel_launch)(void* dev, ace_kernel_def_t* kernel_def,
                                   ace_launch_config_t* cfg, void** args, size_t* sizes, int n);

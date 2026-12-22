@@ -14,6 +14,7 @@ ace_error_t ace_buffer_alloc(ace_device_t dev, size_t size, ace_buffer_t* buf) {
 
     b->dev = dev;
     b->size = size;
+    b->owns_mem = 1;
 
     if (dev->backend && dev->backend->ops.mem_alloc) {
         ace_error_t err = dev->backend->ops.mem_alloc(dev->handle, size, &b->ptr);
@@ -27,8 +28,48 @@ ace_error_t ace_buffer_alloc(ace_device_t dev, size_t size, ace_buffer_t* buf) {
     return ACE_OK;
 }
 
+/* 切片：共享 base 的底层分配，只换 ptr/size。释放时只 free 句柄。
+ * 写法按后端而定（HIP/CUDA 的 buf->ptr 是后端缓冲对象，CPU 是裸地址，
+ * OpenCL/Vulkan 是不透明对象），所以由后端 op 建立视图；没有该 op
+ * （OpenCL/Vulkan）返回 NOT_SUPPORTED。 */
+ace_error_t ace_buffer_slice(ace_buffer_t base, size_t offset, size_t size,
+                             ace_buffer_t* out) {
+    if (!base || !out) return ACE_ERROR_INVALID;
+    if (offset > base->size || size > base->size - offset) return ACE_ERROR_INVALID;
+    if (!base->dev || !base->dev->backend) return ACE_ERROR_NOT_SUPPORTED;
+    const ace_backend_ops_t* ops = &base->dev->backend->ops;
+    if (!ops->mem_slice || !ops->mem_slice_free) return ACE_ERROR_NOT_SUPPORTED;
+
+    void* vptr = NULL;
+    ace_error_t err = ops->mem_slice(base->dev->handle, base->ptr, offset, size, &vptr);
+    if (err != ACE_OK) return err;
+
+    ace_buffer_t b = (ace_buffer_t)calloc(1, sizeof(*b));
+    if (!b) {
+        ops->mem_slice_free(base->dev->handle, vptr);
+        return ACE_ERROR_MEM;
+    }
+
+    b->dev = base->dev;
+    b->ptr = vptr;
+    b->size = size;
+    b->owns_mem = 0;
+    b->base = base->base ? base->base : base;
+
+    *out = b;
+    return ACE_OK;
+}
+
 void ace_buffer_free(ace_buffer_t buf) {
     if (!buf) return;
+    if (!buf->owns_mem) {
+        /* 切片：只释放视图对象 */
+        if (buf->dev && buf->dev->backend && buf->dev->backend->ops.mem_slice_free) {
+            buf->dev->backend->ops.mem_slice_free(buf->dev->handle, buf->ptr);
+        }
+        free(buf);
+        return;
+    }
     if (buf->dev && buf->dev->backend && buf->dev->backend->ops.mem_free) {
         buf->dev->backend->ops.mem_free(buf->dev->handle, buf->ptr);
     }

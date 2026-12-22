@@ -240,6 +240,9 @@ typedef int ace_error_t;
 #define ACE_ERROR_BACKEND  -7
 #define ACE_ERROR_NOT_FOUND -8
 #define ACE_ERROR_INVALID   -9
+/* 该后端不提供这项能力（例如 OpenCL/Vulkan 的缓冲区不能做切片、
+ * 后端没有异步发射）。与后端内部头里的同名宏取值一致。 */
+#define ACE_ERROR_NOT_SUPPORTED -10
 
 /* ============================================================================
  * 设备类型
@@ -843,8 +846,18 @@ ACE_API ace_error_t ace_device_props(ace_device_t dev, ace_device_props_t* props
 /* 分配设备内存 */
 ACE_API ace_error_t ace_buffer_alloc(ace_device_t dev, size_t size, ace_buffer_t* buf);
 
-/* 释放设备内存 */
+/* 释放设备内存（切片只是句柄，不释放底层分配） */
 ACE_API void ace_buffer_free(ace_buffer_t buf);
+
+/* 取缓冲区的一段作为新句柄（不拷贝、不分配设备内存）。
+ * 用途是真实模型的融合权重：checkpoint 里 wqkv 往往是一个 [3H, K] 张量，
+ * 而 op 需要按 q/k/v 分别调用（或反过来，把 q/k/v 拼成一次 GEMV 少发几次
+ * 内核）。offset/size 以字节计，必须落在 base 范围内；切片可以再切片（共享
+ * 同一份底层分配），底层分配由 base 负责释放。
+ * 只有 CPU/CUDA/HIP 支持（设备指针可直接加偏移）；OpenCL/Vulkan 的缓冲区
+ * 是不透明对象句柄，返回 ACE_ERROR_NOT_SUPPORTED。 */
+ACE_API ace_error_t ace_buffer_slice(ace_buffer_t base, size_t offset, size_t size,
+                                     ace_buffer_t* out);
 
 /* 写入数据到设备（异步） */
 ACE_API ace_error_t ace_buffer_write(ace_buffer_t buf, const void* data, size_t size);
@@ -1247,6 +1260,7 @@ static inline const char* ace_error_string(ace_error_t err) {
         case ACE_ERROR_BACKEND:   return "Backend error";
         case ACE_ERROR_NOT_FOUND: return "Not found";
         case ACE_ERROR_INVALID:   return "Invalid argument";
+        case ACE_ERROR_NOT_SUPPORTED: return "Not supported by backend";
         default:                  return "Unknown error";
     }
 }

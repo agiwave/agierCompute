@@ -20,6 +20,8 @@ static void hip_ops_init(void) {
     hip_ops.mem_write = hip_mem_write;
     hip_ops.mem_read = hip_mem_read;
     hip_ops.mem_copy = hip_mem_copy;
+    hip_ops.mem_slice = hip_mem_slice;
+    hip_ops.mem_slice_free = hip_mem_slice_free;
     hip_ops.finish = hip_finish;
     hip_ops.kernel_launch = hip_kernel_launch;
     hip_ops.kernel_launch_async = hip_kernel_launch_async;

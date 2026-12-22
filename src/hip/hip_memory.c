@@ -70,6 +70,26 @@ ace_error_t hip_mem_copy(void* dev, void* dst, const void* src,
         ? ACE_OK : ACE_ERROR_IO;
 }
 
+/* 切片：建立一个新的 hip_buffer_t 视图对象（不分配设备内存） */
+ace_error_t hip_mem_slice(void* dev, void* base_ptr, size_t offset, size_t size,
+                          void** out_ptr) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_buffer_t* base = (hip_buffer_t*)base_ptr;
+    if (!d || !base || !base->ptr || !out_ptr) return ACE_ERROR_DEVICE;
+    if (offset > base->size || size > base->size - offset) return ACE_ERROR_INVALID;
+    hip_buffer_t* v = (hip_buffer_t*)malloc(sizeof(*v));
+    if (!v) return ACE_ERROR_MEM;
+    v->ptr = (char*)base->ptr + offset;
+    v->size = size;
+    *out_ptr = v;
+    return ACE_OK;
+}
+
+void hip_mem_slice_free(void* dev, void* ptr) {
+    (void)dev;
+    free(ptr);
+}
+
 ace_error_t hip_finish(void* dev) {
     hip_device_t* d = (hip_device_t*)dev;
     if (!d) return ACE_ERROR_DEVICE;

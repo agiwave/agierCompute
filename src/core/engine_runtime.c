@@ -412,6 +412,7 @@ ace_error_t ace_buffer_alloc_managed(ace_device_t dev, size_t size, ace_buffer_t
     }
     b->dev = dev;
     b->size = size;
+    b->owns_mem = 1;
     *buf = b;
 
     /* Mirror ace_buffer_alloc: if the core layer has no mem_free hook but

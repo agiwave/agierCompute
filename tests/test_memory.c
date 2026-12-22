@@ -196,6 +196,59 @@ static int test_copy_and_bounds(ace_device_t dev, void* user_data) {
     return ACE_TEST_PASS;
 }
 
+/* 切片：共享底层分配，读写落在 base 的对应区间，释放切片不动 base */
+static int test_slice_view(ace_device_t dev, void* user_data) {
+    (void)user_data;
+    unsigned char src[256], out[256];
+    for (int i = 0; i < 256; i++) src[i] = (unsigned char)(i * 7 + 1);
+    memset(out, 0, sizeof(out));
+
+    ace_buffer_t base = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(src), &base) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(base, src, sizeof(src)) == ACE_OK);
+
+    ace_buffer_t a = NULL, b = NULL, a2 = NULL;
+    ace_error_t rc = ace_buffer_slice(base, 32, 64, &a);
+    if (rc == ACE_ERROR_NOT_SUPPORTED) {
+        /* OpenCL/Vulkan 的缓冲区是不透明对象句柄，不支持切片 */
+        ace_buffer_free(base);
+        return ACE_TEST_PASS;
+    }
+    ACE_TEST_CHECK(rc == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_slice(base, 128, 64, &b) == ACE_OK);
+    /* 切片再切片 */
+    ACE_TEST_CHECK(ace_buffer_slice(a, 16, 32, &a2) == ACE_OK);
+
+    /* 通过切片读到的是 base 上的对应段 */
+    ACE_TEST_CHECK(ace_buffer_read(a, out, 64) == ACE_OK);
+    ACE_TEST_CHECK(memcmp(out, src + 32, 64) == 0);
+    ACE_TEST_CHECK(ace_buffer_read(a2, out, 32) == ACE_OK);
+    ACE_TEST_CHECK(memcmp(out, src + 48, 32) == 0);
+
+    /* 通过切片写，base 上的对应段跟着变 */
+    unsigned char pat[64];
+    memset(pat, 0xAB, sizeof(pat));
+    ACE_TEST_CHECK(ace_buffer_write(b, pat, 64) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(base, out, sizeof(src)) == ACE_OK);
+    ACE_TEST_CHECK(memcmp(out, src, 128) == 0);
+    ACE_TEST_CHECK(memcmp(out + 128, pat, 64) == 0);
+    ACE_TEST_CHECK(memcmp(out + 192, src + 192, 64) == 0);
+
+    /* 越界必须报错 */
+    ACE_TEST_CHECK(ace_buffer_slice(base, 200, 100, &a) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_buffer_slice(base, 256, 1, &a) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_buffer_slice(NULL, 0, 1, &a) == ACE_ERROR_INVALID);
+
+    /* 先释放切片不影响 base */
+    ace_buffer_free(a2);
+    ace_buffer_free(a);
+    ace_buffer_free(b);
+    ACE_TEST_CHECK(ace_buffer_read(base, out, sizeof(src)) == ACE_OK);
+    ACE_TEST_CHECK(memcmp(out + 192, src + 192, 64) == 0);
+    ace_buffer_free(base);
+    return ACE_TEST_PASS;
+}
+
 int main(void) {
     ace_test_case_t cases[] = {
         {"roundtrip_sizes", test_roundtrip_sizes, NULL},
@@ -203,6 +256,7 @@ int main(void) {
         {"multiple_buffers", test_multiple_buffers, NULL},
         {"allocator_reuse", test_allocator_reuse, NULL},
         {"copy_and_bounds", test_copy_and_bounds, NULL},
+        {"slice_view", test_slice_view, NULL},
     };
     return ace_test_run_devices("Memory Tests", cases, sizeof(cases) / sizeof(cases[0]));
 }
