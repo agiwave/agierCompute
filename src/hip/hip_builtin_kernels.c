@@ -107,13 +107,15 @@ typedef struct {
     void* dev;
     hipModule_t module;
     hipFunction_t f32, f16, bf16;
+    hipFunction_t s128_f32, s128_f16, s128_bf16;   /* S==128 快路径 */
 } hip_static_gdn_t;
 
 #define MAX_HIP_STATIC_DEVS 16
 static hip_static_gdn_t g_hip_static_gdn[MAX_HIP_STATIC_DEVS];
 static int g_hip_static_gdn_count = 0;
 
-static hipFunction_t hip_static_gdn_func(void* dev, hip_device_t* d, ace_dtype_t dtype) {
+static hipFunction_t hip_static_gdn_func(void* dev, hip_device_t* d, ace_dtype_t dtype,
+                                         int fast) {
     if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
         dtype != ACE_DTYPE_BFLOAT16) {
         return NULL;  /* 其他 dtype 走 HIPRTC 源码路径 */
@@ -134,8 +136,16 @@ static hipFunction_t hip_static_gdn_func(void* dev, hip_device_t* d, ace_dtype_t
         hipModuleGetFunction(&e->f32, e->module, "builtin_gdn_step_f32");
         hipModuleGetFunction(&e->f16, e->module, "builtin_gdn_step_f16");
         hipModuleGetFunction(&e->bf16, e->module, "builtin_gdn_step_bf16");
+        hipModuleGetFunction(&e->s128_f32, e->module, "builtin_gdn_step_s128_f32");
+        hipModuleGetFunction(&e->s128_f16, e->module, "builtin_gdn_step_s128_f16");
+        hipModuleGetFunction(&e->s128_bf16, e->module, "builtin_gdn_step_s128_bf16");
         e->dev = dev;
         g_hip_static_gdn_count++;
+    }
+    if (fast) {
+        if (dtype == ACE_DTYPE_FLOAT32) return e->s128_f32;
+        if (dtype == ACE_DTYPE_FLOAT16) return e->s128_f16;
+        return e->s128_bf16;
     }
     if (dtype == ACE_DTYPE_FLOAT32) return e->f32;
     if (dtype == ACE_DTYPE_FLOAT16) return e->f16;
@@ -158,11 +168,14 @@ ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
     int warps = 128 / ws;
     if (warps < 1) warps = 1;
+    /* S==128 快路径：几何固定为 64 列 x 128 行，且归约依赖 64 lane 的 wave，
+     * 故只在 wave64 设备上启用。 */
+    int fast = (S == 128 && ws == 64);
     hipSetDevice(d->device_id);
 
 #ifdef ACE_HIP_STATIC_BUILTIN
     /* 首选：构建期 hipcc 静态编译的 hsaco（无 HIPRTC 运行时编译开销）。 */
-    hipFunction_t fn = hip_static_gdn_func(dev, d, dtype);
+    hipFunction_t fn = hip_static_gdn_func(dev, d, dtype, fast);
     if (fn) {
 
 attn_legacy:;
@@ -178,8 +191,8 @@ attn_legacy:;
             }
         }
         hipError_t r = hipModuleLaunchKernel(fn,
-            (unsigned int)h_v, (unsigned int)((S + 31) / 32), 1,
-            32, 8, 1,
+            (unsigned int)h_v, (unsigned int)(fast ? 2 : (S + 31) / 32), 1,
+            (unsigned int)(fast ? 16 : 32), (unsigned int)(fast ? 16 : 8), 1,
             0, stream ? (hipStream_t)stream : 0, kargs, NULL);
         if (r != hipSuccess) {
             printf("[HIP] static builtin hipModuleLaunchKernel failed: %s\n",
