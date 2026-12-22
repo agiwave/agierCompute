@@ -450,6 +450,7 @@ typedef struct {
     hipFunction_t fn[3];
     hipFunction_t split[3];
     hipFunction_t combine[3];
+    hipFunction_t flash[3];
     void* scratch;
     size_t scratch_bytes;
     /* prefill 的 GEMM 式路径 */
@@ -495,6 +496,9 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->combine[0], e->module, "builtin_attention_combine_f32");
     hipModuleGetFunction(&e->combine[1], e->module, "builtin_attention_combine_f16");
     hipModuleGetFunction(&e->combine[2], e->module, "builtin_attention_combine_bf16");
+    hipModuleGetFunction(&e->flash[0], e->module, "builtin_attention_flash_f32");
+    hipModuleGetFunction(&e->flash[1], e->module, "builtin_attention_flash_f16");
+    hipModuleGetFunction(&e->flash[2], e->module, "builtin_attention_flash_bf16");
     hipModuleGetFunction(&e->cvtq, e->module, "builtin_attn_cvtq_f16");
     hipModuleGetFunction(&e->deqk, e->module, "builtin_attn_deqk_f16");
     hipModuleGetFunction(&e->deqv, e->module, "builtin_attn_deqv_f16");
@@ -515,6 +519,14 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     return e;
 }
 #endif /* ACE_HIP_STATIC_BUILTIN */
+
+/* flash 路径的 KV 分片数：每片约 384 token，最多 16 片。 */
+static int hip_attn_flash_split(int N) {
+    int ns = (N + 383) / 384;
+    if (ns < 1) ns = 1;
+    if (ns > 16) ns = 16;
+    return ns;
+}
 
 /* decode 低并行度时按 KV 切分：M*H < 64 且 N >= 256，每片约 256 token，
  * 最多 16 片（填满 GPU 同时控制 scratch 大小与 combine 开销）。 */
@@ -550,6 +562,65 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     hip_static_attn_t* e = (slot >= 0) ? hip_static_attn_entry(dev, d) : NULL;
     if (e && e->fn[slot]) {
         hipStream_t s = stream ? (hipStream_t)stream : 0;
+        /* ---- 融合式（flash）路径：ACE_ATTN_FLASH=1 开启，默认关闭 ----
+         * 一个 block 负责 32 token × 最多 4 个 q head × 1 个 KV head，KV 分片
+         * 写部分状态，末尾用现成 combine 合并。条件：D<=128 / M>=16。 */
+        const char* flashe = getenv("ACE_ATTN_FLASH");
+        if (flashe && flashe[0] == '1' && D <= 128 && M >= 16 &&
+            e->flash[slot]) {
+            void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
+            void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
+            void* pVq = (hip_buffer_t*)args[10] ? ((hip_buffer_t*)args[10])->ptr : NULL;
+            void* pKs = (hip_buffer_t*)args[11] ? ((hip_buffer_t*)args[11])->ptr : NULL;
+            void* pVs = (hip_buffer_t*)args[12] ? ((hip_buffer_t*)args[12])->ptr : NULL;
+            void* pO = (hip_buffer_t*)args[13] ? ((hip_buffer_t*)args[13])->ptr : NULL;
+            int gq = H / Hkv;
+            int ngroups = (gq + 3) / 4;
+            int mtiles = (M + 31) / 32;
+            const char* nse = getenv("ACE_ATTN_FLASH_NS");
+            int nsplit = nse ? atoi(nse) : hip_attn_flash_split(N);
+            if (nsplit < 1) nsplit = 1;
+            if (nsplit > 32) nsplit = 32;
+            size_t need = (size_t)nsplit * (size_t)M * (size_t)H *
+                          (size_t)(D + 2) * sizeof(float);
+            if (pQ && pKq && pVq && pKs && pVs && pO) {
+                if (e->scratch_bytes < need) {
+                    if (e->scratch) hipFree(e->scratch);
+                    e->scratch = NULL;
+                    e->scratch_bytes = 0;
+                    if (hipMalloc(&e->scratch, need) == hipSuccess)
+                        e->scratch_bytes = need;
+                }
+                if (e->scratch) {
+                    float sc = *(const float*)args[5];
+                    int kcausal = *(const int*)args[6];
+                    int kwinsz = *(const int*)args[7];
+                    int fM = M, fN = N, fH = H, fHkv = Hkv, fD = D;
+                    void* pScr = e->scratch;
+                    int fns = nsplit;
+                    void* fargs[15] = {&fM, &fN, &fH, &fHkv, &fD, &sc,
+                                       &kcausal, &kwinsz, &pQ, &pKq, &pVq,
+                                       &pKs, &pVs, &pScr, &fns};
+                    unsigned gx = (unsigned)(mtiles * Hkv * ngroups);
+                    hipError_t r = hipModuleLaunchKernel(e->flash[slot],
+                        gx, (unsigned)nsplit, 1, 512, 1, 1, 0, s, fargs, NULL);
+                    if (r == hipSuccess) {
+                        int cM = M, cH = H, cD = D, cns = nsplit;
+                        void* cargs[6] = {&cM, &cH, &cD, &cns, &pScr, &pO};
+                        r = hipModuleLaunchKernel(e->combine[slot],
+                            (unsigned)(M * H), 1, 1, 128, 1, 1, 0, s, cargs, NULL);
+                    }
+                    if (r != hipSuccess) {
+                        printf("[HIP] static builtin attention flash launch failed: %s\n",
+                               hipGetErrorString(r));
+                        return ACE_ERROR_LAUNCH;
+                    }
+                    if (stream) return ACE_OK;
+                    return hipDeviceSynchronize() == hipSuccess ? ACE_OK
+                                                                : ACE_ERROR_LAUNCH;
+                }
+            }
+        }
         /* ---- prefill 走 GEMM 式路径（f16 / D<=128 / M>=16）----
          * S = Q*K^T（稠密 GEMM f32）→ softmax（含 causal 掩码）→ O = P*V（f16 GEMM）。
          * 相比逐 token 的 wave 内 shuffle 归约：8 个 q head 共享的 KV 只读一次，

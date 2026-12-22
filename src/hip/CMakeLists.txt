@@ -170,6 +170,7 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
             DEPENDS
                 "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_attention.cpp"
                 "${PROJECT_SOURCE_DIR}/src/attention_device.h"
+                "${PROJECT_SOURCE_DIR}/src/attention_flash_device.h"
                 "${PROJECT_SOURCE_DIR}/src/gemv_quant_device.h"
                 "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
             COMMENT "Static-compiling HIP builtin attention kernel (hsaco)"

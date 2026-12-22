@@ -6,6 +6,7 @@
  * 时每 block 4 wave，wave32 时 8 wave），每个 lane 负责最多 4 个 D 维分量。
  */
 #include "../attention_device.h"
+#include "../attention_flash_device.h"
 
 extern "C" __global__ void __launch_bounds__(1024)
 builtin_attention_f32(int M, int N, int H, int Hkv, int D, float scale,
@@ -82,6 +83,38 @@ extern "C" __global__ void __launch_bounds__(128)
 builtin_attention_combine_bf16(int M, int H, int D, int nsplit,
                                const float* scratch, ace_bf16_t* O) {
     ace_attention_combine_body<ace_bf16_t>(M, H, D, nsplit, scratch, O);
+}
+
+/* ---- 融合式（flash）注意力路径入口（ACE_ATTN_FLASH=1）：只写部分状态 ---- */
+
+extern "C" __global__ void __launch_bounds__(512)
+builtin_attention_flash_f32(int M, int N, int H, int Hkv, int D, float scale,
+                            int causal, int winsz,
+                            const float* Q, const signed char* Kq, const signed char* Vq,
+                            const float* Ksc, const float* Vsc,
+                            float* scratch, int nsplit) {
+    ace_attention_flash_body<float>(M, N, H, Hkv, D, scale, causal, winsz,
+                                    Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+builtin_attention_flash_f16(int M, int N, int H, int Hkv, int D, float scale,
+                            int causal, int winsz,
+                            const __half* Q, const signed char* Kq, const signed char* Vq,
+                            const float* Ksc, const float* Vsc,
+                            float* scratch, int nsplit) {
+    ace_attention_flash_body<__half>(M, N, H, Hkv, D, scale, causal, winsz,
+                                     Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+builtin_attention_flash_bf16(int M, int N, int H, int Hkv, int D, float scale,
+                             int causal, int winsz,
+                             const ace_bf16_t* Q, const signed char* Kq, const signed char* Vq,
+                             const float* Ksc, const float* Vsc,
+                             float* scratch, int nsplit) {
+    ace_attention_flash_body<ace_bf16_t>(M, N, H, Hkv, D, scale, causal, winsz,
+                                         Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
 }
 
 /* ============================================================================
