@@ -240,11 +240,19 @@ ace_error_t hip_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
  * args 布局：
  *   gu  ：Ktop, H, I, x, idx, gate_w, gate_sc, up_w, up_sc, act
  *   down：Ktop, H, I, act, idx, wt, down_w, down_sc, out */
+#ifdef ACE_HIP_STATIC_BUILTIN
+/* 实现在文件末尾（静态 MoE 内核表之后）：尝试用构建期 hsaco 执行 T=1 专家
+ * FFN 的两段之一；不可用时返回 ACE_ERROR_NOT_SUPPORTED 由调用方走 RTC。 */
+static ace_error_t hip_try_static_moe_dec(void* dev, ace_dtype_t dtype, int is_down,
+                                          unsigned blocks, void** args, int* sizes,
+                                          int nargs, void* stream);
+#endif
+
 static ace_error_t hip_moe_dec_launch(void* dev, ace_dtype_t dtype,
                                       void** args, int* sizes, int nargs,
                                       void* stream, const char* name,
                                       const char* src, int id, size_t rows,
-                                      size_t per_block) {
+                                      size_t per_block, unsigned gy) {
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
     def.id = id;
@@ -260,6 +268,15 @@ static ace_error_t hip_moe_dec_launch(void* dev, ace_dtype_t dtype,
     if (blocks < 1) blocks = 1;
 
     ace_launch_config_t c = {{blocks, 1, 1}, {256, 1, 1}, 0};
+#ifdef ACE_HIP_STATIC_BUILTIN
+    {
+        /* "ace_llm_moe_down" vs "ace_llm_moe_gu"：第 12 个字符区分 */
+        int is_down = (name[12] == 'd');
+        ace_error_t rc = hip_try_static_moe_dec(dev, dtype, is_down, (unsigned)blocks,
+                                                args, sizes, nargs, stream);
+        if (rc != ACE_ERROR_NOT_SUPPORTED) return rc;
+    }
+#endif
     return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
@@ -280,7 +297,7 @@ ace_error_t hip_builtin_moe_gu_launch(void* dev, ace_dtype_t dtype,
     size_t groups = (size_t)Ktop * (size_t)((I + 1) / 2);
     return hip_moe_dec_launch(dev, dtype, args, sizes, nargs, stream,
                               "ace_llm_moe_gu", ACE_BUILTIN_MOE_GU_SRC, -1020,
-                              groups, (size_t)(256 / ws));
+                              groups, (size_t)(256 / ws), 0);
 }
 
 ace_error_t hip_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
@@ -299,7 +316,35 @@ ace_error_t hip_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
     return hip_moe_dec_launch(dev, dtype, args, sizes, nargs, stream,
                               "ace_llm_moe_down", ACE_BUILTIN_MOE_DOWN_SRC, -1021,
-                              (size_t)H, (size_t)(256 / ws));
+                              (size_t)H, (size_t)(256 / ws), 0);
+}
+
+/* int8 KV 量化（同名覆盖 DSL 版 ace_llm_kv_quantize）：一个线程块处理一个
+ * (token, head)，256 线程分摊 D 个元素、wave 内 shuffle 求 amax。
+ * args: N, H, D, K, V, Kq, Vq, Ksc, Vsc */
+ace_error_t hip_builtin_kvq_launch(void* dev, ace_dtype_t dtype,
+                                   const ace_launch_config_t* cfg,
+                                   void** args, int* sizes, int nargs,
+                                   void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 9 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[0];
+    int H = *(const int*)args[1];
+    int D = *(const int*)args[2];
+    if (N <= 0 || H <= 0 || D <= 0) return ACE_ERROR_INVALID;
+
+    hipSetDevice(((hip_device_t*)dev)->device_id);
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1022;
+    def.name = "ace_llm_kv_quantize";
+    def.src = ACE_BUILTIN_KVQ_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {{(size_t)N * (size_t)H, 1, 1}, {256, 1, 1}, 0};
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
 ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
@@ -1361,6 +1406,8 @@ typedef struct {
     hipFunction_t moe_gemm[3];
     hipFunction_t moe_gemm_dec[3];   /* v1.10.0 MoE decode 快路径 */
     hipFunction_t moe_gemm_dec2[3];  /* v1.11.0 整 wave 一列 + LDS 量化 */
+    hipFunction_t moe_dec_gu[3];     /* v1.20.0 T=1 gate/up + SwiGLU */
+    hipFunction_t moe_dec_down[3];   /* v1.20.0 T=1 down + combine */
 } hip_static_moe_t;
 
 #define MAX_HIP_STATIC_MOE_DEVS 16
@@ -1400,6 +1447,12 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_gemm_dec2[0], e->module, "builtin_moe_gemm_dec2_f32");
     hipModuleGetFunction(&e->moe_gemm_dec2[1], e->module, "builtin_moe_gemm_dec2_f16");
     hipModuleGetFunction(&e->moe_gemm_dec2[2], e->module, "builtin_moe_gemm_dec2_bf16");
+    hipModuleGetFunction(&e->moe_dec_gu[0], e->module, "ace_llm_moe_gu_f32");
+    hipModuleGetFunction(&e->moe_dec_gu[1], e->module, "ace_llm_moe_gu_f16");
+    hipModuleGetFunction(&e->moe_dec_gu[2], e->module, "ace_llm_moe_gu_bf16");
+    hipModuleGetFunction(&e->moe_dec_down[0], e->module, "ace_llm_moe_down_f32");
+    hipModuleGetFunction(&e->moe_dec_down[1], e->module, "ace_llm_moe_down_f16");
+    hipModuleGetFunction(&e->moe_dec_down[2], e->module, "ace_llm_moe_down_bf16");
     e->dev = dev;
     g_hip_static_moe_count++;
     return e;
@@ -2012,5 +2065,23 @@ ace_error_t hip_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
     ace_launch_config_t c = ace_launch_1d((size_t)cap * (size_t)N, 64);
     return hip_builtin_submit(dev, &def, &c, arg_ptrs, sizes, nargs, stream);
 }
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+/* T=1 专家 FFN 两段的静态 hsaco 路径：构建期 hipcc 编译、入口声明
+ * __launch_bounds__(256)，与内置 GEMV 同一 VGPR 预算。 */
+static ace_error_t hip_try_static_moe_dec(void* dev, ace_dtype_t dtype, int is_down,
+                                          unsigned blocks, void** args, int* sizes,
+                                          int nargs, void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    int slot = hip_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_NOT_SUPPORTED;
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (!me) return ACE_ERROR_NOT_SUPPORTED;
+    hipFunction_t fn = is_down ? me->moe_dec_down[slot] : me->moe_dec_gu[slot];
+    if (!fn) return ACE_ERROR_NOT_SUPPORTED;
+    return hip_static_launch_moe(fn, blocks, 1, 256, args, sizes, nargs, stream,
+                                 is_down ? "moe_dec_down" : "moe_dec_gu", 0);
+}
+#endif /* ACE_HIP_STATIC_BUILTIN */
 
 #endif /* HIP_AVAILABLE */

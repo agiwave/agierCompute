@@ -48,6 +48,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     /* 同名覆盖 T=1 专家 FFN 快路径（gate/up+SwiGLU、down+combine） */
     ace_builtin_register("HIP", "ace_llm_moe_gu", hip_builtin_moe_gu_launch);
     ace_builtin_register("HIP", "ace_llm_moe_down", hip_builtin_moe_down_launch);
+    ace_builtin_register("HIP", "ace_llm_kv_quantize", hip_builtin_kvq_launch);
     ace_builtin_register("HIP", "builtin_gemv", hip_builtin_gemv_launch);
     ace_builtin_register("HIP", "builtin_gemv_batch", hip_builtin_gemv_batch_launch);
     ace_builtin_register("HIP", "builtin_attention", hip_builtin_attention_launch);

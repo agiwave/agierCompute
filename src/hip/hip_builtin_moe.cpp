@@ -77,3 +77,24 @@ builtin_moe_gemm_dec2_##SFX(int E, int N, int K, int TM, int cap, int fmt, int a
 ACE_MOE_T_ENTRIES(float, f32)
 ACE_MOE_T_ENTRIES(__half, f16)
 ACE_MOE_T_ENTRIES(ace_bf16_t, bf16)
+
+/* v1.20.0：T=1 专家 FFN 的两段（gate/up+SwiGLU、down+combine）。
+ * 与 HIP 共用 src/moe_device.h 的实现；__launch_bounds__(256) 让编译器把
+ * VGPR 预算压在与内置 GEMV 相同的水平。 */
+#define ACE_MOE_DEC_ENTRIES(DT, SFX) \
+extern "C" __global__ void __launch_bounds__(256) \
+ace_llm_moe_gu_##SFX(int Ktop, int H, int I, const DT* x, const int* idx, \
+                     const unsigned int* gw, const float* gsc, \
+                     const unsigned int* uw, const float* usc, DT* act) { \
+    ace_moe_dec_gu_body<DT>(Ktop, H, I, x, idx, gw, gsc, uw, usc, act); \
+} \
+extern "C" __global__ void __launch_bounds__(256) \
+ace_llm_moe_down_##SFX(int Ktop, int H, int I, const DT* act, const int* idx, \
+                       const float* wt, const unsigned int* dw, const float* dsc, \
+                       DT* out) { \
+    ace_moe_dec_down_body<DT>(Ktop, H, I, act, idx, wt, dw, dsc, out); \
+}
+
+ACE_MOE_DEC_ENTRIES(float, f32)
+ACE_MOE_DEC_ENTRIES(__half, f16)
+ACE_MOE_DEC_ENTRIES(ace_bf16_t, bf16)

@@ -362,10 +362,10 @@ static int q4_layer(q4_t* q, int layer) {
                                         q->r_idx, q->r_wt, q->mo_act,
                                         q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc,
                                         q->ex_dw, q->ex_dsc, q->moe_out), "moe decode");
-    ST(q, ST_SH, ace_llm_ffn_i8(dev, dt, NW, IFF, q->xn,
-                                q->sh_gw, q->sh_gsc, q->sh_uw, q->sh_usc,
-                                q->sh_dw, q->sh_dsc, q->sh_gate, q->sh_up,
-                                q->shared_out), "shared ffn");
+    ST(q, ST_SH, ace_llm_ffn_dense_i8(dev, dt, NW, IFF, q->xn,
+                                      q->sh_gw, q->sh_gsc, q->sh_uw, q->sh_usc,
+                                      q->sh_dw, q->sh_dsc, q->sh_gate,
+                                      q->shared_out), "shared ffn");
     ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->moe_out, q->shared_out, q->z),
        "ffn add");
     ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->x2, q->z, q->x), "resid2");

@@ -321,6 +321,7 @@ __device__ __forceinline__ void ace_gemm_i8_body(
     }
 }
 
+
 /* ============================================================================
  * INT8 点积辅助（builtin_gemm / builtin_moe_gemm 的 afmt=INT8 共用）
  *   CUDA sm_61+：__dp4a 一次完成 4 组 int8 点积；HIP gfx906/908/90a/90c：
@@ -1466,6 +1467,140 @@ __device__ __forceinline__ void ace_moe_gemm_decode_entry(
         ace_moe_gemm_decode_body<T, 0>(E, N, K, TM, cap, tile_expert, tile_row0,
                                        offsets, num_tiles, sorted_x, sorted_xq,
                                        sorted_xsc, w, sc, sorted_y);
+}
+
+
+/* ============================================================================
+ * v1.20.0：T=1 专家 FFN 的两段（decode 专用）
+ *
+ *   ace_moe_dec_gu_body  ：gate/up + SwiGLU。每 wavefront 处理同一专家的
+ *                          2 行输出（gate/up 各 2 行读同一段激活），lane 内
+ *                          16 元素，wavefront 归约后 lane 0 写 2 个 act 值。
+ *   ace_moe_dec_down_body：down + combine。每 wavefront 一行输出，K_top 个专家
+ *                          行逐个与各自 slot 的 act 点积并按路由权重累加；
+ *                          归约是线性的，权重提前乘进 lane 局部和、全部 slot
+ *                          累加完只做一次归约，combine 因此不需要单独启动。
+ *
+ * 与 src/builtin_rtc_src.h 的 ACE_BUILTIN_MOE_GU_SRC / _DOWN_SRC 是同一算法：
+ * 那份走运行期 RTC（小形状下受 VGPR 预算与无 __launch_bounds__ 影响，MI50
+ * 实测只有 75/89 GB/s），这里走构建期 hipcc/nvcc 静态编译并由入口声明
+ * __launch_bounds__(256)，与内置 GEMV 同一待遇。
+ * 权重按 Q8_PACKED 的字节布局当 int8 行主序读。
+ * ============================================================================ */
+
+template <typename T>
+__device__ __forceinline__ void ace_moe_dec_gu_body(
+    int Ktop, int H, int I, const T* x, const int* idx,
+    const unsigned int* gate_w, const float* gate_sc,
+    const unsigned int* up_w, const float* up_sc, T* act) {
+    const int ws = (int)warpSize;
+    const int lane = (int)threadIdx.x % ws;
+    const int wid = (int)threadIdx.x / ws;
+    const int nw = (int)blockDim.x / ws;
+    const int kw = (H + 3) >> 2;
+    const int scw = (H + 31) >> 5;
+    const int total = Ktop * I;
+    const int gstride = (int)gridDim.x * nw;
+
+    for (int row = (int)blockIdx.x * nw + wid; row < total; row += gstride) {
+        const int slot = row / I;
+        const int r = row - slot * I;
+        const int e = idx ? idx[slot] : 0;
+        if (e < 0) continue;
+        const size_t wrow = (size_t)e * I + r;
+        const unsigned int* gp = gate_w + wrow * kw;
+        const unsigned int* up = up_w + wrow * kw;
+        const float* fg = gate_sc + wrow * scw;
+        const float* fu = up_sc + wrow * scw;
+
+        float sg = 0.0f;
+        float su = 0.0f;
+        for (int k0 = lane << 3; k0 + 7 < H; k0 += ws << 3) {
+            const int wi = k0 >> 2;
+            const int sb = k0 >> 5;
+            const float mg = fg[sb];
+            const float mu = fu[sb];
+            const uint2 gv = *(const uint2*)(gp + wi);
+            const uint2 uv = *(const uint2*)(up + wi);
+            float xv[8];
+            AceXLoader<T>::load_aligned(x, k0, xv);
+            float a = 0.0f, b = 0.0f;
+            for (int j = 0; j < 4; j++) {
+                const int js = j << 3;
+                int q0 = (int)((gv.x >> js) & 255u); if (q0 > 127) q0 -= 256;
+                int q1 = (int)((gv.y >> js) & 255u); if (q1 > 127) q1 -= 256;
+                int p0 = (int)((uv.x >> js) & 255u); if (p0 > 127) p0 -= 256;
+                int p1 = (int)((uv.y >> js) & 255u); if (p1 > 127) p1 -= 256;
+                a += xv[j] * (float)q0 + xv[4 + j] * (float)q1;
+                b += xv[j] * (float)p0 + xv[4 + j] * (float)p1;
+            }
+            sg += a * mg;
+            su += b * mu;
+        }
+        for (int k = ((H >> 3) << 3) + lane; k < H; k += ws) {
+            const int sb = k >> 5;
+            const int sh = (k & 3) << 3;
+            int q0 = (int)((gp[k >> 2] >> sh) & 255u); if (q0 > 127) q0 -= 256;
+            int p0 = (int)((up[k >> 2] >> sh) & 255u); if (p0 > 127) p0 -= 256;
+            const float xq = ace_to_f32(x[k]);
+            sg += xq * (float)q0 * fg[sb];
+            su += xq * (float)p0 * fu[sb];
+        }
+        for (int off = ws >> 1; off > 0; off >>= 1) {
+            sg += ACE_SHDN(sg, off);
+            su += ACE_SHDN(su, off);
+        }
+        if (lane == 0)
+            ace_store_f32(&act[row], sg / (1.0f + expf(-sg)) * su);
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void ace_moe_dec_down_body(
+    int Ktop, int H, int I, const T* act, const int* idx, const float* wt,
+    const unsigned int* down_w, const float* down_sc, T* out) {
+    const int ws = (int)warpSize;
+    const int lane = (int)threadIdx.x % ws;
+    const int wid = (int)threadIdx.x / ws;
+    const int nw = (int)blockDim.x / ws;
+    const int kw = (I + 3) >> 2;
+    const int scw = (I + 31) >> 5;
+    const int hstride = (int)gridDim.x * nw;
+    const int nfull = (I >> 3) << 3;
+
+    for (int h = (int)blockIdx.x * nw + wid; h < H; h += hstride) {
+        float dsum = 0.0f;
+        for (int s = 0; s < Ktop; s++) {
+            const int e = idx ? idx[s] : 0;
+            if (e < 0) continue;
+            const size_t wrow = (size_t)e * H + h;
+            const unsigned int* p = down_w + wrow * kw;
+            const float* sc = down_sc + wrow * scw;
+            const T* av = act + s * I;
+            float d = 0.0f;
+            for (int k0 = lane << 3; k0 < nfull; k0 += ws << 3) {
+                const int wi = k0 >> 2;
+                const float f = sc[k0 >> 5];
+                float xv[8];
+                for (int t = 0; t < 8; t++) xv[t] = ace_to_f32(av[k0 + t]);
+                unsigned int w0 = p[wi], w1 = p[wi + 1];
+                for (int j = 0; j < 4; j++) {
+                    const int js = j << 3;
+                    int q0 = (int)((w0 >> js) & 255u); if (q0 > 127) q0 -= 256;
+                    int q1 = (int)((w1 >> js) & 255u); if (q1 > 127) q1 -= 256;
+                    d += (xv[j] * (float)q0 + xv[4 + j] * (float)q1) * f;
+                }
+            }
+            for (int k = nfull + lane; k < I; k += ws) {
+                const int sh = (k & 3) << 3;
+                int q0 = (int)((p[k >> 2] >> sh) & 255u); if (q0 > 127) q0 -= 256;
+                d += ace_to_f32(av[k]) * (float)q0 * sc[k >> 5];
+            }
+            dsum += (wt ? wt[s] : 1.0f) * d;
+        }
+        for (int off = ws >> 1; off > 0; off >>= 1) dsum += ACE_SHDN(dsum, off);
+        if (lane == 0) ace_store_f32(&out[h], dsum);
+    }
 }
 
 #endif /* ACE_MOE_DEVICE_H */

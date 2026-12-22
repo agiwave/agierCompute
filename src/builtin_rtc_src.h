@@ -304,7 +304,7 @@
     "        int slot = g / ih; \n" \
     "        int row = (g - slot * ih) << 1; \n" \
     "        int row1 = (row + 1 < I) ? (row + 1) : row; \n" \
-    "        int e = idx[slot]; \n" \
+    "        int e = idx ? idx[slot] : 0; \n" \
     "        if (e < 0) continue; \n" \
     "        int r0 = e * I + row; \n" \
     "        int r1 = e * I + row1; \n" \
@@ -401,7 +401,7 @@
     "    for (int h = BID * nw + wid; h < H; h += hstride) { \n" \
     "        float dsum = 0.0f; \n" \
     "        for (int s = 0; s < Ktop; s++) { \n" \
-    "            int e = idx[s]; \n" \
+    "            int e = idx ? idx[s] : 0; \n" \
     "            if (e < 0) continue; \n" \
     "            int wrow = e * H + h; \n" \
     "            const unsigned int* p = down_w + wrow * kw; \n" \
@@ -428,10 +428,66 @@
     "                int q0 = (int)((p[k >> 2] >> sh) & 255u); if (q0 > 127) q0 -= 256; \n" \
     "                d += k_to_float(av[k]) * (float)q0 * sc[k >> 5]; \n" \
     "            } \n" \
-    "            dsum += wt[s] * d; \n" \
+    "            dsum += (wt ? wt[s] : 1.0f) * d; \n" \
     "        } \n" \
     "        for (int off = ws >> 1; off > 0; off >>= 1) dsum += k_shuffle_down(dsum, off); \n" \
     "        if (lane == 0) out[h] = k_from_float(dsum); \n" \
+    "    } \n" \
+    "} \n"
+
+/* int8 KV 量化（块并行，同名覆盖 DSL 版 ace_llm_kv_quantize）。
+ *
+ * 为什么需要它：DSL 版是"一工作项一个 (token, head)"，一个 (token,head) 的
+ * D=256 个元素由单线程两遍扫描；decode 时 N=1、H=2，整个 GPU 只有 2 个线程
+ * 在跑，MI50 实测一次 50 us（每 token 24 次 = 1.2 ms）。这里一个线程块处理
+ * 一个 (token,head)：256 个线程各扫 D/256 个元素，wave 内 shuffle 求 amax，
+ * 每个 wave 的部分和进 shared 广播。量化语义与 DSL 版逐位一致
+ * （scale = amax/127、四舍五入、clamp 到 ±127）。 */
+#define ACE_BUILTIN_KVQ_SRC \
+    "void ace_llm_kv_quantize(int N, int H, int D, T* K, T* V, \n" \
+    "                         signed char* Kq, signed char* Vq, \n" \
+    "                         float* Ksc, float* Vsc) { \n" \
+    "    __shared__ float red[64]; \n" \
+    "    int idx = BID; \n" \
+    "    if (idx >= N * H) return; \n" \
+    "    int ws = k_wave_size(); \n" \
+    "    int lid = LID; \n" \
+    "    int lane = lid & (ws - 1); \n" \
+    "    int wid = lid / ws; \n" \
+    "    int nw = BSIZE / ws; \n" \
+    "    if (nw > 32) nw = 32; \n" \
+    "    int base = idx * D; \n" \
+    "    float ak = 0.0f; \n" \
+    "    float av = 0.0f; \n" \
+    "    for (int d = lid; d < D; d += BSIZE) { \n" \
+    "        ak = kmax(ak, kabs(k_to_float(K[base + d]))); \n" \
+    "        av = kmax(av, kabs(k_to_float(V[base + d]))); \n" \
+    "    } \n" \
+    "    for (int off = ws / 2; off > 0; off >>= 1) { \n" \
+    "        ak = kmax(ak, k_shuffle_down(ak, off)); \n" \
+    "        av = kmax(av, k_shuffle_down(av, off)); \n" \
+    "    } \n" \
+    "    if (lane == 0) { red[wid] = ak; red[32 + wid] = av; } \n" \
+    "    BARRIER(); \n" \
+    "    float mk = red[0]; \n" \
+    "    float mv = red[32]; \n" \
+    "    for (int i = 1; i < nw; i++) { mk = kmax(mk, red[i]); mv = kmax(mv, red[32 + i]); } \n" \
+    "    float sk = (mk > 0.0f) ? (mk / 127.0f) : 1.0f; \n" \
+    "    float sv = (mv > 0.0f) ? (mv / 127.0f) : 1.0f; \n" \
+    "    if (lid == 0) { Ksc[idx] = sk; Vsc[idx] = sv; } \n" \
+    "    float ik = 1.0f / sk; \n" \
+    "    float iv = 1.0f / sv; \n" \
+    "    for (int d = lid; d < D; d += BSIZE) { \n" \
+    "        float kv = k_to_float(K[base + d]) * ik; \n" \
+    "        float vv = k_to_float(V[base + d]) * iv; \n" \
+    "        int qk = (int)(kv >= 0.0f ? (kv + 0.5f) : (kv - 0.5f)); \n" \
+    "        int qv = (int)(vv >= 0.0f ? (vv + 0.5f) : (vv - 0.5f)); \n" \
+    "        if (qk > 127) qk = 127; \n" \
+    "        if (qk < -127) qk = -127; \n" \
+    "        if (qv > 127) qv = 127; \n" \
+    "        if (qv < -127) qv = -127; \n" \
+    "        Kq[base + d] = (signed char)qk; \n" \
+    "        Vq[base + d] = (signed char)qv; \n" \
     "    } \n" \
     "} \n"
 

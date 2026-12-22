@@ -104,6 +104,11 @@ ace_error_t hip_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,
                                         void* stream);
+/* int8 KV 量化：同名覆盖 ace_llm_kv_quantize（一块处理一个 (token,head)） */
+ace_error_t hip_builtin_kvq_launch(void* dev, ace_dtype_t dtype,
+                                   const ace_launch_config_t* cfg,
+                                   void** args, int* sizes, int nargs,
+                                   void* stream);
 ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,

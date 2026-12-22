@@ -49,6 +49,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("CUDA", "ace_llm_rmsnorm", cuda_builtin_rmsnorm_launch);
     ace_builtin_register("CUDA", "ace_llm_moe_gu", cuda_builtin_moe_gu_launch);
     ace_builtin_register("CUDA", "ace_llm_moe_down", cuda_builtin_moe_down_launch);
+    ace_builtin_register("CUDA", "ace_llm_kv_quantize", cuda_builtin_kvq_launch);
     ace_builtin_register("CUDA", "builtin_gemv", cuda_builtin_gemv_launch);
     ace_builtin_register("CUDA", "builtin_gemv_batch", cuda_builtin_gemv_batch_launch);
     ace_builtin_register("CUDA", "builtin_attention", cuda_builtin_attention_launch);

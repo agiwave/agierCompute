@@ -489,7 +489,7 @@ ACE_KERNEL(ace_llm_moe_gu,
         if (row < total) {
             int slot = row / I;
             int r = row - slot * I;
-            int e = idx[slot];
+            int e = idx ? idx[slot] : 0;
             int scw = (H + 31) / 32;
             int wrow = e * I + r;
             signed char* gw = gate_w + wrow * H;
@@ -525,7 +525,7 @@ ACE_KERNEL(ace_llm_moe_down,
             int scw = (I + 31) / 32;
             float acc = 0.0f;
             for (int s = 0; s < Ktop; s++) {
-                int e = idx[s];
+                int e = idx ? idx[s] : 0;
                 int wrow = e * H + h;
                 signed char* dw = down_w + wrow * I;
                 float* dsc = down_sc + wrow * scw;
@@ -540,7 +540,7 @@ ACE_KERNEL(ace_llm_moe_down,
                     }
                     kb = k1;
                 }
-                acc += wt[s] * d;
+                acc += (wt ? wt[s] : 1.0f) * d;
             }
             out[h] = k_from_float(acc);
         }
@@ -578,6 +578,27 @@ static inline ace_error_t ace_llm_moe_decode_i8(
                                (size_t)H, args, sizes, 9);
     }
     return rc;
+}
+
+/* 宿主封装：单专家（共享专家）FFN，两次启动。
+ * 与 ace_llm_ffn_i8（4 次 GEMV + 1 次 swiglu）等价，但去掉了 swiglu 的独立
+ * 启动、把 combine 融进 down；权重布局相同（E 维长度为 1）。 */
+static inline ace_error_t ace_llm_ffn_dense_i8(ace_device_t dev, ace_dtype_t dtype,
+                                               int H, int I, ace_buffer_t x,
+                                               ace_buffer_t gate_w, ace_buffer_t gate_sc,
+                                               ace_buffer_t up_w, ace_buffer_t up_sc,
+                                               ace_buffer_t down_w, ace_buffer_t down_sc,
+                                               ace_buffer_t act, ace_buffer_t out) {
+    if (!dev || H <= 0 || I <= 0) return ACE_ERROR_INVALID;
+    int ak = 1, ah = H, ai = I;
+    void* args[] = {&ak, &ah, &ai, x, NULL, gate_w, gate_sc, up_w, up_sc, act};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
+    ace_error_t rc = ace_kernel_invoke(dev, _ace_get_ace_llm_moe_gu(), dtype,
+                                       (size_t)I, args, sizes, 10);
+    if (rc != ACE_OK) return rc;
+    void* dargs[] = {&ak, &ah, &ai, act, NULL, NULL, down_w, down_sc, out};
+    return ace_kernel_invoke(dev, _ace_get_ace_llm_moe_down(), dtype,
+                             (size_t)H, dargs, sizes, 9);
 }
 
 #endif /* __cplusplus */

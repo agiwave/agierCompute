@@ -106,6 +106,11 @@ ace_error_t cuda_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
                                          void** args, int* sizes, int nargs,
                                          void* stream);
+/* int8 KV 量化：同名覆盖 ace_llm_kv_quantize（与 HIP 共用源码） */
+ace_error_t cuda_builtin_kvq_launch(void* dev, ace_dtype_t dtype,
+                                    const ace_launch_config_t* cfg,
+                                    void** args, int* sizes, int nargs,
+                                    void* stream);
 ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
                                          void** args, int* sizes, int nargs,
