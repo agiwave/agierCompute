@@ -381,6 +381,19 @@ __device__ __forceinline__ int ace_dp4a_i8(int a, int b, int c) {
  * blockDim.x != 128 时（如四端回退的 64 线程扁平几何）自动退回 v1.8.8
  * 的每线程独立量化路径，保证任意启动几何下结果一致。
  * ============================================================================ */
+/* 8 个 int8 对的点积（4 字 = 一个 32 元素块的权重，x 同量）。 */
+__device__ __forceinline__ int ace_dot8_words(int4 xa, int4 xb, const int* w, int iacc) {
+    iacc = ace_dp4a_i8(xa.x, w[0], iacc);
+    iacc = ace_dp4a_i8(xa.y, w[1], iacc);
+    iacc = ace_dp4a_i8(xa.z, w[2], iacc);
+    iacc = ace_dp4a_i8(xa.w, w[3], iacc);
+    iacc = ace_dp4a_i8(xb.x, w[4], iacc);
+    iacc = ace_dp4a_i8(xb.y, w[5], iacc);
+    iacc = ace_dp4a_i8(xb.z, w[6], iacc);
+    iacc = ace_dp4a_i8(xb.w, w[7], iacc);
+    return iacc;
+}
+
 __device__ __forceinline__ int ace_q8_from_scaled(float v, float inv) {
     float s = v * inv;
     int q = (int)(s >= 0.0f ? (s + 0.5f) : (s - 0.5f));
@@ -441,10 +454,17 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
      *   3) 计算循环零 __syncthreads：sdot4 int32 点积 + 块末 float 反量化。
      * TM > TM_MAX 时按 TM_MAX 分块重复 staging（正确性不变）。 */
     if ((int)blockDim.x == 128) {
-        const int TM_MAX = 16;
-        const int SCW_MAX = 64;                 /* 64*16*32 + 64*16 = 33.8 KB */
-        __shared__ signed char sx_q[TM_MAX * SCW_MAX * 32];
+        /* v1.9.3：共享内存从 36 KB 降到 18 KB（TM_MAX 16 -> 8），
+         * gfx906 每 CU 64 KB LDS 因此可容纳 3 个 block（原来只有 1 个，
+         * 128 线程/CU = 2 个 wave 分到 4 个 SIMD，一半 SIMD 空闲）。
+         * 量化激活按 32 字节对齐存放（int 数组 + char 别名），计算阶段
+         * 用一条 LDS 32 位字广播读取代替 4 次字节拼接。 */
+        const int TM_MAX = 8;
+        const int SCW_MAX = 64;                 /* 8*64*32 + 8*64*4 = 18 KB */
+        __shared__ __align__(16) int sx_qw[TM_MAX * SCW_MAX * 8];
         __shared__ float sx_s[TM_MAX * SCW_MAX];
+        signed char* sx_q = (signed char*)sx_qw;
+        const int BM8 = 8;                      /* 一次 8 行共享同一份权重 */
 
         int kw_l = kw;
         int scw_l = scw;
@@ -536,6 +556,11 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
             __syncthreads();
             return;
         }
+        /* v1.9.3：权重按 32 字节（一个 sector）整体装订。每 lane 只读自己
+         * 那一列的 8 个连续字，K % 16 == 0 时可走 int4 对齐读取，sector
+         * 利用率从 4/32 提升到 32/32；否则退回逐字读取。 */
+        const int fast_w = ((kw_l & 3) == 0) && (K == (scw_l << 5));
+
         for (int tb = row0; tb < row_end; tb += TM_MAX) {
             int rend = tb + TM_MAX;
             if (rend > row_end) rend = row_end;
@@ -550,10 +575,11 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
                     int k0 = kb << 5;
                     int k1 = k0 + 32;
                     if (k1 > K) k1 = K;
-                    int base = u << 5;
+                    signed char* dst = sx_q + (u << 5);
+                    const T* xr = sorted_x + (size_t)(tb + rr) * (size_t)K;
                     float amax = 0.0f;
                     for (int k = k0; k < k1; k++) {
-                        float v = ace_to_f32(sorted_x[(size_t)(tb + rr) * (size_t)K + k]);
+                        float v = ace_to_f32(xr[k]);
                         float av = v < 0.0f ? -v : v;
                         if (av > amax) amax = av;
                     }
@@ -561,60 +587,97 @@ __device__ __forceinline__ void ace_moe_gemm_i8_body(
                     float inv = 1.0f / scale;
                     sx_s[u] = scale;
                     for (int k = k0; k < k1; k++)
-                        sx_q[base + (k - k0)] = (signed char)ace_q8_from_scaled(
-                            ace_to_f32(sorted_x[(size_t)(tb + rr) * (size_t)K + k]),
-                            inv);
+                        dst[k - k0] = (signed char)ace_q8_from_scaled(
+                            ace_to_f32(xr[k]), inv);
                 }
             }
             __syncthreads();
 
-            /* ---- 阶段 2：整列权重 staging（寄存器复用，TM 行组共享） ----
-             * kw_l/scw_l 超过寄存器容量时不 staging，直接读全局内存
-             * （wreg/swreg 是固定大小数组，越界写会破坏共享内存/栈）。 */
-            unsigned int wreg[32];              /* 最多 32 字 = K <= 128 */
-            float swreg[16];                    /* 最多 16 缩放 = K <= 512 */
-            int wfull = (kw_l <= 32);
-            int sfull = (scw_l <= 16);
-            if (wfull) {
-                for (int i = 0; i < kw_l; i++) wreg[i] = wrow[i];
-            }
-            if (sfull) {
-                for (int i = 0; i < scw_l; i++) swreg[i] = srow[i];
-            }
-
-            /* ---- 阶段 3：计算（零 __syncthreads） ---- */
-            for (int rb = 0; rb < rows; rb += BM) {
+            /* ---- 阶段 2：计算（零 __syncthreads；8 行共享一次权重读取） ---- */
+            for (int rb = 0; rb < rows; rb += BM8) {
                 int nr = rows - rb;
-                if (nr > BM) nr = BM;
-                float acc[BM];
-                for (int r = 0; r < BM; r++) acc[r] = 0.0f;
-                for (int kb = 0; kb < scw_l; kb++) {
-                    float s = sfull ? swreg[kb] : srow[kb];
+                if (nr > BM8) nr = BM8;
+                float acc[BM8];
+                for (int r = 0; r < BM8; r++) acc[r] = 0.0f;
+                int kb = 0;
+                /* v1.9.3：每 lane 一次取 128 字节权重（4 个 32 元素块 = 一整条
+                 * cache line），4 行累积器并行。原来每次只取 32 字节，同一
+                 * 128 字节行被分 4 次取，L1 装不下时 DRAM 流量放大 4 倍。 */
+                if (fast_w) {
+                    for (; kb + 4 <= scw_l; kb += 4) {
+                        union { int4 v[8]; int w[32]; } wu;
+                        const int4* w4 = (const int4*)(wrow + (kb << 3));
+                        for (int i = 0; i < 8; i++) wu.v[i] = w4[i];
+                        float s0 = srow[kb], s1 = srow[kb + 1];
+                        float s2 = srow[kb + 2], s3 = srow[kb + 3];
+                        for (int r = 0; r < BM8; r++) {
+                            if (r >= nr) continue;
+                            const int* xbase = sx_qw + ((rb + r) * scw_l + kb) * 8;
+                            int i0 = ace_dot8_words(((const int4*)xbase)[0],
+                                                    ((const int4*)xbase)[1], wu.w + 0, 0);
+                            int i1 = ace_dot8_words(((const int4*)(xbase + 8))[0],
+                                                    ((const int4*)(xbase + 8))[1], wu.w + 8, 0);
+                            int i2 = ace_dot8_words(((const int4*)(xbase + 16))[0],
+                                                    ((const int4*)(xbase + 16))[1], wu.w + 16, 0);
+                            int i3 = ace_dot8_words(((const int4*)(xbase + 24))[0],
+                                                    ((const int4*)(xbase + 24))[1], wu.w + 24, 0);
+                            int sb = (rb + r) * scw_l + kb;
+                            acc[r] += (float)i0 * sx_s[sb] * s0
+                                    + (float)i1 * sx_s[sb + 1] * s1
+                                    + (float)i2 * sx_s[sb + 2] * s2
+                                    + (float)i3 * sx_s[sb + 3] * s3;
+                        }
+                    }
+                }
+                for (; kb < scw_l; kb++) {
+                    float s = srow[kb];
                     int k0 = kb << 5;
                     int k1 = k0 + 32;
                     if (k1 > K) k1 = K;
-                    int idot[BM];
-                    for (int r = 0; r < BM; r++) idot[r] = 0;
-                    int k = k0;
-                    for (; k + 4 <= k1; k += 4) {
-                        unsigned int ww = wfull ? wreg[k >> 2] : wrow[k >> 2];
+                    int idot[BM8];
+                    for (int r = 0; r < BM8; r++) idot[r] = 0;
+                    const int* wbase = (const int*)(wrow + (k0 >> 2));
+                    if (fast_w && (k1 - k0) == 32) {
+                        int4 a = ((const int4*)wbase)[0];
+                        int4 b = ((const int4*)wbase)[1];
+                        int ww[8];
+                        ww[0] = a.x; ww[1] = a.y; ww[2] = a.z; ww[3] = a.w;
+                        ww[4] = b.x; ww[5] = b.y; ww[6] = b.z; ww[7] = b.w;
                         for (int r = 0; r < nr; r++) {
-                            int bb = ((rb + r) * scw_l + kb) << 5;
-                            int ko = k - k0;
-                            unsigned int xw = (unsigned int)((unsigned char)sx_q[bb + ko] & 0xFFu)
-                                | ((unsigned int)((unsigned char)sx_q[bb + ko + 1] & 0xFFu) << 8)
-                                | ((unsigned int)((unsigned char)sx_q[bb + ko + 2] & 0xFFu) << 16)
-                                | ((unsigned int)((unsigned char)sx_q[bb + ko + 3] & 0xFFu) << 24);
-                            idot[r] = ace_dp4a_i8((int)xw, (int)ww, idot[r]);
+                            /* 同一 wave 内所有 lane 读同一地址（广播），
+                             * 因此一次 128 位 LDS 取 4 个字，8 个字只需 2 条指令。 */
+                            const int* xw8 = sx_qw + ((rb + r) * scw_l + kb) * 8;
+                            int4 xa = ((const int4*)xw8)[0];
+                            int4 xb = ((const int4*)xw8)[1];
+                            int v = idot[r];
+                            v = ace_dp4a_i8(xa.x, ww[0], v);
+                            v = ace_dp4a_i8(xa.y, ww[1], v);
+                            v = ace_dp4a_i8(xa.z, ww[2], v);
+                            v = ace_dp4a_i8(xa.w, ww[3], v);
+                            v = ace_dp4a_i8(xb.x, ww[4], v);
+                            v = ace_dp4a_i8(xb.y, ww[5], v);
+                            v = ace_dp4a_i8(xb.z, ww[6], v);
+                            v = ace_dp4a_i8(xb.w, ww[7], v);
+                            idot[r] = v;
                         }
-                    }
-                    for (; k < k1; k++) {
-                        unsigned int ww = wfull ? wreg[k >> 2] : wrow[k >> 2];
-                        int qw = (int)((ww >> ((k & 3) * 8)) & 0xFFu);
-                        if (qw >= 128) qw -= 256;
-                        for (int r = 0; r < nr; r++) {
-                            int bb = ((rb + r) * scw_l + kb) << 5;
-                            idot[r] += (int)sx_q[bb + (k - k0)] * qw;
+                    } else {
+                        int nw = (k1 - k0) >> 2;
+                        for (int wi = 0; wi < nw; wi++) {
+                            int wword = wbase[wi];
+                            for (int r = 0; r < nr; r++) {
+                                const int* xw8 = sx_qw + ((rb + r) * scw_l + kb) * 8;
+                                idot[r] = ace_dp4a_i8(xw8[wi], wword, idot[r]);
+                            }
+                        }
+                        for (int k = k0 + (nw << 2); k < k1; k++) {
+                            /* wbase 已偏移到 k0 所在字，尾部元素需用相对下标 */
+                            int wword = wbase[(k - k0) >> 2];
+                            int qw = (int)((unsigned int)(wword >> ((k & 3) * 8)) & 0xFFu);
+                            if (qw >= 128) qw -= 256;
+                            for (int r = 0; r < nr; r++) {
+                                const signed char* xr8 = sx_q + (((rb + r) * scw_l + kb) << 5);
+                                idot[r] += (int)xr8[k - k0] * qw;
+                            }
                         }
                     }
                     for (int r = 0; r < nr; r++)
@@ -801,13 +864,39 @@ __device__ __forceinline__ void ace_moe_gemm_q8_a8_body(
     const unsigned int* wrow = w + roww * (size_t)kw;
     const float* srow = sc + roww * (size_t)scw;
 
-    const int BM = 4;
-    for (int r0 = row0; r0 < row_end; r0 += BM) {
-        int nr = row_end - r0;
+    const int BM = 8;
+    /* v1.9.3：与 afmt=T 路径同构——每 lane 一次 128 字节权重 + 4 个并行
+     * 累积器 + 8 行共享一次权重读取（原来每 32 元素取 32 字节、每 4 行重读）。 */
+    const int fast = ((kw & 3) == 0) && (K == (scw << 5)) && ((K & 15) == 0);
+    for (size_t r0 = row0; r0 < (size_t)row_end; r0 += BM) {
+        int nr = row_end - (int)r0;
         if (nr > BM) nr = BM;
         float acc[BM];
         for (int r = 0; r < BM; r++) acc[r] = 0.0f;
-        for (int kb = 0; kb < scw; kb++) {
+        int kb = 0;
+        if (fast) {
+            for (; kb + 4 <= scw; kb += 4) {
+                union { int4 v[8]; int w[32]; } wu;
+                const int4* w4 = (const int4*)(wrow + (kb << 3));
+                for (int i = 0; i < 8; i++) wu.v[i] = w4[i];
+                float s0 = srow[kb], s1 = srow[kb + 1];
+                float s2 = srow[kb + 2], s3 = srow[kb + 3];
+                for (int r = 0; r < BM; r++) {
+                    if (r >= nr) continue;
+                    const signed char* xr = sorted_xq + (size_t)(r0 + r) * (size_t)K + ((size_t)kb << 5);
+                    int i0 = ace_dot8_words(((const int4*)xr)[0], ((const int4*)(xr + 16))[0], wu.w + 0, 0);
+                    int i1 = ace_dot8_words(((const int4*)(xr + 32))[0], ((const int4*)(xr + 48))[0], wu.w + 8, 0);
+                    int i2 = ace_dot8_words(((const int4*)(xr + 64))[0], ((const int4*)(xr + 80))[0], wu.w + 16, 0);
+                    int i3 = ace_dot8_words(((const int4*)(xr + 96))[0], ((const int4*)(xr + 112))[0], wu.w + 24, 0);
+                    size_t sb = (r0 + r) * (size_t)scw + kb;
+                    acc[r] += (float)i0 * sorted_xsc[sb] * s0
+                            + (float)i1 * sorted_xsc[sb + 1] * s1
+                            + (float)i2 * sorted_xsc[sb + 2] * s2
+                            + (float)i3 * sorted_xsc[sb + 3] * s3;
+                }
+            }
+        }
+        for (; kb < scw; kb++) {
             float sw = srow[kb];
             int k0 = kb << 5;
             int k1 = k0 + 32;
