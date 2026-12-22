@@ -5,11 +5,42 @@
 | 后端 | 状态 | 说明 |
 |------|------|------|
 | CUDA | ✅ 完整 | NVRTC 运行时编译，表驱动架构 |
-| HIP | ✅ 完整 | hipRTC 运行时编译，表驱动架构，支持 AMD gfx906 等架构 |
+| HIP | ✅ 完整 | hipRTC 运行时编译，表驱动架构，支持 AMD gfx906 等架构；静态编译内置内核（hsaco）启用 |
 | OpenCL | ✅ 完整 | 运行时编译，表驱动架构 |
 | Vulkan | ✅ 完整 | SPIR-V 编译（需 shaderc），表驱动架构 |
 | CPU | ✅ 完整 | 宏展开为源码字符串 + C++ 类模板，统一内核直接执行 |
 | Metal | ❌ 未实现 | 未实现 |
+
+## 内置内核性能（HIP/gfx906 实测）
+
+### Q8_PACKED GEMV（v1.9.0 重写）
+
+**核心优化**：
+- 向量化加载：每线程一次加载 4 个 int8 权重 + 4 个连续激活
+- 两级归约：wavefront 内 down-shuffle + 跨 wavefront 共享内存汇总
+- 编译期架构宏检测 wavefront 大小（gfx906=64）
+
+**性能数据**（AMD Vega 20 / gfx906）：
+| 形状 | 旧实现 | 新实现 | 提升 |
+|------|--------|--------|------|
+| decode 2048→8192 | 76 GB/s | 154 GB/s | +103% |
+| decode 2048→248320 | 87 GB/s | 194 GB/s | +123% |
+| batch M=7 2048→8192 | - | 462 GB/s | - |
+| batch M=7 4096→2048 | - | 534 GB/s | - |
+
+**正确性**：GEMV_Q8_Test 24/24 全绿（覆盖 K=1/33/70/256 尾部形状）
+
+### MoE GEMM（v1.8.9 staging 优化）
+
+- HIP 静态编译启用 `__builtin_amdgcn_sdot4` 加速
+- decode 投影：60.7 ms → 3.06 ms（+1983%）
+- prefill MoE：148 ms → 10.35 ms（+1430%）
+
+### 对标 Strata Qwen4 q4_lite
+
+- **decode 投影**：已追平 Strata 1.29 ms（head 2048→248320）
+- **batch 验证**：462-534 GB/s，满足投机解码需求
+- **待优化**：attention D=256 支持（Qwen4 head_dim=256）
 
 ## 数据类型支持矩阵
 
