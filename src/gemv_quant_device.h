@@ -680,18 +680,20 @@ __device__ __forceinline__ void ace_gemv_quant_batch_body(const T* x, const unsi
  * 测试容差内一致（GEMV_Q8_Test 覆盖 K=1/33/70/256 尾部形状）。 */
 __device__ __forceinline__ float ace_q8_dot8(unsigned int w0, unsigned int w1,
                                              const float* xv) {
-    /* 有符号字节符号扩展。A/B 实测（N=4096/8192, K=4096, gfx906）：
-     * 掩码+条件减法形式在 F16/BF16 N=4096 上约 374/377 GB/s，
-     * 比左移+算术右移形式约 364 GB/s 更快；F32 基本持平（~425/326
-     * GB/s）。保留编译器擅长的条件减法序列。 */
-    int q0 = (int)(w0 & 255u); if (q0 > 127) q0 -= 256;
-    int q1 = (int)((w0 >> 8) & 255u); if (q1 > 127) q1 -= 256;
-    int q2 = (int)((w0 >> 16) & 255u); if (q2 > 127) q2 -= 256;
-    int q3 = (int)(w0 >> 24); if (q3 > 127) q3 -= 256;
-    int q4 = (int)(w1 & 255u); if (q4 > 127) q4 -= 256;
-    int q5 = (int)((w1 >> 8) & 255u); if (q5 > 127) q5 -= 256;
-    int q6 = (int)((w1 >> 16) & 255u); if (q6 > 127) q6 -= 256;
-    int q7 = (int)(w1 >> 24); if (q7 > 127) q7 -= 256;
+    /* 有符号字节符号扩展用"左移 24-js + 算术右移 24"：2 条指令/元素，值逐位
+     * 不变。v1.23.0 复测（MI50，bench_gemv_q8，K=4096，同一份代码只换这 8 行）：
+     *   N=8192  F32 452 -> 537、F16 470 -> 531、BF16 460 -> 570 GB/s；
+     *   N=4096  F32 366 -> 388、F16 372 -> 379、BF16 360 -> 385 GB/s。
+     * 早期（v1.10 时代、还没有 LDS 激活暂存）A/B 过掩码+条件减法更快（F16
+     * N=4096 374 vs 364），那个结论在现在这版代码上已经不成立，按新数字取移位。 */
+    int q0 = ((int)(w0 << 24)) >> 24;
+    int q1 = ((int)(w0 << 16)) >> 24;
+    int q2 = ((int)(w0 << 8)) >> 24;
+    int q3 = (int)w0 >> 24;
+    int q4 = ((int)(w1 << 24)) >> 24;
+    int q5 = ((int)(w1 << 16)) >> 24;
+    int q6 = ((int)(w1 << 8)) >> 24;
+    int q7 = (int)w1 >> 24;
     float d = xv[0] * (float)q0;
     d += xv[1] * (float)q1;
     d += xv[2] * (float)q2;
