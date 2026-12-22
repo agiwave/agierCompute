@@ -30,8 +30,8 @@
 #define ACE_GD_THREADS 512
 
 /* BK 按元素宽度选择：FLOAT16/FLOAT32 的 LDS 占用不同（F32 是 2 倍） */
-template <typename T> struct ace_gd_cfg { static const int BK = 16; };
-template <> struct ace_gd_cfg<float> { static const int BK = 16; };
+template <typename T> struct ace_gd_cfg { static const int BK = 32; };
+template <> struct ace_gd_cfg<float> { static const int BK = 32; };
 #define ACE_GD_BK (ace_gd_cfg<T>::BK)
 #define ACE_GD_LK (ace_gd_cfg<T>::BK + ACE_GD_PAD)
 /* 每线程 4 行/4 列，行/列按 4 组均匀铺开（lane 间隔 = 组大小） */
@@ -87,9 +87,7 @@ __device__ __forceinline__ void ace_gd_load_full(T* dst, int lid,
     /* 每行 BK 个元素，按 4 个一组（8 字节）：chunks_per_row = BK/4 */
     const int chunks_per_row = ACE_GD_BK >> 2;
     const int total = nrows * chunks_per_row;
-    const int per_thread = total / ACE_GD_THREADS;
-    for (int e = 0; e < per_thread; e++) {
-        int idx = lid + e * ACE_GD_THREADS;
+    for (int idx = lid; idx < total; idx += ACE_GD_THREADS) {
         int r = idx / chunks_per_row;
         int c4 = idx - r * chunks_per_row;
         int gn = gbase + r;
@@ -113,9 +111,7 @@ __device__ __forceinline__ void ace_gd_load_edge(T* dst, int lid,
                                                  int k0, int K, int trans_b) {
     const int per_row = ACE_GD_BK >> 1;                           /* 32 个 half2 */
     const int total = nrows * per_row;
-    const int per_thread = total / ACE_GD_THREADS;
-    for (int e = 0; e < per_thread; e++) {
-        int idx = lid + e * ACE_GD_THREADS;
+    for (int idx = lid; idx < total; idx += ACE_GD_THREADS) {
         int r = idx / per_row;
         int c2 = idx - r * per_row;
         int gn = gbase + r;
