@@ -1157,6 +1157,18 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention_gqa_i8(dev, cfg, 2, 20, 4, 1, 128, 1, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
+    /* v1.11.0：M>=16 且 D<=128 时内置内核走融合式（flash）prefill 路径
+     * （CUDA/HIP 均已装配，CUDA 用动态共享内存），这条路径需要单独覆盖：
+     * flash 只写部分在线 softmax 状态，必须再经 combine 归约。 */
+    rc = run_attention_gqa_i8(dev, cfg, 32, 40, 4, 2, 64, 1, 0, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 1, 128, 0, 0, 2);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 16, 39, 4, 2, 128, 1, 0, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    /* N=512 让 flash 的 KV 分片数 > 1（每片约 384 token），覆盖多分片归约。 */
+    rc = run_attention_gqa_i8(dev, cfg, 32, 512, 4, 2, 128, 1, 0, 2);
+    if (rc != ACE_TEST_PASS) return rc;
     /* 长序列 decode：CUDA/HIP 走 split-KV 多 block 归约路径（M*H<64 且 N>=256），
      * 其余后端为等价单 pass；结果应与 host 参考一致。 */
     rc = run_attention_gqa_i8(dev, cfg, 1, 512, 4, 2, 64, 1, 0, 1);

@@ -7,6 +7,12 @@
  * wave 级 KV 并行 + 寄存器内 online softmax + 跨 warp 合并。
  */
 #include "../attention_device.h"
+/* sm_86 静态 LDS 上限 48 KB，而融合式路径要约 58 KB，CUDA 侧改走动态共享内存。 */
+#define ACE_FA_DYNAMIC_SMEM 1
+#include "../attention_flash_device.h"
+
+/* 一个 block 需要申请的动态共享内存字节数（与 ACE_FA_SMEM_HALVES 一致）。 */
+#define ACE_FA_SMEM_BYTES ((int)(ACE_FA_SMEM_HALVES * 2))
 
 extern "C" __global__ void __launch_bounds__(1024)
 builtin_attention_f32(int M, int N, int H, int Hkv, int D, float scale,
@@ -66,6 +72,28 @@ builtin_attention_split_bf16(int M, int N, int H, int Hkv, int D, float scale,
     ace_attention_split_body<ace_bf16_t>(M, N, H, Hkv, D, scale, causal, winsz,
                                          Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
 }
+
+/* ---- 融合式（flash）路径入口（ACE_ATTN_FLASH，M>=16 的 prefill 形状）----
+ * 与 HIP 共用 src/attention_flash_device.h；CUDA 侧用动态共享内存
+ * （ACE_FA_SMEM_BYTES），host 端需要 cuFuncSetAttribute 放开上限。 */
+
+#define ACE_FA_CUDA_ENTRY(NAME, TY, QT)                                        \
+    extern "C" __global__ void __launch_bounds__(512)                          \
+    builtin_attention_flash_##NAME(int M, int N, int H, int Hkv, int D,         \
+                                   float scale, int causal, int winsz,         \
+                                   const QT* Q, const signed char* Kq,         \
+                                   const signed char* Vq, const float* Ksc,    \
+                                   const float* Vsc, float* scratch,           \
+                                   int nsplit) {                               \
+        extern __shared__ __align__(16) char ace_fa_sm[];                       \
+        ace_attention_flash_body<TY>(M, N, H, Hkv, D, scale, causal, winsz,     \
+                                     Q, Kq, Vq, Ksc, Vsc, scratch, nsplit,     \
+                                     ace_fa_sm);                               \
+    }
+
+ACE_FA_CUDA_ENTRY(f32, float, float)
+ACE_FA_CUDA_ENTRY(f16, __half, __half)
+ACE_FA_CUDA_ENTRY(bf16, ace_bf16_t, ace_bf16_t)
 
 extern "C" __global__ void __launch_bounds__(128)
 builtin_attention_combine_f32(int M, int H, int D, int nsplit,

@@ -458,9 +458,16 @@ typedef struct {
     CUfunction fn[3];
     CUfunction split[3];
     CUfunction combine[3];
+    CUfunction flash[3];      /* v1.11.0：融合式 prefill 路径（动态共享内存） */
+    int flash_smem_ok;
     CUdeviceptr scratch;
     size_t scratch_bytes;
 } cuda_static_attn_t;
+
+/* 融合式路径一个 block 需要的动态共享内存：与 src/attention_flash_device.h 的
+ * ACE_FA_SMEM_HALVES 一致（4 个 half 段：Q 128x132、K 32x132、Vt 128x34、P 128x34）。 */
+#define CUDA_FA_SMEM_BYTES \
+    ((int)((128 * 132 + 32 * 132 + 128 * 34 + 128 * 34) * 2))
 
 #define MAX_CUDA_STATIC_ATTN_DEVS 16
 static cuda_static_attn_t g_cuda_static_attn[MAX_CUDA_STATIC_ATTN_DEVS];
@@ -486,6 +493,27 @@ static cuda_static_attn_t* cuda_static_attn_entry(void* dev) {
     cuModuleGetFunction(&e->combine[0], e->module, "builtin_attention_combine_f32");
     cuModuleGetFunction(&e->combine[1], e->module, "builtin_attention_combine_f16");
     cuModuleGetFunction(&e->combine[2], e->module, "builtin_attention_combine_bf16");
+    cuModuleGetFunction(&e->flash[0], e->module, "builtin_attention_flash_f32");
+    cuModuleGetFunction(&e->flash[1], e->module, "builtin_attention_flash_f16");
+    cuModuleGetFunction(&e->flash[2], e->module, "builtin_attention_flash_bf16");
+    /* 放开动态共享内存上限（sm_86 默认 48 KB，这里要约 58 KB）。 */
+    e->flash_smem_ok = 0;
+    if (e->flash[0] || e->flash[1] || e->flash[2]) {
+        int all_ok = 1;
+        for (int i = 0; i < 3; i++) {
+            if (!e->flash[i]) continue;
+            if (cuFuncSetAttribute(e->flash[i],
+                                   CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                   CUDA_FA_SMEM_BYTES) != CUDA_SUCCESS) {
+                all_ok = 0;
+            }
+        }
+        e->flash_smem_ok = all_ok;
+        if (!all_ok) {
+            printf("[CUDA] attention flash dynamic shared memory %d B not allowed\n",
+                   CUDA_FA_SMEM_BYTES);
+        }
+    }
     e->dev = dev;
     g_cuda_static_attn_count++;
     return e;
@@ -499,6 +527,14 @@ static int cuda_attn_split_count(int M, int N, int H) {
     int ns = (N + 255) / 256;
     if (ns > 16) ns = 16;
     if (ns < 1) ns = 1;
+    return ns;
+}
+
+/* prefill 的 KV 分片数（与 HIP 一致）：每片约 384 token，最多 16 片。 */
+static int cuda_attn_flash_split(int N) {
+    int ns = (N + 383) / 384;
+    if (ns < 1) ns = 1;
+    if (ns > 16) ns = 16;
     return ns;
 }
 
@@ -526,6 +562,66 @@ ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     cuda_static_attn_t* e = (slot >= 0) ? cuda_static_attn_entry(dev) : NULL;
     if (e && e->fn[slot]) {
         CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
+        /* ---- 融合式（flash）prefill 路径（v1.11.0，与 HIP 对齐）----
+         * 一个 block 负责 32 token × 最多 4 个 q head × 1 个 KV head，KV 按
+         * nsplit 分片写部分状态，末尾用 combine 合并。D<=128 / M>=16。
+         * 之前 CUDA 没有这条路径，prefill 只能退回"一个工作项一个 (m, h)"
+         * 的朴素实现（A3000 上 M=128 N=2048 要 5.2 ms，HIP 只要 0.29 ms）。 */
+        const char* flashe = getenv("ACE_ATTN_FLASH");
+        int flash_on = !(flashe && flashe[0] == '0');
+        if (flash_on && D <= 128 && M >= 16 && e->flash[slot] && e->flash_smem_ok) {
+            CUdeviceptr pQ = ((cuda_buffer_t*)args[8]) ? ((cuda_buffer_t*)args[8])->ptr : 0;
+            CUdeviceptr pKq = ((cuda_buffer_t*)args[9]) ? ((cuda_buffer_t*)args[9])->ptr : 0;
+            CUdeviceptr pVq = ((cuda_buffer_t*)args[10]) ? ((cuda_buffer_t*)args[10])->ptr : 0;
+            CUdeviceptr pKs = ((cuda_buffer_t*)args[11]) ? ((cuda_buffer_t*)args[11])->ptr : 0;
+            CUdeviceptr pVs = ((cuda_buffer_t*)args[12]) ? ((cuda_buffer_t*)args[12])->ptr : 0;
+            CUdeviceptr pO = ((cuda_buffer_t*)args[13]) ? ((cuda_buffer_t*)args[13])->ptr : 0;
+            int gq = H / Hkv;
+            int ngroups = (gq + 3) / 4;
+            int mtiles = (M + 31) / 32;
+            const char* nse = getenv("ACE_ATTN_FLASH_NS");
+            int nsplit = nse ? atoi(nse) : cuda_attn_flash_split(N);
+            if (nsplit < 1) nsplit = 1;
+            if (nsplit > 32) nsplit = 32;
+            size_t need = (size_t)nsplit * (size_t)M * (size_t)H *
+                          (size_t)(D + 2) * sizeof(float);
+            if (pQ && pKq && pVq && pKs && pVs && pO) {
+                if (e->scratch_bytes < need) {
+                    if (e->scratch) cuMemFree(e->scratch);
+                    e->scratch = 0;
+                    e->scratch_bytes = 0;
+                    if (cuMemAlloc(&e->scratch, need) == CUDA_SUCCESS)
+                        e->scratch_bytes = need;
+                }
+                if (e->scratch) {
+                    float sc = *(const float*)args[5];
+                    int kcausal = *(const int*)args[6];
+                    int kwinsz = *(const int*)args[7];
+                    int fM = M, fN = N, fH = H, fHkv = Hkv, fD = D;
+                    CUdeviceptr pScr = e->scratch;
+                    int fns = nsplit;
+                    void* fargs[15] = {&fM, &fN, &fH, &fHkv, &fD, &sc,
+                                       &kcausal, &kwinsz, &pQ, &pKq, &pVq,
+                                       &pKs, &pVs, &pScr, &fns};
+                    CUresult r = cuLaunchKernel(e->flash[slot],
+                        (unsigned)(mtiles * Hkv * ngroups), (unsigned)nsplit, 1,
+                        512, 1, 1, (unsigned)CUDA_FA_SMEM_BYTES, s, fargs, NULL);
+                    if (r == CUDA_SUCCESS) {
+                        int cM = M, cH = H, cD = D, cns = nsplit;
+                        void* cargs[6] = {&cM, &cH, &cD, &cns, &pScr, &pO};
+                        r = cuLaunchKernel(e->combine[slot],
+                            (unsigned)(M * H), 1, 1, 128, 1, 1, 0, s, cargs, NULL);
+                    }
+                    if (r != CUDA_SUCCESS) {
+                        printf("[CUDA] builtin attention flash launch failed: %d\n", (int)r);
+                        return ACE_ERROR_LAUNCH;
+                    }
+                    if (stream) return ACE_OK;
+                    return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK
+                                                              : ACE_ERROR_LAUNCH;
+                }
+            }
+        }
         int nsplit = cuda_attn_split_count(M, N, H);
         if (nsplit > 1 && e->split[slot] && e->combine[slot]) {
             size_t need = (size_t)nsplit * (size_t)M * (size_t)H *

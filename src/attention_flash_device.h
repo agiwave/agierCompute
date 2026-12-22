@@ -48,6 +48,12 @@ __device__ __forceinline__ float ace_fa_dot2f(__half2 a, __half2 b, float c) {
 #define ACE_FA_THREADS 512
 #define ACE_FA_NEG (-1.0e30f)
 
+/* 一个 block 需要的 LDS 总量（half 个数）：CUDA 侧要用它申请动态共享内存
+ * （sm_86 静态 LDS 上限 48 KB，而这里要约 58 KB）。 */
+#define ACE_FA_SMEM_HALVES \
+    (ACE_FA_R * ACE_FA_LQ + ACE_FA_BK * ACE_FA_LQ + \
+     128 * ACE_FA_LV + ACE_FA_R * ACE_FA_LP)
+
 /* ---- Q 载入辅助：8 元素 → 8 个 half（16 字节对齐时走向量读） ---- */
 __device__ __forceinline__ void ace_fa_store_h8(__half* dst, const __half hv[8]) {
     *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(&hv[0]);
@@ -111,11 +117,21 @@ template <typename T>
 __device__ __forceinline__ void ace_attention_flash_body(
     int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
     const T* Q, const signed char* Kq, const signed char* Vq,
-    const float* Ksc, const float* Vsc, float* scratch, int nsplit) {
+    const float* Ksc, const float* Vsc, float* scratch, int nsplit,
+    char* smem = 0) {
+#if defined(ACE_FA_DYNAMIC_SMEM)
+    /* CUDA：LDS 由调用方按 ACE_FA_SMEM_BYTES 申请（见 cuda_builtin_attention.cu），
+     * 四段依次排布，与下面静态版本的顺序/大小一致。 */
+    __half* qs = (__half*)smem;
+    __half* ks = qs + ACE_FA_R * ACE_FA_LQ;
+    __half* vt = ks + ACE_FA_BK * ACE_FA_LQ;
+    __half* ps = vt + 128 * ACE_FA_LV;
+#else
     __shared__ __half qs[ACE_FA_R * ACE_FA_LQ];
     __shared__ __half ks[ACE_FA_BK * ACE_FA_LQ];
     __shared__ __half vt[128 * ACE_FA_LV];
     __shared__ __half ps[ACE_FA_R * ACE_FA_LP];
+#endif
 
     int lid = (int)threadIdx.x;
     int tx = lid & 15;

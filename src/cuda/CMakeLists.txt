@@ -178,6 +178,7 @@ if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIBRARY)
             DEPENDS
                 "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_attention.cu"
                 "${PROJECT_SOURCE_DIR}/src/attention_device.h"
+                "${PROJECT_SOURCE_DIR}/src/attention_flash_device.h"
                 "${PROJECT_SOURCE_DIR}/src/gemv_quant_device.h"
                 "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
             COMMENT "Static-compiling CUDA builtin attention kernel (fatbin)"
