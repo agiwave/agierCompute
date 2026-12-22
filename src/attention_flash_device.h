@@ -39,7 +39,7 @@ __device__ __forceinline__ float ace_fa_dot2f(__half2 a, __half2 b, float c) {
 #endif
 
 #define ACE_FA_BQ 32
-#define ACE_FA_BK 64
+#define ACE_FA_BK 48
 #define ACE_FA_HW 4
 #define ACE_FA_R (ACE_FA_BQ * ACE_FA_HW)   /* 128 行 */
 #define ACE_FA_LQ 132                      /* Q/K 行距（half），8 字节对齐 */
