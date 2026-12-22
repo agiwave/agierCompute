@@ -1133,14 +1133,14 @@ ace_error_t hip_builtin_dense_gemm_launch(void* dev, ace_dtype_t dtype,
     void* pc = bc->ptr;
     void* kargs[7] = {&kM, &kN, &kK, &kTb, &pa, &pb, &pc};
     unsigned gx = (unsigned)((N + 63) / 64);    /* BN = 64 */
-    unsigned gy = (unsigned)((M + 63) / 64);    /* BM = 64 */
+    unsigned gy = (unsigned)((M + 127) / 128);  /* BM = 128 */
     hipStream_t hs = stream ? (hipStream_t)stream : 0;
 
     /* M 小时（prompt chunk 128~512 行）块数填不满 GPU：把 K 切 ksplit 段。
      * 目标块数约 4*CU（60 CU -> 240），每段至少 512 个 K。 */
     int blocks = (int)gx * (int)gy;
     int ksplit = 1;
-    if (blocks < 240 && K >= 1024 && e->split[slot] && e->reduce[slot]) {
+    if (blocks < 240 && M >= 128 && K >= 1024 && e->split[slot] && e->reduce[slot]) {
         ksplit = (240 + blocks - 1) / blocks;
         int maxby = K / 512;
         if (ksplit > maxby) ksplit = maxby;
@@ -1160,7 +1160,7 @@ ace_error_t hip_builtin_dense_gemm_launch(void* dev, ace_dtype_t dtype,
             int ks = ksplit;
             void* sargs[8] = {&kM, &kN, &kK, &kTb, &ks, &pa, &pb, &scr};
             hipError_t rs = hipModuleLaunchKernel(e->split[slot], gx, gy,
-                                                  (unsigned)ksplit, 256, 1, 1, 0,
+                                                  (unsigned)ksplit, 512, 1, 1, 0,
                                                   hs, sargs, NULL);
             if (rs == hipSuccess) {
                 int rM = M, rN = N, rks = ksplit;
@@ -1180,7 +1180,7 @@ ace_error_t hip_builtin_dense_gemm_launch(void* dev, ace_dtype_t dtype,
         }
     }
 
-    hipError_t r = hipModuleLaunchKernel(e->fn[slot], gx, gy, 1, 256, 1, 1, 0,
+    hipError_t r = hipModuleLaunchKernel(e->fn[slot], gx, gy, 1, 512, 1, 1, 0,
                                          hs, kargs, NULL);
     if (r != hipSuccess) {
         printf("[HIP] dense gemm launch failed: %s\n", hipGetErrorString(r));
@@ -1229,12 +1229,12 @@ ace_error_t hip_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
         int use_blas = (force && force[0] == '1');
         const char* force_own = getenv("ACE_GEMM_FORCE_OWN");
         int have_own = (dtype == ACE_DTYPE_FLOAT16 || dtype == ACE_DTYPE_FLOAT32);
-        /* 实测选择（MI50, N=K=4096）：块数 384~768 时自研 kernel 领先或打平
-         * rocBLAS（M=512 时 7.45 vs 7.49）；其余形状 rocBLAS 更快
-         * （大 M 靠更大 tile，小 M 靠更成熟的小形状路径）。
+        /* 实测选择（MI50, N=K=4096）：块数 120~300 时自研 kernel 领先 rocBLAS
+         * （M=256: 7.03 vs 6.65，M=512: 7.86 vs 7.49）；其余形状 rocBLAS 更快
+         * （大 M 靠更大的 tile 与寄存器调度，M<=128 靠成熟的窄形状路径）。
          * 这里按块数选择，两个路径都在后端内部，使用者无感。 */
-        long blocks = (long)((N + 63) / 64) * (long)((M + 63) / 64);
-        int own_win = (blocks >= 384 && blocks <= 768);
+        long blocks = (long)((N + 63) / 64) * (long)((M + 127) / 128);
+        int own_win = (blocks >= 120 && blocks <= 300);
         if (force_own && force_own[0] == '1') own_win = 1;
         if (!use_blas && have_own && M >= 16 && own_win) {
             ace_error_t rc = hip_builtin_dense_gemm_launch(dev, dtype,

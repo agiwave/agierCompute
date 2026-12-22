@@ -7,7 +7,7 @@
  *   全部行主序，累加 FP32，输出按 T 保存。
  *
  * 设计（对照 rocBLAS 的 Cijk 风格）：
- *   - 块 tile 64x64，K 方向 BK = 64，block = 256 线程（gfx906 为 4 个 wave）；
+ *   - 块 tile 128x64，K 方向 BK = 32，block = 512 线程（gfx906 为 8 个 wave）；
  *   - 每线程 4x4 个输出，累加器常驻寄存器，K 方向无跨 lane 归约；
  *   - 共享内存双缓冲：算当前 BK 的同时预取下一块，每块只有 1 次块屏障
  *     （原 k_gemm_tile HIP F16 路径是「载入→屏障→计算→屏障」串行）；
@@ -17,23 +17,26 @@
  *   - FLOAT16 用 gfx906 的 v_dot2_f32_f16（amd_mixed_dot，FP32 累加），
  *     FLOAT32 用普通 FMA。
  *
- * LDS 行尾填充 8 个元素（一行 72 half = 144 字节，16 字节对齐）。
+ * LDS 行尾填充 4 个元素（一行 36 half = 72 字节，8 字节对齐）。
  */
 #ifndef ACE_GEMM_DENSE_DEVICE_H
 #define ACE_GEMM_DENSE_DEVICE_H
 
 #include "gemv_quant_device.h"
 
-#define ACE_GD_BM 64
+#define ACE_GD_BM 128
 #define ACE_GD_BN 64
 #define ACE_GD_PAD 4
-#define ACE_GD_THREADS 256
+#define ACE_GD_THREADS 512
 
 /* BK 按元素宽度选择：FLOAT16/FLOAT32 的 LDS 占用不同（F32 是 2 倍） */
-template <typename T> struct ace_gd_cfg { static const int BK = 32; };
-template <> struct ace_gd_cfg<float> { static const int BK = 32; };
+template <typename T> struct ace_gd_cfg { static const int BK = 16; };
+template <> struct ace_gd_cfg<float> { static const int BK = 16; };
 #define ACE_GD_BK (ace_gd_cfg<T>::BK)
 #define ACE_GD_LK (ace_gd_cfg<T>::BK + ACE_GD_PAD)
+/* 每线程 4 行/4 列，行/列按 4 组均匀铺开（lane 间隔 = 组大小） */
+#define ACE_GD_ASTEP (ACE_GD_BM / 4)
+#define ACE_GD_BSTEP (ACE_GD_BN / 4)
 
 /* 4 个 T 的向量（FLOAT16 为 8 字节） */
 template <typename T>
@@ -187,10 +190,10 @@ __device__ __forceinline__ void ace_gemm_dense_body(
             ace_gd_v4<T> av[4], bv[4];
             #pragma unroll
             for (int i = 0; i < 4; i++)
-                av[i] = *(const ace_gd_v4<T>*)(as + i * 16 * LK + kk);
+                av[i] = *(const ace_gd_v4<T>*)(as + i * ACE_GD_ASTEP * LK + kk);
             #pragma unroll
             for (int j = 0; j < 4; j++)
-                bv[j] = *(const ace_gd_v4<T>*)(bs + j * 16 * LK + kk);
+                bv[j] = *(const ace_gd_v4<T>*)(bs + j * ACE_GD_BSTEP * LK + kk);
             #pragma unroll
             for (int i = 0; i < 4; i++)
                 #pragma unroll
@@ -205,11 +208,11 @@ __device__ __forceinline__ void ace_gemm_dense_body(
 
     #pragma unroll
     for (int i = 0; i < 4; i++) {
-        int gm = bm + ty + i * 16;
+        int gm = bm + ty + i * ACE_GD_ASTEP;
         if (gm >= M) continue;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            int gn = bn + tx + j * 16;
+            int gn = bn + tx + j * ACE_GD_BSTEP;
             if (gn < N) ace_gd_store<T>(&C[(size_t)gm * (size_t)N + gn], acc[i][j]);
         }
     }
@@ -281,10 +284,10 @@ __device__ __forceinline__ void ace_gemm_dense_split_body(
             ace_gd_v4<T> av[4], bv[4];
             #pragma unroll
             for (int i = 0; i < 4; i++)
-                av[i] = *(const ace_gd_v4<T>*)(as + i * 16 * LK + kk);
+                av[i] = *(const ace_gd_v4<T>*)(as + i * ACE_GD_ASTEP * LK + kk);
             #pragma unroll
             for (int j = 0; j < 4; j++)
-                bv[j] = *(const ace_gd_v4<T>*)(bs + j * 16 * LK + kk);
+                bv[j] = *(const ace_gd_v4<T>*)(bs + j * ACE_GD_BSTEP * LK + kk);
             #pragma unroll
             for (int i = 0; i < 4; i++)
                 #pragma unroll
@@ -299,11 +302,11 @@ __device__ __forceinline__ void ace_gemm_dense_split_body(
 
     #pragma unroll
     for (int i = 0; i < 4; i++) {
-        int gm = bm + ty + i * 16;
+        int gm = bm + ty + i * ACE_GD_ASTEP;
         if (gm >= M) continue;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            int gn = bn + tx + j * 16;
+            int gn = bn + tx + j * ACE_GD_BSTEP;
             if (gn < N) scratch[((size_t)ks * M + gm) * N + gn] = acc[i][j];
         }
     }
