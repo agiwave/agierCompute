@@ -39,7 +39,7 @@ __device__ __forceinline__ float ace_fa_dot2f(__half2 a, __half2 b, float c) {
 #endif
 
 #define ACE_FA_BQ 32
-#define ACE_FA_BK 32
+#define ACE_FA_BK 64
 #define ACE_FA_HW 4
 #define ACE_FA_R (ACE_FA_BQ * ACE_FA_HW)   /* 128 行 */
 #define ACE_FA_LQ 132                      /* Q/K 行距（half），8 字节对齐 */
@@ -359,7 +359,7 @@ __device__ __forceinline__ void ace_attention_flash_body(
             ps[r * ACE_FA_LP + tx] = __float2half(p0);
             ps[r * ACE_FA_LP + tx + 16] = __float2half(p1);
         }
-        __syncthreads();
+        /* ps 仅被写它的同一线程在 PV 中读取，无需跨线程同步。 */
 
         /* ---- PV：acc[i][j] += sum_kk P[r][kk] * V[kk][d] ---- */
         {
