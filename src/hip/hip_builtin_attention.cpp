@@ -67,6 +67,39 @@ builtin_attention_split_bf16(int M, int N, int H, int Hkv, int D, float scale,
                                          Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
 }
 
+/* ---- decode GQA 合并路径入口（v1.11.0）：gq 个 q head 共享一份 KV ----
+ * grid = (Hkv, nsplit)，一个 wave 一个 (m, h)，blockDim = M*gq*waveSize。 */
+
+extern "C" __global__ void __launch_bounds__(512)
+builtin_attention_gqa_f32(int M, int N, int H, int Hkv, int D, float scale,
+                          int causal, int winsz,
+                          const float* Q, const signed char* Kq, const signed char* Vq,
+                          const float* Ksc, const float* Vsc,
+                          float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<float>(M, N, H, Hkv, D, scale, causal, winsz,
+                                         Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+builtin_attention_gqa_f16(int M, int N, int H, int Hkv, int D, float scale,
+                          int causal, int winsz,
+                          const __half* Q, const signed char* Kq, const signed char* Vq,
+                          const float* Ksc, const float* Vsc,
+                          float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<__half>(M, N, H, Hkv, D, scale, causal, winsz,
+                                          Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+builtin_attention_gqa_bf16(int M, int N, int H, int Hkv, int D, float scale,
+                           int causal, int winsz,
+                           const ace_bf16_t* Q, const signed char* Kq, const signed char* Vq,
+                           const float* Ksc, const float* Vsc,
+                           float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<ace_bf16_t>(M, N, H, Hkv, D, scale, causal, winsz,
+                                              Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
 extern "C" __global__ void __launch_bounds__(128)
 builtin_attention_combine_f32(int M, int H, int D, int nsplit,
                               const float* scratch, float* O) {

@@ -307,6 +307,250 @@ __device__ __forceinline__ void ace_attention_split_body(
     }
 }
 
+/* ============================================================================
+ * decode GQA 合并快路径（v1.11.0）
+ *
+ * 动机：decode 时 M*H 很小，split 路径让每个 (m, h) 各读一遍同一份 KV，
+ * gq 个 q head 把 KV 读 gq 遍。实测（MI50，M=1 H=16 Hkv=4 D=128 N=2048）
+ * 0.123 ms，有效带宽只有 70 GB/s，而 KV 本身只有 2 MB。
+ *
+ * 结构：
+ *   - 一个 block = 一个 KV head × 一个 KV 分片；block 内一个 wave 负责一个
+ *     (m, h)。同一个 KV head 组的 gq 个 q head 共享 LDS 里的同一份 K/V tile，
+ *     DRAM 只读一遍。
+ *   - K/V tile（ACE_GQA_TK 个 token × D<=128 字节）用 int4 向量化搬进 LDS，
+ *     并且寄存器双缓冲：算 tile t 的同时把 tile t+1 的全局读发出去。
+ *   - 每个 wave 维护自己的在线 softmax，块内没有跨 wave 归约；结束时直接按
+ *     [split][m*H+h][D+2] 写部分状态，复用既有 combine 内核。
+ *   - host 端条件：gq >= 2、D <= 128、D % 16 == 0、blockDim 在 [128, 512]。
+ * ========================================================================== */
+
+#if defined(__HIP__) || defined(__HIPCC__)
+#  if defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+#    define ACE_GQA_NC 4
+#  else
+#    define ACE_GQA_NC 2
+#  endif
+#else
+#  define ACE_GQA_NC 4
+#endif
+#define ACE_GQA_TK 32      /* 每个 tile 的 token 数 */
+#define ACE_GQA_PAD 160    /* LDS 尾部余量：D<128 时按 lane+j*ws 取数会越过行尾 */
+
+/* 取一个 tile 的 K/V 到寄存器（每线程最多 2 个 int4），顺带取该 token 的
+ * K/V 量化缩放（只有 lid < TK 的线程参与）。寄存器里的值在下一轮 store 阶段
+ * 才写进 LDS，这样计算当前 tile 和读下一个 tile 可以重叠。 */
+__device__ __forceinline__ void ace_gqa_fetch_tile(
+    int4* kreg, int4* vreg, float* ksreg, float* vsreg,
+    int nv, int nthreads, int lid, int dv,
+    const signed char* Kq, const signed char* Vq,
+    const float* Ksc, const float* Vsc,
+    int kt0, int shi, int hk, int D, int Hkv) {
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        int i = lid + r * nthreads;
+        int4 zk;
+        zk.x = 0; zk.y = 0; zk.z = 0; zk.w = 0;
+        if (i < nv) {
+            int t = i / dv;
+            int n = kt0 + t;
+            if (n < shi && t < ACE_GQA_TK) {
+                size_t b = (size_t)n * Hkv + hk;
+                const int4* kp = (const int4*)(Kq + b * (size_t)D) + (i - t * dv);
+                const int4* vp = (const int4*)(Vq + b * (size_t)D) + (i - t * dv);
+                zk = *kp;
+                int4 zv = *vp;
+                vreg[r] = zv;
+            } else {
+                vreg[r] = zk;
+            }
+        } else {
+            vreg[r] = zk;
+        }
+        kreg[r] = zk;
+    }
+    if (lid < ACE_GQA_TK) {
+        int n = kt0 + lid;
+        if (n < shi) {
+            size_t b = (size_t)n * Hkv + hk;
+            *ksreg = Ksc[b];
+            *vsreg = Vsc[b];
+        } else {
+            *ksreg = 0.0f;
+            *vsreg = 0.0f;
+        }
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void ace_attention_gqa_decode_body(
+    int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+    const T* Q, const signed char* Kq, const signed char* Vq,
+    const float* Ksc, const float* Vsc, float* scratch, int nsplit) {
+    const int ws = ACE_ATT_WARP_SIZE();
+    const int lid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    const int wave = lid / ws;
+    const int lane = lid - wave * ws;
+
+    const int hk = (int)blockIdx.x;
+    const int split = (int)blockIdx.y;
+    const int gq = H / Hkv;
+    const int m = wave / gq;
+    const int h = hk * gq + (wave - m * gq);
+
+    /* 本 wave 自己那一行的可见区间（M>1 时各行不同） */
+    int rlo = 0, rhi = N;
+    {
+        int cur = N - M + m;
+        if (causal && rhi > cur + 1) rhi = cur + 1;
+        if (winsz > 0) {
+            int wl = cur - winsz + 1;
+            if (wl > rlo) rlo = wl;
+        }
+        if (rlo < 0) rlo = 0;
+        if (rhi < rlo) rhi = rlo;
+    }
+    /* 整个 block 覆盖的区间：各行 lo 取最小、hi 取最大 */
+    int lo_min = 0, hi_max = N;
+    {
+        int cur0 = N - M;
+        int cur1 = N - 1;
+        if (winsz > 0) {
+            lo_min = cur0 - winsz + 1;
+            if (lo_min < 0) lo_min = 0;
+        }
+        if (causal && cur1 + 1 < hi_max) hi_max = cur1 + 1;
+        if (hi_max < lo_min) hi_max = lo_min;
+    }
+
+    int len = hi_max - lo_min;
+    int chunk = (len > 0) ? ((len + nsplit - 1) / nsplit) : 0;
+    int slo = lo_min + split * chunk;
+    int shi = slo + chunk;
+    if (slo > hi_max) slo = hi_max;
+    if (shi > hi_max) shi = hi_max;
+    if (shi < slo) shi = slo;
+
+    __shared__ __align__(16) signed char sh_k[ACE_GQA_TK * 128 + ACE_GQA_PAD];
+    __shared__ __align__(16) signed char sh_v[ACE_GQA_TK * 128 + ACE_GQA_PAD];
+    __shared__ float sh_ks[ACE_GQA_TK];
+    __shared__ float sh_vs[ACE_GQA_TK];
+
+    const int dv = D / 16;
+    const int nv = ACE_GQA_TK * dv;
+
+    int qbase = (m * H + h) * D;
+    float qv[ACE_GQA_NC];
+    #pragma unroll
+    for (int j = 0; j < ACE_GQA_NC; j++) {
+        int d = lane + j * ws;
+        qv[j] = (d < D) ? ace_to_f32(Q[qbase + d]) : 0.0f;
+    }
+
+    float mx = -3.402823466e+38f;
+    float den = 0.0f;
+    float acc[ACE_GQA_NC];
+    #pragma unroll
+    for (int j = 0; j < ACE_GQA_NC; j++) acc[j] = 0.0f;
+
+    int ntiles = (shi > slo) ? ((shi - slo + ACE_GQA_TK - 1) / ACE_GQA_TK) : 0;
+    int4 kreg[2], vreg[2];
+    float ksreg = 0.0f, vsreg = 0.0f;
+
+    if (ntiles > 0) {
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            kreg[r].x = 0; kreg[r].y = 0; kreg[r].z = 0; kreg[r].w = 0;
+            vreg[r] = kreg[r];
+        }
+        ace_gqa_fetch_tile(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
+                           Kq, Vq, Ksc, Vsc, slo, shi, hk, D, Hkv);
+    }
+
+    for (int ti = 0; ti < ntiles; ti++) {
+        int kt0 = slo + ti * ACE_GQA_TK;
+        int ntok = shi - kt0;
+        if (ntok > ACE_GQA_TK) ntok = ACE_GQA_TK;
+
+        /* ---- 寄存器 → LDS ---- */
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            int i = lid + r * nthreads;
+            if (i < nv) ((int4*)sh_k)[i] = kreg[r];
+            if (i < nv) ((int4*)sh_v)[i] = vreg[r];
+        }
+        if (lid < ACE_GQA_TK && lid < ntok) {
+            sh_ks[lid] = ksreg;
+            sh_vs[lid] = vsreg;
+        }
+        __syncthreads();
+
+        /* ---- 发出下一个 tile 的全局读（与下面的计算重叠） ---- */
+        if (ti + 1 < ntiles) {
+            ace_gqa_fetch_tile(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
+                               Kq, Vq, Ksc, Vsc, kt0 + ACE_GQA_TK, shi, hk, D, Hkv);
+        }
+
+        /* ---- 计算本 tile：4 个 token 一组做点积 + 波内归约 ---- */
+        #pragma unroll
+        for (int t0 = 0; t0 < ACE_GQA_TK; t0 += 4) {
+            float sc[4];
+            float qk[4][ACE_GQA_NC];
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int tt = t0 + u;
+                float ks = (tt < ntok) ? sh_ks[tt] : 0.0f;
+                sc[u] = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < ACE_GQA_NC; j++) qk[u][j] = qv[j] * ks;
+                if (tt < ntok) {
+                    const signed char* kp = sh_k + tt * D;
+                    #pragma unroll
+                    for (int j = 0; j < ACE_GQA_NC; j++)
+                        sc[u] += qk[u][j] * (float)kp[lane + j * ws];
+                }
+            }
+            for (int off = ws >> 1; off > 0; off >>= 1) {
+                #pragma unroll
+                for (int u = 0; u < 4; u++) sc[u] += ACE_ATT_SHFL_XOR(sc[u], off);
+            }
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int tt = t0 + u;
+                int n = kt0 + tt;
+                if (tt >= ntok || n < rlo || n >= rhi) continue;
+                float score = sc[u] * scale;
+                int up = (score > mx);
+                float nmx = up ? score : mx;
+                float alpha = up ? expf(mx - nmx) : 1.0f;
+                float p = up ? 1.0f : expf(score - nmx);
+                den = den * alpha + p;
+                float pv = p * sh_vs[tt];
+                const signed char* vp = sh_v + tt * D;
+                #pragma unroll
+                for (int j = 0; j < ACE_GQA_NC; j++)
+                    acc[j] = acc[j] * alpha + pv * (float)vp[lane + j * ws];
+                mx = nmx;
+            }
+        }
+        __syncthreads();   /* 本 tile 读完 LDS，下一轮才能覆盖 */
+    }
+
+    /* ---- 写部分在线 softmax 状态到 scratch[split][m*H+h][D+2] ---- */
+    size_t sb = ((size_t)split * (size_t)(M * H) + (size_t)(m * H + h)) *
+                (size_t)(D + 2);
+    #pragma unroll
+    for (int j = 0; j < ACE_GQA_NC; j++) {
+        int d = lane + j * ws;
+        if (d < D) scratch[sb + d] = acc[j];
+    }
+    if (lane == 0) {
+        scratch[sb + D] = mx;
+        scratch[sb + D + 1] = den;
+    }
+}
+
 template <typename T>
 __device__ __forceinline__ void ace_attention_combine_body(
     int M, int H, int D, int nsplit, const float* scratch, T* O) {
@@ -317,25 +561,51 @@ __device__ __forceinline__ void ace_attention_combine_body(
     if (lid >= D) return;
 
     size_t stride = (size_t)(D + 2);
-    size_t base = (size_t)bid * stride;
+    size_t span = (size_t)(M * H) * stride;
+    const float* base = scratch + (size_t)bid * stride;
 
+    /* v1.11.0：把 nsplit 次状态读取改成 4 个一组、去掉分支，让组内 3 次
+     * 读（mx/den/acc）互相独立、可以流水。原写法先串行求 gmax、再串行
+     * 带 continue 累加，每次都要等一次完整 DRAM 延迟；而 combine 只有
+     * M*H 个 block（decode 时 16 个），在 60 CU 上几乎没有并行度可用，
+     * 实测这一核单独就要 15 us，比 gqa 主体还贵。
+     * 语义不变：空分片的 mx 保持初值 -FLT_MAX（对 gmax 无影响）、den=0，
+     * 下面用 (den>0) 布尔量把权重置 0，与原来的提前 continue 一致。 */
+    const int UN = 4;
     float gmax = -3.402823466e+38f;
-    for (int s = 0; s < nsplit; s++) {
-        size_t sb = (size_t)s * (size_t)(M * H) * stride + base;
-        float mx = scratch[sb + D];
-        float den = scratch[sb + D + 1];
-        if (den > 0.0f && mx > gmax) gmax = mx;
+    for (int s0 = 0; s0 < nsplit; s0 += UN) {
+        float mx[UN];
+        #pragma unroll
+        for (int u = 0; u < UN; u++) {
+            int s = s0 + u;
+            if (s >= nsplit) s = nsplit - 1;      /* 尾部重复读最后一个分片 */
+            mx[u] = base[(size_t)s * span + D];
+        }
+        #pragma unroll
+        for (int u = 0; u < UN; u++) {
+            if (s0 + u < nsplit && mx[u] > gmax) gmax = mx[u];
+        }
     }
     float gden = 0.0f;
     float gacc = 0.0f;
-    for (int s = 0; s < nsplit; s++) {
-        size_t sb = (size_t)s * (size_t)(M * H) * stride + base;
-        float mx = scratch[sb + D];
-        float den = scratch[sb + D + 1];
-        if (den <= 0.0f) continue;
-        float wgt = expf(mx - gmax);
-        gden += den * wgt;
-        gacc += scratch[sb + lid] * wgt;
+    for (int s0 = 0; s0 < nsplit; s0 += UN) {
+        float mx[UN], dn[UN], av[UN];
+        #pragma unroll
+        for (int u = 0; u < UN; u++) {
+            int s = s0 + u;
+            if (s >= nsplit) s = nsplit - 1;
+            const float* p = base + (size_t)s * span;
+            mx[u] = p[D];
+            dn[u] = p[D + 1];
+            av[u] = p[lid];
+        }
+        #pragma unroll
+        for (int u = 0; u < UN; u++) {
+            int ok = (s0 + u < nsplit) && (dn[u] > 0.0f);
+            float wgt = ok ? expf(mx[u] - gmax) : 0.0f;
+            gden += dn[u] * wgt;
+            gacc += av[u] * wgt;
+        }
     }
     float inv = (gden > 0.0f) ? (1.0f / gden) : 0.0f;
     ace_store_f32(&O[(size_t)bid * (size_t)D + (size_t)lid], gacc * inv);

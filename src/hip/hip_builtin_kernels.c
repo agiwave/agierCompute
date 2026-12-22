@@ -459,6 +459,7 @@ typedef struct {
     hipFunction_t split[3];
     hipFunction_t combine[3];
     hipFunction_t flash[3];
+    hipFunction_t gqa[3];     /* v1.11.0：decode GQA 合并（gq 个 q head 共享 KV） */
     void* scratch;
     size_t scratch_bytes;
     /* prefill 的 GEMM 式路径 */
@@ -507,6 +508,9 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->flash[0], e->module, "builtin_attention_flash_f32");
     hipModuleGetFunction(&e->flash[1], e->module, "builtin_attention_flash_f16");
     hipModuleGetFunction(&e->flash[2], e->module, "builtin_attention_flash_bf16");
+    hipModuleGetFunction(&e->gqa[0], e->module, "builtin_attention_gqa_f32");
+    hipModuleGetFunction(&e->gqa[1], e->module, "builtin_attention_gqa_f16");
+    hipModuleGetFunction(&e->gqa[2], e->module, "builtin_attention_gqa_bf16");
     hipModuleGetFunction(&e->cvtq, e->module, "builtin_attn_cvtq_f16");
     hipModuleGetFunction(&e->deqk, e->module, "builtin_attn_deqk_f16");
     hipModuleGetFunction(&e->deqv, e->module, "builtin_attn_deqv_f16");
@@ -546,6 +550,21 @@ static int hip_attn_split_count(int M, int N, int H) {
     return ns;
 }
 
+/* v1.11.0 decode GQA 合并路径的分片数：wave 总数 = Hkv * nsplit * gq，
+ * 目标约 8 wave/CU（MI50 60 CU -> 480 wave）够掩盖访存延迟；同时每片
+ * 至少留 2 个 32-token 的 tile，避免 prologue 的未掩盖读占比过高。
+ * len 是整个 block 真正可见的 KV 长度（window 形状下远小于 N）。 */
+static int hip_attn_gqa_split(int len, int Hkv, int gq) {
+    if (len <= 0) return 1;
+    int want = 480 / (Hkv * gq);
+    if (want < 1) want = 1;
+    int cap = len / 64;
+    if (cap < 1) cap = 1;
+    int ns = (want < cap) ? want : cap;
+    if (ns > 32) ns = 32;
+    return ns;
+}
+
 ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
                                          void** args, int* sizes, int nargs,
@@ -570,6 +589,82 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     hip_static_attn_t* e = (slot >= 0) ? hip_static_attn_entry(dev, d) : NULL;
     if (e && e->fn[slot]) {
         hipStream_t s = stream ? (hipStream_t)stream : 0;
+        /* ---- decode GQA 合并快路径（v1.11.0）----
+         * M*H 很小时老的 split 路径让 gq 个 q head 各读一遍同一份 KV；
+         * 这里改成 block = (KV head, KV 分片)，block 内一个 wave 一个 (m, h)，
+         * 同组 q head 共享 LDS 里的 K/V tile，DRAM 只读一遍。
+         * ACE_ATTN_GQA=0 可回退。 */
+        const char* gqe = getenv("ACE_ATTN_GQA");
+        int gq_on = !(gqe && gqe[0] == '0');
+        int gq = (H % Hkv == 0) ? (H / Hkv) : 1;
+        int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+        long bdim = (long)(M * gq) * (long)ws;
+        if (gq_on && e->gqa[slot] && gq >= 2 && D <= 128 && (D % 16) == 0 &&
+            bdim >= 128 && bdim <= 512) {
+            void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
+            void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
+            void* pVq = (hip_buffer_t*)args[10] ? ((hip_buffer_t*)args[10])->ptr : NULL;
+            void* pKs = (hip_buffer_t*)args[11] ? ((hip_buffer_t*)args[11])->ptr : NULL;
+            void* pVs = (hip_buffer_t*)args[12] ? ((hip_buffer_t*)args[12])->ptr : NULL;
+            void* pO = (hip_buffer_t*)args[13] ? ((hip_buffer_t*)args[13])->ptr : NULL;
+            float sc = *(const float*)args[5];
+            int kcausal = *(const int*)args[6];
+            int kwinsz = *(const int*)args[7];
+            const char* nse = getenv("ACE_ATTN_GQA_NS");
+            /* block 内真正可见的 KV 长度（window 形状下远小于 N） */
+            int vis_len;
+            {
+                int cur0 = N - M;
+                int cur1 = N - 1;
+                int lo0 = 0;
+                int hi1 = N;
+                if (kwinsz > 0) {
+                    lo0 = cur0 - kwinsz + 1;
+                    if (lo0 < 0) lo0 = 0;
+                }
+                if (kcausal && cur1 + 1 < hi1) hi1 = cur1 + 1;
+                vis_len = (hi1 > lo0) ? (hi1 - lo0) : 0;
+            }
+            int nsplit = nse ? atoi(nse) : hip_attn_gqa_split(vis_len, Hkv, gq);
+            if (nsplit < 1) nsplit = 1;
+            if (nsplit > 32) nsplit = 32;
+            size_t need = (size_t)nsplit * (size_t)M * (size_t)H *
+                          (size_t)(D + 2) * sizeof(float);
+            if (pQ && pKq && pVq && pKs && pVs && pO) {
+                if (e->scratch_bytes < need) {
+                    if (e->scratch) hipFree(e->scratch);
+                    e->scratch = NULL;
+                    e->scratch_bytes = 0;
+                    if (hipMalloc(&e->scratch, need) == hipSuccess)
+                        e->scratch_bytes = need;
+                }
+                if (e->scratch) {
+                    int fM = M, fN = N, fH = H, fHkv = Hkv, fD = D;
+                    void* pScr = e->scratch;
+                    int fns = nsplit;
+                    void* fargs[15] = {&fM, &fN, &fH, &fHkv, &fD, &sc,
+                                       &kcausal, &kwinsz, &pQ, &pKq, &pVq,
+                                       &pKs, &pVs, &pScr, &fns};
+                    hipError_t r = hipModuleLaunchKernel(e->gqa[slot],
+                        (unsigned)Hkv, (unsigned)nsplit, 1, (unsigned)bdim, 1, 1,
+                        0, s, fargs, NULL);
+                    if (r == hipSuccess) {
+                        int cM = M, cH = H, cD = D, cns = nsplit;
+                        void* cargs[6] = {&cM, &cH, &cD, &cns, &pScr, &pO};
+                        r = hipModuleLaunchKernel(e->combine[slot],
+                            (unsigned)(M * H), 1, 1, 128, 1, 1, 0, s, cargs, NULL);
+                    }
+                    if (r != hipSuccess) {
+                        printf("[HIP] static builtin attention gqa launch failed: %s\n",
+                               hipGetErrorString(r));
+                        return ACE_ERROR_LAUNCH;
+                    }
+                    if (stream) return ACE_OK;
+                    return hipDeviceSynchronize() == hipSuccess ? ACE_OK
+                                                                : ACE_ERROR_LAUNCH;
+                }
+            }
+        }
         /* ---- 融合式（flash）路径：ACE_ATTN_FLASH=1 开启，默认关闭 ----
          * 一个 block 负责 32 token × 最多 4 个 q head × 1 个 KV head，KV 分片
          * 写部分状态，末尾用现成 combine 合并。条件：D<=128 / M>=16。 */
