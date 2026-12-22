@@ -52,7 +52,13 @@ __device__ __forceinline__ float ace_f16bits_to_f32(unsigned short u) {
 }
 
 __device__ __forceinline__ float ace_bf16bits_to_f32(unsigned short u) {
-    return __uint_as_float(((unsigned int)u) << 16);
+    /* v1.13.0：改走编译器内建转换。原先的 uint_as_float(u << 16) 在 gfx906 上
+     * 展开成逐元素移位/掩码序列，batch GEMV（M=8, Q4_K, N=K=4096）实测
+     * 166 us，而内建转换 119 us（f16/f32 同为 118 us）；bf16 与 fp16 位宽不同，
+     * 编译器能把内建转换两两打包。语义完全一致（bf16 -> f32 无损）。 */
+    ace_bf16_t v;
+    __builtin_memcpy(&v, &u, 2);
+    return __bfloat162float(v);
 }
 
 /* ---- 字节/半精度读取（与 DSL 的 _acegByteAt / _acegHalfAt 一致） ---- */
@@ -866,13 +872,14 @@ __device__ __forceinline__ void ace_gemv_quant_batch_lds_body(const T* x, const 
         for (int kb = 0; kb < K; kb += SLAB) {
             int ns = (K - kb < SLAB) ? (K - kb) : SLAB;
             __syncthreads();
-            int nvec = (M * ns) >> 3;
+            /* 装载 MPAD 行（M<MPAD 时多出的行填最后一行，省掉计算期的行号钳位） */
+            int nvec = (MPAD * ns) >> 3;
             for (int i = lid; i < nvec; i += nthreads) {
-                int m = (i << 3) / ns;
-                int k = (i << 3) - m * ns;
+                int mr = (i << 3) / ns;
+                int k = (i << 3) - mr * ns;
                 float xv[8];
-                AceXLoader<T>::load(x + (size_t)m * K + kb + k, 0, xv);
-                float4* dst = (float4*)(xs + m * SLAB + k);
+                AceXLoader<T>::load(x + (size_t)((mr < M) ? mr : (M - 1)) * K + kb + k, 0, xv);
+                float4* dst = (float4*)(xs + mr * SLAB + k);
                 dst[0] = make_float4(xv[0], xv[1], xv[2], xv[3]);
                 dst[1] = make_float4(xv[4], xv[5], xv[6], xv[7]);
             }
@@ -885,10 +892,9 @@ __device__ __forceinline__ void ace_gemv_quant_batch_lds_body(const T* x, const 
                     int rr = (rbase + r < N) ? (rbase + r) : rbase;
                     ace_gemv_row_weights<FMT>(wq, rr, N, K, kb + k0, wv[r]);
                 }
+                const float4* px = (const float4*)(xs + k0);
                 #pragma unroll
                 for (int m = 0; m < MPAD; m++) {
-                    /* m >= M 时读最后一行（合法地址），结果丢弃 */
-                    const float4* px = (const float4*)(xs + ((m < M) ? m : (M - 1)) * SLAB + k0);
                     float4 a0 = px[0];
                     float4 a1 = px[1];
                     #pragma unroll
@@ -898,8 +904,131 @@ __device__ __forceinline__ void ace_gemv_quant_batch_lds_body(const T* x, const 
                                   a1.z * wv[r][6] + a1.w * wv[r][7];
                         acc[r][m] += d;
                     }
+                    px += SLAB / 4;   /* 下一行激活：尾地址算术，避免每行的乘法+钳位 */
                 }
             }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (rbase + r < N) {
+                #pragma unroll
+                for (int m = 0; m < MPAD; m++) {
+                    if (m < M) {
+                        float v = acc[r][m];
+                        for (int off = ws >> 1; off > 0; off >>= 1) v += ACE_SHDN(v, off);
+                        if (lane == 0) ace_store_f32(&y[(size_t)m * N + rbase + r], v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ---- v1.13.0：Q4_K 专用 batch 快路径（布局量提到 K 循环外 + 无分支取缩放） ----
+ *
+ * v1.12.0 的通用 LDS 分块路径每个 8 元素块都要重算 super-block 基址、b/kk/j
+ * 与 q 偏移，并对 j<4 / j>=4 走两条缩放取法。rocprofv3（SQ_INSTS_VALU）实测
+ * MI50 M=8 每个 8 元素块 422 条指令里只有 128 条是真正的 FMA（3.3 条/MAC）。
+ * 这里把每个 (lane, 输出行) 的 super-block 基址与 j/g/l0/p0 在 K 循环外算一次，
+ * 块内只剩“基址 + 常量偏移”的 16B/8B 两次读取，缩放用 cndmask 合成而非分支。
+ *
+ * 几何：SLAB = 8*waveSize（wave64 为 512），每个 lane 在每片内正好处理一个
+ * 8 元素块，因此 compute 段没有内层循环。 */
+template <typename T, int MPAD, int R>
+__device__ __forceinline__ void ace_gemv_q4k_batch_lds_body(const T* x, const unsigned int* wq,
+                                                            T* y, int N, int K, int M, float* xs) {
+    const int SLAB = 8 * (int)warpSize;
+    int ws = (int)warpSize;
+    int lid = (int)threadIdx.x;
+    int nthreads = (int)blockDim.x;
+    int lane = lid % ws;
+    int wid = lid / ws;
+    int nwarps = nthreads / ws;
+    int rows_per_block = nwarps * R;
+    int ntiles = (N + rows_per_block - 1) / rows_per_block;
+    int nb = (K + 255) >> 8;
+    /* 每个 lane 在 super-block 内的固定布局（与 K 循环无关） */
+    int kk = (lane << 3) & 255;
+    int jj = kk >> 5;
+    int pp0 = (jj & 1) ? 4 : 0;
+    int qoff = 4 + 8 * (kk >> 6) + ((kk & 31) >> 2);
+    int sbidx = (lane << 3) >> 8;
+    int sbstep = (SLAB >> 8) * 36;
+    for (int tile = (int)blockIdx.x; tile < ntiles; tile += (int)gridDim.x) {
+        int rbase = tile * rows_per_block + wid * R;
+        if (rbase >= N) rbase = N - 1;
+        const unsigned int* sbp[R];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            int rr = (rbase + r < N) ? (rbase + r) : rbase;
+            sbp[r] = wq + ((size_t)rr * (size_t)nb + sbidx) * 36;
+        }
+        float acc[R][MPAD];
+        #pragma unroll
+        for (int r = 0; r < R; r++)
+            #pragma unroll
+            for (int m = 0; m < MPAD; m++) acc[r][m] = 0.0f;
+        for (int kb = 0; kb < K; kb += SLAB) {
+            int ns = (K - kb < SLAB) ? (K - kb) : SLAB;
+            __syncthreads();
+            /* 装载 MPAD 行激活（M<MPAD 时多出的行填最后一行，计算期不再钳位） */
+            int nvec = (MPAD * ns) >> 3;
+            for (int i = lid; i < nvec; i += nthreads) {
+                int mr = (i << 3) / ns;
+                int k = (i << 3) - mr * ns;
+                float xv[8];
+                AceXLoader<T>::load(x + (size_t)((mr < M) ? mr : (M - 1)) * K + kb + k, 0, xv);
+                float4* dst = (float4*)(xs + mr * SLAB + k);
+                dst[0] = make_float4(xv[0], xv[1], xv[2], xv[3]);
+                dst[1] = make_float4(xv[4], xv[5], xv[6], xv[7]);
+            }
+            __syncthreads();
+            if ((lane << 3) < ns) {
+                /* 该 lane 的 8 元素块：R 行权重各一次 16B 头 + 8B 量化读取，
+                 * 解码结果在 MPAD 行激活间复用。 */
+                float wv[R][8];
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    uint4 hd = *(const uint4*)sbp[r];
+                    unsigned int dd = hd.x, s0 = hd.y, s1 = hd.z, s2 = hd.w;
+                    int jm = jj & 3;
+                    int sj = (int)((s2 >> (jm * 8)) & 255u);
+                    int scA = (int)((s0 >> (jm * 8)) & 63u);
+                    int mnA = (int)((s1 >> (jm * 8)) & 63u);
+                    int scB = (sj & 15) | (((int)((s0 >> (jm * 8)) & 255u) >> 6) << 4);
+                    int mnB = (sj >> 4) | (((int)((s1 >> (jm * 8)) & 255u) >> 6) << 4);
+                    float A = ace_f16bits_to_f32((unsigned short)(dd & 0xFFFFu)) *
+                              (float)((jj < 4) ? scA : scB);
+                    float C = -ace_f16bits_to_f32((unsigned short)(dd >> 16)) *
+                              (float)((jj < 4) ? mnA : mnB);
+                    uint2 w2 = *(const uint2*)(sbp[r] + qoff);
+                    wv[r][0] = A * (float)((w2.x >> (pp0 + 0)) & 15u) + C;
+                    wv[r][1] = A * (float)((w2.x >> (pp0 + 8)) & 15u) + C;
+                    wv[r][2] = A * (float)((w2.x >> (pp0 + 16)) & 15u) + C;
+                    wv[r][3] = A * (float)((w2.x >> (pp0 + 24)) & 15u) + C;
+                    wv[r][4] = A * (float)((w2.y >> (pp0 + 0)) & 15u) + C;
+                    wv[r][5] = A * (float)((w2.y >> (pp0 + 8)) & 15u) + C;
+                    wv[r][6] = A * (float)((w2.y >> (pp0 + 16)) & 15u) + C;
+                    wv[r][7] = A * (float)((w2.y >> (pp0 + 24)) & 15u) + C;
+                }
+                const float4* px = (const float4*)(xs + (lane << 3));
+                #pragma unroll
+                for (int m = 0; m < MPAD; m++) {
+                    float4 a0 = px[0];
+                    float4 a1 = px[1];
+                    #pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        acc[r][m] += a0.x * wv[r][0] + a0.y * wv[r][1] + a0.z * wv[r][2] +
+                                     a0.w * wv[r][3] + a1.x * wv[r][4] + a1.y * wv[r][5] +
+                                     a1.z * wv[r][6] + a1.w * wv[r][7];
+                    }
+                    px += SLAB / 4;
+                }
+            }
+            /* 所有 lane 一起前进到下一个 slab 的 super-block（循环外推进，
+             * 避免末片被掩掉的 lane 指针不同步） */
+            #pragma unroll
+            for (int r = 0; r < R; r++) sbp[r] += sbstep;
         }
         #pragma unroll
         for (int r = 0; r < R; r++) {
@@ -928,7 +1057,15 @@ __device__ __forceinline__ void ace_gemv_batch_lds(const T* x, const unsigned in
                                                    T* y, int N, int K, int M, int fmt,
                                                    float* xs) {
     switch (fmt) {
-        case 11: ace_gemv_batch_lds_fmt<T, AceFmtQ4K, MPAD>(x, wq, y, N, K, M, xs); break;
+        case 11:
+            /* MPAD<=4 用 Q4_K 专用快路径（布局量外提 + 无分支缩放，寄存器够用）；
+             * MPAD=8 时专用路径的 ~54 个活跃寄存器在 4 waves/SIMD 目标下退化成
+             * 大量 spill（实测 0.117 -> 0.344 ms），仍走通用 LDS 分块路径。 */
+            if (MPAD >= 8)
+                ace_gemv_batch_lds_fmt<T, AceFmtQ4K, MPAD>(x, wq, y, N, K, M, xs);
+            else
+                ace_gemv_q4k_batch_lds_body<T, MPAD, 2>(x, wq, y, N, K, M, xs);
+            break;
         case 14: ace_gemv_batch_lds_fmt<T, AceFmtQ5K, MPAD>(x, wq, y, N, K, M, xs); break;
         case 15: ace_gemv_batch_lds_fmt<T, AceFmtQ6K, MPAD>(x, wq, y, N, K, M, xs); break;
         default: break;
