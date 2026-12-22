@@ -229,6 +229,8 @@ ace_error_t ocl_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
  *    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc, T* O)
  * ---------------------------------------------------------------------------- */
 
+/* v1.16.0：acc 上界 256（原来只有 128），D=256（Qwen4 head_dim=256）
+ * 时不再写穿私有栈；D<=128 的行为与之前一致。 */
 static const char* OCL_BUILTIN_ATTENTION_SRC =
     "void builtin_attention(int M, int N, int H, int Hkv, int D, \n"
     "                       float scale, int causal, int winsz, \n"
@@ -240,10 +242,10 @@ static const char* OCL_BUILTIN_ATTENTION_SRC =
     "    int h = idx - m * H; \n"
     "    int gq = H / Hkv; \n"
     "    int hk = h / gq; \n"
-    "    float acc[128]; \n"
+    "    float acc[256]; \n"
     "    float mx = -1e30f; \n"
     "    float den = 0.0f; \n"
-    "    for (int d = 0; d < 128; d++) acc[d] = 0.0f; \n"
+    "    for (int d = 0; d < 256; d++) acc[d] = 0.0f; \n"
     "    int qbase = idx * D; \n"
     "    int cur = N - M + m; \n"
     "    int lo = 0; \n"

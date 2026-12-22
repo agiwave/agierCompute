@@ -379,6 +379,7 @@ int main(int argc, char** argv) {
         bench_attention(dev, dn, 1, 4096, 16, 2, 128, 50);
         bench_attention(dev, dn, 1, 4096, 16, 2, 256, 5);
         bench_attention(dev, dn, 128, 4096, 16, 2, 128, 10);
+        bench_attention(dev, dn, 128, 4096, 16, 2, 256, 5);
 
         ace_device_release(dev);
     }

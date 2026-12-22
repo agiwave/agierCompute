@@ -410,6 +410,8 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
  *    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc, T* O)
  * ---------------------------------------------------------------------------- */
 
+/* v1.16.0：acc 上界 256（原来只有 128），D=256（Qwen4 head_dim=256）
+ * 时不再写穿私有栈；D<=128 的行为与之前一致。 */
 static const char* HIP_BUILTIN_ATTENTION_SRC =
     "void builtin_attention(int M, int N, int H, int Hkv, int D, \n"
     "                       float scale, int causal, int winsz, \n"
@@ -421,10 +423,10 @@ static const char* HIP_BUILTIN_ATTENTION_SRC =
     "    int h = idx - m * H; \n"
     "    int gq = H / Hkv; \n"
     "    int hk = h / gq; \n"
-    "    float acc[128]; \n"
+    "    float acc[256]; \n"
     "    float mx = -1e30f; \n"
     "    float den = 0.0f; \n"
-    "    for (int d = 0; d < 128; d++) acc[d] = 0.0f; \n"
+    "    for (int d = 0; d < 256; d++) acc[d] = 0.0f; \n"
     "    int qbase = idx * D; \n"
     "    int cur = N - M + m; \n"
     "    int lo = 0; \n"
@@ -763,17 +765,21 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                 }
             }
         }
-        /* ---- prefill 走 GEMM 式路径（f16 / D<=128 / M>=16）----
+        /* ---- prefill 走 GEMM 式路径（f16 / D<=256 / M>=16）----
          * S = Q*K^T（稠密 GEMM f32）→ softmax（含 causal 掩码）→ O = P*V（f16 GEMM）。
          * 相比逐 token 的 wave 内 shuffle 归约：8 个 q head 共享的 KV 只读一次，
-         * 且直接用上稠密 GEMM 的 9~12 TFLOPS。 */
+         * 且直接用上稠密 GEMM 的 9~12 TFLOPS。
+         * v1.16.0：D 上限从 128 放宽到 256。这套分解里只有稠密 GEMM 关心 head_dim
+         * （它就是 K 维，K 方向按 32 分块，任意值都成立）；cvtq/deqk/deqv/softmax/
+         * unpack 都是按 D 元素寻址的，与 D 无关。MI50 实测 prefill
+         * M=128 N=4096 H=16 Hkv=2 D=256：28.0 -> 1.37 ms（6.3 TFLOPS）。 */
         const char* leg = getenv("ACE_ATTN_LEGACY");
         int wide = (slot == 0 || slot == 2);   /* f32 / bf16：全 float 变体 */
         int have_gemm = (slot == 1)
                             ? (e->cvtq && e->deqk && e->deqv && e->softmax && e->unpack)
                             : (wide && e->cvtq_w[slot == 2 ? 1 : 0] && e->deqk &&
                                e->deqv_f && e->softmax_f && e->unpack_w[slot == 2 ? 1 : 0]);
-        if (slot >= 0 && have_gemm && D <= 128 && M >= 16 &&
+        if (slot >= 0 && have_gemm && D <= 256 && M >= 16 &&
             !(leg && leg[0] == '1')) {
             void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
             void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
@@ -876,7 +882,7 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                         } else if (!fused_prep) {
                         hipModuleLaunchKernel(fq, (unsigned)g1, 1, 1, 256, 1, 1,
                                               0, hs, cq, NULL);
-                        hipModuleLaunchKernel(e->deqk, (unsigned)g2, 1, 1, 256, 1, 1,
+                        hipModuleLaunchKernel(fk, (unsigned)g2, 1, 1, 256, 1, 1,
                                               0, hs, ck, NULL);
                         hipModuleLaunchKernel(fv, (unsigned)g2, 1, 1, 256, 1, 1,
                                               0, hs, cv, NULL);
@@ -886,6 +892,9 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                         /* 一个 KV head 的 gq 个 q head 合成一次 GEMM：A 的行按
                          * [head][token] 依次排列（Qf 的布局本来就是 h*M+m），
                          * B 是同一个 K/V，所以 M 方向 4 倍、块数 4 倍。 */
+                        /* v1.16.0：A/B 的元素宽度随变体变化（s16 是 half，其他是
+                         * float），偏移必须按字节算，否则 hk/h>0 时指到错误位置。 */
+                        size_t ab_esz = (s16 && slot == 1) ? 2u : 4u;
                         for (int hk = 0; hk < Hkv && ok; hk++) {
                             int h = hk * (int)gq;
                             /* dense_gemm_launch 要的是 hip_buffer_t*，不是裸指针 */
@@ -896,8 +905,8 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                             memset(&pb, 0, sizeof(pb));
                             memset(&vb, 0, sizeof(vb));
                             memset(&ob, 0, sizeof(ob));
-                            qb.ptr = Qf + (size_t)h * M * D;
-                            kb.ptr = Kf + (size_t)hk * N * D;
+                            qb.ptr = (char*)Qf + (size_t)h * M * D * ab_esz;
+                            kb.ptr = (char*)Kf + (size_t)hk * N * D * ab_esz;
                             sb.ptr = Sf;
                             pb.ptr = pP;
                             vb.ptr = (char*)pV + (size_t)hk * N * D * (wide ? 4 : 2);
@@ -911,9 +920,16 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                 ok = 0;
                                 break;
                             }
-                            void* sa[7] = {&Po, &Sarg, &aM2, &aN, &sc, &kcausal, &kwinsz};
-                            hipModuleLaunchKernel(fs, (unsigned)aM2, 1, 1, 256,
-                                                  1, 1, 0, hs, sa, NULL);
+                            void* sa[8] = {&Po, &Sarg, &aM2, &aN, &aM, &sc,
+                                           &kcausal, &kwinsz};
+                            hipError_t rs = hipModuleLaunchKernel(fs, (unsigned)aM2, 1, 1,
+                                                                  256, 1, 1, 0, hs, sa, NULL);
+                            if (rs != hipSuccess) {
+                                printf("[HIP] attn softmax launch failed: %s\n",
+                                       hipGetErrorString(rs));
+                                ok = 0;
+                                break;
+                            }
                             (void)op;
                             if (hip_builtin_dense_gemm_launch(dev, pv_dt,
                                                               aM2, D, N, 0, &pb, &vb,
@@ -923,7 +939,9 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                             }
                         }
                         if (ok) {
-                            void* ua[4] = {&pO, &pOscr, &aM, &aH};
+                            /* v1.16.0：unpack 的 ABI 是 (O, Oh, M, H, D)，原来漏了 D，
+                             * 第 5 个实参读到的是栈上残留，D 越大错得越明显。 */
+                            void* ua[5] = {&pO, &pOscr, &aM, &aH, &aD};
                             hipModuleLaunchKernel(fu, (unsigned)g3, 1, 1, 256,
                                                   1, 1, 0, hs, ua, NULL);
                             if (own_stream) hipStreamSynchronize(e->st);

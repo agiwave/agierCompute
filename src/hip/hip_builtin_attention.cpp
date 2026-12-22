@@ -296,21 +296,22 @@ builtin_attn_deqv_f16(__half* Vh, const signed char* Vq, const float* Vsc,
                           Vsc[(size_t)n * Hkv + hk]);
 }
 
-/* 行 softmax + causal/window 掩码：S[M,N] float → P[M,N] half */
+/* 行 softmax + causal/window 掩码：S[M,N] float → P[M,N] half
+ * v1.16.0：新增 M0 参数（每个 q head 的 token 行数）。调用方把 gq 个 q head
+ * 的行拼成一次 GEMM（总行数 R = gq*M0），行 r 的 token 下标是 r % M0；
+ * 掩码的绝对位置 cur = N - M0 + (r % M0)。原先用总行数当 M0，只要 gq>1
+ * 或 M0 != N，causal 掩码就算错（M0>N/gq 时整行被掩掉、输出全 0）。 */
 extern "C" __global__ void __launch_bounds__(256)
-builtin_attn_softmax(__half* P, const float* S, int M, int N,
+builtin_attn_softmax(__half* P, const float* S, int R, int N, int M0,
                      float scale, int causal, int winsz) {
     __shared__ float cache[4096];
     const int use_cache = (N <= 4096);
-    /* M = 一个 KV head 组的行数（gq*M），grid = M；行 r 属于第 r/M0 个 head、
-     * 第 r%M0 个 token。这里传入的 M 是总行数，M0 由调用方通过 winsz 之外无法
-     * 区分，所以调用方按组传 M2，并用 row = blockIdx.x 直接索引。 */
     __shared__ float red[256];
     int r = (int)blockIdx.x;
-    int m = r % (M > 0 ? M : 1);
-    if (r >= M) return;
+    if (r >= R) return;
+    int m = r % (M0 > 0 ? M0 : 1);
     int tid = (int)threadIdx.x;
-    int cur = N - M + m;
+    int cur = N - M0 + m;
     int hi = (causal != 0 && cur + 1 < N) ? (cur + 1) : N;
     int lo = 0;
     if (winsz > 0) {
@@ -381,16 +382,16 @@ __device__ __forceinline__ void attn_cvtq_tpl(float* Qf, const TIN* Q, int M, in
 }
 
 template <typename TOUT>
-__device__ __forceinline__ void attn_softmax_tpl(TOUT* P, const float* S, int M, int N,
+__device__ __forceinline__ void attn_softmax_tpl(TOUT* P, const float* S, int R, int N, int M0,
                                                  float scale, int causal, int winsz) {
     __shared__ float red[256];
     __shared__ float cache[4096];
     const int use_cache = (N <= 4096);
     int r = (int)blockIdx.x;
-    if (r >= M) return;
-    int m = r % (M > 0 ? M : 1);
+    if (r >= R) return;
+    int m = r % (M0 > 0 ? M0 : 1);
     int tid = (int)threadIdx.x;
-    int cur = N - M + m;
+    int cur = N - M0 + m;
     int hi = (causal != 0 && cur + 1 < N) ? (cur + 1) : N;
     int lo = 0;
     if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
@@ -459,9 +460,9 @@ builtin_attn_deqv_f32(float* Vf, const signed char* Vq, const float* Vsc,
     Vf[id] = (float)Vq[((size_t)n * Hkv + hk) * D + d] * Vsc[(size_t)n * Hkv + hk];
 }
 extern "C" __global__ void __launch_bounds__(256)
-builtin_attn_softmax_f32(float* P, const float* S, int M, int N,
+builtin_attn_softmax_f32(float* P, const float* S, int R, int N, int M0,
                          float scale, int causal, int winsz) {
-    attn_softmax_tpl<float>(P, S, M, N, scale, causal, winsz);
+    attn_softmax_tpl<float>(P, S, R, N, M0, scale, causal, winsz);
 }
 extern "C" __global__ void __launch_bounds__(256)
 builtin_attn_unpack_f32(float* O, const float* Oh, int M, int H, int D) {
@@ -501,17 +502,17 @@ builtin_attn_deqk_h(__half* Kh, const signed char* Kq, const float* Ksc,
 
 /* S(half) → P(half)：行 softmax + causal/window 掩码 */
 extern "C" __global__ void __launch_bounds__(256)
-builtin_attn_softmax_h(__half* P, const __half* S, int M, int N,
+builtin_attn_softmax_h(__half* P, const __half* S, int R, int N, int M0,
                        float scale, int causal, int winsz) {
     __shared__ float red[256];
     /* N <= 4096 时把 exp 值缓存到 LDS，省掉第三遍的重复 expf（N 更大则重算）。 */
     __shared__ float cache[4096];
     const int use_cache = (N <= 4096);
     int r = (int)blockIdx.x;
-    if (r >= M) return;
-    int m = r % (M > 0 ? M : 1);
+    if (r >= R) return;
+    int m = r % (M0 > 0 ? M0 : 1);
     int tid = (int)threadIdx.x;
-    int cur = N - M + m;
+    int cur = N - M0 + m;
     int hi = (causal != 0 && cur + 1 < N) ? (cur + 1) : N;
     int lo = 0;
     if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }

@@ -1179,6 +1179,13 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
      * 线程，否则 128..D-1 维不会被写回（v1.11.0 修复）。 */
     rc = run_attention_gqa_i8(dev, cfg, 1, 512, 4, 2, 256, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
+    /* v1.16.0：prefill D=256（Qwen4 QSA head_dim）走 GEMM 式路径（稠密 GEMM 的
+     * K 维就是 head_dim，任意 D 都成立）。两条用例覆盖内置入口的两种写法，
+     * 不使用上面的 ACE_KERNEL 参考内核——它的 acc[] 上界是 128，D>128 会溢出。 */
+    rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 2, 256, 1, 0, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_gqa_i8(dev, cfg, 20, 36, 4, 4, 256, 0, 8, 2);
+    if (rc != ACE_TEST_PASS) return rc;
 
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */
     rc = run_rope(dev, cfg, 0);
