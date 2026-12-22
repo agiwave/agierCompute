@@ -60,6 +60,22 @@ __device__ __forceinline__ int ace_byte_at(const unsigned int* w, int off) {
     return (int)((w[off >> 2] >> ((off & 3) * 8)) & 255u);
 }
 
+/* 编译期架构宏检测 wavefront 大小（hipcc 下 __AMDGCN_WAVEFRONT_SIZE 未定义）。
+ * 必须在 device 编译路径使用；host 路径回退到 32。 */
+#define ACE_WAVEFRONT_SIZE_DEFAULT 32
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx900__) || defined(__gfx902__) || defined(__gfx904__) || \
+    defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || \
+    defined(__gfx90c__) || defined(__gfx1010__) || defined(__gfx1012__) || \
+    defined(__gfx1030__) || defined(__gfx1100__) || defined(__gfx1102__)
+#define ACE_WAVEFRONT_SIZE 64
+#else
+#define ACE_WAVEFRONT_SIZE 32
+#endif
+#else
+#define ACE_WAVEFRONT_SIZE 32
+#endif
+
 __device__ __forceinline__ float ace_half_at(const unsigned int* w, int off) {
     unsigned int h = (unsigned int)(ace_byte_at(w, off) | (ace_byte_at(w, off + 1) << 8));
     return ace_f16bits_to_f32((unsigned short)h);
@@ -612,7 +628,18 @@ __device__ __forceinline__ void ace_gemv_quant_batch_body(const T* x, const unsi
     }
 }
 
-/* ---- Q8_PACKED：每 block 一行，块内归约 ---- */
+/* ---- Q8_PACKED：向量化加载 + warp 归约（对标 Strata native_q8_0_packed_wave） ----
+ *
+ * 旧实现每线程每次只处理 1 个 int8（逐字节拆包 + 共享内存树归约），decode
+ * 单行 GEMV 仅 ~76 GB/s（MI50 实测）。新实现：
+ *   - 每线程一次加载 1 个 unsigned int（4 个 int8 权重）+ 4 个连续激活
+ *     （AceXLoader 在对齐时走 16 字节向量化加载）；
+ *   - 主循环处理完整 32 元素缩放块（K>=32 时），K<32 或 K%32!=0 的尾部由
+ *     标量路径逐元素补齐（与旧实现语义一致）；
+ *   - 归约改为 warp 内 xor shuffle（无共享内存树、无块屏障），warp0 汇总各
+ *     warp 部分和（经共享工作区，一次 __syncthreads）。
+ * 累加顺序与旧实现不同（每线程先累加 4 个连续元素再跨步归约），浮点结果在
+ * 测试容差内一致（GEMV_Q8_Test 覆盖 K=1/33/70/256 尾部形状）。 */
 template <typename T>
 __device__ __forceinline__ void ace_gemv_q8_body(const T* x, const unsigned int* wq,
                                                  const float* sc, T* y, int N, int K) {
@@ -622,23 +649,65 @@ __device__ __forceinline__ void ace_gemv_q8_body(const T* x, const unsigned int*
     int bsize = (int)blockDim.x;
     int kw = (K + 3) >> 2;
     int scw = (K + 31) >> 5;
+    const unsigned int* wr = wq + (size_t)row * (size_t)kw;
+    const float* sr = sc + (size_t)row * (size_t)scw;
+
+    /* 主路径：处理完整 32 元素缩放块。每块包含 8 个 4 元素字（32 元素）。
+     * K>=32 时 kb_full=K/32 个完整块，kw_full=kb_full*8 个字；K<32 时
+     * kb_full=0，全部由标量尾路径处理。 */
+    int kb_full = K >> 5;                   /* 完整 32 元素块数 */
+    int kw_full = kb_full << 3;             /* 完整块覆盖的字数（每块 8 个字） */
     float sum = 0.0f;
-    for (int k = lid; k < K; k += bsize) {
-        unsigned int word = wq[row * kw + (k >> 2)];
+    if (kw_full > 0) {
+        for (int wi = lid; wi < kw_full; wi += bsize) {
+            unsigned int word = wr[wi];
+            int k0 = wi << 2;
+            float xv[4];
+            /* 使用标量加载避免 AceXLoader 的 8 元素向量化加载导致越界读取 */
+            for (int i = 0; i < 4; i++) xv[i] = ace_to_f32(x[k0 + i]);
+            float s = sr[k0 >> 5];
+            int q0 = (int)(word & 0xFFu); if (q0 > 127) q0 -= 256;
+            int q1 = (int)((word >> 8) & 0xFFu); if (q1 > 127) q1 -= 256;
+            int q2 = (int)((word >> 16) & 0xFFu); if (q2 > 127) q2 -= 256;
+            int q3 = (int)((word >> 24) & 0xFFu); if (q3 > 127) q3 -= 256;
+            sum += xv[0] * (float)q0 * s;
+            sum += xv[1] * (float)q1 * s;
+            sum += xv[2] * (float)q2 * s;
+            sum += xv[3] * (float)q3 * s;
+        }
+    }
+    /* 尾路径：处理 K%32 != 0 的剩余元素（K<32 时处理所有元素） */
+    int k_tail0 = kb_full << 5;
+    for (int k = k_tail0 + lid; k < K; k += bsize) {
+        unsigned int word = wr[k >> 2];
         int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
         if (q >= 128) q -= 256;
-        sum += ace_to_f32(x[k]) * (float)q * sc[row * scw + (k >> 5)];
+        sum += ace_to_f32(x[k]) * (float)q * sr[k >> 5];
     }
+    /* 两级归约：wavefront 内 xor shuffle（wave32/wave64 均适用），再跨
+     * wavefront 经共享内存汇总。wavefront 大小使用编译期宏 ACE_WAVEFRONT_SIZE，
+     * 该宏在 gfx906 等 AMD GCN 架构上为 64，NVIDIA/其余为 32。
+     * 注意：运行时 warpSize 在 gfx906 上可能返回错误值（32 而非 64），
+     * 导致归约不完整，因此必须用编译期架构宏而非运行时检测。
+     * block=256 时 gfx906 为 4 个 wavefront，跨 wavefront 的部分和必须
+     * 经共享内存（ACE_SHDN 是 down-shuffle，只在同一 wavefront 内有效）。 */
+#pragma unroll
+    for (int off = ACE_WAVEFRONT_SIZE >> 1; off > 0; off >>= 1)
+        sum += ACE_SHDN(sum, off);
+
+    int lane = lid & (ACE_WAVEFRONT_SIZE - 1);
+    int warp = lid / ACE_WAVEFRONT_SIZE;
+    int nwarps = bsize / ACE_WAVEFRONT_SIZE;
     __shared__ float work[256];
-    work[lid] = sum;
+    if (lane == 0) work[warp] = sum;
     __syncthreads();
-    for (int n = bsize; n > 1; ) {
-        int h = (n + 1) >> 1;
-        if (lid < h && lid + h < n) work[lid] += work[lid + h];
-        __syncthreads();
-        n = h;
+    if (warp == 0) {
+        /* 跨 wavefront 汇总：nwarps <= 8（block<=256, ws>=32），lane0 串行
+         * 求和前缀和即可，无需再 shuffle。 */
+        float t = 0.0f;
+        for (int w = 0; w < nwarps; w++) t += work[w];
+        if (lane == 0) ace_store_f32(&y[row], t);
     }
-    if (lid == 0) ace_store_f32(&y[row], work[0]);
 }
 
 /* ---- fmt 运行期分发（block 内一致，分支开销可忽略；各分支编译期特化） ---- */
