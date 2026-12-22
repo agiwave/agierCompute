@@ -68,7 +68,9 @@ builtin_attention_split_bf16(int M, int N, int H, int Hkv, int D, float scale,
 }
 
 /* ---- decode GQA 合并路径入口（v1.11.0）：gq 个 q head 共享一份 KV ----
- * grid = (Hkv, nsplit)，一个 wave 一个 (m, h)，blockDim = M*gq*waveSize。 */
+ * grid = (Hkv, nsplit)，一个 wave 一个 (m, h)，blockDim = M*gq*waveSize。
+ * v1.14.0：gqa 系列覆盖 D<=128，gqa256 系列覆盖 D<=256（Qwen4 QSA head_dim），
+ * 两套实例化的 LDS tile 行宽不同（128 / 256 字节）。 */
 
 extern "C" __global__ void __launch_bounds__(512)
 builtin_attention_gqa_f32(int M, int N, int H, int Hkv, int D, float scale,
@@ -76,8 +78,8 @@ builtin_attention_gqa_f32(int M, int N, int H, int Hkv, int D, float scale,
                           const float* Q, const signed char* Kq, const signed char* Vq,
                           const float* Ksc, const float* Vsc,
                           float* scratch, int nsplit) {
-    ace_attention_gqa_decode_body<float>(M, N, H, Hkv, D, scale, causal, winsz,
-                                         Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+    ace_attention_gqa_decode_body<float, ACE_GQA_NC, 128>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
 }
 
 extern "C" __global__ void __launch_bounds__(512)
@@ -86,8 +88,8 @@ builtin_attention_gqa_f16(int M, int N, int H, int Hkv, int D, float scale,
                           const __half* Q, const signed char* Kq, const signed char* Vq,
                           const float* Ksc, const float* Vsc,
                           float* scratch, int nsplit) {
-    ace_attention_gqa_decode_body<__half>(M, N, H, Hkv, D, scale, causal, winsz,
-                                          Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+    ace_attention_gqa_decode_body<__half, ACE_GQA_NC, 128>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
 }
 
 extern "C" __global__ void __launch_bounds__(512)
@@ -96,8 +98,38 @@ builtin_attention_gqa_bf16(int M, int N, int H, int Hkv, int D, float scale,
                            const ace_bf16_t* Q, const signed char* Kq, const signed char* Vq,
                            const float* Ksc, const float* Vsc,
                            float* scratch, int nsplit) {
-    ace_attention_gqa_decode_body<ace_bf16_t>(M, N, H, Hkv, D, scale, causal, winsz,
-                                              Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+    ace_attention_gqa_decode_body<ace_bf16_t, ACE_GQA_NC, 128>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+builtin_attention_gqa256_f32(int M, int N, int H, int Hkv, int D, float scale,
+                             int causal, int winsz,
+                             const float* Q, const signed char* Kq, const signed char* Vq,
+                             const float* Ksc, const float* Vsc,
+                             float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<float, 2 * ACE_GQA_NC, 256>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+builtin_attention_gqa256_f16(int M, int N, int H, int Hkv, int D, float scale,
+                             int causal, int winsz,
+                             const __half* Q, const signed char* Kq, const signed char* Vq,
+                             const float* Ksc, const float* Vsc,
+                             float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<__half, 2 * ACE_GQA_NC, 256>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+builtin_attention_gqa256_bf16(int M, int N, int H, int Hkv, int D, float scale,
+                              int causal, int winsz,
+                              const ace_bf16_t* Q, const signed char* Kq, const signed char* Vq,
+                              const float* Ksc, const float* Vsc,
+                              float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<ace_bf16_t, 2 * ACE_GQA_NC, 256>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
 }
 
 extern "C" __global__ void __launch_bounds__(256)

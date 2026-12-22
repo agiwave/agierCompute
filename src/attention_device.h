@@ -318,11 +318,16 @@ __device__ __forceinline__ void ace_attention_split_body(
  *   - 一个 block = 一个 KV head × 一个 KV 分片；block 内一个 wave 负责一个
  *     (m, h)。同一个 KV head 组的 gq 个 q head 共享 LDS 里的同一份 K/V tile，
  *     DRAM 只读一遍。
- *   - K/V tile（ACE_GQA_TK 个 token × D<=128 字节）用 int4 向量化搬进 LDS，
+ *   - K/V tile（ACE_GQA_TK 个 token × D<=DCAP 字节）用 int4 向量化搬进 LDS，
  *     并且寄存器双缓冲：算 tile t 的同时把 tile t+1 的全局读发出去。
  *   - 每个 wave 维护自己的在线 softmax，块内没有跨 wave 归约；结束时直接按
  *     [split][m*H+h][D+2] 写部分状态，复用既有 combine 内核。
- *   - host 端条件：gq >= 2、D <= 128、D % 16 == 0、blockDim 在 [128, 512]。
+ *   - host 端条件：gq >= 2、D % 16 == 0、blockDim 在 [128, 512]。
+ *
+ * v1.14.0：把每 lane 的 D 槽位数 NC 与 LDS tile 行宽 DCAP 提成模板参数，
+ * 于是同一条路径可以按 D<=128（NC = ACE_GQA_NC）与 D<=256（NC = 2×）各实例化
+ * 一份，LDS 只按用到的宽度分配。D=256 是 Qwen4 QSA 的 head_dim，此前只能落到
+ * 老的 split 路径（每 (m,h) 各读一遍 KV、每 token 6 步 shuffle 归约）。
  * ========================================================================== */
 
 #if defined(__HIP__) || defined(__HIPCC__)
@@ -335,11 +340,16 @@ __device__ __forceinline__ void ace_attention_split_body(
 #  define ACE_GQA_NC 4
 #endif
 #define ACE_GQA_TK 32      /* 每个 tile 的 token 数 */
-#define ACE_GQA_PAD 160    /* LDS 尾部余量：D<128 时按 lane+j*ws 取数会越过行尾 */
+#define ACE_GQA_PAD 160    /* LDS 尾部余量：D 不是 NC*ws 的整数倍时按 lane+j*ws
+                            * 取数会越过行尾 */
 
-/* 取一个 tile 的 K/V 到寄存器（每线程最多 2 个 int4），顺带取该 token 的
+/* 取一个 tile 的 K/V 到寄存器（每线程最多 NR 个 int4），顺带取该 token 的
  * K/V 量化缩放（只有 lid < TK 的线程参与）。寄存器里的值在下一轮 store 阶段
- * 才写进 LDS，这样计算当前 tile 和读下一个 tile 可以重叠。 */
+ * 才写进 LDS，这样计算当前 tile 和读下一个 tile 可以重叠。
+ * v1.14.0：原来是写死的 2 轮（nv <= 2*128），D=256 时一个 tile 有
+ * TK*D/16 = 512 个 int4，blockDim=128 只能覆盖一半，剩下的 token 全是零，
+ * 表现为测试里部分维度根本没写回。改成按 DCAP 推导轮数 NR。 */
+template <int NR, int TK>
 __device__ __forceinline__ void ace_gqa_fetch_tile(
     int4* kreg, int4* vreg, float* ksreg, float* vsreg,
     int nv, int nthreads, int lid, int dv,
@@ -347,14 +357,14 @@ __device__ __forceinline__ void ace_gqa_fetch_tile(
     const float* Ksc, const float* Vsc,
     int kt0, int shi, int hk, int D, int Hkv) {
     #pragma unroll
-    for (int r = 0; r < 2; r++) {
+    for (int r = 0; r < NR; r++) {
         int i = lid + r * nthreads;
         int4 zk;
         zk.x = 0; zk.y = 0; zk.z = 0; zk.w = 0;
         if (i < nv) {
             int t = i / dv;
             int n = kt0 + t;
-            if (n < shi && t < ACE_GQA_TK) {
+            if (n < shi && t < TK) {
                 size_t b = (size_t)n * Hkv + hk;
                 const int4* kp = (const int4*)(Kq + b * (size_t)D) + (i - t * dv);
                 const int4* vp = (const int4*)(Vq + b * (size_t)D) + (i - t * dv);
@@ -369,7 +379,7 @@ __device__ __forceinline__ void ace_gqa_fetch_tile(
         }
         kreg[r] = zk;
     }
-    if (lid < ACE_GQA_TK) {
+    if (lid < TK) {
         int n = kt0 + lid;
         if (n < shi) {
             size_t b = (size_t)n * Hkv + hk;
@@ -382,7 +392,7 @@ __device__ __forceinline__ void ace_gqa_fetch_tile(
     }
 }
 
-template <typename T>
+template <typename T, int NC, int DCAP>
 __device__ __forceinline__ void ace_attention_gqa_decode_body(
     int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
     const T* Q, const signed char* Kq, const signed char* Vq,
@@ -432,40 +442,43 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
     if (shi > hi_max) shi = hi_max;
     if (shi < slo) shi = slo;
 
-    __shared__ __align__(16) signed char sh_k[ACE_GQA_TK * 128 + ACE_GQA_PAD];
-    __shared__ __align__(16) signed char sh_v[ACE_GQA_TK * 128 + ACE_GQA_PAD];
+    __shared__ __align__(16) signed char sh_k[ACE_GQA_TK * DCAP + ACE_GQA_PAD];
+    __shared__ __align__(16) signed char sh_v[ACE_GQA_TK * DCAP + ACE_GQA_PAD];
     __shared__ float sh_ks[ACE_GQA_TK];
     __shared__ float sh_vs[ACE_GQA_TK];
 
     const int dv = D / 16;
     const int nv = ACE_GQA_TK * dv;
+    /* 一个 tile 的 int4 个数上限 / 最小 blockDim(128)向上取整：保证无论
+     * blockDim 是 128 还是 512，都用整数轮把整个 tile 搬完。 */
+    constexpr int NR = (ACE_GQA_TK * DCAP / 16 + 127) / 128;
 
     int qbase = (m * H + h) * D;
-    float qv[ACE_GQA_NC];
+    float qv[NC];
     #pragma unroll
-    for (int j = 0; j < ACE_GQA_NC; j++) {
+    for (int j = 0; j < NC; j++) {
         int d = lane + j * ws;
         qv[j] = (d < D) ? ace_to_f32(Q[qbase + d]) : 0.0f;
     }
 
     float mx = -3.402823466e+38f;
     float den = 0.0f;
-    float acc[ACE_GQA_NC];
+    float acc[NC];
     #pragma unroll
-    for (int j = 0; j < ACE_GQA_NC; j++) acc[j] = 0.0f;
+    for (int j = 0; j < NC; j++) acc[j] = 0.0f;
 
     int ntiles = (shi > slo) ? ((shi - slo + ACE_GQA_TK - 1) / ACE_GQA_TK) : 0;
-    int4 kreg[2], vreg[2];
+    int4 kreg[NR], vreg[NR];
     float ksreg = 0.0f, vsreg = 0.0f;
 
     if (ntiles > 0) {
         #pragma unroll
-        for (int r = 0; r < 2; r++) {
+        for (int r = 0; r < NR; r++) {
             kreg[r].x = 0; kreg[r].y = 0; kreg[r].z = 0; kreg[r].w = 0;
             vreg[r] = kreg[r];
         }
-        ace_gqa_fetch_tile(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
-                           Kq, Vq, Ksc, Vsc, slo, shi, hk, D, Hkv);
+        ace_gqa_fetch_tile<NR, ACE_GQA_TK>(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
+                                           Kq, Vq, Ksc, Vsc, slo, shi, hk, D, Hkv);
     }
 
     for (int ti = 0; ti < ntiles; ti++) {
@@ -475,7 +488,7 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
 
         /* ---- 寄存器 → LDS ---- */
         #pragma unroll
-        for (int r = 0; r < 2; r++) {
+        for (int r = 0; r < NR; r++) {
             int i = lid + r * nthreads;
             if (i < nv) ((int4*)sh_k)[i] = kreg[r];
             if (i < nv) ((int4*)sh_v)[i] = vreg[r];
@@ -488,26 +501,26 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
 
         /* ---- 发出下一个 tile 的全局读（与下面的计算重叠） ---- */
         if (ti + 1 < ntiles) {
-            ace_gqa_fetch_tile(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
-                               Kq, Vq, Ksc, Vsc, kt0 + ACE_GQA_TK, shi, hk, D, Hkv);
+            ace_gqa_fetch_tile<NR, ACE_GQA_TK>(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
+                                               Kq, Vq, Ksc, Vsc, kt0 + ACE_GQA_TK, shi, hk, D, Hkv);
         }
 
         /* ---- 计算本 tile：4 个 token 一组做点积 + 波内归约 ---- */
         #pragma unroll
         for (int t0 = 0; t0 < ACE_GQA_TK; t0 += 4) {
             float sc[4];
-            float qk[4][ACE_GQA_NC];
+            float qk[4][NC];
             #pragma unroll
             for (int u = 0; u < 4; u++) {
                 int tt = t0 + u;
                 float ks = (tt < ntok) ? sh_ks[tt] : 0.0f;
                 sc[u] = 0.0f;
                 #pragma unroll
-                for (int j = 0; j < ACE_GQA_NC; j++) qk[u][j] = qv[j] * ks;
+                for (int j = 0; j < NC; j++) qk[u][j] = qv[j] * ks;
                 if (tt < ntok) {
                     const signed char* kp = sh_k + tt * D;
                     #pragma unroll
-                    for (int j = 0; j < ACE_GQA_NC; j++)
+                    for (int j = 0; j < NC; j++)
                         sc[u] += qk[u][j] * (float)kp[lane + j * ws];
                 }
             }
@@ -529,7 +542,7 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
                 float pv = p * sh_vs[tt];
                 const signed char* vp = sh_v + tt * D;
                 #pragma unroll
-                for (int j = 0; j < ACE_GQA_NC; j++)
+                for (int j = 0; j < NC; j++)
                     acc[j] = acc[j] * alpha + pv * (float)vp[lane + j * ws];
                 mx = nmx;
             }
@@ -541,7 +554,7 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
     size_t sb = ((size_t)split * (size_t)(M * H) + (size_t)(m * H + h)) *
                 (size_t)(D + 2);
     #pragma unroll
-    for (int j = 0; j < ACE_GQA_NC; j++) {
+    for (int j = 0; j < NC; j++) {
         int d = lane + j * ws;
         if (d < D) scratch[sb + d] = acc[j];
     }

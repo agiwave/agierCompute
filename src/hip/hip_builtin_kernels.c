@@ -466,6 +466,7 @@ typedef struct {
     hipFunction_t combine[3];
     hipFunction_t flash[3];
     hipFunction_t gqa[3];     /* v1.11.0：decode GQA 合并（gq 个 q head 共享 KV） */
+    hipFunction_t gqa2[3];    /* v1.14.0：同一条路径的 D<=256 变体（Qwen4 QSA） */
     void* scratch;
     size_t scratch_bytes;
     /* prefill 的 GEMM 式路径 */
@@ -517,6 +518,9 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->gqa[0], e->module, "builtin_attention_gqa_f32");
     hipModuleGetFunction(&e->gqa[1], e->module, "builtin_attention_gqa_f16");
     hipModuleGetFunction(&e->gqa[2], e->module, "builtin_attention_gqa_bf16");
+    hipModuleGetFunction(&e->gqa2[0], e->module, "builtin_attention_gqa256_f32");
+    hipModuleGetFunction(&e->gqa2[1], e->module, "builtin_attention_gqa256_f16");
+    hipModuleGetFunction(&e->gqa2[2], e->module, "builtin_attention_gqa256_bf16");
     hipModuleGetFunction(&e->cvtq, e->module, "builtin_attn_cvtq_f16");
     hipModuleGetFunction(&e->deqk, e->module, "builtin_attn_deqk_f16");
     hipModuleGetFunction(&e->deqv, e->module, "builtin_attn_deqv_f16");
@@ -605,7 +609,11 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
         int gq = (H % Hkv == 0) ? (H / Hkv) : 1;
         int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
         long bdim = (long)(M * gq) * (long)ws;
-        if (gq_on && e->gqa[slot] && gq >= 2 && D <= 128 && (D % 16) == 0 &&
+        /* v1.14.0：D<=128 用窄 tile 版本，D<=256 用宽 tile 版本（Qwen4 QSA）。 */
+        hipFunction_t gfn = NULL;
+        if (e->gqa[slot] && D <= 128) gfn = e->gqa[slot];
+        else if (e->gqa2[slot] && D <= 256) gfn = e->gqa2[slot];
+        if (gq_on && gfn && gq >= 2 && (D % 16) == 0 &&
             bdim >= 128 && bdim <= 512) {
             void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
             void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
@@ -651,14 +659,16 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                     void* fargs[15] = {&fM, &fN, &fH, &fHkv, &fD, &sc,
                                        &kcausal, &kwinsz, &pQ, &pKq, &pVq,
                                        &pKs, &pVs, &pScr, &fns};
-                    hipError_t r = hipModuleLaunchKernel(e->gqa[slot],
+                    hipError_t r = hipModuleLaunchKernel(gfn,
                         (unsigned)Hkv, (unsigned)nsplit, 1, (unsigned)bdim, 1, 1,
                         0, s, fargs, NULL);
                     if (r == hipSuccess) {
                         int cM = M, cH = H, cD = D, cns = nsplit;
                         void* cargs[6] = {&cM, &cH, &cD, &cns, &pScr, &pO};
+                        /* combine 一线程一维：D=256（v1.14.0 gqa256）需要 256 个线程。 */
+                        unsigned cbd = (D > 128) ? 256u : 128u;
                         r = hipModuleLaunchKernel(e->combine[slot],
-                            (unsigned)(M * H), 1, 1, 128, 1, 1, 0, s, cargs, NULL);
+                            (unsigned)(M * H), 1, 1, cbd, 1, 1, 0, s, cargs, NULL);
                     }
                     if (r != hipSuccess) {
                         printf("[HIP] static builtin attention gqa launch failed: %s\n",
@@ -719,8 +729,10 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                     if (r == hipSuccess) {
                         int cM = M, cH = H, cD = D, cns = nsplit;
                         void* cargs[6] = {&cM, &cH, &cD, &cns, &pScr, &pO};
+                        /* combine 一线程一维：D=256（v1.14.0 gqa256）需要 256 个线程。 */
+                        unsigned cbd = (D > 128) ? 256u : 128u;
                         r = hipModuleLaunchKernel(e->combine[slot],
-                            (unsigned)(M * H), 1, 1, 128, 1, 1, 0, s, cargs, NULL);
+                            (unsigned)(M * H), 1, 1, cbd, 1, 1, 0, s, cargs, NULL);
                     }
                     if (r != hipSuccess) {
                         printf("[HIP] static builtin attention flash launch failed: %s\n",
