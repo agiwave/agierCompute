@@ -96,6 +96,11 @@ ace_error_t cuda_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,
                                         void* stream);
+/* 残差 + RMSNorm 融合：同名覆盖 ace_llm_resid_rmsnorm（一块一行） */
+ace_error_t cuda_builtin_resid_rmsnorm_launch(void* dev, ace_dtype_t dtype,
+                                              const ace_launch_config_t* cfg,
+                                              void** args, int* sizes, int nargs,
+                                              void* stream);
 /* T=1 专家 FFN 快路径：同名覆盖 include/ace_llm.h 的 ace_llm_moe_gu /
  * ace_llm_moe_down（与 HIP 共用 ACE_BUILTIN_MOE_GU_SRC / _DOWN_SRC） */
 ace_error_t cuda_builtin_moe_gu_launch(void* dev, ace_dtype_t dtype,

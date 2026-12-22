@@ -18,9 +18,10 @@
  * 一层 decode 的调用序列：
  *   GDN 层：qkv(2048->8192 拆成 q/k/v 三个 gemv) -> gdn_step -> out(4096->2048)
  *   QSA 层：q/k/v -> RoPE -> int8 KV 量化 -> builtin_attention -> out(4096->2048)
- *   两层都有：x += mixer(xn)；xn2 = rmsnorm(x)；router(2048->256)；
- *             moe_ffn_i8(256 专家 top8) + 共享专家；x += ffn(xn2)
- * 最后：rmsnorm -> head(2048->248320) -> topk_softmax 采样。
+ *   两层都有：x2 = x + mixer(xn)，xn = rmsnorm(x2)（一次融合内核）；router(2048->256)；
+ *             moe_ffn_i8(256 专家 top8) + 共享专家；x = x2 + moe + sh、xn = rmsnorm(x)
+ *             （同样一次融合内核）。只有第 0 层单独做一次归一化。
+ * 最后：head(2048->248320) -> topk_softmax 采样（归一化已由最后一层算好）。
  *
  * 权重是**合成数据**（随机填充，不是真实 checkpoint）：本文件只对时间、字节数
  * 负责，不对模型质量负责。权重格式用 decode 实际会用的量化格式：投影走
@@ -90,7 +91,7 @@ typedef struct {
     ace_dtype_t dt;
     size_t es;
     /* 激活 */
-    ace_buffer_t x, x2, xn, z, attn_out, moe_out, shared_out;
+    ace_buffer_t x, x2, xn, attn_out, moe_out, shared_out;
     /* GDN */
     ace_buffer_t g_wq, g_sq, g_wk, g_sk, g_wv, g_sv;    /* 2048->2048/2048/4096 */
     ace_buffer_t g_wz, g_sz, g_wout, g_sout, g_wab, g_sab;
@@ -126,7 +127,7 @@ typedef struct {
 enum { ST_NORM, ST_PROJ, ST_GDN, ST_ATTN, ST_ROPEKV, ST_ROUTER, ST_MOE, ST_SH, ST_RESID, ST_N };
 
 static const char* const ST_NAME[ST_N] = {"norm", "proj", "gdn", "attn", "ropekv",
-                                          "router", "moe", "sh", "resid"};
+                                          "router", "moe", "sh", "resid+norm"};
 
 /* 阶段开关：消融测量用（QWEN4_SKIP=norm,ropekv）。关掉的阶段整段不提交，
  * 与基线相比的差值就是该阶段在整 token 链路里的真实代价——不受单次调用
@@ -199,9 +200,8 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
     CK(make_fill(dev, NW * es, 1, &q->x, NULL) == ACE_OK, "激活 x");
     CK(make_fill(dev, NW * es, 2, &q->x2, NULL) == ACE_OK, "激活 x2");
     CK(make_fill(dev, NW * es, 3, &q->xn, NULL) == ACE_OK, "激活 xn");
-    CK(make_fill(dev, NW * es, 4, &q->z, NULL) == ACE_OK, "激活 z");
-    CK(make_fill(dev, NW * es, 5, &q->attn_out, NULL) == ACE_OK, "attn_out");
-    CK(make_fill(dev, NW * es, 6, &q->moe_out, NULL) == ACE_OK, "moe_out");
+    CK(make_fill(dev, NW * es, 4, &q->attn_out, NULL) == ACE_OK, "attn_out");
+    CK(make_fill(dev, NW * es, 5, &q->moe_out, NULL) == ACE_OK, "moe_out");
     CK(make_fill(dev, NW * es, 7, &q->shared_out, NULL) == ACE_OK, "shared_out");
     CK(make_fill(dev, NW * es, 8, &q->norm_w, NULL) == ACE_OK, "norm_w");
 
@@ -306,12 +306,17 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
 /* ---------------------------------------------------------------- */
 /* 一层 decode                                                       */
 /* ---------------------------------------------------------------- */
-static int q4_layer(q4_t* q, int layer) {
+/* norm_ready：上一层末尾的融合内核已经把 xn 算好（v1.24.0 起层间只有
+ * 第 0 层单独做一次归一化）。 */
+static int q4_layer(q4_t* q, int layer, int norm_ready) {
     ace_device_t dev = q->dev;
     const ace_dtype_t dt = q->dt;
     const int is_qsa = ((layer % QSA_EVERY) == (QSA_EVERY - 1));
 
-    ST(q, ST_NORM, ace_llm_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x, q->norm_w, q->xn), "rmsnorm");
+    if (!norm_ready) {
+        ST(q, ST_NORM, ace_llm_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x, q->norm_w, q->xn),
+           "rmsnorm");
+    }
 
     if (!is_qsa) {
         ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wq, q->g_sq,
@@ -351,11 +356,11 @@ static int q4_layer(q4_t* q, int layer) {
                                         q->q_sout, q->attn_out, NW, QSA_Q), "qsa out");
     }
 
-    ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->x, q->attn_out, q->x2), "resid1");
+    /* 残差与紧跟其后的归一化融合成一次发射：x2 = x + mixer(xn)、xn = rmsnorm(x2) */
+    ST(q, ST_RESID, ace_llm_resid_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x, q->attn_out, NULL,
+                                          q->norm_w, q->x2, q->xn), "resid1+norm2");
 
     /* MoE FFN：router -> 256 专家 top8 -> 共享专家 */
-    ST(q, ST_NORM, ace_llm_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x2, q->norm_w, q->xn),
-       "rmsnorm2");
     ST(q, ST_ROUTER, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->r_w, q->r_s,
                                       q->r_logits, NEXP, NW), "router");
     ST(q, ST_MOE, ace_llm_moe_decode_i8(dev, dt, NEXP, KTOP, NW, IFF, q->xn, q->r_logits,
@@ -366,18 +371,19 @@ static int q4_layer(q4_t* q, int layer) {
                                       q->sh_gw, q->sh_gsc, q->sh_uw, q->sh_usc,
                                       q->sh_dw, q->sh_dsc, q->sh_gate,
                                       q->shared_out), "shared ffn");
-    ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->moe_out, q->shared_out, q->z),
-       "ffn add");
-    ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->x2, q->z, q->x), "resid2");
+    /* 三路残差 + 归一化融合：x = x2 + moe_out + shared_out（原先是两次残差），
+     * xn = rmsnorm(x) 直接供下一层（或 LM head）使用。 */
+    ST(q, ST_RESID, ace_llm_resid_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x2, q->moe_out,
+                                          q->shared_out, q->norm_w, q->x, q->xn),
+       "resid3+norm");
     return 0;
 }
 
 static int q4_token(q4_t* q) {
     for (int l = 0; l < NLAYER; l++) {
-        if (q4_layer(q, l) != 0) return -1;
+        if (q4_layer(q, l, l > 0) != 0) return -1;
     }
-    ST(q, ST_NORM, ace_llm_rmsnorm(q->dev, q->dt, 1, NW, 1e-5f, q->x, q->norm_w, q->xn),
-       "final norm");
+    /* 最后一层的 resid3+norm 已经写好 xn，这里不再单独做 final norm */
     CK(ace_builtin_gemv(q->dev, q->dt, ACE_DTYPE_Q8_PACKED, q->xn, q->h_w, q->h_s,
                         q->h_logits, VOCAB, NW) == ACE_OK, "head");
     CK(ace_builtin_topk_softmax(q->dev, 1, VOCAB, 1, 1, q->h_logits, q->h_idx,
@@ -466,10 +472,37 @@ int main(int argc, char** argv) {
             ace_device_release(dev);
             continue;
         }
+        /* QWEN4_GRAPH=1：把整个 token 的 776 次发射捕获成一张图，之后每次
+         * token 只重放一次。前面 q4_run 已经预热过，所有模块函数都已加载、
+         * attention 的 scratch 也已分配，捕获期间不会再做 host 侧分配。 */
+        double gms = -1.0;
+        ace_graph_t gr = NULL;
+        void* gexec = NULL;
+        if (st && getenv("QWEN4_GRAPH")) {
+            if (ace_graph_begin_capture(st) == ACE_OK) {
+                int ok = (q4_token(&q) == 0);
+                if (ok && ace_graph_end_capture(st, &gr) == ACE_OK && gr &&
+                    ace_graph_instantiate(gr, &gexec) == ACE_OK && gexec) {
+                    ace_graph_launch(st, gexec);
+                    ace_finish(dev);
+                    double gt0 = ace_bench_ms();
+                    for (int it = 0; it < iters; it++) ace_graph_launch(st, gexec);
+                    ace_finish(dev);
+                    gms = (ace_bench_ms() - gt0) / (double)iters;
+                } else {
+                    printf("  [QWEN4] 图捕获失败，跳过重放测量\n");
+                }
+            }
+        }
 
         double kvmb = (double)((size_t)NQSA_LAYER * CTX * QKVH * QD * 2 +
                                (size_t)NQSA_LAYER * CTX * QKVH * sizeof(float) * 2) / 1e6;
         printf("  %-7s 单 token 前向 %8.3f ms  ->  %7.2f tok/s\n", dn, ms, 1000.0 / ms);
+        if (gms > 0.0) {
+            printf("  %-7s 图重放（整 token 一次发射） %8.3f ms  ->  %7.2f tok/s"
+                   "（相对逐次发射 %+.1f%%）\n", dn, gms, 1000.0 / gms,
+                   100.0 * (gms - ms) / ms);
+        }
         printf("  %-7s 每 token 权重 %6.2f GB（head %5.2f GB、MoE 专家 %5.2f GB），"
                "有效权重带宽 %6.1f GB/s\n",
                dn, (double)q.token_bytes / 1e9, (double)q.head_bytes / 1e9,
@@ -514,10 +547,10 @@ int main(int argc, char** argv) {
             q.prof = 0;
             printf("  -- 单次调用耗时（每次调用前后同步，含同步开销，仅供定位）--\n");
             for (int i = 0; i < ST_N; i++) {
-                int ncalls = (i == ST_NORM)                        ? NLAYER * 2 + 1
+                int ncalls = (i == ST_NORM)                        ? 1
                              : (i == ST_PROJ)                      ? (NLAYER - NQSA_LAYER) * 7 + NQSA_LAYER * 4
                              : (i == ST_ROPEKV)                    ? NQSA_LAYER * 2
-                             : (i == ST_RESID)                     ? NLAYER * 3
+                             : (i == ST_RESID)                     ? NLAYER * 2
                                                                    : NLAYER;
                 printf("     %-10s %2d 次调用, 每次 %7.1f us\n", ST_NAME[i], ncalls,
                        q.st_ms[i] * 1000.0 / (double)ncalls);
@@ -530,6 +563,8 @@ int main(int argc, char** argv) {
                "        （一次前向验证 2~3 token）的窗口结果，不是等价工况。\n");
         if (st) {
             ace_set_active_stream(dev, NULL);
+            if (gexec) ace_graph_exec_destroy(gexec);
+            if (gr) ace_graph_destroy(gr);
             ace_stream_destroy(st);
         }
         ace_device_release(dev);

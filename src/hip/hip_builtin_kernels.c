@@ -229,6 +229,34 @@ ace_error_t hip_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
     return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
+/* 残差 + RMSNorm 融合（同名覆盖 ace_llm_resid_rmsnorm）
+ * 一个 block 一行，几何与上面完全一致；args 布局：
+ *   rows, dim, eps, a, b, c, weight, out_res, out_norm（c / 输出可传 NULL） */
+ace_error_t hip_builtin_resid_rmsnorm_launch(void* dev, ace_dtype_t dtype,
+                                             const ace_launch_config_t* cfg,
+                                             void** args, int* sizes, int nargs,
+                                             void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 9 || !args || !sizes) return ACE_ERROR_INVALID;
+    int rows = *(const int*)args[0];
+    int dim = *(const int*)args[1];
+    if (rows <= 0 || dim <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1030;
+    def.name = "ace_llm_resid_rmsnorm";
+    def.src = ACE_BUILTIN_RESID_RMSNORM_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = {{(size_t)rows, 1, 1}, {256, 1, 1}, 0};
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
 /* MoE decode 快路径（同名覆盖 DSL 版 ace_llm_moe_gu / ace_llm_moe_down）
  *
  * T=1 时专家 FFN 的本质是"8 个不同权重矩阵、同一个激活向量"的 GEMV 链：

@@ -302,6 +302,77 @@
     "    } \n" \
     "} \n"
 
+/* 残差 + RMSNorm 融合（v1.24.0）。
+ *
+ * decode 的每个 Transformer 层都是 "x = x + mixer(xn)" 紧跟 "xn = rmsnorm(x)"，
+ * 两次独立发射在 MI50 上各要 2.3 / 4.0 us，其中大部分是内核启动与延迟地板：
+ * 2048 维一行只有 4 KB 数据。融成一次发射后，残差的三个输入（a、b、可选的 c）
+ * 读进寄存器就算出平方和，残差输出与归一化输出从同一批寄存器写出，只多两次
+ * 4 KB 写。args 布局：
+ *   rows, dim, eps, a, b, c, weight, out_res, out_norm
+ *   out_res = a + b + (c ? c : 0)；out_norm = rmsnorm(out_res) * weight
+ * c 传 NULL 即两路残差（out_res / out_norm 任一传 NULL 表示不写该输出）。 */
+#define ACE_BUILTIN_RESID_RMSNORM_SRC \
+    "void ace_llm_resid_rmsnorm(int rows, int dim, float eps, \n" \
+    "                           T* a, T* b, T* c, T* weight, \n" \
+    "                           T* out_res, T* out_norm) { \n" \
+    "    __shared__ float red[32]; \n" \
+    "    int row = BID; \n" \
+    "    if (row >= rows) return; \n" \
+    "    int ws = k_wave_size(); \n" \
+    "    int lid = LID; \n" \
+    "    int lane = lid & (ws - 1); \n" \
+    "    int wid = lid / ws; \n" \
+    "    int nw = BSIZE / ws; \n" \
+    "    if (nw > 32) nw = 32; \n" \
+    "    int base = row * dim; \n" \
+    "    float s = 0.0f; \n" \
+    "    int fast = (dim == BSIZE * 8); \n" \
+    "    float rv[8]; \n" \
+    "    float wv[8]; \n" \
+    "    if (fast) { \n" \
+    "        _Pragma(\"unroll\") \n" \
+    "        for (int r = 0; r < 8; r++) { \n" \
+    "            int j = lid + r * BSIZE; \n" \
+    "            float v = k_to_float(a[base + j]) + k_to_float(b[base + j]); \n" \
+    "            if (c) v += k_to_float(c[base + j]); \n" \
+    "            rv[r] = v; \n" \
+    "            wv[r] = k_to_float(weight[j]); \n" \
+    "            s += v * v; \n" \
+    "        } \n" \
+    "        if (out_res) { \n" \
+    "            _Pragma(\"unroll\") \n" \
+    "            for (int r = 0; r < 8; r++) \n" \
+    "                out_res[base + lid + r * BSIZE] = k_from_float(rv[r]); \n" \
+    "        } \n" \
+    "    } else { \n" \
+    "        for (int j = lid; j < dim; j += BSIZE) { \n" \
+    "            float v = k_to_float(a[base + j]) + k_to_float(b[base + j]); \n" \
+    "            if (c) v += k_to_float(c[base + j]); \n" \
+    "            if (out_res) out_res[base + j] = k_from_float(v); \n" \
+    "            s += v * v; \n" \
+    "        } \n" \
+    "    } \n" \
+    "    for (int off = ws / 2; off > 0; off >>= 1) s += k_shuffle_down(s, off); \n" \
+    "    if (lane == 0) red[wid] = s; \n" \
+    "    BARRIER(); \n" \
+    "    float tot = 0.0f; \n" \
+    "    for (int i = 0; i < nw; i++) tot += red[i]; \n" \
+    "    float inv = krsqrt(tot / (float)dim + eps); \n" \
+    "    if (!out_norm) return; \n" \
+    "    if (fast) { \n" \
+    "        _Pragma(\"unroll\") \n" \
+    "        for (int r = 0; r < 8; r++) \n" \
+    "            out_norm[base + lid + r * BSIZE] = k_from_float(rv[r] * inv * wv[r]); \n" \
+    "    } else { \n" \
+    "        for (int j = lid; j < dim; j += BSIZE) { \n" \
+    "            float v = k_to_float(a[base + j]) + k_to_float(b[base + j]); \n" \
+    "            if (c) v += k_to_float(c[base + j]); \n" \
+    "            out_norm[base + j] = k_from_float(v * inv * k_to_float(weight[j])); \n" \
+    "        } \n" \
+    "    } \n" \
+    "} \n"
+
 /* MoE decode 的 gate/up + SwiGLU（T=1）。
  *
  * 为什么需要它：T=1 时 DSL 版是"一工作项一行"，一个 2048 元素点积只有单 lane

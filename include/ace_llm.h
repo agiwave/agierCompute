@@ -230,6 +230,36 @@ ACE_KERNEL(ace_llm_kv_quantize,
     }
 )
 
+/* 残差 + RMSNorm 融合：out_res = a + b + (c ? c : 0)，
+ * out_norm = rmsnorm(out_res) * weight。decode 里 "x += mixer(xn)" 紧跟
+ * "xn = rmsnorm(x)" 是固定配对，两次发射各自只有 4 KB 数据，融合后省掉一次
+ * 发射与一次整行读写（MI50：2.3 + 4.0 us -> 4.3 us）。
+ * c / out_res / out_norm 任一可传 NULL（NULL 表示不参与 / 不写）。 */
+ACE_KERNEL(ace_llm_resid_rmsnorm,
+    void ace_llm_resid_rmsnorm(int rows, int dim, float eps, T* a, T* b, T* c,
+                               T* weight, T* out_res, T* out_norm) {
+        int row = GID;
+        if (row < rows) {
+            int base = row * dim;
+            float sum = 0.0f;
+            for (int j = 0; j < dim; j++) {
+                float v = k_to_float(a[base + j]) + k_to_float(b[base + j]);
+                if (c) v += k_to_float(c[base + j]);
+                if (out_res) out_res[base + j] = k_from_float(v);
+                sum += v * v;
+            }
+            if (out_norm) {
+                float inv = krsqrt(sum / (float)dim + eps);
+                for (int j = 0; j < dim; j++) {
+                    float v = k_to_float(a[base + j]) + k_to_float(b[base + j]);
+                    if (c) v += k_to_float(c[base + j]);
+                    out_norm[base + j] = k_from_float(v * inv * k_to_float(weight[j]));
+                }
+            }
+        }
+    }
+)
+
 /* ============================================================================
  * Host 内联封装（参数/启动配置固定，调用方无需手写 args/sizes）
  * ============================================================================ */
@@ -245,6 +275,20 @@ static inline ace_error_t ace_llm_rmsnorm(ace_device_t dev, ace_dtype_t dtype,
     int sizes[] = {sizeof(int), sizeof(int), sizeof(float), 0, 0, 0};
     return ace_kernel_invoke(dev, _ace_get_ace_llm_rmsnorm(), dtype,
                              (size_t)rows, args, sizes, 6);
+}
+
+static inline ace_error_t ace_llm_resid_rmsnorm(ace_device_t dev, ace_dtype_t dtype,
+                                                int rows, int dim, float eps,
+                                                ace_buffer_t a, ace_buffer_t b,
+                                                ace_buffer_t c, ace_buffer_t weight,
+                                                ace_buffer_t out_res,
+                                                ace_buffer_t out_norm) {
+    int arows = rows, adim = dim;
+    float aeps = eps;
+    void* args[] = {&arows, &adim, &aeps, a, b, c, weight, out_res, out_norm};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(float), 0, 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_ace_llm_resid_rmsnorm(), dtype,
+                             (size_t)rows, args, sizes, 9);
 }
 
 static inline ace_error_t ace_llm_residual_add(ace_device_t dev, ace_dtype_t dtype,
@@ -582,7 +626,8 @@ static inline ace_error_t ace_llm_moe_decode_i8(
 
 /* 宿主封装：单专家（共享专家）FFN，两次启动。
  * 与 ace_llm_ffn_i8（4 次 GEMV + 1 次 swiglu）等价，但去掉了 swiglu 的独立
- * 启动、把 combine 融进 down；权重布局相同（E 维长度为 1）。 */
+ * 启动（gate/up 在同一个内核里算完直接做 SwiGLU），down 直接走 builtin_gemv
+ * （单专家、无 combine 权重，就是普通单列 GEMV）。权重布局相同（E 维长度为 1）。 */
 static inline ace_error_t ace_llm_ffn_dense_i8(ace_device_t dev, ace_dtype_t dtype,
                                                int H, int I, ace_buffer_t x,
                                                ace_buffer_t gate_w, ace_buffer_t gate_sc,
@@ -596,6 +641,15 @@ static inline ace_error_t ace_llm_ffn_dense_i8(ace_device_t dev, ace_dtype_t dty
     ace_error_t rc = ace_kernel_invoke(dev, _ace_get_ace_llm_moe_gu(), dtype,
                                        (size_t)I, args, sizes, 10);
     if (rc != ACE_OK) return rc;
+    /* down：只有一个专家、combine 权重恒为 1，所以它就是一次普通的
+     * Q8_PACKED 单列 GEMV（权重布局一致：每行 I 个 int8 + 每 32 元素一个
+     * float 缩放）。走 builtin_gemv 而不是 moe_down——后者一个 wave 只做一行、
+     * 每 lane 每专家 8~16 个元素，Ktop=1 时独立访存太少，MI50 实测
+     * I=512/H=2048 一次 8.4 us（196 GB/s），builtin_gemv 同形状 4.0 us。 */
+    if (I >= 256 && (I % 4) == 0) {
+        return ace_builtin_gemv(dev, dtype, ACE_DTYPE_Q8_PACKED, act, down_w, down_sc,
+                                out, H, I);
+    }
     void* dargs[] = {&ak, &ah, &ai, act, NULL, NULL, down_w, down_sc, out};
     return ace_kernel_invoke(dev, _ace_get_ace_llm_moe_down(), dtype,
                              (size_t)H, dargs, sizes, 9);
