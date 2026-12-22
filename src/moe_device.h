@@ -1850,11 +1850,14 @@ __device__ __forceinline__ void ace_moe_dec_gu_body(
             AceXLoader<T>::load_aligned(x, k0, xv);
             float a = 0.0f, b = 0.0f;
             for (int j = 0; j < 4; j++) {
-                const int js = j << 3;
-                int q0 = (int)((gv.x >> js) & 255u); if (q0 > 127) q0 -= 256;
-                int q1 = (int)((gv.y >> js) & 255u); if (q1 > 127) q1 -= 256;
-                int p0 = (int)((uv.x >> js) & 255u); if (p0 > 127) p0 -= 256;
-                int p1 = (int)((uv.y >> js) & 255u); if (p1 > 127) p1 -= 256;
+                const int sl = 24 - (j << 3);
+                /* 有符号字节解包用"左移 24-js 再算术右移 24"：2 条指令/元素，
+                 * 比"掩码 + 条件减法"少一次比较和一次条件减。MI50 实测
+                 * 36.78 → 33.25 us（59 → 54 寄存器），值完全相同。 */
+                int q0 = ((int)(gv.x << sl)) >> 24;
+                int q1 = ((int)(gv.y << sl)) >> 24;
+                int p0 = ((int)(uv.x << sl)) >> 24;
+                int p1 = ((int)(uv.y << sl)) >> 24;
                 a += xv[j] * (float)q0 + xv[4 + j] * (float)q1;
                 b += xv[j] * (float)p0 + xv[4 + j] * (float)p1;
             }
@@ -1864,9 +1867,9 @@ __device__ __forceinline__ void ace_moe_dec_gu_body(
         if (TAIL) {
             for (int k = ((H >> 3) << 3) + lane; k < H; k += ws) {
                 const int sb = k >> 5;
-                const int sh = (k & 3) << 3;
-                int q0 = (int)((gp[k >> 2] >> sh) & 255u); if (q0 > 127) q0 -= 256;
-                int p0 = (int)((up[k >> 2] >> sh) & 255u); if (p0 > 127) p0 -= 256;
+                const int sl = 24 - ((k & 3) << 3);
+                int q0 = ((int)(gp[k >> 2] << sl)) >> 24;
+                int p0 = ((int)(up[k >> 2] << sl)) >> 24;
                 const float xq = ace_to_f32(x[k]);
                 sg += xq * (float)q0 * fg[sb];
                 su += xq * (float)p0 * fu[sb];
@@ -1915,15 +1918,15 @@ __device__ __forceinline__ void ace_moe_dec_down_body(
                 AceXLoader<T>::load_aligned(av, k0, xv);
                 unsigned int w0 = p[wi], w1 = p[wi + 1];
                 for (int j = 0; j < 4; j++) {
-                    const int js = j << 3;
-                    int q0 = (int)((w0 >> js) & 255u); if (q0 > 127) q0 -= 256;
-                    int q1 = (int)((w1 >> js) & 255u); if (q1 > 127) q1 -= 256;
+                    const int sl = 24 - (j << 3);
+                    int q0 = ((int)(w0 << sl)) >> 24;
+                    int q1 = ((int)(w1 << sl)) >> 24;
                     d += (xv[j] * (float)q0 + xv[4 + j] * (float)q1) * f;
                 }
             }
             for (int k = nfull + lane; k < I; k += ws) {
-                const int sh = (k & 3) << 3;
-                int q0 = (int)((p[k >> 2] >> sh) & 255u); if (q0 > 127) q0 -= 256;
+                const int sl = 24 - ((k & 3) << 3);
+                int q0 = ((int)(p[k >> 2] << sl)) >> 24;
                 d += ace_to_f32(av[k]) * (float)q0 * sc[k >> 5];
             }
             dsum += (wt ? wt[s] : 1.0f) * d;
@@ -1977,11 +1980,11 @@ __device__ __forceinline__ void ace_moe_dec_down16_body(
                 AceXLoader<T>::load_aligned(av, k0 + 8, xv + 8);
                 float dd = 0.0f;
                 for (int j = 0; j < 4; j++) {
-                    const int js = j << 3;
-                    int q0 = (int)((wv.x >> js) & 255u); if (q0 > 127) q0 -= 256;
-                    int q1 = (int)((wv.y >> js) & 255u); if (q1 > 127) q1 -= 256;
-                    int q2 = (int)((wv.z >> js) & 255u); if (q2 > 127) q2 -= 256;
-                    int q3 = (int)((wv.w >> js) & 255u); if (q3 > 127) q3 -= 256;
+                    const int sl = 24 - (j << 3);
+                    int q0 = ((int)(wv.x << sl)) >> 24;
+                    int q1 = ((int)(wv.y << sl)) >> 24;
+                    int q2 = ((int)(wv.z << sl)) >> 24;
+                    int q3 = ((int)(wv.w << sl)) >> 24;
                     dd += xv[j] * (float)q0 + xv[4 + j] * (float)q1;
                     dd += xv[8 + j] * (float)q2 + xv[12 + j] * (float)q3;
                 }
