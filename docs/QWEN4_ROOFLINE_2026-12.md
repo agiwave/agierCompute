@@ -90,6 +90,11 @@
 - 内存下限：690 MB / 685 GB/s ≈ **1.01 ms**（≈8.5 TFLOPS）。当前离它 2.4×。
 - 下一步杠杆（按收益）：TM 16（权重流量再减半，但 LDS 回到 32 KB，需要权衡）；
   K 方向 split 提升并行度；把 down 投影一起做 tile 融合以减少重读。
+- **TM 实测（v1.16.0，E=64 N=2048 K=768 rows=2048，`bench_moe_gemm HIP`）**：
+  TM=8 1.818 ms / TM=16 1.932 / TM=32 2.058（F16 1.344 / 1.495 / 1.647）。
+  增大 TM 反而变慢：TM>8 超出 `TM_MAX=8` 的 LDS 容量，tile 要按 TM_MAX 分块
+  重复 staging，「第二次读命中 L2」的假设不成立，额外开销盖过 tile 数减半的收益。
+  所以 prefill 保持 TM=8，权重复用要换别的路子（K 方向 split 或 down 投影融合）。
 
 ### 3.2 MoE decode 窗口（rows=64）
 
