@@ -506,7 +506,7 @@ ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     int H = *(const int*)args[2];
     int Hkv = *(const int*)args[3];
     int D = *(const int*)args[4];
-    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 128) {
+    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 256) {
         return ACE_ERROR_INVALID;
     }
     if (Hkv > H || (H % Hkv) != 0) return ACE_ERROR_INVALID;

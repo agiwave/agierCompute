@@ -316,7 +316,7 @@ static ace_error_t cpu_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     const float* Ksc = (const float*)args[11];
     const float* Vsc = (const float*)args[12];
     void* O = args[13];
-    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 128) {
+    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 256) {
         return ACE_ERROR_INVALID;
     }
     if (Hkv > H || (H % Hkv) != 0) return ACE_ERROR_INVALID;
