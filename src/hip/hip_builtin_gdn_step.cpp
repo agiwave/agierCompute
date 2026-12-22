@@ -138,11 +138,81 @@ __device__ __forceinline__ void gdn_step_s128_body(int h_k, int h_v, int pair_mo
  * slot 只有一个 wave 时无处隐藏，故对下一个 token 的 k/q/v 做双缓冲预取
  * （MI50 实测 T>=64 时 2.34 -> 1.58 us/token）。
  * ------------------------------------------------------------------------- */
+/* 单个 token 的推进。用宏展开而不是 __device__ 函数调用：数组经参数传递后
+ * 编译器会把预取缓冲搬进栈/多出寄存器拷贝，实测慢 1.5 倍。 */
+#define GDN_SCAN_TOKEN(KB, QB, VB, TT)                                             \
+    {                                                                              \
+        float g = expf(gate[(size_t)(TT) * h_v + head]);                           \
+        float b = beta[(size_t)(TT) * h_v + head];                                 \
+        float sk[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                    \
+        _Pragma("unroll")                                                          \
+        for (int r = 0; r < 8; r++) {                                              \
+            float w = g * (KB)[r];                                                 \
+            sk[0] += s[r].x * w;                                                   \
+            sk[1] += s[r].y * w;                                                   \
+            sk[2] += s[r].z * w;                                                   \
+            sk[3] += s[r].w * w;                                                   \
+        }                                                                          \
+        _Pragma("unroll")                                                          \
+        for (int off = 32; off >= 4; off >>= 1) {                                  \
+            sk[0] += __shfl_xor(sk[0], off);                                       \
+            sk[1] += __shfl_xor(sk[1], off);                                       \
+            sk[2] += __shfl_xor(sk[2], off);                                       \
+            sk[3] += __shfl_xor(sk[3], off);                                       \
+        }                                                                          \
+        float d[4];                                                                \
+        _Pragma("unroll")                                                          \
+        for (int c = 0; c < 4; c++) d[c] = ((VB)[c] - sk[c]) * b;                   \
+        float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                    \
+        _Pragma("unroll")                                                          \
+        for (int r = 0; r < 8; r++) {                                              \
+            s[r].x = s[r].x * g + (KB)[r] * d[0];                                   \
+            s[r].y = s[r].y * g + (KB)[r] * d[1];                                   \
+            s[r].z = s[r].z * g + (KB)[r] * d[2];                                   \
+            s[r].w = s[r].w * g + (KB)[r] * d[3];                                   \
+            ov[0] += s[r].x * (QB)[r];                                             \
+            ov[1] += s[r].y * (QB)[r];                                             \
+            ov[2] += s[r].z * (QB)[r];                                             \
+            ov[3] += s[r].w * (QB)[r];                                             \
+        }                                                                          \
+        _Pragma("unroll")                                                          \
+        for (int off = 32; off >= 4; off >>= 1) {                                  \
+            ov[0] += __shfl_xor(ov[0], off);                                       \
+            ov[1] += __shfl_xor(ov[1], off);                                       \
+            ov[2] += __shfl_xor(ov[2], off);                                       \
+            ov[3] += __shfl_xor(ov[3], off);                                       \
+        }                                                                          \
+        if (rg == 0) {                                                             \
+            float rs = rsqrtf((float)S);                                           \
+            T* ot = o + (size_t)(TT) * h_v * S + cls;                               \
+            _Pragma("unroll")                                                      \
+            for (int c = 0; c < 4; c++) ace_store_f32(&ot[c], ov[c] * rs);          \
+        }                                                                          \
+    }
+
+/* 预取 token TT 的 k/q/v 到给定缓冲；TT 越界时不动（尾 token）。 */
+#define GDN_SCAN_PREFETCH(KB, QB, VB, TT)                                          \
+    if ((TT) < n_tok) {                                                            \
+        const T* kn = k + (size_t)(TT) * h_k * S;                                   \
+        const T* qn = q + (size_t)(TT) * h_k * S;                                   \
+        const T* vn = v + (size_t)(TT) * h_v * S;                                   \
+        _Pragma("unroll")                                                          \
+        for (int r = 0; r < 8; r++) {                                              \
+            (KB)[r] = ace_to_f32(kn[row + r]);                                      \
+            (QB)[r] = ace_to_f32(qn[row + r]);                                      \
+        }                                                                          \
+        _Pragma("unroll")                                                          \
+        for (int c = 0; c < 4; c++) (VB)[c] = ace_to_f32(vn[cls + c]);               \
+    }
+
 template <typename T>
 __device__ __forceinline__ void gdn_scan_s128_body(int h_k, int h_v, int pair_mode, int n_tok,
-                                                   const T* q, const T* k, const T* v,
-                                                   const float* gate, const float* beta,
-                                                   float* state, T* o) {
+                                                   const T* __restrict__ q,
+                                                   const T* __restrict__ k,
+                                                   const T* __restrict__ v,
+                                                   const float* __restrict__ gate,
+                                                   const float* __restrict__ beta,
+                                                   float* __restrict__ state, T* __restrict__ o) {
     const int S = 128;
     int head = blockIdx.x;
     int lane = threadIdx.x;
@@ -161,84 +231,28 @@ __device__ __forceinline__ void gdn_scan_s128_body(int h_k, int h_v, int pair_mo
 #pragma unroll
     for (int r = 0; r < 8; r++) s[r] = sp[(r0 + r) * rstride + c4];
 
-    float kk[8], qq[8], vb[4];
-#pragma unroll
-    for (int r = 0; r < 8; r++) { kk[r] = ace_to_f32(k[row + r]); qq[r] = ace_to_f32(q[row + r]); }
-#pragma unroll
-    for (int c = 0; c < 4; c++) vb[c] = ace_to_f32(v[cls + c]);
-
-    for (int t = 0; t < n_tok; t++) {
-        float g = expf(gate[(size_t)t * h_v + head]);
-        float b = beta[(size_t)t * h_v + head];
-        /* 预取下一个 token 的 k/q/v，把它们的访存延迟藏进本 token 的计算。 */
-        float nk[8], nq[8], nv[4];
-        if (t + 1 < n_tok) {
-            const T* kn = k + (size_t)(t + 1) * h_k * S;
-            const T* qn = q + (size_t)(t + 1) * h_k * S;
-            const T* vn = v + (size_t)(t + 1) * h_v * S;
-#pragma unroll
-            for (int r = 0; r < 8; r++) {
-                nk[r] = ace_to_f32(kn[row + r]);
-                nq[r] = ace_to_f32(qn[row + r]);
-            }
-#pragma unroll
-            for (int c = 0; c < 4; c++) nv[c] = ace_to_f32(vn[cls + c]);
-        }
-
-        float sk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int r = 0; r < 8; r++) {
-            float w = g * kk[r];
-            sk[0] += s[r].x * w;
-            sk[1] += s[r].y * w;
-            sk[2] += s[r].z * w;
-            sk[3] += s[r].w * w;
-        }
-#pragma unroll
-        for (int off = 32; off >= 4; off >>= 1) {
-            sk[0] += __shfl_xor(sk[0], off);
-            sk[1] += __shfl_xor(sk[1], off);
-            sk[2] += __shfl_xor(sk[2], off);
-            sk[3] += __shfl_xor(sk[3], off);
-        }
-        float d[4];
-#pragma unroll
-        for (int c = 0; c < 4; c++) d[c] = (vb[c] - sk[c]) * b;
-
-        float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int r = 0; r < 8; r++) {
-            s[r].x = s[r].x * g + kk[r] * d[0];
-            s[r].y = s[r].y * g + kk[r] * d[1];
-            s[r].z = s[r].z * g + kk[r] * d[2];
-            s[r].w = s[r].w * g + kk[r] * d[3];
-            ov[0] += s[r].x * qq[r];
-            ov[1] += s[r].y * qq[r];
-            ov[2] += s[r].z * qq[r];
-            ov[3] += s[r].w * qq[r];
-        }
-#pragma unroll
-        for (int off = 32; off >= 4; off >>= 1) {
-            ov[0] += __shfl_xor(ov[0], off);
-            ov[1] += __shfl_xor(ov[1], off);
-            ov[2] += __shfl_xor(ov[2], off);
-            ov[3] += __shfl_xor(ov[3], off);
-        }
-        if (rg == 0) {
-            float rs = rsqrtf((float)S);
-            T* ot = o + (size_t)t * h_v * S + cls;
-#pragma unroll
-            for (int c = 0; c < 4; c++) ace_store_f32(&ot[c], ov[c] * rs);
-        }
-#pragma unroll
-        for (int r = 0; r < 8; r++) { kk[r] = nk[r]; qq[r] = nq[r]; }
-#pragma unroll
-        for (int c = 0; c < 4; c++) vb[c] = nv[c];
+    /* 乒乓双缓冲：a_* 与 b_* 交替，下一 token 的 k/q/v 直接写进另一组寄存器，
+     * 不做寄存器拷贝。拷贝版（单缓冲 + 结尾搬移）实测慢 1.8 倍——多出的
+     * v_mov 打断了预取调度，访存延迟重新暴露在依赖链上。 */
+    float a_k[8], a_q[8], a_v[4], b_k[8], b_q[8], b_v[4];
+    GDN_SCAN_PREFETCH(a_k, a_q, a_v, 0)
+    int t = 0;
+    while (t < n_tok) {
+        GDN_SCAN_PREFETCH(b_k, b_q, b_v, t + 1)
+        GDN_SCAN_TOKEN(a_k, a_q, a_v, t)
+        t++;
+        if (t >= n_tok) break;
+        GDN_SCAN_PREFETCH(a_k, a_q, a_v, t + 1)
+        GDN_SCAN_TOKEN(b_k, b_q, b_v, t)
+        t++;
     }
 
 #pragma unroll
     for (int r = 0; r < 8; r++) sp[(r0 + r) * rstride + c4] = s[r];
 }
+
+#undef GDN_SCAN_TOKEN
+#undef GDN_SCAN_PREFETCH
 
 /* ---------------------------------------------------------------------------
  * 通用路径（任意 S）：block=(32,8)，threadIdx.x 为 32 个连续列
