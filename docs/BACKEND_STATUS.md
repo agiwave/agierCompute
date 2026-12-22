@@ -36,9 +36,49 @@ head 2048→248320 656~719 GB/s（约 0.80~0.87 ms）。
 
 **batch 说明**：`builtin_gemv_batch` ABI 没有 `sc` 参数，五端统一不支持
 `Q8_PACKED`（返回 `ACE_ERROR_INVALID`），旧 462~534 GB/s 数字是无效空转，已删除。
-受支持的 Q4_K batch M=7（bench_strata）现测 33~48 GB/s。
+受支持的 Q4_K batch 见下节（v1.12.0/v1.13.0 后 M=7 为 64~72 GB/s）。
 
 **正确性**：GEMV_Q8_Test 24/24 全绿（覆盖 K=1/33/48/70/256 尾部/非整缩放块形状）
+
+### small-M batch GEMV（v1.12.0 / v1.13.0）
+
+投机验证窗口（M=2..8 行激活共享一次权重解码）的主路径
+`ace_gemv_quant_batch_lds_body` / `ace_gemv_q4k_batch_lds_body`。
+
+**根因（rocprofv3 + ISA 统计，MI50 gfx906）**：
+- 旧实现每个行组都把 M 行激活从全局/L1 重读一遍：K=4096、M=7 时激活读取量
+  约为权重字节的 12 倍，而 gfx906 的 L1 只有 16KB，装不下 M×K 激活；
+  31% 的周期停在内存单元，VALU 发射率仅约 0.2/cycle。
+- v1.12.0 每个 8 元素块的 ISA 里 422 条指令中只有 128 条是真正的 FMA
+  （3.3 条/MAC），其余是每次重算的 super-block 基址、`b/kk/j` 与
+  `j<4 / j>=4` 两条缩放取法。
+
+**做法**：
+- 激活按 `SLAB=512`（Q4_K 专用路径为 `8*waveSize`）切片、block 内协作转 fp32
+  写入 LDS，权重仍从全局流式读取、每字节只读一次；激活的重复读取落在 LDS。
+- `__launch_bounds__(256, 4)`（64 VGPR、4 waves/SIMD）：占用率比省 spill 更重要，
+  MI50 上把 M=8 从 0.161 压到 0.117 ms（代价是约 80~90 个 VGPR spill）。
+- MPAD 按 M 选 2/4/8；Q4_K 且 MPAD<=4 走专用路径（super-block 基址与
+  `j/g/l0/p0` 提到 K 循环外、缩放用 cndmask 无分支），MPAD=8 走通用路径
+  （专用路径在 4 waves/SIMD 目标下退化，实测 0.344 ms）。
+- `ace_bf16bits_to_f32` 改走 `__bfloat162float`：原 `uint_as_float(u<<16)` 在
+  gfx906 上展开成逐元素移位/掩码，batch M=8 实测 166 us → 119 us。
+
+**性能**（`bench_gemv_q4k HIP`，N=4096 K=4096 Q4_K，MI50）：
+| 形状 | v1.11 | 现测 |
+|------|-------|------|
+| FLOAT16 M=4 | 0.170 ms | 0.077 ms |
+| FLOAT16 M=8 | 0.279 ms | 0.117 ms |
+| BFLOAT16 M=8 | 0.178 ms | 0.118 ms |
+
+`bench_strata HIP` GEMVb Q4_K M=7：2048→8192 0.134 ms / 71.7 GB/s
+（改前 0.199 ms / 48.1），4096→2048 0.075 ms / 63.6 GB/s（改前 0.144 / 33.5）。
+剩余差距：fp32 FMA 指令下限约 1.5 条/MAC，当前 3.3 条/MAC、发射率约 0.5/cycle，
+再往下需要 int8 dp4a（激活需先量化，精度待评估）。
+
+**回退条件**：`M>8`、`K%8!=0`、`Q4_0/Q8_0`（batch 用量极小）仍走旧
+`ace_gemv_quant_batch_body`；`Q5_K/Q6_K` 走通用 LDS 分块路径。
+
 
 ### MoE GEMM（v1.8.9 staging 优化）
 
@@ -50,7 +90,8 @@ head 2048→248320 656~719 GB/s（约 0.80~0.87 ms）。
 
 - **decode 投影**：大中形状已接近 Strata 同形状（2048→8192 ~438 vs ~453 GB/s，
   2048→4096 ~345 vs ~351 GB/s，4096→2048 ~293 vs ~293 GB/s）
-- **batch**：Q8_PACKED batch ABI 缺 `sc`，五端返回 INVALID；Q4_K batch 现测 33~48 GB/s
+- **batch**：Q8_PACKED batch ABI 缺 `sc`，五端返回 INVALID；Q4_K batch（M=7）
+  2048→8192 71.7 GB/s、4096→2048 63.6 GB/s（v1.12.0/v1.13.0 前为 48.1 / 33.5）
 - **attention**：D=256 已可运行（bench_strata M=1 N=4096 0.305 ms / 220 GFLOPS）。
   D=128 的 decode 已做 GQA 合并（v1.11.0，bench_attention HIP M=1 N=2048
   0.057 ms）；prefill（M>=16）两侧都走融合式 flash 路径，同一形状 HIP

@@ -182,13 +182,38 @@ KV 按 BK=32 分块进 LDS，P·V 直接在寄存器累加，P/V 往返与 split
 | 稠密 GEMM 512×4096×4096 INT8 | 5.97 TFLOPS（tb=0） | INT8 峰值 53 | 8.9× |
 | 单行 GEMV Q8（N=8192 K=4096, F16/BF16） | 436~470 GB/s | 685 GB/s | ≈1.5× |
 | 单行 GEMV Q8（N=4096 K=4096, F16/BF16） | 373~378 GB/s | 685 GB/s | ≈1.8× |
-| 批量 GEMV M=7（bench_strata, Q4_K） | 33~48 GB/s | 685 GB/s | ≈14× |
+| 批量 GEMV M=7（bench_strata, Q4_K） | 64~72 GB/s | 685 GB/s | ≈10× |
 | Q4_K GEMV M=1（N=4096） | 168 GB/s | 685 GB/s | 4.1× |
 
 > 批量 GEMV 旧表里的 462~535 GB/s 是 Q8_PACKED 批次的无效空转（batch ABI 没有
 > `sc` 参数，CPU 早已拒绝、CUDA/HIP/OpenCL/Vulkan 静默返回，没有实际计算）。
 > v1.10.0 起五端统一拒绝 `builtin_gemv_batch(..., Q8_PACKED)`；bench_strata 改用
-> 受支持的 Q4_K 批次并实测 33~48 GB/s，说明 batch 路径本身仍有很大优化空间。
+> 受支持的 Q4_K 批次。v1.12.0/v1.13.0（激活搬 LDS + 占用率目标 + Q4_K 专用
+> 解码）后为 64~72 GB/s，见 §3.6c。
+
+### 3.6c small-M batch GEMV（v1.12.0 / v1.13.0）
+
+投机验证窗口（M=2..8）的权重复用路径。旧实现让每个行组重读一遍 M 行激活，
+K=4096/M=7 时激活读取量约为权重字节的 12 倍且放不进 16KB 的 L1；rocprofv3
+显示 31% 周期停在内存单元、VALU 发射率约 0.2/cycle；ISA 统计每个 8 元素块
+422 条指令里只有 128 条是 FMA（3.3 条/MAC）。
+
+改动与实测（MI50，`bench_gemv_q4k HIP` N=4096 K=4096 Q4_K）：
+
+| 形状 | v1.11 | v1.12.0 | v1.13.0 |
+|---|---|---|---|
+| FLOAT16 M=4 | 0.170 ms | 0.097 ms | 0.077 ms |
+| FLOAT16 M=8 | 0.279 ms | 0.117 ms | 0.117 ms |
+| BFLOAT16 M=8 | 0.178 ms | 0.178 ms | 0.118 ms |
+
+手段：激活按 512 元素（Q4_K 专用路径 8×waveSize）切片转 fp32 进 LDS、
+权重全局只读一次；`__launch_bounds__(256, 4)` 把占用率从 2 提到 4 waves/SIMD
+（比省 spill 更重要）；Q4_K 且 MPAD<=4 时把 super-block 基址与 j/g/l0/p0
+提到 K 循环外并去掉缩放分支；bf16 转换改走 `__bfloat162float`。
+`bench_strata` GEMVb M=7：2048→8192 48.1 → 71.7 GB/s，4096→2048 33.5 → 63.6 GB/s。
+
+剩余空间：fp32 路径的指令下限约 1.5 条/MAC（当前 3.3、发射率约 0.5/cycle），
+再往下需要 int8 dp4a（激活需先量化，测试容差 1e-3 下精度待评估）。
 
 ### 3.6b 单行 Q8_PACKED GEMV（v1.10.0）
 
@@ -255,6 +280,8 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
 4. **P1 TM=16 MoE tile**：在 LDS 允许的前提下把 prefill 权重流量再减半。
 5. **P2 单行 GEMV**：Q8_PACKED 已达 ~440-470 GB/s（§3.6b）；剩余 Q4_K 单行约
    168 GB/s，需要同样做对齐向量加载与多行共享激活。
+6. **P2 batch GEMV 指令密度**：small-M 已到 64~72 GB/s（§3.6c），fp32 指令下限
+   约 1.5 条/MAC；要再上一档需 int8 dp4a（激活量化预扫 + 精度评估）。
 
 ## 6. 局限说明
 
