@@ -930,6 +930,225 @@ __device__ __forceinline__ void ace_moe_gemm_q8_a8_body(
 }
 
 /* ============================================================================
+ * MoE decode 快路径（v1.10.0）
+ *
+ * 背景：v1.9.x 几何是"每线程一列 n、串行走完整条 K"，一个 tile 只有 1~2 行
+ * 时每线程只有 1~2 条互不相关的 int32 点积链，dp4a/sdot4 的长延迟完全暴露，
+ * 而权重流量并不小：MI50 实测 E=64/N=768/K=2048、32 个槽位（每专家 ~0.5 行）
+ * 只有 0.404 ms、约 124 GB/s，同形状的权重流量下限约 0.075 ms。
+ *
+ * v1.10.0 改成"一组 32 线程负责一个输出列，K 按 32 元素缩放块切给各 lane"：
+ *   - lane l 负责 kb = l, l+32, ...；一个 32 元素块恰好等于一个缩放块，因此
+ *     afmt=T 的块内 amax/127 量化完全在 lane 内完成，不需要共享内存、也不需要
+ *     任何 __syncthreads（老路径要先把整个 tile 量化进 LDS 再广播）；
+ *   - 权重按 32 字节（一个 sector）整块读入，同一 wave 的 32 个 lane 恰好覆盖
+ *     整条 K 行，sector 利用率 32/32；
+ *   - 同一 lane 内 RQ 行（<=4）的累积器互不相关，dp4a 链的 ILP 从 1~2 提到 4；
+ *   - 块末 32 lane 做 width=32 的 shuffle 归约（不跨 wave/sub-wave），只有
+ *     lane 0 回写，写出流量与老路径相同。
+ *
+ * 几何自洽：kernel 用扁平 block id 在 (tile, 列组) 虚拟空间上 grid-stride，
+ * 因此任意启动网格（host 的 2D gx/gy、四端回退的 1D 扁平几何）都能覆盖全部
+ * 输出，host 侧不需要第二套启动参数。选路由 ace_moe_decode_mode 在设备端
+ * 判定（与 host 无关），prefill 仍走 v1.9.x 的 staging 路径。
+ * ============================================================================ */
+#if defined(__HIP__) || defined(__HIPCC__)
+#define ACE_SHDN32(v, d) __shfl_down((v), (d), 32)
+#define ACE_SHFL_XOR32(v, d) __shfl_xor((v), (d), 32)
+#else
+#define ACE_SHDN32(v, d) __shfl_down_sync(0xffffffffu, (v), (d), 32)
+#define ACE_SHFL_XOR32(v, d) __shfl_xor_sync(0xffffffffu, (v), (d), 32)
+#endif
+
+/* 每专家平均行数上界 = (cap - E) * TM / E；<= 2 行视为 decode 形态。
+ * cap 是 tile 容量（>= num_tiles[0]），因此该比较是偏保守的：prefill
+ * （每专家几十行）不会被误判。 */
+__device__ __forceinline__ int ace_moe_decode_mode(int E, int TM, int cap) {
+    if (E <= 0 || TM <= 0 || cap <= 0) return 0;
+    long rows_ub = (cap > E) ? (long)(cap - E) * (long)TM : 0L;
+    return (rows_ub <= 2L * (long)E) ? 1 : 0;
+}
+
+template <typename T, int AFMT>
+__device__ __forceinline__ void ace_moe_gemm_decode_body(
+    int E, int N, int K, int TM, int cap,
+    const int* tile_expert, const int* tile_row0, const int* offsets,
+    const int* num_tiles,
+    const T* sorted_x, const signed char* sorted_xq, const float* sorted_xsc,
+    const unsigned int* w, const float* sc, T* sorted_y) {
+    (void)E; (void)cap;
+    const int GS = 32;      /* 一组的线程数（一个 wave 的子组），负责一列 */
+    /* 一组同时处理的连续输出列数。afmt=T 需要摊薄块量化，取 4；afmt=INT8
+     * 只省激活读，取 1（实测 8 会因同时打开过多 DRAM 行而变慢：
+     * I8 0.120 -> 0.188 ms）。 */
+    const int NC = (AFMT == 1) ? 1 : 4;
+    const int RQ = 2;       /* 一次处理的 tile 行数（权重读取在行间复用） */
+    int lane = (int)threadIdx.x & (GS - 1);
+    int grp = (int)threadIdx.x / GS;
+    int gpb = (int)blockDim.x / GS;
+    if (gpb < 1) gpb = 1;
+
+    int nt = num_tiles[0];
+    if (nt <= 0 || N <= 0 || K <= 0) return;
+
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+    /* K 能被 32 整除且权重行 16 字节对齐时才做 int4 整块读取（与 v1.9.3 同条件） */
+    const int fast = ((kw & 3) == 0) && (K == (scw << 5));
+
+    int nper = gpb * NC;                          /* 一个 block 覆盖的列数 */
+    int cg = (N + nper - 1) / nper;               /* 列组数 */
+    long total_jobs = (long)nt * (long)cg;
+    long nblk = (long)gridDim.x * (long)gridDim.y;
+    long bid = (long)blockIdx.x + (long)gridDim.x * (long)blockIdx.y;
+    if (nblk <= 0) return;
+
+    for (long job = bid; job < total_jobs; job += nblk) {
+        int tile = (int)(job / cg);
+        int colg = (int)(job - (long)tile * (long)cg);
+        int nb0 = (colg * gpb + grp) * NC;        /* 本组的起始列 */
+        if (nb0 >= N) continue;                   /* 同组 32 lane 一起跳过 */
+        if (tile >= nt) continue;
+
+        int e = tile_expert[tile];
+        int row0 = tile_row0[tile];
+        int lim = offsets[e + 1];
+        int row_end = row0 + TM;
+        if (row_end > lim) row_end = lim;
+        int rows = row_end - row0;
+        if (rows <= 0) continue;
+        int nc = N - nb0;
+        if (nc > NC) nc = NC;
+
+        const unsigned int* wrow0 = w + ((size_t)e * (size_t)N + (size_t)nb0) * (size_t)kw;
+        const float* srow0 = sc + ((size_t)e * (size_t)N + (size_t)nb0) * (size_t)scw;
+
+        for (int rb = 0; rb < rows; rb += RQ) {
+            int nr = rows - rb;
+            if (nr > RQ) nr = RQ;
+            float acc[RQ][NC];
+            for (int r = 0; r < RQ; r++)
+                for (int c = 0; c < NC; c++) acc[r][c] = 0.0f;
+
+            /* 每 lane 负责一个完整的 32 元素缩放块（32 字节权重 = 8 个字）：
+             * afmt=T 的块内 amax/127 量化因此在 lane 内闭合，不需要任何跨 lane
+             * 通信；同一 wave 的 32 个 lane 合起来覆盖整条 K 行。 */
+            for (int kb = lane; kb < scw; kb += GS) {
+                int k0 = kb << 5;
+                int k1 = k0 + 32;
+                if (k1 > K) k1 = K;
+
+                /* 激活：本 lane 的 32 元素块逐行准备一次，被 NC 个输出列复用。 */
+                int qx[RQ][8];
+                float xs[RQ];
+                for (int r = 0; r < RQ; r++) {
+                    if (r >= nr) break;
+                    int gr = row0 + rb + r;
+                    if (AFMT == 1) {
+                        xs[r] = sorted_xsc[(size_t)gr * (size_t)scw + kb];
+                        const signed char* xr = sorted_xq + (size_t)gr * (size_t)K + k0;
+                        if (fast) {
+                            const int4* x4 = (const int4*)xr;
+                            int4 xa = x4[0], xb = x4[1];
+                            qx[r][0] = xa.x; qx[r][1] = xa.y;
+                            qx[r][2] = xa.z; qx[r][3] = xa.w;
+                            qx[r][4] = xb.x; qx[r][5] = xb.y;
+                            qx[r][6] = xb.z; qx[r][7] = xb.w;
+                        } else {
+                            for (int i = 0; i < 8; i++) {
+                                unsigned int u = 0u;
+                                for (int bb = 0; bb < 4; bb++) {
+                                    int k = (i << 2) + bb;
+                                    if (k0 + k < k1)
+                                        u |= ((unsigned int)(xr[k] & 0xFF)) << (bb << 3);
+                                }
+                                qx[r][i] = (int)u;
+                            }
+                        }
+                    } else {
+                        const T* xr = sorted_x + (size_t)gr * (size_t)K;
+                        float xv[32];
+                        float amax = 0.0f;
+                        if (fast) {
+                            for (int i = 0; i < 4; i++)
+                                AceXLoader<T>::load(xr, k0 + (i << 3), xv + (i << 3));
+                            for (int k = 0; k < 32; k++) {
+                                float av = xv[k] < 0.0f ? -xv[k] : xv[k];
+                                if (av > amax) amax = av;
+                            }
+                        } else {
+                            for (int k = 0; k < 32; k++) {
+                                float v = (k0 + k < k1) ? ace_to_f32(xr[k0 + k]) : 0.0f;
+                                xv[k] = v;
+                                float av = v < 0.0f ? -v : v;
+                                if (av > amax) amax = av;
+                            }
+                        }
+                        xs[r] = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                        float inv = 1.0f / xs[r];
+                        for (int i = 0; i < 8; i++) {
+                            int q0 = ace_q8_from_scaled(xv[(i << 2) + 0], inv);
+                            int q1 = ace_q8_from_scaled(xv[(i << 2) + 1], inv);
+                            int q2 = ace_q8_from_scaled(xv[(i << 2) + 2], inv);
+                            int q3 = ace_q8_from_scaled(xv[(i << 2) + 3], inv);
+                            qx[r][i] = (int)(((unsigned int)(q0 & 0xFF))
+                                           | (((unsigned int)(q1 & 0xFF)) << 8)
+                                           | (((unsigned int)(q2 & 0xFF)) << 16)
+                                           | (((unsigned int)(q3 & 0xFF)) << 24));
+                        }
+                    }
+                }
+
+                for (int c = 0; c < NC; c++) {
+                    if (c >= nc) break;
+                    const unsigned int* wrow = wrow0 + (size_t)c * (size_t)kw;
+                    int ww[8];
+                    if (fast) {
+                        const int4* w4 = (const int4*)(wrow + (k0 >> 2));
+                        int4 wa = w4[0], wb = w4[1];
+                        ww[0] = wa.x; ww[1] = wa.y; ww[2] = wa.z; ww[3] = wa.w;
+                        ww[4] = wb.x; ww[5] = wb.y; ww[6] = wb.z; ww[7] = wb.w;
+                    } else {
+                        for (int i = 0; i < 8; i++) {
+                            unsigned int u = 0u;
+                            for (int bb = 0; bb < 4; bb++) {
+                                int k = k0 + (i << 2) + bb;
+                                if (k < k1) {
+                                    int q = (int)((wrow[k >> 2] >> ((k & 3) << 3)) & 0xFFu);
+                                    if (q >= 128) q -= 256;
+                                    u |= ((unsigned int)(q & 0xFF)) << (bb << 3);
+                                }
+                            }
+                            ww[i] = (int)u;
+                        }
+                    }
+                    float ws = srow0[(size_t)c * (size_t)scw + kb];
+                    for (int r = 0; r < RQ; r++) {
+                        if (r >= nr) break;
+                        int idot = 0;
+                        for (int i = 0; i < 8; i++)
+                            idot = ace_dp4a_i8(qx[r][i], ww[i], idot);
+                        acc[r][c] += (float)idot * xs[r] * ws;
+                    }
+                }
+            }
+
+            for (int r = 0; r < RQ; r++) {
+                if (r >= nr) break;
+                for (int c = 0; c < NC; c++) {
+                    if (c >= nc) break;
+                    float v = acc[r][c];
+                    for (int o = GS >> 1; o > 0; o >>= 1) v += ACE_SHDN32(v, o);
+                    if (lane == 0)
+                        ace_store_f32(&sorted_y[(size_t)(row0 + rb + r) * (size_t)N
+                                                + (size_t)(nb0 + c)], v);
+                }
+            }
+        }
+    }
+}
+
+/* ============================================================================
  * 统一入口分发（builtin_gemm / builtin_moe_gemm）
  *   fmt  : 权重格式（ace_dtype_t；当前 10 = ACE_DTYPE_Q8_PACKED）
  *   afmt : 激活格式（0 = ACE_ACT_FMT_T，1 = ACE_ACT_FMT_INT8）
@@ -960,6 +1179,27 @@ __device__ __forceinline__ void ace_moe_gemm_body(
     else
         ace_moe_gemm_i8_body<T>(E, N, K, TM, cap, tile_expert, tile_row0,
                                 offsets, num_tiles, sorted_x, w, sc, sorted_y);
+}
+
+/* v1.10.0 独立入口：decode 快路径单独一个内核符号，不进入 ace_moe_gemm_body，
+ * 这样 v1.9.x 的 prefill 内核寄存器分配与发布版本保持一致（实测把两条路径
+ * 编进同一个 kernel 会让 prefill 的 f16 形状从 1.34 ms 退到 1.56 ms）。 */
+template <typename T>
+__device__ __forceinline__ void ace_moe_gemm_decode_entry(
+    int E, int N, int K, int TM, int cap, int fmt, int afmt,
+    const int* tile_expert, const int* tile_row0, const int* offsets,
+    const int* num_tiles,
+    const T* sorted_x, const signed char* sorted_xq, const float* sorted_xsc,
+    const unsigned int* w, const float* sc, T* sorted_y) {
+    if (fmt != 10) return;
+    if (afmt == 1)
+        ace_moe_gemm_decode_body<T, 1>(E, N, K, TM, cap, tile_expert, tile_row0,
+                                       offsets, num_tiles, sorted_x, sorted_xq,
+                                       sorted_xsc, w, sc, sorted_y);
+    else
+        ace_moe_gemm_decode_body<T, 0>(E, N, K, TM, cap, tile_expert, tile_row0,
+                                       offsets, num_tiles, sorted_x, sorted_xq,
+                                       sorted_xsc, w, sc, sorted_y);
 }
 
 #endif /* ACE_MOE_DEVICE_H */

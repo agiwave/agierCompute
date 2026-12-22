@@ -50,6 +50,17 @@ builtin_moe_gemm_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afmt, 
     ace_moe_gemm_body<DT>(E, N, K, TM, cap, fmt, afmt, tile_expert, tile_row0, \
                           offsets, num_tiles, sorted_x, sorted_xq, sorted_xsc, \
                           w, sc, sorted_y); \
+} \
+extern "C" __global__ void __launch_bounds__(128) \
+builtin_moe_gemm_dec_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afmt, \
+                           const int* tile_expert, const int* tile_row0, \
+                           const int* offsets, const int* num_tiles, \
+                           const DT* sorted_x, const signed char* sorted_xq, \
+                           const float* sorted_xsc, const unsigned int* w, \
+                           const float* sc, DT* sorted_y) { \
+    ace_moe_gemm_decode_entry<DT>(E, N, K, TM, cap, fmt, afmt, tile_expert, \
+                                  tile_row0, offsets, num_tiles, sorted_x, \
+                                  sorted_xq, sorted_xsc, w, sc, sorted_y); \
 }
 
 ACE_MOE_T_ENTRIES(float, f32)

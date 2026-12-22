@@ -727,6 +727,7 @@ typedef struct {
     CUfunction combine[3];
     CUfunction gemm[3];
     CUfunction moe_gemm[3];
+    CUfunction moe_gemm_dec[3];   /* v1.10.0 MoE decode 快路径 */
 } cuda_static_moe_t;
 
 #define MAX_CUDA_STATIC_MOE_DEVS 16
@@ -759,9 +760,27 @@ static cuda_static_moe_t* cuda_static_moe_entry(void* dev) {
     cuModuleGetFunction(&e->moe_gemm[0], e->module, "builtin_moe_gemm_f32");
     cuModuleGetFunction(&e->moe_gemm[1], e->module, "builtin_moe_gemm_f16");
     cuModuleGetFunction(&e->moe_gemm[2], e->module, "builtin_moe_gemm_bf16");
+    cuModuleGetFunction(&e->moe_gemm_dec[0], e->module, "builtin_moe_gemm_dec_f32");
+    cuModuleGetFunction(&e->moe_gemm_dec[1], e->module, "builtin_moe_gemm_dec_f16");
+    cuModuleGetFunction(&e->moe_gemm_dec[2], e->module, "builtin_moe_gemm_dec_bf16");
     e->dev = dev;
     g_cuda_static_moe_count++;
     return e;
+}
+
+/* v1.10.0：MoE decode 形态判定（与 moe_device.h 的 ace_moe_decode_mode 同式）。
+ * cap 是 tile 容量上界，总行数上界 = (cap - E) * TM；每专家平均 <= 2 行时
+ * 用 lane 分块的 decode 内核。ACE_MOE_DECODE=0/1 可强制关闭/开启。 */
+static int cuda_moe_decode_pick(int E, int TM, int cap) {
+    const char* e = getenv("ACE_MOE_DECODE");
+    if (e) {
+        int v = atoi(e);
+        if (v == 0) return 0;
+        if (v > 0) return 1;
+    }
+    if (E <= 0 || TM <= 0 || cap <= 0) return 0;
+    long rows_ub = (cap > E) ? (long)(cap - E) * (long)TM : 0L;
+    return (rows_ub <= 2L * (long)E) ? 1 : 0;
 }
 
 /* 静态 MoE/GEMM 内核统一启动：组装参数、按 stream 同步或异步。 */
@@ -1163,6 +1182,14 @@ ace_error_t cuda_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
     if (me && me->moe_gemm[slot]) {
         unsigned gx = (unsigned)((N + 127) / 128);
         unsigned gy = (unsigned)cap;
+        /* v1.10.0：decode 形态改走 lane 分块的 dp4a 快路径（独立内核符号）。
+         * ACE_MOE_DECODE=0 可强制回退到 v1.9.x 的几何。 */
+        if (me->moe_gemm_dec[slot] && cuda_moe_decode_pick(E, TM, cap)) {
+            gx = (unsigned)((N + 31) / 32);    /* block 覆盖 4 组 x 8 列 = 32 列 */
+            return cuda_static_launch_moe(me->moe_gemm_dec[slot], gx, gy, 128,
+                                          arg_ptrs, sizes, nargs, stream,
+                                          "moe_gemm_dec");
+        }
         return cuda_static_launch_moe(me->moe_gemm[slot], gx, gy, 128,
                                       arg_ptrs, sizes, nargs, stream, "moe_gemm");
     }
