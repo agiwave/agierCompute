@@ -110,10 +110,10 @@ typedef struct {
     ace_buffer_t r_w, r_s, r_logits, r_logits1;
     /* T=1 专家 FFN 快路径的 top-k 结果与 act 暂存（ace_llm_moe_decode_i8） */
     ace_buffer_t r_idx, r_wt, mo_act;
-    ace_buffer_t ex_gw, ex_gsc, ex_uw, ex_usc, ex_dw, ex_dsc;
-    ace_buffer_t sh_gw, sh_gsc, sh_uw, sh_usc, sh_dw, sh_dsc;
-    /* 共享专家的稠密 FFN 暂存（gate/up 各 IFF 个元素） */
-    ace_buffer_t sh_gate, sh_up;
+    ace_buffer_t ex_gw, ex_gsc, ex_uw, ex_usc, ex_dw, ex_dsc;  /* NEXP+1 个专家槽 */
+    /* 共享专家：gate/up 已在上面第 NEXP 个槽，down 单独一份；sh_act 是
+     * mo_act 里第 KTOP 个槽的切片。 */
+    ace_buffer_t sh_dw, sh_dsc, sh_act;
     /* head */
     ace_buffer_t h_w, h_s, h_logits, h_idx, h_wt;
     ace_buffer_t norm_w;
@@ -281,38 +281,48 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
     q->moe_bytes += tb;
     CK(make_fill(dev, (size_t)NEXP * sizeof(float), 62, &q->r_logits, NULL) == ACE_OK, "router 256");
     CK(make_fill(dev, sizeof(float), 63, &q->r_logits1, NULL) == ACE_OK, "router 1");
-    CK(make_fill(dev, (size_t)KTOP * sizeof(int), 631, &q->r_idx, NULL) == ACE_OK, "moe idx");
-    CK(make_fill(dev, (size_t)KTOP * sizeof(float), 632, &q->r_wt, NULL) == ACE_OK, "moe wt");
-    CK(make_fill(dev, (size_t)KTOP * IFF * es, 633, &q->mo_act, NULL) == ACE_OK, "moe act");
+    CK(make_fill(dev, (size_t)(KTOP + 1) * sizeof(int), 631, &q->r_idx, NULL) == ACE_OK, "moe idx");
+    CK(make_fill(dev, (size_t)(KTOP + 1) * sizeof(float), 632, &q->r_wt, NULL) == ACE_OK, "moe wt");
+    CK(make_fill(dev, (size_t)(KTOP + 1) * IFF * es, 633, &q->mo_act, NULL) == ACE_OK, "moe act");
     {
-        size_t gw = (size_t)NEXP * IFF * KWH * sizeof(unsigned int);
-        size_t gs = (size_t)NEXP * IFF * SCWH * sizeof(float);
-        size_t dw = (size_t)NEXP * NW * KWI * sizeof(unsigned int);
-        size_t ds = (size_t)NEXP * NW * SCWI * sizeof(float);
+        /* 专家权重多留一个槽给共享专家（下标 NEXP）：topk 只写 KTOP 个路由
+         * 专家，第 KTOP 个槽在下面写死一次，于是共享专家的 gate/up 可以并进
+         * 同一次 gu 内核——省一次发射，也不再让它单独付小形状的带宽代价。 */
+        size_t gw1 = (size_t)IFF * KWH * sizeof(unsigned int);
+        size_t gs1 = (size_t)IFF * SCWH * sizeof(float);
+        size_t dw1 = (size_t)NW * KWI * sizeof(unsigned int);
+        size_t ds1 = (size_t)NW * SCWI * sizeof(float);
+        size_t gw = (size_t)(NEXP + 1) * gw1;
+        size_t gs = (size_t)(NEXP + 1) * gs1;
+        size_t dw = (size_t)NEXP * dw1;
+        size_t ds = (size_t)NEXP * ds1;
         CK(make_fill(dev, gw, 64, &q->ex_gw, NULL) == ACE_OK, "ex gate w");
         CK(make_fill(dev, gs, 65, &q->ex_gsc, NULL) == ACE_OK, "ex gate sc");
         CK(make_fill(dev, gw, 66, &q->ex_uw, NULL) == ACE_OK, "ex up w");
         CK(make_fill(dev, gs, 67, &q->ex_usc, NULL) == ACE_OK, "ex up sc");
         CK(make_fill(dev, dw, 68, &q->ex_dw, NULL) == ACE_OK, "ex down w");
         CK(make_fill(dev, ds, 69, &q->ex_dsc, NULL) == ACE_OK, "ex down sc");
-        /* 每 token 实际只读 KTOP 个专家的一整行权重 */
-        q->expert_bytes = (size_t)KTOP * (gw / NEXP + gs / NEXP) * 2 +
-                          (size_t)KTOP * (dw / NEXP + ds / NEXP);
+        /* 每 token 读 KTOP 个路由专家 + 1 个共享专家的整行权重 */
+        q->expert_bytes = (size_t)(KTOP + 1) * (gw1 + gs1) * 2 +
+                          (size_t)KTOP * (dw1 + ds1);
         q->moe_bytes += q->expert_bytes;
-        /* 共享专家：E=1，等价 2048->512 gate/up + 512->2048 down */
-        size_t sgw = (size_t)IFF * KWH * sizeof(unsigned int);
-        size_t sgs = (size_t)IFF * SCWH * sizeof(float);
+        /* 共享专家的 down（2048->512 的转置形状）单独一份 */
         size_t sdw = (size_t)NW * KWI * sizeof(unsigned int);
         size_t sds = (size_t)NW * SCWI * sizeof(float);
-        CK(make_fill(dev, sgw, 71, &q->sh_gw, NULL) == ACE_OK, "sh gate w");
-        CK(make_fill(dev, sgs, 72, &q->sh_gsc, NULL) == ACE_OK, "sh gate sc");
-        CK(make_fill(dev, sgw, 73, &q->sh_uw, NULL) == ACE_OK, "sh up w");
-        CK(make_fill(dev, sgs, 74, &q->sh_usc, NULL) == ACE_OK, "sh up sc");
         CK(make_fill(dev, sdw, 75, &q->sh_dw, NULL) == ACE_OK, "sh down w");
         CK(make_fill(dev, sds, 76, &q->sh_dsc, NULL) == ACE_OK, "sh down sc");
-        CK(make_fill(dev, (size_t)IFF * es, 77, &q->sh_gate, NULL) == ACE_OK, "sh gate buf");
-        CK(make_fill(dev, (size_t)IFF * es, 78, &q->sh_up, NULL) == ACE_OK, "sh up buf");
-        q->moe_bytes += sgw + sgs + sgw + sgs + sdw + sds;
+        q->moe_bytes += sdw + sds;
+        q->expert_bytes += sdw + sds;
+        /* 第 KTOP 个槽固定是共享专家：idx[KTOP] = NEXP、wt[KTOP] 不用 */
+        {
+            int hidx[KTOP + 1];
+            for (int i = 0; i < KTOP + 1; i++) hidx[i] = 0;
+            hidx[KTOP] = NEXP;
+            ace_buffer_write(q->r_idx, hidx, sizeof(hidx));
+        }
+        /* act 的第 KTOP 槽：共享专家的 gate/up 输出（供 down 直接读） */
+        CK(ace_buffer_slice(q->mo_act, (size_t)KTOP * IFF * es, (size_t)IFF * es,
+                            &q->sh_act) == ACE_OK, "sh act slice");
     }
 
     /* LM head 2048 -> VOCAB */
@@ -374,17 +384,32 @@ static int q4_layer(q4_t* q, int layer, int norm_ready) {
     ST(q, ST_RESID, ace_llm_resid_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x, q->attn_out, NULL,
                                           q->norm_w, q->x2, q->xn), "resid1+norm2");
 
-    /* MoE FFN：router -> 256 专家 top8 -> 共享专家 */
+    /* MoE FFN：router -> 256 专家 top8 + 共享专家（第 NEXP 个槽，权重 1）。
+     * gate/up 一次内核算 9 个专家（8 路由 + 共享），down 仍按 8 个路由专家
+     * 累加（KTOP=8 有专门的展开入口），共享专家的 down 是一次单列 GEMV。 */
     ST(q, ST_ROUTER, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->r_w, q->r_s,
                                       q->r_logits, NEXP, NW), "router");
-    ST(q, ST_MOE, ace_llm_moe_decode_i8(dev, dt, NEXP, KTOP, NW, IFF, q->xn, q->r_logits,
-                                        q->r_idx, q->r_wt, q->mo_act,
-                                        q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc,
-                                        q->ex_dw, q->ex_dsc, q->moe_out), "moe decode");
-    ST(q, ST_SH, ace_llm_ffn_dense_i8(dev, dt, NW, IFF, q->xn,
-                                      q->sh_gw, q->sh_gsc, q->sh_uw, q->sh_usc,
-                                      q->sh_dw, q->sh_dsc, q->sh_gate,
-                                      q->shared_out), "shared ffn");
+    ST(q, ST_MOE, ace_builtin_topk_softmax(dev, 1, NEXP, KTOP, 1, q->r_logits, q->r_idx,
+                                           q->r_wt), "topk");
+    {
+        int ak = KTOP + 1, ah = NW, ai = IFF;
+        void* args[] = {&ak, &ah, &ai, q->xn, q->r_idx, q->ex_gw, q->ex_gsc,
+                        q->ex_uw, q->ex_usc, q->mo_act};
+        int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
+        ST(q, ST_MOE, ace_kernel_invoke(dev, _ace_get_ace_llm_moe_gu(), dt,
+                                        (size_t)(KTOP + 1) * IFF, args, sizes, 10),
+           "moe gu x9");
+    }
+    {
+        int ak = KTOP, ah = NW, ai = IFF;
+        void* args[] = {&ak, &ah, &ai, q->mo_act, q->r_idx, q->r_wt,
+                        q->ex_dw, q->ex_dsc, q->moe_out};
+        int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+        ST(q, ST_MOE, ace_kernel_invoke(dev, _ace_get_ace_llm_moe_down(), dt,
+                                        (size_t)NW, args, sizes, 9), "moe down");
+    }
+    ST(q, ST_SH, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->sh_act, q->sh_dw,
+                                  q->sh_dsc, q->shared_out, NW, IFF), "sh down");
     /* 三路残差 + 归一化融合：x = x2 + moe_out + shared_out（原先是两次残差），
      * xn = rmsnorm(x) 直接供下一层（或 LM head）使用。 */
     ST(q, ST_RESID, ace_llm_resid_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x2, q->moe_out,
@@ -517,13 +542,12 @@ int main(int argc, char** argv) {
                    "（相对逐次发射 %+.1f%%）\n", dn, gms, 1000.0 / gms,
                    100.0 * (gms - ms) / ms);
         }
-        printf("  %-7s 每 token 权重 %6.2f GB（head %5.2f GB、MoE 专家 %5.2f GB），"
-               "有效权重带宽 %6.1f GB/s\n",
+        printf("  %-7s 每 token 权重 %6.2f GB（head %5.2f GB、MoE 专家 %5.2f GB），"               "有效权重带宽 %6.1f GB/s\n",
                dn, (double)q.token_bytes / 1e9, (double)q.head_bytes / 1e9,
                (double)q.expert_bytes * (double)NLAYER / 1e9,
                (double)q.token_bytes / 1e9 / (ms / 1000.0));
         printf("  %-7s 每层权重：GDN %5.1f MB × %d + QSA %5.1f MB × %d + MoE %5.1f MB × %d"
-               "（其中路由专家 %5.1f MB）\n",
+               "（其中专家 %5.1f MB = 8 路由 + 1 共享）\n",
                dn, (double)q.gdn_bytes / 1e6, NLAYER - NQSA_LAYER,
                (double)q.qsa_bytes / 1e6, NQSA_LAYER,
                (double)q.moe_bytes / 1e6, NLAYER, (double)q.expert_bytes / 1e6);
@@ -571,6 +595,9 @@ int main(int argc, char** argv) {
             }
         }
         printf("  说明：1 token 前向，不含投机解码与 embedding 查表；权重为合成数据。\n");
+        printf("        router 一项不可加：跳过它时 topk 读到的是初始填充值，"
+               "选中的专家集合会变，\n        该项真实代价见微基准（2048->256 GEMV "
+               "约 4~5 us/次，48 次约 0.2 ms）。\n");
         printf("        %s\n", streamed ? "内核在一条流上异步入队，只在 token 边界同步一次。"
                                       : "后端不支持异步入队，内核逐次同步（含约 10 us/次固定开销）。");
         printf("        Strata-gfx906 公开的 decode 中位 115.9 tok/s 是 DFlash2 投机\n"

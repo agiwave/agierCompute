@@ -321,11 +321,11 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
   投机，一次前向验证 2~3 token）；4K prefill 墙钟 ≈2.93 s（48 层），按全部
   prefill FLOPs（≈9.9 TFLOP）折算端到端只有 **≈3.4 TFLOPS**。
 - **decode 端到端（实测，v1.24.0 `bench_qwen4_decode HIP`）**：
-  9.72~9.84 ms/token = **101.6~102.9 tok/s**，每 token 读 3.75 GB 权重，
-  有效权重带宽 385 GB/s。Strata 的 115.9 tok/s 是投机窗口，按 2.5 token/前向
+  9.50~9.59 ms/token = **104.3~105.3 tok/s**，每 token 读 3.75 GB 权重，
+  有效权重带宽 394 GB/s。Strata 的 115.9 tok/s 是投机窗口，按 2.5 token/前向
   折算约 21 ms/前向；同一口径（都不投机、一次前向一个 token）AgierCompute
-  快约 2.2 倍。阶段分布：MoE 专家 33%、投影 26%、注意力 8%、共享专家 7%、
-  残差+归一化 8%，其余为 gdn/router/rope/head。
+  快约 2.2 倍。阶段分布：MoE 专家 37%、投影 27%、注意力 8%、残差+归一化 8%、
+  共享专家 2%，其余为 gdn/router/rope/head。
 - 本轮之后，AgierCompute 的 MoE gate/up 单个 GEMM 已达 **3.56 TFLOPS**
   （Strata 最热的一项），MoE 量化激活路径 5.47 TFLOPS——**在这一项上已到/超过
   Strata 的整体水平**。
@@ -363,8 +363,8 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
 
 - §1~§3 的单核数字来自 `bench_strata`/`bench_moe_gemm`；**端到端已有实测**
   （v1.18.0 起 `tests/bench_qwen4_decode.c`：48 层 + LM head + 采样按真实数据流
-  串起来，v1.24.0 为 9.72~9.84 ms/token = 101.6~102.9 tok/s、有效权重带宽
-  385 GB/s，见 docs/BACKEND_STATUS.md 的端到端小节）。端到端用合成权重，
+  串起来，v1.24.0 为 9.50~9.59 ms/token = 104.3~105.3 tok/s、有效权重带宽
+  394 GB/s，见 docs/BACKEND_STATUS.md 的端到端小节）。端到端用合成权重，
   只对时间/字节负责；每 token 读 3.75 GB 权重，与真实 UD-Q4_K_M 同量级但不是
   同一个 checkpoint。
 - Strata 的数字来自其仓库文档（不同日期、同一台 MI50），不是同场 A/B；
