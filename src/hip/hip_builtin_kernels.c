@@ -460,6 +460,8 @@ typedef struct {
     hipFunction_t unpack;
     void* gs;                 /* GEMM 路径 scratch（只增不减） */
     size_t gs_bytes;
+    hipStream_t st;           /* GEMM 路径专用流：避免每个子 GEMM 内部同步 */
+    int st_ok;
 } hip_static_attn_t;
 
 #define MAX_HIP_STATIC_ATTN_DEVS 16
@@ -568,6 +570,20 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                         short* Ph = Vh + nk;
                         short* Oh = Ph + nS;
                         hipStream_t hs = stream ? (hipStream_t)stream : 0;
+                        int own_stream = 0;
+                        if (!hs) {
+                            /* 没有外部流时：先同步一次，再在自己的流上跑完所有
+                             * 子 kernel，最后同步一次。否则每个子 GEMM 内部都会
+                             * hipDeviceSynchronize（本形状 8 次）。 */
+                            if (!e->st_ok) {
+                                if (hipStreamCreate(&e->st) == hipSuccess) e->st_ok = 1;
+                            }
+                            if (e->st_ok) {
+                                hipDeviceSynchronize();
+                                hs = e->st;
+                                own_stream = 1;
+                            }
+                        }
                         float sc = *(const float*)args[5];
                         int kcausal = *(const int*)args[6];
                         int kwinsz = *(const int*)args[7];
@@ -639,7 +655,8 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                             void* ua[4] = {&pO, &Oh, &aM, &aH};
                             hipModuleLaunchKernel(e->unpack, (unsigned)g3, 1, 1, 256,
                                                   1, 1, 0, hs, ua, NULL);
-                            if (!stream) hipDeviceSynchronize();
+                            if (own_stream) hipStreamSynchronize(e->st);
+                            else if (!stream) hipDeviceSynchronize();
                             return ACE_OK;
                         }
                     }
