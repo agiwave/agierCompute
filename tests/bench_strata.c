@@ -15,8 +15,9 @@
  *       （Strata 单位 us，来源 engine/src/kernels/cuda/native_mmvq.cu 注释
  *        与 bench/README.md q8_gemv_bench 表）
  *
- *   decode 投机验证窗口（M = T 行激活共享权重解码，DFlash2 spec=6 -> M=7，
- *   这里同时给 M=1 与 M=7）：builtin_gemv_batch。
+ *   decode 投机验证窗口（M = T 行激活共享权重解码，DFlash2 spec=6 -> M=7）：
+ *   builtin_gemv_batch，权重用受支持的 Q4_K（Q8_PACKED 的 batch ABI 没有 sc
+ *   参数，五端只支持单行 builtin_gemv；bench 不再把空操作当吞吐）。
  *
  *   prefill MoE gate/up 分组 GEMM（E=256、K_top=8、n_ff=512、n_embd=2048）：
  *     decode 窗口 rows=8*8=64 与 prefill chunk 4096 行（每专家 ~128 行，
@@ -111,7 +112,9 @@ cleanup:
 /* ------------------------------------------------------------------ */
 static int bench_gemv_batch(ace_device_t dev, const char* dn, int N, int K,
                             int M, int iters, int warm) {
-    const int kw = (K + 3) / 4;
+    /* Q4_K：256 元素 = 144 B = 36 个 unsigned int */
+    const int nb = (K + 255) / 256;
+    const int kw = nb * 36;
     size_t xbytes = (size_t)M * K * 2;
     size_t wbytes = (size_t)N * kw * sizeof(unsigned int);
     size_t ybytes = (size_t)M * N * 2;
@@ -123,7 +126,7 @@ static int bench_gemv_batch(ace_device_t dev, const char* dn, int N, int K,
         uint16_t h = 0x2C00;
         memcpy(hx + i * 2, &h, 2);
     }
-    for (int i = 0; i < N * kw; i++) hw[i] = 0x01020304u + (unsigned)i;
+    for (int i = 0; i < N * kw; i++) hw[i] = 0x11111111u;
 
     ace_buffer_t bx = NULL, bw = NULL, by = NULL;
     int rc = 1;
@@ -133,19 +136,25 @@ static int bench_gemv_batch(ace_device_t dev, const char* dn, int N, int K,
     ace_buffer_write(bx, hx, xbytes);
     ace_buffer_write(bw, hw, wbytes);
 
+    if (ace_builtin_gemv_batch(dev, ACE_DTYPE_FLOAT16, ACE_DTYPE_Q4_K,
+                               bx, bw, by, N, K, M) != ACE_OK) {
+        printf("  GEMVb %-8s M=%d %6d -> %-6d SETUP_FAIL (Q4_K)\n",
+               dn, M, K, N);
+        goto cleanup;
+    }
     for (int i = 0; i < warm; i++)
-        ace_builtin_gemv_batch(dev, ACE_DTYPE_FLOAT16, ACE_DTYPE_Q8_PACKED,
+        ace_builtin_gemv_batch(dev, ACE_DTYPE_FLOAT16, ACE_DTYPE_Q4_K,
                                bx, bw, by, N, K, M);
     ace_finish(dev);
     double t0 = ace_bench_ms();
     for (int i = 0; i < iters; i++)
-        ace_builtin_gemv_batch(dev, ACE_DTYPE_FLOAT16, ACE_DTYPE_Q8_PACKED,
+        ace_builtin_gemv_batch(dev, ACE_DTYPE_FLOAT16, ACE_DTYPE_Q4_K,
                                bx, bw, by, N, K, M);
     ace_finish(dev);
     double elapsed = (ace_bench_ms() - t0) / (double)iters;
     double bytes = (double)wbytes + (double)xbytes + (double)ybytes;
     double gbs = (bytes / 1e9) / (elapsed / 1000.0);
-    printf("  GEMVb %-8s M=%d %6d -> %-6d %9.3f ms  %8.1f GB/s\n",
+    printf("  GEMVb %-8s Q4_K M=%d %6d -> %-6d %9.3f ms  %8.1f GB/s\n",
            dn, M, K, N, elapsed, gbs);
     rc = 0;
 cleanup:
@@ -247,8 +256,13 @@ static int bench_moe_gemm(ace_device_t dev, const char* dn, int E, int N, int K,
     double elapsed = (ace_bench_ms() - t0) / (double)iters;
     double flops = 2.0 * (double)rows * (double)N * (double)K;
     double tflops = (flops / 1e12) / (elapsed / 1000.0);
-    double bytes = (double)rows * K * 2 + (double)E * N * kw * sizeof(unsigned int) +
-                   (double)E * N * scw * sizeof(float) + (double)rows * N * 2;
+    /* 当前 kernel 每个 tile 读取所覆盖专家的一整份 N 列权重 + 缩放；
+     * 只统计 plan.nt 个有效 tile，而不是全部 E 个专家（decode 窗口只有
+     * 少数活跃专家，按 E 统计会把不到 1/4 的真实流量放大 4~5 倍）。 */
+    double wbytes_tile = (double)plan.nt * (double)N *
+                         ((double)kw * sizeof(unsigned int) +
+                          (double)scw * sizeof(float));
+    double bytes = (double)rows * K * 2 + wbytes_tile + (double)rows * N * 2;
     double gbs = (bytes / 1e9) / (elapsed / 1000.0);
     printf("  MoE   %-8s E=%d N=%-4d K=%-4d rows=%-5d TM=%d %9.3f ms  %6.2f TFLOPS  %7.1f GB/s\n",
            dn, E, N, K, rows, TM, elapsed, tflops, gbs);

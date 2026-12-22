@@ -298,7 +298,11 @@ static ace_error_t cuda_static_launch_gemv(CUfunction fn, int N, int K, int fmt,
     }
     unsigned int grid;
     if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
-        grid = (unsigned int)N;          /* 每 block 一行，块内归约 */
+        /* v1.10.0：每 wavefront 一行，block=256 时 CUDA 8 行/block。 */
+        int rq = ((K & 15) != 0) ? 1 : ((N >= 4096 && (N & 1) == 0) ? 2 : ((N >= 2048 && (N & 1) == 0 && K <= 1024) ? 2 : 1));
+        int rows_per_block = (256 / 32) * rq;
+        grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
+        if (grid > 512) grid = 512;   /* 持久块：每 wave grid-stride 多行组 */
     } else {
         int rows_per_block = (256 / 32) * 4;  /* CUDA wave32：每 block 32 行 */
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
@@ -343,6 +347,8 @@ ace_error_t cuda_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 
     ace_launch_config_t c;
     if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
+        /* NVRTC 回退源里的 k_gemv_q8 是每 block 一行（grid=N）；新几何只在
+         * 静态 fatbin 快路径使用。 */
         c = (ace_launch_config_t){{(size_t)N, 1, 1}, {256, 1, 1}, 0};
     } else {
         c = (ace_launch_config_t){{(size_t)((N + 15) / 16), 1, 1}, {256, 1, 1}, 0};
@@ -361,6 +367,7 @@ ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     int M = *(const int*)args[5];
     int fmt = *(const int*)args[6];
     if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;  /* batch ABI 无 sc */
 
     cuda_device_t* d = (cuda_device_t*)dev;
     cuCtxSetCurrent(d->context);

@@ -202,6 +202,7 @@ ace_error_t ocl_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     int M = *(const int*)args[5];
     int fmt = *(const int*)args[6];
     if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;  /* batch ABI 无 sc */
 
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));

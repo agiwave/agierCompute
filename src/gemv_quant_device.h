@@ -107,6 +107,9 @@ struct AceXLoader {
     static __device__ __forceinline__ void load(const T* p, int k0, float* x) {
         for (int i = 0; i < 8; i++) x[i] = ace_to_f32(p[k0 + i]);
     }
+    static __device__ __forceinline__ void load_aligned(const T* p, int k0, float* x) {
+        load(p, k0, x);
+    }
 };
 
 template <>
@@ -114,13 +117,16 @@ struct AceXLoader<float> {
     static __device__ __forceinline__ void load(const float* p, int k0, float* x) {
         const float* q = p + k0;
         if ((((size_t)q) & 15u) == 0u) {
-            const float4* v = (const float4*)q;
-            float4 a = v[0], b = v[1];
-            x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
-            x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+            load_aligned(p, k0, x);
         } else {
             for (int i = 0; i < 8; i++) x[i] = q[i];
         }
+    }
+    static __device__ __forceinline__ void load_aligned(const float* p, int k0, float* x) {
+        const float4* v = (const float4*)(p + k0);
+        float4 a = v[0], b = v[1];
+        x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+        x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
     }
 };
 
@@ -129,15 +135,23 @@ struct AceXLoader<__half> {
     static __device__ __forceinline__ void load(const __half* p, int k0, float* x) {
         const __half* q = p + k0;
         if ((((size_t)q) & 15u) == 0u) {
-            const __half2* v = (const __half2*)q;
-            __half2 a = v[0], b = v[1], c = v[2], d = v[3];
-            x[0] = __half2float(a.x); x[1] = __half2float(a.y);
-            x[2] = __half2float(b.x); x[3] = __half2float(b.y);
-            x[4] = __half2float(c.x); x[5] = __half2float(c.y);
-            x[6] = __half2float(d.x); x[7] = __half2float(d.y);
+            load_aligned(p, k0, x);
         } else {
             for (int i = 0; i < 8; i++) x[i] = __half2float(q[i]);
         }
+    }
+    static __device__ __forceinline__ void load_aligned(const __half* p, int k0, float* x) {
+        const __half* q = p + k0;
+        union { uint4 u; __half2 h[4]; } hv;
+        hv.u = *((const uint4*)q);
+        float2 f0 = __half22float2(hv.h[0]);
+        float2 f1 = __half22float2(hv.h[1]);
+        float2 f2 = __half22float2(hv.h[2]);
+        float2 f3 = __half22float2(hv.h[3]);
+        x[0] = f0.x; x[1] = f0.y;
+        x[2] = f1.x; x[3] = f1.y;
+        x[4] = f2.x; x[5] = f2.y;
+        x[6] = f3.x; x[7] = f3.y;
     }
 };
 
@@ -146,18 +160,22 @@ struct AceXLoader<ace_bf16_t> {
     static __device__ __forceinline__ void load(const ace_bf16_t* p, int k0, float* x) {
         const ace_bf16_t* q = p + k0;
         if ((((size_t)q) & 15u) == 0u) {
-            uint4 v = *((const uint4*)q);
-            x[0] = ace_bf16bits_to_f32((unsigned short)(v.x & 0xFFFFu));
-            x[1] = ace_bf16bits_to_f32((unsigned short)(v.x >> 16));
-            x[2] = ace_bf16bits_to_f32((unsigned short)(v.y & 0xFFFFu));
-            x[3] = ace_bf16bits_to_f32((unsigned short)(v.y >> 16));
-            x[4] = ace_bf16bits_to_f32((unsigned short)(v.z & 0xFFFFu));
-            x[5] = ace_bf16bits_to_f32((unsigned short)(v.z >> 16));
-            x[6] = ace_bf16bits_to_f32((unsigned short)(v.w & 0xFFFFu));
-            x[7] = ace_bf16bits_to_f32((unsigned short)(v.w >> 16));
+            load_aligned(p, k0, x);
         } else {
             for (int i = 0; i < 8; i++) x[i] = ace_to_f32(q[i]);
         }
+    }
+    static __device__ __forceinline__ void load_aligned(const ace_bf16_t* p, int k0, float* x) {
+        const ace_bf16_t* q = p + k0;
+        uint4 v = *((const uint4*)q);
+        x[0] = ace_bf16bits_to_f32((unsigned short)(v.x & 0xFFFFu));
+        x[1] = ace_bf16bits_to_f32((unsigned short)(v.x >> 16));
+        x[2] = ace_bf16bits_to_f32((unsigned short)(v.y & 0xFFFFu));
+        x[3] = ace_bf16bits_to_f32((unsigned short)(v.y >> 16));
+        x[4] = ace_bf16bits_to_f32((unsigned short)(v.z & 0xFFFFu));
+        x[5] = ace_bf16bits_to_f32((unsigned short)(v.z >> 16));
+        x[6] = ace_bf16bits_to_f32((unsigned short)(v.w & 0xFFFFu));
+        x[7] = ace_bf16bits_to_f32((unsigned short)(v.w >> 16));
     }
 };
 
@@ -640,73 +658,159 @@ __device__ __forceinline__ void ace_gemv_quant_batch_body(const T* x, const unsi
  *     warp 部分和（经共享工作区，一次 __syncthreads）。
  * 累加顺序与旧实现不同（每线程先累加 4 个连续元素再跨步归约），浮点结果在
  * 测试容差内一致（GEMV_Q8_Test 覆盖 K=1/33/70/256 尾部形状）。 */
+__device__ __forceinline__ float ace_q8_dot8(unsigned int w0, unsigned int w1,
+                                             const float* xv) {
+    /* 有符号字节符号扩展。A/B 实测（N=4096/8192, K=4096, gfx906）：
+     * 掩码+条件减法形式在 F16/BF16 N=4096 上约 374/377 GB/s，
+     * 比左移+算术右移形式约 364 GB/s 更快；F32 基本持平（~425/326
+     * GB/s）。保留编译器擅长的条件减法序列。 */
+    int q0 = (int)(w0 & 255u); if (q0 > 127) q0 -= 256;
+    int q1 = (int)((w0 >> 8) & 255u); if (q1 > 127) q1 -= 256;
+    int q2 = (int)((w0 >> 16) & 255u); if (q2 > 127) q2 -= 256;
+    int q3 = (int)(w0 >> 24); if (q3 > 127) q3 -= 256;
+    int q4 = (int)(w1 & 255u); if (q4 > 127) q4 -= 256;
+    int q5 = (int)((w1 >> 8) & 255u); if (q5 > 127) q5 -= 256;
+    int q6 = (int)((w1 >> 16) & 255u); if (q6 > 127) q6 -= 256;
+    int q7 = (int)(w1 >> 24); if (q7 > 127) q7 -= 256;
+    float d = xv[0] * (float)q0;
+    d += xv[1] * (float)q1;
+    d += xv[2] * (float)q2;
+    d += xv[3] * (float)q3;
+    d += xv[4] * (float)q4;
+    d += xv[5] * (float)q5;
+    d += xv[6] * (float)q6;
+    d += xv[7] * (float)q7;
+    return d;
+}
+
+__device__ __forceinline__ int ace_gemv_q8_rows_per_wave(int N, int K) {
+    if ((K & 15) != 0) return 1;
+    /* RQ=2 在 N>=4096 时 grid/wave 数充足且激活复用收益最大；
+     * N=2048 时大 K（Grid 只有 256 blocks）反而比 RQ=1 慢，只在
+     * 小 K（K<=1024）保留 RQ=2。RQ=4 在中等 N 上因寄存器/调度反而
+     * 更慢（实测 N=8192 RQ=4 300 GB/s vs RQ=2 500 GB/s），已移除。 */
+    if (N >= 4096 && (N & 1) == 0) return 2;
+    if (N >= 2048 && (N & 1) == 0 && K <= 1024) return 2;
+    return 1;
+}
+
+/* K%16==0 且指针 16B 对齐的快路径：每个 wavefront 一次处理 RQ 行。
+ * RQ 为编译期常量，使编译器把 RQ 个 uint4 权重/scale 载入先发射再计算
+ * （提高 MLP），并且激活 x 的 16 个元素只加载一次、在 RQ 行间复用。
+ * 模板内无共享内存、无 __syncthreads，仅 wavefront 内 shuffle 归约。 */
+template <typename T, int RQ>
+__device__ __forceinline__ void ace_gemv_q8_fast(const T* x, const unsigned int* wq,
+                                                 const float* sc, T* y, int N, int K,
+                                                 int lane, int gstart, int gstride) {
+    const int W = ACE_WAVEFRONT_SIZE;
+    const int kw = K >> 2;
+    const int scw = (K + 31) >> 5;
+    const int qfull = K >> 4;             /* uint4 组数（每组 16 元素） */
+    const int ngroups = N / RQ;
+    for (int g = gstart; g < ngroups; g += gstride) {
+        int row0 = g * RQ;
+        const uint4* wbase = (const uint4*)(wq + (size_t)row0 * (size_t)kw);
+        const float* sbase = sc + (size_t)row0 * (size_t)scw;
+        float sum[RQ];
+#pragma unroll
+        for (int r = 0; r < RQ; r++) sum[r] = 0.0f;
+        for (int qi = lane; qi < qfull; qi += W) {
+            int k0 = qi << 4;
+            float xa[8], xb[8];
+            AceXLoader<T>::load_aligned(x, k0, xa);
+            AceXLoader<T>::load_aligned(x, k0 + 8, xb);
+            int sb = k0 >> 5;
+            uint4 wv[RQ];
+            float scv[RQ];
+#pragma unroll
+            for (int r = 0; r < RQ; r++) {
+                wv[r] = wbase[(size_t)r * qfull + qi];
+                scv[r] = sbase[(size_t)r * scw + sb];
+            }
+#pragma unroll
+            for (int r = 0; r < RQ; r++) {
+                float d = ace_q8_dot8(wv[r].x, wv[r].y, xa);
+                d += ace_q8_dot8(wv[r].z, wv[r].w, xb);
+                sum[r] += d * scv[r];
+            }
+        }
+#pragma unroll
+        for (int off = W >> 1; off > 0; off >>= 1) {
+#pragma unroll
+            for (int r = 0; r < RQ; r++) sum[r] += ACE_SHDN(sum[r], off);
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < RQ; r++) ace_store_f32(&y[row0 + r], sum[r]);
+        }
+    }
+}
+
 template <typename T>
 __device__ __forceinline__ void ace_gemv_q8_body(const T* x, const unsigned int* wq,
                                                  const float* sc, T* y, int N, int K) {
-    int row = (int)blockIdx.x;
-    if (row >= N) return;
+    /* v1.10.0：K%16==0 且 x/wq 16B 对齐时进入向量化快路径：
+     *   - 每线程每次读一个 uint4（16 个 int8 权重）+ 两个 8 元素向量激活；
+     *   - 每 wavefront 处理 RQ 行（2/1，按 N/K 选择），激活在行间复用；
+     *   - 持久 grid（host 把 grid 限制在 <=512 blocks），wave grid-stride
+     *     遍历行组，避免极大 grid 的调度开销。
+     * 其余 K（非 16 倍数 / 非对齐）退回落后的逐 32 元素块 + 标量尾路径，
+     * 语义与旧实现一致。 */
     int lid = (int)threadIdx.x;
     int bsize = (int)blockDim.x;
+    int W = ACE_WAVEFRONT_SIZE;
+    int lane = lid & (W - 1);
+    int wave = lid / W;
+    int nwaves = bsize / W;
+    int gstride = (int)gridDim.x * nwaves;
+    int gstart = (int)blockIdx.x * nwaves + wave;
+
+    if ((K & 15) == 0 && ((((size_t)x) & 15u) == 0u) &&
+        ((((size_t)wq) & 15u) == 0u)) {
+        int rq = ace_gemv_q8_rows_per_wave(N, K);
+        if (rq == 2)
+            ace_gemv_q8_fast<T, 2>(x, wq, sc, y, N, K, lane, gstart, gstride);
+        else
+            ace_gemv_q8_fast<T, 1>(x, wq, sc, y, N, K, lane, gstart, gstride);
+        return;
+    }
+
+    /* 通用路径（尾形状 / 非对齐）：每 wavefront 一行，逐 32 块 + 标量尾部。 */
     int kw = (K + 3) >> 2;
     int scw = (K + 31) >> 5;
-    const unsigned int* wr = wq + (size_t)row * (size_t)kw;
-    const float* sr = sc + (size_t)row * (size_t)scw;
-
-    /* 主路径：处理完整 32 元素缩放块。每块包含 8 个 4 元素字（32 元素）。
-     * K>=32 时 kb_full=K/32 个完整块，kw_full=kb_full*8 个字；K<32 时
-     * kb_full=0，全部由标量尾路径处理。 */
-    int kb_full = K >> 5;                   /* 完整 32 元素块数 */
-    int kw_full = kb_full << 3;             /* 完整块覆盖的字数（每块 8 个字） */
-    float sum = 0.0f;
-    if (kw_full > 0) {
-        for (int wi = lid; wi < kw_full; wi += bsize) {
-            unsigned int word = wr[wi];
-            int k0 = wi << 2;
-            float xv[4];
-            /* 使用标量加载避免 AceXLoader 的 8 元素向量化加载导致越界读取 */
-            for (int i = 0; i < 4; i++) xv[i] = ace_to_f32(x[k0 + i]);
-            float s = sr[k0 >> 5];
-            int q0 = (int)(word & 0xFFu); if (q0 > 127) q0 -= 256;
-            int q1 = (int)((word >> 8) & 0xFFu); if (q1 > 127) q1 -= 256;
-            int q2 = (int)((word >> 16) & 0xFFu); if (q2 > 127) q2 -= 256;
-            int q3 = (int)((word >> 24) & 0xFFu); if (q3 > 127) q3 -= 256;
-            sum += xv[0] * (float)q0 * s;
-            sum += xv[1] * (float)q1 * s;
-            sum += xv[2] * (float)q2 * s;
-            sum += xv[3] * (float)q3 * s;
+    for (int row = gstart; row < N; row += gstride) {
+        const unsigned int* wr = wq + (size_t)row * (size_t)kw;
+        const float* sr = sc + (size_t)row * (size_t)scw;
+        float sum = 0.0f;
+        int kb_full = K >> 5;
+        int kw_full = kb_full << 3;
+        if (kw_full > 0) {
+            for (int wi = lane; wi < kw_full; wi += W) {
+                unsigned int word = wr[wi];
+                int k0 = wi << 2;
+                float xv[4];
+                for (int i = 0; i < 4; i++) xv[i] = ace_to_f32(x[k0 + i]);
+                float s = sr[k0 >> 5];
+                int q0 = ((int)(word << 24)) >> 24;
+                int q1 = ((int)(word << 16)) >> 24;
+                int q2 = ((int)(word << 8)) >> 24;
+                int q3 = ((int)word) >> 24;
+                sum += xv[0] * (float)q0 * s;
+                sum += xv[1] * (float)q1 * s;
+                sum += xv[2] * (float)q2 * s;
+                sum += xv[3] * (float)q3 * s;
+            }
         }
-    }
-    /* 尾路径：处理 K%32 != 0 的剩余元素（K<32 时处理所有元素） */
-    int k_tail0 = kb_full << 5;
-    for (int k = k_tail0 + lid; k < K; k += bsize) {
-        unsigned int word = wr[k >> 2];
-        int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
-        if (q >= 128) q -= 256;
-        sum += ace_to_f32(x[k]) * (float)q * sr[k >> 5];
-    }
-    /* 两级归约：wavefront 内 xor shuffle（wave32/wave64 均适用），再跨
-     * wavefront 经共享内存汇总。wavefront 大小使用编译期宏 ACE_WAVEFRONT_SIZE，
-     * 该宏在 gfx906 等 AMD GCN 架构上为 64，NVIDIA/其余为 32。
-     * 注意：运行时 warpSize 在 gfx906 上可能返回错误值（32 而非 64），
-     * 导致归约不完整，因此必须用编译期架构宏而非运行时检测。
-     * block=256 时 gfx906 为 4 个 wavefront，跨 wavefront 的部分和必须
-     * 经共享内存（ACE_SHDN 是 down-shuffle，只在同一 wavefront 内有效）。 */
+        int k_tail0 = kb_full << 5;
+        for (int k = k_tail0 + lane; k < K; k += W) {
+            unsigned int word = wr[k >> 2];
+            int q = ((int)(word << (24 - ((k & 3) * 8)))) >> 24;
+            sum += ace_to_f32(x[k]) * (float)q * sr[k >> 5];
+        }
 #pragma unroll
-    for (int off = ACE_WAVEFRONT_SIZE >> 1; off > 0; off >>= 1)
-        sum += ACE_SHDN(sum, off);
-
-    int lane = lid & (ACE_WAVEFRONT_SIZE - 1);
-    int warp = lid / ACE_WAVEFRONT_SIZE;
-    int nwarps = bsize / ACE_WAVEFRONT_SIZE;
-    __shared__ float work[256];
-    if (lane == 0) work[warp] = sum;
-    __syncthreads();
-    if (warp == 0) {
-        /* 跨 wavefront 汇总：nwarps <= 8（block<=256, ws>=32），lane0 串行
-         * 求和前缀和即可，无需再 shuffle。 */
-        float t = 0.0f;
-        for (int w = 0; w < nwarps; w++) t += work[w];
-        if (lane == 0) ace_store_f32(&y[row], t);
+        for (int off = W >> 1; off > 0; off >>= 1)
+            sum += ACE_SHDN(sum, off);
+        if (lane == 0) ace_store_f32(&y[row], sum);
     }
 }
 

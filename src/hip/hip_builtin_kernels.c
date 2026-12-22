@@ -279,7 +279,7 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
 }
 #endif /* ACE_HIP_STATIC_BUILTIN */
 
-static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int fmt,
+static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fmt,
                                           int ws, void** args, int* sizes, int nargs,
                                           void* stream) {
     void* kargs[32];
@@ -295,7 +295,12 @@ static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int fmt,
     }
     unsigned int grid;
     if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
-        grid = (unsigned int)N;
+        /* v1.10.0：每 wavefront 一行，block=256 时 gfx906 4 行/block、
+         * CUDA 8 行/block（内核内无块屏障）。 */
+        int rq = ((K & 15) != 0) ? 1 : ((N >= 4096 && (N & 1) == 0) ? 2 : ((N >= 2048 && (N & 1) == 0 && K <= 1024) ? 2 : 1));
+        int rows_per_block = (256 / ws) * rq;
+        grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
+        if (grid > 512) grid = 512;   /* 持久块：每 wave grid-stride 多行组 */
     } else {
         int rows_per_block = (256 / ws) * 4;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
@@ -329,7 +334,7 @@ ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 
 #ifdef ACE_HIP_STATIC_BUILTIN
     hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0);
-    if (fn) return hip_static_launch_gemv(fn, N, fmt, ws, args, sizes, nargs, stream);
+    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, args, sizes, nargs, stream);
 #endif
 
     ace_kernel_def_t def;
@@ -342,6 +347,8 @@ ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 
     ace_launch_config_t c;
     if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
+        /* HIPRTC 回退源里的 k_gemv_q8 是每 block 一行（grid=N）；新几何只在
+         * 静态 hsaco 快路径使用。 */
         c = (ace_launch_config_t){{(size_t)N, 1, 1}, {256, 1, 1}, 0};
     } else {
         c = (ace_launch_config_t){{(size_t)((N + 15) / 16), 1, 1}, {256, 1, 1}, 0};
@@ -360,6 +367,7 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     int M = *(const int*)args[5];
     int fmt = *(const int*)args[6];
     if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;  /* batch ABI 无 sc */
 
     hip_device_t* d = (hip_device_t*)dev;
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
@@ -367,7 +375,7 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
 
 #ifdef ACE_HIP_STATIC_BUILTIN
     hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 1);
-    if (fn) return hip_static_launch_gemv(fn, N, fmt, ws, args, sizes, nargs, stream);
+    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, args, sizes, nargs, stream);
 #endif
 
     ace_kernel_def_t def;

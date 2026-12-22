@@ -982,7 +982,9 @@ static inline ace_error_t ace_builtin_gemv(ace_device_t dev, ace_dtype_t dtype,
 
 /* 内置内核：small-M 量化 GEMV（投机解码验证窗口）。
  * x 形状 (M, K)，y 形状 (M, N)，M 行激活共享同一份权重解码；
- * fmt 为 ACE_DTYPE_Q4_K / Q5_K / Q6_K / Q4_0 / Q8_0。 */
+ * fmt 为 ACE_DTYPE_Q4_K / Q5_K / Q6_K / Q4_0 / Q8_0。
+ * ACE_DTYPE_Q8_PACKED 需要额外缩放缓冲区，batch ABI 无此参数，
+ * 五端统一返回 ACE_ERROR_INVALID，请使用单行 ace_builtin_gemv。 */
 #define _ace_get_builtin_gemv_batch() ace_builtin_kernel("builtin_gemv_batch")
 
 static inline ace_error_t ace_builtin_gemv_batch(ace_device_t dev, ace_dtype_t dtype,

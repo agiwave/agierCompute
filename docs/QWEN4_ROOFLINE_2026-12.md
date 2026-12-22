@@ -82,20 +82,25 @@
 ### 3.1 MoE gate/up prefill（E=256, N=512, K=2048, rows=4096）
 
 - 有效计算量：M×N×K = 4.30 GMAC = 8.59 GFLOP。
-- 现测 2.41 ms → 3.56 TFLOPS = **INT8 峰值的 6.7%**、FP32 峰值的 27%。
-- 该形状下每个 tile 必须读满一个专家的 N×K = 1 MB 权重（rows/专家=16、TM=8 →
-  512 个 tile）→ 实际权重流量 512 MB，即 **212 GB/s（可达带宽的 31%）**。
-- 内存下限：512 MB / 685 GB/s = **0.75 ms**（≈11.5 TFLOPS）。当前离它 3.2×。
+- 现测 2.414 ms → 3.56 TFLOPS = **INT8 峰值的 6.7%**、FP32 峰值的 27%。
+- 该形状下每个 tile 必须读满一个专家的 Q8_PACKED 权重 + 缩放：
+  N×(K/4×4 B + K/32×4 B) = 512×2304 B = 1.18 MB。rows/专家=16 或 17、TM=8 →
+  585 个有效 tile（不是 E=256 或 512）→ 权重流量 690 MB，按 tile 计有效带宽
+  **294.6 GB/s（可达带宽的 43%）**（GB/s 列含 x/y）。
+- 内存下限：690 MB / 685 GB/s ≈ **1.01 ms**（≈8.5 TFLOPS）。当前离它 2.4×。
 - 下一步杠杆（按收益）：TM 16（权重流量再减半，但 LDS 回到 32 KB，需要权衡）；
   K 方向 split 提升并行度；把 down 投影一起做 tile 融合以减少重读。
 
 ### 3.2 MoE decode 窗口（rows=64）
 
-- 0.40 ms。每 token top-8 专家、每专家只有 1 行 → 权重必须全读：
-  64 个专家 × 1 MB = 64 MB → **159 GB/s**。
-- 内存下限 0.093 ms，当前离它 4.3×。decode 的 MoE 是纯带宽题，
+- 0.405 ms。8 token × top-8 = 64 个 token-expert 行，但其中 9 行落在已有专家上，
+  去重后活跃专家 55 个、有效 tile 55 个（每专家 1~2 行，仍只占 1 个 TM=8 tile）；
+  权重按 tile 读 55 × 1.18 MB = 64.9 MB → **161.0 GB/s**。
+- 内存下限 64.9 MB / 685 GB/s ≈ 0.095 ms，当前离它 4.3×。decode 的 MoE 是纯带宽题，
   下一步应做「每专家 1 行」专用 GEMV 化内核（更多列并行 + 权重流式 `__ldcg`），
-  而不是复用 prefill 的 tile 结构。
+  而不是复用 prefill 的 tile 结构。v1.10 试过把 staging tile 改成 256 线程：
+  decode rows=32 的 F32 T/I8 由 ~0.276 ms 退化到 ~0.30 ms，prefill 虽有收益但
+  I8 部分形状退化，已整体回退、保留 128 线程。
 
 ### 3.3 MoE afmt=INT8（N=2048, K=768, rows=2048）
 
@@ -121,6 +126,23 @@
 - 仍差的部分：分数 GEMM 的 K 只有 128，效率低（2422 GFLOPS = 峰值 9%）；
   还没有 KV 的 block-union 复用（多个 M chunk 共用一个 KV 块）。
 
+### 3.4b 融合式 flash 注意力（v1.9.8，默认开启，`ACE_ATTN_FLASH=0` 回退）
+
+把 S 计算、在线 softmax、P·V 全部融合进一个 block（一个 (M tile, KV head)），
+KV 按 BK=32 分块进 LDS，P·V 直接在寄存器累加，P/V 往返与 split-K 复制消失。
+
+- bench_attention 形状（M=128, N=2048, H=16, Hkv=4, D=128）：
+  旧 shuffle 6.22 ms / 334 GFLOPS → GEMM 式 0.859 ms / 2422 GFLOPS →
+  **flash 0.290 ms / 7167 GFLOPS（相对最初 21.4×，设备峰值 27%）**。
+- decode（M=1）0.124 ms，未回归。
+- bench_strata 形状（M=128, N=4096, H=16, Hkv=2, D=128）：0.472 ms /
+  9108 GFLOPS；D=256：0.298 ms / 224.8 GFLOPS（decode）。
+- ctest 24/24 全绿（flash 开关两侧）。
+- 剩余瓶颈：VGPR=119 → 一个 SIMD 只能跑 2 个 wave（occupancy 50%）。
+  尝试过把每线程从 4 行降到 2 行 + KV 并行度 16→32 + BK 32→64，
+  VGPR 降到 97 但 prefill 反而 0.290 → 0.386 ms（tile 开销盖过收益），
+  已回退；4-wave 版本仍待设计。
+
 ### 3.5 注意力 decode（M=1, N=4096, D=128）
 
 - 0.215 ms（含 host 侧同步）。`rocprofv3` 分解：split 主核 0.073 ms、
@@ -131,15 +153,57 @@
 - 实用建议：decode 走异步流（`ace_builtin_attention_async`），把
   启动/同步开销摊到层间流水里。
 
-### 3.6 其它热点（本轮未动）
+### 3.6 其它热点
 
 | 热点 | 现测 | 上限/参照 | 差距 |
 |---|---|---|---|
 | 稠密 GEMM 512×4096×4096 FP16 | 4.58 TFLOPS | FP16 峰值 26.5 | 5.8× |
 | 稠密 GEMM 512×4096×4096 INT8 | 5.97 TFLOPS（tb=0） | INT8 峰值 53 | 8.9× |
-| 单行 GEMV Q8（N=8192 K=4096） | 225 GB/s | 685 GB/s | 3.0× |
-| 批量 GEMV M=7（bench_strata） | 462~535 GB/s | 685 GB/s | ≈1.3× |
+| 单行 GEMV Q8（N=8192 K=4096, F16/BF16） | 436~470 GB/s | 685 GB/s | ≈1.5× |
+| 单行 GEMV Q8（N=4096 K=4096, F16/BF16） | 373~378 GB/s | 685 GB/s | ≈1.8× |
+| 批量 GEMV M=7（bench_strata, Q4_K） | 33~48 GB/s | 685 GB/s | ≈14× |
 | Q4_K GEMV M=1（N=4096） | 168 GB/s | 685 GB/s | 4.1× |
+
+> 批量 GEMV 旧表里的 462~535 GB/s 是 Q8_PACKED 批次的无效空转（batch ABI 没有
+> `sc` 参数，CPU 早已拒绝、CUDA/HIP/OpenCL/Vulkan 静默返回，没有实际计算）。
+> v1.10.0 起五端统一拒绝 `builtin_gemv_batch(..., Q8_PACKED)`；bench_strata 改用
+> 受支持的 Q4_K 批次并实测 33~48 GB/s，说明 batch 路径本身仍有很大优化空间。
+
+### 3.6b 单行 Q8_PACKED GEMV（v1.10.0）
+
+`bench_gemv_q8 HIP`（N=4096/8192，K=4096，3 次运行范围）：
+
+| dtype | N=4096 | N=8192 |
+|---|---|---|
+| FLOAT32 | 321~355 GB/s | 414~445 GB/s |
+| FLOAT16 | 377~378 GB/s（0.050 ms） | 417~461 GB/s（0.082 ms，常见 ~460） |
+| BFLOAT16 | 373~376 GB/s | 436~470 GB/s |
+
+`bench_strata HIP` 的 Qwen4 decode 投影形状（FLOAT16 激活）：
+2048→8192 0.043 ms / 438.1 GB/s，2048→4096 0.027 ms / 344.9 GB/s，
+4096→2048 0.032 ms / 292.7 GB/s，2048→512 0.015 ms / 78.6 GB/s，
+512→2048 0.021 ms / 57.3 GB/s，head 2048→248320 0.797~0.873 ms / 656~719 GB/s。
+大中投影已接近 Strata 同形状（0.042 / 0.027 / 0.032 ms），小 shape 与 head 的
+调度开销仍略高。
+
+实现（`src/gemv_quant_device.h` + HIP/CUDA 静态内核启动几何）：
+- 权重按 `uint4` 一次取 16 个 int8，激活用 `AceXLoader::load_aligned` 向量加载；
+  每 wavefront 处理 RQ 行（`K%16==0` 且 `N>=4096 && N%2==0`，或
+  `N>=2048 && N%2==0 && K<=1024` 时 RQ=2），激活在 RQ 行间复用。
+- 持久 grid：host 与设备共享几何公式，grid 上限 512，wave 按 grid-stride 遍历行组；
+  K 非 16 倍数或指针未对齐时退回落后的 32 元素块 + 标量尾路径，语义不变。
+- HIPRTC/NVRTC 回退 DSL 仍是每 block 一行，回退路径单独保持 `grid=N`，与静态
+  hsaco/fatbin 的新几何解耦。
+
+A/B 与回退记录：
+- 去掉 RQ=4（实测 N=8192 约 300 GB/s，明显慢于 RQ=2 的 ~500 GB/s）；RQ=2 保留条件
+  如上，避免 N=2048 大 K 时并行度不足。
+- 专用 Q8 静态内核（把 Q8 从通用静态模板拆出）实测严重退化：反汇编显示它每 2 条
+  权重 load 就 `s_waitcnt vmcnt(1)`，缺乏通用模板的 MLP，已整体回退。
+- Q8 主循环 `#pragma unroll 2` 实测退化，已回退。
+- 有符号字节解包两种写法（左移+算术右移 vs 掩码+条件减法）在 3 次重复中后者
+  F16/BF16 N=4096 稳定 ~373~378 GB/s（前者 ~364），F32 基本持平，保留掩码形式。
+- MoE tile 256 线程实验：decode 退化、I8 部分 prefill 退化，已回退（见 §3.2）。
 
 Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ 实测解表，
 这是它 4K prefill 能达到 1396 tok/s 的重要一环；AgierCompute 目前没有 BLAS 互操作，
@@ -154,9 +218,9 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
 - 本轮之后，AgierCompute 的 MoE gate/up 单个 GEMM 已达 **3.56 TFLOPS**
   （Strata 最热的一项），MoE 量化激活路径 5.47 TFLOPS——**在这一项上已到/超过
   Strata 的整体水平**。
-- 但端到端仍无法匹配：只算注意力，我们 4K prefill 约 195 ms/层 × 48 层 ≈ 9.4 s，
-  已超过 Strata 整个 4K prefill 的 2.93 s。**注意力是现在唯一挡在端到端对标前面的
-  P0 项**；其次是稠密 GEMM（无 BLAS 互操作）与 decode MoE 的单行带宽。
+- flash 默认开启后，4K prefill 注意力从 ~195 ms/层 降到 ~25 ms/层（×48 层 ≈ 1.2 s），
+  已不再独占端到端预算；Strata 整个 4K prefill 墙钟 ≈ 2.93 s。剩余差距主要在
+  MoE decode 单行带宽与稠密 GEMM 的窄形状；注意力的 4-wave 占用率优化仍待做。
 
 ## 5. 下一轮优先级（建议）
 
@@ -168,7 +232,8 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
 3. **P1 rocBLAS 互操作**：大 K 稠密 GEMM（attention proj、shared expert）交给
    rocBLAS + 解表，与 `k_gemm_tile` 并存。
 4. **P1 TM=16 MoE tile**：在 LDS 允许的前提下把 prefill 权重流量再减半。
-5. **P2 单行 GEMV**：wave 级并行 + `float4` 激活读取，目标 225 → 400 GB/s。
+5. **P2 单行 GEMV**：Q8_PACKED 已达 ~440-470 GB/s（§3.6b）；剩余 Q4_K 单行约
+   168 GB/s，需要同样做对齐向量加载与多行共享激活。
 
 ## 6. 局限说明
 
@@ -176,7 +241,8 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
   端到端 tok/s 是按 Strata 公开的分层占比与本文单核数据推算，不是实测。
 - Strata 的数字来自其仓库文档（不同日期、同一台 MI50），不是同场 A/B。
 - bench 的 GB/s 列按「每 tile 读取量」计，不等于 DRAM 实际流量；本文 §3 的内存
-  下限按「实际权重/KV 字节数」重算过。
+  下限按「实际权重/KV 字节数」重算过。MoE 的流量现按有效 tile 数（而非全部 E 个
+  专家）统计，decode 窗口已去掉重复专家造成的虚高。
 
 ## 7. 外部 BLAS 互操作（v1.9.5）
 

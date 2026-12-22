@@ -13,22 +13,32 @@
 
 ## 内置内核性能（HIP/gfx906 实测）
 
-### Q8_PACKED GEMV（v1.9.0 重写）
+### Q8_PACKED GEMV（v1.10.0，核心优化见 docs/QWEN4_ROOFLINE_2026-12.md §3.6b）
 
 **核心优化**：
-- 向量化加载：每线程一次加载 4 个 int8 权重 + 4 个连续激活
-- 两级归约：wavefront 内 down-shuffle + 跨 wavefront 共享内存汇总
-- 编译期架构宏检测 wavefront 大小（gfx906=64）
+- `uint4` 一次读 16 个 int8 权重，`AceXLoader::load_aligned` 向量加载 8 元素激活
+- 每 wavefront 处理 RQ=2/1 行，激活在行间复用；host/device 共享几何公式
+- 持久 grid 上限 512 + grid-stride；回退 HIPRTC/NVRTC DSL 单独保持 `grid=N`
+- 掩码+条件减法有符号字节解包（A/B 稳定优于移位解包）
 
-**性能数据**（AMD Vega 20 / gfx906）：
-| 形状 | 旧实现 | 新实现 | 提升 |
-|------|--------|--------|------|
-| decode 2048→8192 | 76 GB/s | 154 GB/s | +103% |
-| decode 2048→248320 | 87 GB/s | 194 GB/s | +123% |
-| batch M=7 2048→8192 | - | 462 GB/s | - |
-| batch M=7 4096→2048 | - | 534 GB/s | - |
+**性能数据**（MI50 / gfx906，`bench_gemv_q8 HIP`，K=4096）：
+| 形状 | 现测范围 |
+|------|----------|
+| FLOAT32 N=4096 | 321~355 GB/s |
+| FLOAT32 N=8192 | 414~445 GB/s |
+| FLOAT16 N=4096 | 377~378 GB/s（0.050 ms） |
+| FLOAT16 N=8192 | 417~461 GB/s（常见 ~460，0.082 ms） |
+| BFLOAT16 N=4096 / N=8192 | 373~376 / 436~470 GB/s |
 
-**正确性**：GEMV_Q8_Test 24/24 全绿（覆盖 K=1/33/70/256 尾部形状）
+`bench_strata HIP` decode 投影：2048→8192 438 GB/s（0.043 ms），
+2048→4096 345 GB/s（0.027 ms），4096→2048 293 GB/s（0.032 ms），
+head 2048→248320 656~719 GB/s（约 0.80~0.87 ms）。
+
+**batch 说明**：`builtin_gemv_batch` ABI 没有 `sc` 参数，五端统一不支持
+`Q8_PACKED`（返回 `ACE_ERROR_INVALID`），旧 462~534 GB/s 数字是无效空转，已删除。
+受支持的 Q4_K batch M=7（bench_strata）现测 33~48 GB/s。
+
+**正确性**：GEMV_Q8_Test 24/24 全绿（覆盖 K=1/33/48/70/256 尾部/非整缩放块形状）
 
 ### MoE GEMM（v1.8.9 staging 优化）
 
@@ -38,9 +48,10 @@
 
 ### 对标 Strata Qwen4 q4_lite
 
-- **decode 投影**：已追平 Strata 1.29 ms（head 2048→248320）
-- **batch 验证**：462-534 GB/s，满足投机解码需求
-- **待优化**：attention D=256 支持（Qwen4 head_dim=256）
+- **decode 投影**：大中形状已接近 Strata 同形状（2048→8192 ~438 vs ~453 GB/s，
+  2048→4096 ~345 vs ~351 GB/s，4096→2048 ~293 vs ~293 GB/s）
+- **batch**：Q8_PACKED batch ABI 缺 `sc`，五端返回 INVALID；Q4_K batch 现测 33~48 GB/s
+- **attention**：D=256 已可运行（bench_strata M=1 N=4096 0.305 ms / 220 GFLOPS）
 
 ## 数据类型支持矩阵
 

@@ -130,6 +130,8 @@ static int run_gemv_q8(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gemv_q8_shape(dev, cfg, 9, 33);
     if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gemv_q8_shape(dev, cfg, 7, 48);   /* K%16==0，但不足整 32 缩放块 */
+    if (rc != ACE_TEST_PASS) return rc;
     rc = run_gemv_q8_shape(dev, cfg, 16, 256);
     return rc;
 }

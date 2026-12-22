@@ -381,16 +381,19 @@ ACE_INVOKE(dev, builtin_gemv, dtype, (size_t)N,
 
 - **统一入口**：`builtin_gemv(T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt)`；
   `ACE_DTYPE_Q8_PACKED` 使用 `sc`（每 32 元素 float 缩放），其余 GGUF 原生块格式忽略
-  `sc`（传 `nullptr` 即可）。不提供 `builtin_gemv_q8` 等按格式拆分的独立内核名。
+  `sc`（传 `nullptr` 即可）。`builtin_gemv_batch` 的 ABI 没有 `sc`，仅支持
+  Q4_K/Q5_K/Q6_K/Q4_0/Q8_0；Q8_PACKED 在五端统一返回 `ACE_ERROR_INVALID`。
+  不提供 `builtin_gemv_q8` 等按格式拆分的独立内核名。
 - **五端实现**：CPU 在 `cpu_builtin_kernels.c` 等价模拟；CUDA/HIP 在构建期静态编译
   6 个入口（f32/f16/bf16 × gemv/batch，`src/gemv_quant_device.h` 共享设备模板），
   nvcc fatbin / hipcc hsaco 嵌入后端库，运行时 `cuModuleLoadData` / `hipModuleLoadData`
   直接加载；OpenCL/Vulkan 后端内置源码复用内部 GEMV DSL。找不到 nvcc/hipcc 时回退
   后端自有 DSL 源码的运行时编译路径。
 - **内核几何**：每 wave 处理 4 行输出（batch 为 2 行），lane 负责 K 维 8 元素分块，
-  x 的 8 元素块只加载一次被多行共享；wave 内 shuffle 归约、无共享内存与块屏障；
-  Q8_PACKED 一行一 block（`grid=N`），块内共享内存归约。权重统一线性化
-  `w = A*q + C`，K 末尾不足 8 元素由 lane 0 标量解码补齐。
+  x 的 8 元素块只加载一次被多行共享；wave 内 shuffle 归约、无共享内存与块屏障。
+  v1.10.0 的 Q8_PACKED 静态内核每 wavefront 处理 RQ=2/1 行、持久 grid 上限 512、
+  `uint4` 权重加载；HIPRTC/NVRTC 回退 DSL 仍是每 block 一行（`grid=N`）。
+  权重统一线性化 `w = A*q + C`，K 末尾不足 8 元素由 lane 0 标量解码补齐。
 - **原语清理**：删除全部 `k_gemv_*` / `*_batch` 公共宏、`ace_launch_gemv_*` 与
   `ace_cpu_gemv*`；core 不再持有任何内置内核计算源码。`ACE_GEMV_Q8_BLOCK` /
   `ACE_GEMV_Q4K_BLOCK` 等几何常量一并移除，调用方无需自行配置启动网格。
