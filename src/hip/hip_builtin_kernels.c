@@ -1229,12 +1229,18 @@ ace_error_t hip_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
         int use_blas = (force && force[0] == '1');
         const char* force_own = getenv("ACE_GEMM_FORCE_OWN");
         int have_own = (dtype == ACE_DTYPE_FLOAT16 || dtype == ACE_DTYPE_FLOAT32);
-        /* 实测选择（MI50, N=K=4096）：块数 120~300 时自研 kernel 领先 rocBLAS
-         * （M=256: 7.03 vs 6.65，M=512: 7.86 vs 7.49）；其余形状 rocBLAS 更快
-         * （大 M 靠更大的 tile 与寄存器调度，M<=128 靠成熟的窄形状路径）。
-         * 这里按块数选择，两个路径都在后端内部，使用者无感。 */
+        /* 实测选路（MI50，F16，10 次平均）。自研 kernel 在大 N / 中 M 上领先：
+         *   512x11008x4096 12.39 vs 7.52（+65%），128x11008x4096 7.92 vs 5.36（+48%）
+         *   512x4096x4096  8.33 vs 7.49（+11%），1024x4096 10.94 vs 10.38（+5%）
+         *   2048x4096x4096 12.99 vs 11.12（+17%）
+         * rocBLAS 更强的形状：短 K（K=1024: 9.56 vs 8.16）、M 很大而 N 小
+         *   （4096x2048x2048 13.78 vs 11.15）、M<=256 的窄形状、超大块数
+         *   （2048x11008x4096 15.91 vs 14.85）。
+         * 两条路径都在后端内部，使用者无感。 */
         long blocks = (long)((N + 63) / 64) * (long)((M + 127) / 128);
-        int own_win = (blocks >= 120 && blocks <= 300);
+        int own_win = (K >= 2048) &&
+                      (((N >= 8192) && (M >= 128) && (M <= 1536)) ||
+                       ((N >= 4096) && (M >= 384) && (M <= 2048) && blocks <= 2000));
         if (force_own && force_own[0] == '1') own_win = 1;
         if (!use_blas && have_own && M >= 16 && own_win) {
             ace_error_t rc = hip_builtin_dense_gemm_launch(dev, dtype,

@@ -185,7 +185,7 @@ __device__ __forceinline__ void ace_gemm_dense_body(
          * 若改成相邻 4 行，lane 间隔为 4*18=72 字 ≡ 8 (mod 32)，会造成 8 路冲突。 */
         const T* as = &As[cur][0] + ty * LK;
         const T* bs = &Bs[cur][0] + tx * LK;
-        #pragma unroll 4
+        #pragma unroll 1
         for (int kk = 0; kk < ACE_GD_BK; kk += 4) {
             ace_gd_v4<T> av[4], bv[4];
             #pragma unroll
@@ -279,7 +279,7 @@ __device__ __forceinline__ void ace_gemm_dense_split_body(
 
         const T* as = &As[cur][0] + ty * LK;
         const T* bs = &Bs[cur][0] + tx * LK;
-        #pragma unroll 4
+        #pragma unroll 1
         for (int kk = 0; kk < BK; kk += 4) {
             ace_gd_v4<T> av[4], bv[4];
             #pragma unroll

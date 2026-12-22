@@ -10,12 +10,12 @@
 #include "../gemm_dense_device.h"
 
 #define ACE_GD_DENSE_ENTRY(DT, SFX)                                              \
-extern "C" __global__ void __launch_bounds__(ACE_GD_THREADS)                     \
+extern "C" __global__ void __launch_bounds__(ACE_GD_THREADS, 2)                  \
 builtin_gemm_dense_##SFX(int M, int N, int K, int trans_b,                       \
                          const DT* A, const DT* B, DT* C) {                      \
     ace_gemm_dense_body<DT>(M, N, K, trans_b, A, B, C);                          \
 }                                                                                \
-extern "C" __global__ void __launch_bounds__(ACE_GD_THREADS)                     \
+extern "C" __global__ void __launch_bounds__(ACE_GD_THREADS, 2)                  \
 builtin_gemm_dense_split_##SFX(int M, int N, int K, int trans_b, int ksplit,      \
                                const DT* A, const DT* B, float* scratch) {       \
     ace_gemm_dense_split_body<DT>(M, N, K, trans_b, ksplit, A, B, scratch);      \
