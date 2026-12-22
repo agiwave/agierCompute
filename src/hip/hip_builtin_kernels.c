@@ -1288,9 +1288,11 @@ ace_error_t hip_builtin_dense_gemm_launch(void* dev, ace_dtype_t dtype,
     int ksplit = 1;
     if (blocks < 240 && M >= 128 && K >= 1024 && e->split[slot] && e->reduce[slot]) {
         ksplit = (240 + blocks - 1) / blocks;
-        int maxby = K / 512;
+        /* 每片至少 256 个 K：像 PV 这种 N 只有 D=128 的窄 GEMM 块数很少，
+         * 切得更细才能填满 GPU（60 CU * 4 blocks）。 */
+        int maxby = K / 256;
         if (ksplit > maxby) ksplit = maxby;
-        if (ksplit > 8) ksplit = 8;
+        if (ksplit > 16) ksplit = 16;
         if (ksplit < 1) ksplit = 1;
     }
     if (ksplit > 1) {
