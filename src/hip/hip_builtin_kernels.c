@@ -463,6 +463,7 @@ typedef struct {
     hipFunction_t deqv_f;
     hipFunction_t softmax_f;
     hipFunction_t unpack_w[2]; /* 0 = f32, 1 = bf16 */
+    hipFunction_t cvtq_h, deqk_h, softmax_h;   /* ACE_ATTN_S16 变体 */
     void* gs;                 /* GEMM 路径 scratch（只增不减） */
     size_t gs_bytes;
     hipStream_t st;           /* GEMM 路径专用流：避免每个子 GEMM 内部同步 */
@@ -505,6 +506,9 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->softmax_f, e->module, "builtin_attn_softmax_f32");
     hipModuleGetFunction(&e->unpack_w[0], e->module, "builtin_attn_unpack_f32");
     hipModuleGetFunction(&e->unpack_w[1], e->module, "builtin_attn_unpack_bf16");
+    hipModuleGetFunction(&e->cvtq_h, e->module, "builtin_attn_cvtq_h");
+    hipModuleGetFunction(&e->deqk_h, e->module, "builtin_attn_deqk_h");
+    hipModuleGetFunction(&e->softmax_h, e->module, "builtin_attn_softmax_h");
     e->dev = dev;
     g_hip_static_attn_count++;
     return e;
@@ -619,15 +623,26 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                         int g1 = (int)((nq + 255) / 256);
                         int g2 = (int)((nk + 255) / 256);
                         int g3 = (int)(((size_t)M * H * D + 255) / 256);
-                        hipFunction_t fq = wide ? e->cvtq_w[slot == 2 ? 1 : 0] : e->cvtq;
+                        const char* s16e = getenv("ACE_ATTN_S16");
+                        int s16 = (!wide && !(s16e && s16e[0] == '0') && e->cvtq_h &&
+                                   e->deqk_h && e->softmax_h);
+                        void* pQc = s16 ? (void*)Qf : (void*)Qf;   /* 下面的 half 视图 */
+                        void* pKc = (void*)Kf;
+                        void* pSc = (void*)Sf;
+                        hipFunction_t fq = s16 ? e->cvtq_h
+                                              : (wide ? e->cvtq_w[slot == 2 ? 1 : 0] : e->cvtq);
                         hipFunction_t fv = wide ? e->deqv_f : e->deqv;
-                        hipFunction_t fs = wide ? e->softmax_f : e->softmax;
+                        hipFunction_t fs = s16 ? e->softmax_h
+                                              : (wide ? e->softmax_f : e->softmax);
+                        hipFunction_t fk = s16 ? e->deqk_h : e->deqk;
+                        ace_dtype_t sc_dt = s16 ? ACE_DTYPE_FLOAT16 : ACE_DTYPE_FLOAT32;
+                        (void)pQc; (void)pKc; (void)pSc;
                         hipFunction_t fu = wide ? e->unpack_w[slot == 2 ? 1 : 0] : e->unpack;
                         ace_dtype_t pv_dt = wide ? ACE_DTYPE_FLOAT32 : ACE_DTYPE_FLOAT16;
                         if (getenv("ACE_ATTN_DBG")) {
                             hipError_t r1 = hipModuleLaunchKernel(fq, (unsigned)g1, 1, 1, 256, 1, 1, 0, hs, cq, NULL);
                             printf("[attn] cvtq %d\n", (int)r1);
-                            hipError_t r2 = hipModuleLaunchKernel(e->deqk, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, ck, NULL);
+                            hipError_t r2 = hipModuleLaunchKernel(fk, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, ck, NULL);
                             printf("[attn] deqk %d\n", (int)r2);
                             hipError_t r3 = hipModuleLaunchKernel(fv, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, cv, NULL);
                             printf("[attn] deqv %d\n", (int)r3);
@@ -664,7 +679,7 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                             int aM2 = (int)(gq * M);       /* 组内行数 */
                             void* op = ob.ptr;
                             void* Po = pP;
-                            if (hip_builtin_dense_gemm_launch(dev, ACE_DTYPE_FLOAT32,
+                            if (hip_builtin_dense_gemm_launch(dev, sc_dt,
                                                               aM2, N, D, 1, &qb, &kb,
                                                               &sb, hs) != ACE_OK) {
                                 ok = 0;

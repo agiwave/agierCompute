@@ -294,3 +294,73 @@ extern "C" __global__ void __launch_bounds__(256)
 builtin_attn_unpack_bf16(__hip_bfloat16* O, const float* Oh, int M, int H, int D) {
     attn_unpack_tpl<__hip_bfloat16>(O, Oh, M, H, D);
 }
+
+/* ---- fp16 分数 GEMM 变体（ACE_ATTN_S16=1）：A/B 用 half，fp32 累加 ---- */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_cvtq_h(__half* Qh, const __half* Q, int M, int H, int D) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = H * M * D;
+    if (id >= total) return;
+    int d = id % D;
+    int r = id / D;
+    int m = r % M;
+    int h = r / M;
+    Qh[id] = Q[((size_t)m * H + h) * D + d];
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_deqk_h(__half* Kh, const signed char* Kq, const float* Ksc,
+                    int N, int Hkv, int D) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = N * Hkv * D;
+    if (id >= total) return;
+    int d = id % D;
+    int r = id / D;
+    int n = r % N;
+    int hk = r / N;
+    Kh[id] = __float2half((float)Kq[((size_t)n * Hkv + hk) * D + d] *
+                          Ksc[(size_t)n * Hkv + hk]);
+}
+
+/* S(half) → P(half)：行 softmax + causal/window 掩码 */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_softmax_h(__half* P, const __half* S, int M, int N,
+                       float scale, int causal, int winsz) {
+    __shared__ float red[256];
+    int r = (int)blockIdx.x;
+    if (r >= M) return;
+    int m = r % (M > 0 ? M : 1);
+    int tid = (int)threadIdx.x;
+    int cur = N - M + m;
+    int hi = (causal != 0 && cur + 1 < N) ? (cur + 1) : N;
+    int lo = 0;
+    if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
+    if (lo < 0) lo = 0;
+    const __half* row = S + (size_t)r * N;
+    float mx = -1e30f;
+    for (int n = lo + tid; n < hi; n += 256) {
+        float v = __half2float(row[n]) * scale;
+        if (v > mx) mx = v;
+    }
+    red[tid] = mx;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) { float o = red[tid + off]; if (o > red[tid]) red[tid] = o; }
+        __syncthreads();
+    }
+    mx = red[0];
+    float sum = 0.0f;
+    for (int n = lo + tid; n < hi; n += 256)
+        sum += __expf(__half2float(row[n]) * scale - mx);
+    red[tid] = sum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) { if (tid < off) red[tid] += red[tid + off]; __syncthreads(); }
+    float inv = (red[0] > 0.0f) ? (1.0f / red[0]) : 0.0f;
+    __half* prow = P + (size_t)r * N;
+    for (int n = tid; n < N; n += 256) {
+        float p = (n >= lo && n < hi)
+                      ? __expf(__half2float(row[n]) * scale - mx) * inv
+                      : 0.0f;
+        prow[n] = __float2half(p);
+    }
+}
