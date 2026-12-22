@@ -533,9 +533,12 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   一条 16 字节读，整 wave 读 1 KB 连续（原来每 lane 8 字节、每个 wavefront 一行）。
   微基准（MI50，预热后 300 次平均）down 48.8 → 40.4 us（194 → 234 GB/s），
   端到端 MoE 6.01 → 5.56 ms/token，**16.0 → 15.6 ms/token（64.2 tok/s）**。
-- 试过但回退：同样思路做 gate/up（gu16）反而 51.2 → 53.2 us —— 一个 wavefront
-  里同时有 gate 与 up 两套 16 字节读、8 个解包量同时活跃，寄存器压力抵消了
-  访存收益（177 GB/s < 184 GB/s）。
+- 试过但回退：同样思路做 gate/up 反而更慢，两个变体都记下来以免重试——
+  ① gu16（每 lane 16 元素、一个 wavefront 两行）51.2 → 53.2 us：一个 wavefront
+  里 gate 与 up 两套 16 字节读、8 个解包量同时活跃，寄存器压力抵消访存收益；
+  ② gu2（半个 wavefront 做 gate、另半做 up）51.2 → 58.0 us：每个 wavefront
+  只处理一行，并行度减半，且 gate 行与 up 行不在同一段连续内存里。
+  原因不同但结论一致：gu 保持"每 wavefront 一行、每 lane 8 元素"的形态最好。
 
 ### v1.20.1
 - ✅ **专家 FFN 两段改走构建期静态内核**（`ace_llm_moe_gu_*` /
