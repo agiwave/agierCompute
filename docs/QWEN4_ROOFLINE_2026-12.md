@@ -321,11 +321,11 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
   投机，一次前向验证 2~3 token）；4K prefill 墙钟 ≈2.93 s（48 层），按全部
   prefill FLOPs（≈9.9 TFLOP）折算端到端只有 **≈3.4 TFLOPS**。
 - **decode 端到端（实测，v1.24.0 `bench_qwen4_decode HIP`）**：
-  10.54~10.56 ms/token = **94.7~94.8 tok/s**，每 token 读 3.75 GB 权重，
-  有效权重带宽 355 GB/s。Strata 的 115.9 tok/s 是投机窗口，按 2.5 token/前向
+  9.72~9.84 ms/token = **101.6~102.9 tok/s**，每 token 读 3.75 GB 权重，
+  有效权重带宽 385 GB/s。Strata 的 115.9 tok/s 是投机窗口，按 2.5 token/前向
   折算约 21 ms/前向；同一口径（都不投机、一次前向一个 token）AgierCompute
-  快约 2 倍。阶段分布：投影 32%、路由专家 MoE 31%、注意力 7%、共享专家 6%、
-  残差+归一化 7%，其余为 gdn/router/rope/head。
+  快约 2.2 倍。阶段分布：MoE 专家 33%、投影 26%、注意力 8%、共享专家 7%、
+  残差+归一化 8%，其余为 gdn/router/rope/head。
 - 本轮之后，AgierCompute 的 MoE gate/up 单个 GEMM 已达 **3.56 TFLOPS**
   （Strata 最热的一项），MoE 量化激活路径 5.47 TFLOPS——**在这一项上已到/超过
   Strata 的整体水平**。
@@ -343,8 +343,9 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
    447 GB/s）。下一步只能靠提高在途读（多行/更多元素每 lane）或 int8 dp4a，
    收益不确定。
 3. **已做：固定开销**（`ace_set_active_stream`，逐次同步 10 us → 流上排队）。
-   再往上要减少内核数量：投影矩阵拼成一个大矩阵（需要 buffer 视图，
-   见下）能省掉 60 次小发射，代码成本高。
+   再往上靠减少内核数量：v1.24.0 加了 `ace_buffer_slice`，把 `[q;k;v;z;ab]`
+   拼成一个张量一次算（投影 264 → 96 次发射，3.38 → 2.56 ms）。同一条路还能
+   继续走：router 与共享专家的 gate/up 也可以并进相邻的大矩阵。
 4. **P1 rocBLAS 互操作**：大 K 稠密 GEMM（attention proj、shared expert）交给
    rocBLAS + 解表，与 `k_gemm_tile` 并存。
 5. **P1 TM=16 MoE tile**：在 LDS 允许的前提下把 prefill 权重流量再减半。
@@ -355,22 +356,21 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
    GEMV 的 M=2 权重流 36.3 us 对 M=1 28.8 us（每 token 0.63 倍），但 MoE 侧
    2 token 最多 16 个专家、专家权重流量翻倍，端到端倍率会低不少。真正实施
    需要批量 GEMV 的 ABI（缺 sc）、MoE 的 M>1 slot 布局、KV 接受/回滚。
-8. **P2 buffer 视图**：`ace_buffer_t` 目前没有 slice/view，fused QKV 权重
-   （真实 checkpoint 就是一个张量）只能靠拷贝拆开，投影的小形状因此多付
-   60 次发射的地板（每次约 2.5 us，合计约 0.15 ms）。
+8. **已做：buffer 视图**（v1.24.0 `ace_buffer_slice`，见上）。剩余可做的就是
+   把 router（2048→256）与共享专家的 gate/up 也并进相邻的大矩阵。
 
 ## 6. 局限说明
 
 - §1~§3 的单核数字来自 `bench_strata`/`bench_moe_gemm`；**端到端已有实测**
   （v1.18.0 起 `tests/bench_qwen4_decode.c`：48 层 + LM head + 采样按真实数据流
-  串起来，v1.24.0 为 10.54~10.56 ms/token = 94.7~94.8 tok/s、有效权重带宽
-  355 GB/s，见 docs/BACKEND_STATUS.md 的端到端小节）。端到端用合成权重，
+  串起来，v1.24.0 为 9.72~9.84 ms/token = 101.6~102.9 tok/s、有效权重带宽
+  385 GB/s，见 docs/BACKEND_STATUS.md 的端到端小节）。端到端用合成权重，
   只对时间/字节负责；每 token 读 3.75 GB 权重，与真实 UD-Q4_K_M 同量级但不是
   同一个 checkpoint。
 - Strata 的数字来自其仓库文档（不同日期、同一台 MI50），不是同场 A/B；
   它的 115.9 tok/s 含 DFlash2 投机（一次前向验证 2~3 token），按 2.5 token/前向
-  折算约 21 ms/前向。**同工况（都不投机）的前向时间 AgierCompute 现在快约 2 倍，
-  但 tok/s 这个数字上仍不如它——要把两者对齐必须先做投机解码。**
+  折算约 21 ms/前向。**同工况（都不投机）的前向时间 AgierCompute 现在快约
+  2.2 倍，但 tok/s 这个数字上仍不如它——要把两者对齐必须先做投机解码。**
 - bench 的 GB/s 列按「每 tile 读取量」计，不等于 DRAM 实际流量；本文 §3 的内存
   下限按「实际权重/KV 字节数」重算过。MoE 的流量现按有效 tile 数（而非全部 E 个
   专家）统计，decode 窗口已去掉重复专家造成的虚高。
