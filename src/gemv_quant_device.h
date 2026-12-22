@@ -15,6 +15,9 @@
  *     34 字节块用 2 字节对齐的 32 位读，wavefront 内按行组复用激活。
  *   - wave 内用 shuffle 归约，无共享内存、无块屏障（Q8_PACKED 每 block 一行，
  *     用共享内存做块内归约）。
+ *   - v1.17.0：单列（M=1）的 F32 路径在 block 起始把整行激活搬进 LDS
+ *     （`ace_gemv_stage_x_f32`，16KB 上限 ACE_GEMV_Q80_LDS_MAXK），主循环从
+ *     LDS 读激活，不再与权重流争 L1 端口；F16/BF16 与 batch 路径不受影响。
  *   - K 末尾不足 8 元素的尾部由 lane 0 标量解码补齐。
  *
  * 逐元素解码语义与 src/ace_gemv_dsl.h 完全一致（Q4_K/Q5_K/Q6_K/Q4_0/Q8_0）。
@@ -711,15 +714,35 @@ __device__ __forceinline__ int ace_gemv_q8_rows_per_wave(int N, int K) {
     return 1;
 }
 
+/* F32 激活的 LDS 暂存上限（元素数）：16KB 静态 LDS。gfx906 每 CU 有 64KB
+ * LDS，持久 grid 只有 2 个 block/CU，占用率不受影响；K 超过上限时回退
+ * 全局路径（激活仍从 L1 读）。 */
+#define ACE_GEMV_Q80_LDS_MAXK 4096
+
+/* block 起始把整行 F32 激活搬进 LDS（16 字节为单位；调用点已保证 K%16==0
+ * 且 x 16 字节对齐）。暂存区由内核入口声明（`__shared__ float xs[MAXK]`），
+ * 只传给 F32 入口，F16/BF16 入口传 NULL，不占 LDS。 */
+__device__ __forceinline__ void ace_gemv_stage_x_f32(const float* x, int K, float* xs_lds,
+                                                     int lid, int nthr) {
+    const float4* src = (const float4*)x;
+    float4* dst = (float4*)xs_lds;
+    const int n4 = K >> 2;
+    for (int i = lid; i < n4; i += nthr) dst[i] = src[i];
+    __syncthreads();
+}
+
 /* K%16==0 且指针 16B 对齐的快路径：每个 wavefront 一次处理 RQ 行。
  * RQ 为编译期常量，使编译器把 RQ 个 uint4 权重/scale 载入先发射再计算
  * （提高 MLP），并且激活 x 的 16 个元素只加载一次、在 RQ 行间复用。
- * 模板内无共享内存、无 __syncthreads，仅 wavefront 内 shuffle 归约。 */
-template <typename T, int RQ>
+ * 模板内无共享内存、无 __syncthreads，仅 wavefront 内 shuffle 归约
+ * （LDS=true 时例外：见下面的 xs_lds 说明，只用于 F32）。 */
+template <typename T, int RQ, bool LDS>
 __device__ __forceinline__ void ace_gemv_q8_fast(const T* x, const unsigned int* wq,
                                                  const float* sc, T* y, int N, int K,
-                                                 int lane, int gstart, int gstride) {
+                                                 int lane, int gstart, int gstride,
+                                                 const float* xs_lds) {
     const int W = ACE_WAVEFRONT_SIZE;
+    const bool use_lds = LDS && sizeof(T) == 4;   /* 与 Q8_0 同一判据/同一上限 */
     const int kw = K >> 2;
     const int scw = (K + 31) >> 5;
     const int qfull = K >> 4;             /* uint4 组数（每组 16 元素） */
@@ -734,8 +757,17 @@ __device__ __forceinline__ void ace_gemv_q8_fast(const T* x, const unsigned int*
         for (int qi = lane; qi < qfull; qi += W) {
             int k0 = qi << 4;
             float xa[8], xb[8];
-            AceXLoader<T>::load_aligned(x, k0, xa);
-            AceXLoader<T>::load_aligned(x, k0 + 8, xb);
+            if (use_lds) {
+                const float4* p = (const float4*)(xs_lds + k0);
+                float4 a = p[0], b = p[1];
+                xa[0] = a.x; xa[1] = a.y; xa[2] = a.z; xa[3] = a.w;
+                xa[4] = b.x; xa[5] = b.y; xa[6] = b.z; xa[7] = b.w;
+                xb[0] = p[2].x; xb[1] = p[2].y; xb[2] = p[2].z; xb[3] = p[2].w;
+                xb[4] = p[3].x; xb[5] = p[3].y; xb[6] = p[3].z; xb[7] = p[3].w;
+            } else {
+                AceXLoader<T>::load_aligned(x, k0, xa);
+                AceXLoader<T>::load_aligned(x, k0 + 8, xb);
+            }
             int sb = k0 >> 5;
             uint4 wv[RQ];
             float scv[RQ];
@@ -803,12 +835,21 @@ __device__ __forceinline__ float ace_q8_0_dot16(const unsigned short* p, const f
 }
 
 /* 每 wavefront 处理 RQ 行，RQ 由 ace_gemv_q8_rows_per_wave 选定（上限 2：
- * 实测 RQ=4 在 fp16/bf16 上因寄存器压力反而慢 30%，fp32 只快 5%）。 */
-template <typename T, int RQ>
+ * 实测 RQ=4 在 fp16/bf16 上因寄存器压力反而慢 30%，fp32 只快 5%）。
+ *
+ * LDS=true（仅 F32 且 K<=ACE_GEMV_Q80_LDS_MAXK 时启用）：block 起始把整行
+ * 激活搬进 LDS，主循环的激活读走 LDS 而不是全局/L1。F32 每个元素 4 字节，
+ * RQ=2 时每个行组要把整行 x 读一遍，激活读的字节数是权重流（Q8_0 每 32 个
+ * 元素 34 字节）的近 2 倍，且每次重复读都落在 L1 上与权重流争同一个端口；
+ * 搬到 LDS 后这部分流量不再抢 L1。暂存量按行算，K 超过上限时回退全局路径。
+ * F16/BF16 的激活只有一半字节，实测无收益，故不启用。 */
+template <typename T, int RQ, bool LDS>
 __device__ __forceinline__ void ace_gemv_q8_0_fast(const T* x, const unsigned int* wq,
                                                    T* y, int N, int K, int lane,
-                                                   int gstart, int gstride) {
+                                                   int gstart, int gstride,
+                                                   const float* xs_lds) {
     const int W = ACE_WAVEFRONT_SIZE;
+    const bool use_lds = LDS && sizeof(T) == 4;
     const int nb = K >> 5;                 /* 每行块数 */
     const int nhalf = K >> 4;              /* 每行 16 元素组数 */
     const int ngroups = N / RQ;
@@ -827,8 +868,17 @@ __device__ __forceinline__ void ace_gemv_q8_0_fast(const T* x, const unsigned in
             const int boff = (qi >> 1) * 17;              /* 块首（d）ushort 偏移 */
             const int poff = boff + 1 + ((qi & 1) << 3);   /* 16 元素载荷起点 */
             float xv[16];
-            AceXLoader<T>::load_aligned(x, k0, xv);
-            AceXLoader<T>::load_aligned(x, k0 + 8, xv + 8);
+            if (use_lds) {
+                const float4* p = (const float4*)(xs_lds + k0);
+                float4 a = p[0], b = p[1], c = p[2], d = p[3];
+                xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
+                xv[4] = b.x; xv[5] = b.y; xv[6] = b.z; xv[7] = b.w;
+                xv[8] = c.x; xv[9] = c.y; xv[10] = c.z; xv[11] = c.w;
+                xv[12] = d.x; xv[13] = d.y; xv[14] = d.z; xv[15] = d.w;
+            } else {
+                AceXLoader<T>::load_aligned(x, k0, xv);
+                AceXLoader<T>::load_aligned(x, k0 + 8, xv + 8);
+            }
 #pragma unroll
             for (int r = 0; r < RQ; r++) {
                 float s = ace_q8_0_dot16(wr[r] + poff, xv);
@@ -851,7 +901,7 @@ __device__ __forceinline__ void ace_gemv_q8_0_fast(const T* x, const unsigned in
  * 取行，因此 host 侧可以像 Q8_PACKED 一样把 grid 限制成持久块。 */
 template <typename T>
 __device__ __forceinline__ void ace_gemv_q8_0_body(const T* x, const unsigned int* wq,
-                                                   T* y, int N, int K) {
+                                                   T* y, int N, int K, float* xs_lds) {
     int lid = (int)threadIdx.x;
     int W = ACE_WAVEFRONT_SIZE;
     int lane = lid & (W - 1);
@@ -862,10 +912,17 @@ __device__ __forceinline__ void ace_gemv_q8_0_body(const T* x, const unsigned in
 
     if ((K & 15) == 0 && K >= 32 && ((((size_t)x) & 15u) == 0u)) {
         int rq = ace_gemv_q8_rows_per_wave(N, K);
-        if (rq == 2)
-            ace_gemv_q8_0_fast<T, 2>(x, wq, y, N, K, lane, gstart, gstride);
+        bool lds = (sizeof(T) == 4) && xs_lds && (K <= ACE_GEMV_Q80_LDS_MAXK);
+        if (lds) ace_gemv_stage_x_f32((const float*)x, K, xs_lds, lid, (int)blockDim.x);
+        const float* xs = lds ? xs_lds : NULL;
+        if (lds && rq == 2)
+            ace_gemv_q8_0_fast<T, 2, true>(x, wq, y, N, K, lane, gstart, gstride, xs);
+        else if (lds)
+            ace_gemv_q8_0_fast<T, 1, true>(x, wq, y, N, K, lane, gstart, gstride, xs);
+        else if (rq == 2)
+            ace_gemv_q8_0_fast<T, 2, false>(x, wq, y, N, K, lane, gstart, gstride, NULL);
         else
-            ace_gemv_q8_0_fast<T, 1>(x, wq, y, N, K, lane, gstart, gstride);
+            ace_gemv_q8_0_fast<T, 1, false>(x, wq, y, N, K, lane, gstart, gstride, NULL);
         return;
     }
 
@@ -1076,12 +1133,17 @@ struct AceQ6KFastDec {
     }
 };
 
-/* 共用骨架：行组 grid-stride，RQ 行共享一次激活加载与 Σx。 */
-template <typename T, typename DEC, int RQ>
+/* 共用骨架：行组 grid-stride，RQ 行共享一次激活加载与 Σx。
+ * LDS=true（仅 F32，暂存区非空且 K 在上限内）：激活从 LDS 读，理由同
+ * Q8_0 —— K 量化每元素权重只有 0.56~0.82 字节，F32 激活的字节数是权重流
+ * 的 5~7 倍，重复读全落在 L1 上与权重流争端口。 */
+template <typename T, typename DEC, int RQ, bool LDS>
 __device__ __forceinline__ void ace_gemv_kquant_fast(const T* x, const unsigned char* wq,
-                                                     T* y, int N, int K) {
+                                                     T* y, int N, int K,
+                                                     const float* xs_lds) {
     const int W = ACE_WAVEFRONT_SIZE;
     const int E = DEC::ELEMS;
+    const bool use_lds = LDS && sizeof(T) == 4;
     const int lid = (int)threadIdx.x;
     const int lane = lid & (W - 1);
     const int wave = lid / W;
@@ -1108,8 +1170,18 @@ __device__ __forceinline__ void ace_gemv_kquant_fast(const T* x, const unsigned 
         for (int qi = lane; qi < nchunk; qi += W) {
             const int k0 = qi * E;
             float xv[E];
+            if (use_lds) {
+                const float4* p = (const float4*)(xs_lds + k0);
 #pragma unroll
-            for (int i = 0; i < E; i += 8) AceXLoader<T>::load_aligned(x, k0 + i, xv + i);
+                for (int i = 0; i < E / 4; i++) {
+                    float4 v = p[i];
+                    xv[4 * i + 0] = v.x; xv[4 * i + 1] = v.y;
+                    xv[4 * i + 2] = v.z; xv[4 * i + 3] = v.w;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < E; i += 8) AceXLoader<T>::load_aligned(x, k0 + i, xv + i);
+            }
             float sx = 0.0f;
 #pragma unroll
             for (int i = 0; i < E; i++) sx += xv[i];
@@ -1166,19 +1238,30 @@ __device__ __forceinline__ void ace_gemv_kquant_rows(const T* x, const unsigned 
  * （AQ4_K F32/BF16 实测会掉到 230/250 GB/s）。 */
 template <typename T, typename DEC, typename FMT>
 __device__ __forceinline__ void ace_gemv_kquant_body(const T* x, const unsigned int* wq,
-                                                     T* y, int N, int K) {
+                                                     T* y, int N, int K, float* xs_lds) {
     const int W = ACE_WAVEFRONT_SIZE;
     if (K >= 1024 && (K & 255) == 0 && (K / DEC::ELEMS) >= W &&
         ((((size_t)x) & 15u) == 0u) && ((((size_t)wq) & 15u) == 0u)) {
         int rq = ace_gemv_kquant_rows_per_wave(N, K);
         if (rq > DEC::MAX_RQ) rq = DEC::MAX_RQ;
         const unsigned char* wb = (const unsigned char*)wq;
-        if (rq == 4)
-            ace_gemv_kquant_fast<T, DEC, 4>(x, wb, y, N, K);
+        bool lds = (sizeof(T) == 4) && xs_lds && (K <= ACE_GEMV_Q80_LDS_MAXK);
+        if (lds)
+            ace_gemv_stage_x_f32((const float*)x, K, xs_lds, (int)threadIdx.x,
+                                 (int)blockDim.x);
+        const float* xs = lds ? xs_lds : NULL;
+        if (lds && rq == 4)
+            ace_gemv_kquant_fast<T, DEC, 4, true>(x, wb, y, N, K, xs);
+        else if (lds && rq == 2)
+            ace_gemv_kquant_fast<T, DEC, 2, true>(x, wb, y, N, K, xs);
+        else if (lds)
+            ace_gemv_kquant_fast<T, DEC, 1, true>(x, wb, y, N, K, xs);
+        else if (rq == 4)
+            ace_gemv_kquant_fast<T, DEC, 4, false>(x, wb, y, N, K, NULL);
         else if (rq == 2)
-            ace_gemv_kquant_fast<T, DEC, 2>(x, wb, y, N, K);
+            ace_gemv_kquant_fast<T, DEC, 2, false>(x, wb, y, N, K, NULL);
         else
-            ace_gemv_kquant_fast<T, DEC, 1>(x, wb, y, N, K);
+            ace_gemv_kquant_fast<T, DEC, 1, false>(x, wb, y, N, K, NULL);
         return;
     }
     ace_gemv_kquant_rows<T, FMT>(x, wq, y, N, K);
@@ -1186,7 +1269,8 @@ __device__ __forceinline__ void ace_gemv_kquant_body(const T* x, const unsigned 
 
 template <typename T>
 __device__ __forceinline__ void ace_gemv_q8_body(const T* x, const unsigned int* wq,
-                                                 const float* sc, T* y, int N, int K) {
+                                                 const float* sc, T* y, int N, int K,
+                                                 float* xs_lds) {
     /* v1.10.0：K%16==0 且 x/wq 16B 对齐时进入向量化快路径：
      *   - 每线程每次读一个 uint4（16 个 int8 权重）+ 两个 8 元素向量激活；
      *   - 每 wavefront 处理 RQ 行（2/1，按 N/K 选择），激活在行间复用；
@@ -1206,10 +1290,17 @@ __device__ __forceinline__ void ace_gemv_q8_body(const T* x, const unsigned int*
     if ((K & 15) == 0 && ((((size_t)x) & 15u) == 0u) &&
         ((((size_t)wq) & 15u) == 0u)) {
         int rq = ace_gemv_q8_rows_per_wave(N, K);
-        if (rq == 2)
-            ace_gemv_q8_fast<T, 2>(x, wq, sc, y, N, K, lane, gstart, gstride);
+        bool lds = (sizeof(T) == 4) && xs_lds && (K <= ACE_GEMV_Q80_LDS_MAXK);
+        if (lds) ace_gemv_stage_x_f32((const float*)x, K, xs_lds, lid, bsize);
+        const float* xs = lds ? xs_lds : NULL;
+        if (lds && rq == 2)
+            ace_gemv_q8_fast<T, 2, true>(x, wq, sc, y, N, K, lane, gstart, gstride, xs);
+        else if (lds)
+            ace_gemv_q8_fast<T, 1, true>(x, wq, sc, y, N, K, lane, gstart, gstride, xs);
+        else if (rq == 2)
+            ace_gemv_q8_fast<T, 2, false>(x, wq, sc, y, N, K, lane, gstart, gstride, NULL);
         else
-            ace_gemv_q8_fast<T, 1>(x, wq, sc, y, N, K, lane, gstart, gstride);
+            ace_gemv_q8_fast<T, 1, false>(x, wq, sc, y, N, K, lane, gstart, gstride, NULL);
         return;
     }
 
@@ -1504,20 +1595,23 @@ __device__ __forceinline__ void ace_gemv_batch_lds(const T* x, const unsigned in
     }
 }
 
-/* ---- fmt 运行期分发（block 内一致，分支开销可忽略；各分支编译期特化） ---- */
+/* ---- fmt 运行期分发（block 内一致，分支开销可忽略；各分支编译期特化） ----
+ * xs_lds：F32 入口传入的整行激活 LDS 暂存区（ACE_GEMV_Q80_LDS_MAXK 个 float），
+ * F16/BF16 入口传 NULL —— Q8_0/Q8_PACKED 的单列快路径只在 F32 用它。 */
 template <typename T>
 __device__ __forceinline__ void ace_gemv_dispatch(const T* x, const unsigned int* wq,
-                                                  const float* sc, T* y, int N, int K, int fmt) {
+                                                  const float* sc, T* y, int N, int K, int fmt,
+                                                  float* xs_lds) {
     if (fmt == 10) {  /* ACE_DTYPE_Q8_PACKED */
-        ace_gemv_q8_body<T>(x, wq, sc, y, N, K);
+        ace_gemv_q8_body<T>(x, wq, sc, y, N, K, xs_lds);
         return;
     }
     if (fmt == 13) {  /* ACE_DTYPE_Q8_0：块内联布局，走对齐 16 位读快路径 */
-        ace_gemv_q8_0_body<T>(x, wq, y, N, K);
+        ace_gemv_q8_0_body<T>(x, wq, y, N, K, xs_lds);
         return;
     }
     if (fmt == 11) {  /* ACE_DTYPE_Q4_K：对齐读 + 点积形式快路径 */
-        ace_gemv_kquant_body<T, AceQ4KFastDec, AceFmtQ4K>(x, wq, y, N, K);
+        ace_gemv_kquant_body<T, AceQ4KFastDec, AceFmtQ4K>(x, wq, y, N, K, xs_lds);
         return;
     }
     /* Q5_K/Q6_K 的快路径在独立入口 ace_gemv_k56_dispatch 里（见下），
@@ -1538,8 +1632,8 @@ __device__ __forceinline__ void ace_gemv_dispatch(const T* x, const unsigned int
  * 格式的快路径 + 通用兜底。 */
 template <typename T, typename DEC, typename FMT>
 __device__ __forceinline__ void ace_gemv_kfmt_entry(const T* x, const unsigned int* wq,
-                                                    T* y, int N, int K) {
-    ace_gemv_kquant_body<T, DEC, FMT>(x, wq, y, N, K);
+                                                    T* y, int N, int K, float* xs_lds) {
+    ace_gemv_kquant_body<T, DEC, FMT>(x, wq, y, N, K, xs_lds);
 }
 
 template <typename T>

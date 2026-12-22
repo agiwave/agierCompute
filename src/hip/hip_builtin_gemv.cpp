@@ -10,67 +10,73 @@
  */
 #include "../gemv_quant_device.h"
 
+/* v1.17.0：F32 入口额外声明整行激活的 LDS 暂存区（16KB），Q8_0/Q8_PACKED
+ * 单列快路径把激活搬到 LDS 后再读（F16/BF16 入口不声明、传 NULL）。 */
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_f32(const float* x, const unsigned int* w, const float* sc, float* y,
                  int N, int K, int fmt) {
-    ace_gemv_dispatch<float>(x, w, sc, y, N, K, fmt);
+    __shared__ __align__(16) float xs[ACE_GEMV_Q80_LDS_MAXK];
+    ace_gemv_dispatch<float>(x, w, sc, y, N, K, fmt, xs);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_f16(const __half* x, const unsigned int* w, const float* sc, __half* y,
                  int N, int K, int fmt) {
-    ace_gemv_dispatch<__half>(x, w, sc, y, N, K, fmt);
+    ace_gemv_dispatch<__half>(x, w, sc, y, N, K, fmt, NULL);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc, ace_bf16_t* y,
                   int N, int K, int fmt) {
-    ace_gemv_dispatch<ace_bf16_t>(x, w, sc, y, N, K, fmt);
+    ace_gemv_dispatch<ace_bf16_t>(x, w, sc, y, N, K, fmt, NULL);
 }
 
 
 /* v1.15.0：Q5_K / Q6_K 单列专用入口（见 gemv_quant_device.h 的说明）。
- * 与主入口分开是为了不让多条 K 量化快路径的寄存器需求互相叠加。 */
+ * 与主入口分开是为了不让多条 K 量化快路径的寄存器需求互相叠加。
+ * v1.17.0：F32 入口声明整行激活 LDS 暂存区（16KB），F16/BF16 传 NULL。 */
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_q5k_f32(const float* x, const unsigned int* w, const float* sc, float* y,
                           int N, int K, int fmt) {
     (void)sc; (void)fmt;
-    ace_gemv_kfmt_entry<float, AceQ5KFastDec, AceFmtQ5K>(x, w, y, N, K);
+    __shared__ __align__(16) float xs[ACE_GEMV_Q80_LDS_MAXK];
+    ace_gemv_kfmt_entry<float, AceQ5KFastDec, AceFmtQ5K>(x, w, y, N, K, xs);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_q5k_f16(const __half* x, const unsigned int* w, const float* sc, __half* y,
                           int N, int K, int fmt) {
     (void)sc; (void)fmt;
-    ace_gemv_kfmt_entry<__half, AceQ5KFastDec, AceFmtQ5K>(x, w, y, N, K);
+    ace_gemv_kfmt_entry<__half, AceQ5KFastDec, AceFmtQ5K>(x, w, y, N, K, NULL);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_q5k_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc, ace_bf16_t* y,
                           int N, int K, int fmt) {
     (void)sc; (void)fmt;
-    ace_gemv_kfmt_entry<ace_bf16_t, AceQ5KFastDec, AceFmtQ5K>(x, w, y, N, K);
+    ace_gemv_kfmt_entry<ace_bf16_t, AceQ5KFastDec, AceFmtQ5K>(x, w, y, N, K, NULL);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_q6k_f32(const float* x, const unsigned int* w, const float* sc, float* y,
                           int N, int K, int fmt) {
     (void)sc; (void)fmt;
-    ace_gemv_kfmt_entry<float, AceQ6KFastDec, AceFmtQ6K>(x, w, y, N, K);
+    __shared__ __align__(16) float xs[ACE_GEMV_Q80_LDS_MAXK];
+    ace_gemv_kfmt_entry<float, AceQ6KFastDec, AceFmtQ6K>(x, w, y, N, K, xs);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_q6k_f16(const __half* x, const unsigned int* w, const float* sc, __half* y,
                           int N, int K, int fmt) {
     (void)sc; (void)fmt;
-    ace_gemv_kfmt_entry<__half, AceQ6KFastDec, AceFmtQ6K>(x, w, y, N, K);
+    ace_gemv_kfmt_entry<__half, AceQ6KFastDec, AceFmtQ6K>(x, w, y, N, K, NULL);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_q6k_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc, ace_bf16_t* y,
                           int N, int K, int fmt) {
     (void)sc; (void)fmt;
-    ace_gemv_kfmt_entry<ace_bf16_t, AceQ6KFastDec, AceFmtQ6K>(x, w, y, N, K);
+    ace_gemv_kfmt_entry<ace_bf16_t, AceQ6KFastDec, AceFmtQ6K>(x, w, y, N, K, NULL);
 }
 
 /* v1.12.0：batch 入口额外声明 LDS 激活切片工作区（8 行 × 512 元素 fp32 = 16KB），
