@@ -995,13 +995,14 @@ static inline ace_error_t ace_builtin_gdn_scan(ace_device_t dev, ace_dtype_t dty
                                                int S, int h_k, int h_v, int pair_mode, int T,
                                                ace_buffer_t q, ace_buffer_t k, ace_buffer_t v,
                                                ace_buffer_t gate, ace_buffer_t beta,
-                                               ace_buffer_t state, ace_buffer_t o) {
-    int aS = S, aHK = h_k, aHV = h_v, aPair = pair_mode, aT = T;
-    void* args[] = {&aS, &aHK, &aHV, &aPair, &aT, q, k, v, gate, beta, state, o};
+                                               ace_buffer_t state, ace_buffer_t o,
+                                               int qkv_stride) {
+    int aS = S, aHK = h_k, aHV = h_v, aPair = pair_mode, aT = T, aStride = qkv_stride;
+    void* args[] = {&aS, &aHK, &aHV, &aPair, &aT, &aStride, q, k, v, gate, beta, state, o};
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                   0, 0, 0, 0, 0, 0, 0};
+                   sizeof(int), 0, 0, 0, 0, 0, 0, 0};
     return ace_kernel_invoke(dev, _ace_get_builtin_gdn_scan(), dtype,
-                             (size_t)h_v * (size_t)S * (size_t)T, args, sizes, 12);
+                             (size_t)h_v * (size_t)S * (size_t)T, args, sizes, 13);
 }
 
 /* 内置内核：量化 GEMV（decode 权重带宽热点），统一入口 builtin_gemv。

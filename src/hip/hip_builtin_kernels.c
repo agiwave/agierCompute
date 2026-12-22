@@ -471,7 +471,7 @@ ace_error_t hip_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
                                         void** args, int* sizes, int nargs,
                                         void* stream) {
     (void)cfg;
-    if (!dev || nargs != 12 || !args || !sizes) return ACE_ERROR_INVALID;
+    if (!dev || nargs != 13 || !args || !sizes) return ACE_ERROR_INVALID;
 
     int S = *(const int*)args[0];
     int h_k = *(const int*)args[1];
@@ -517,24 +517,28 @@ ace_error_t hip_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
     (void)ws;
 #endif
 
-    /* 落地点：逐 token 调用单步内核（等价语义）。 */
+    /* 落地点：逐 token 调用单步内核（等价语义）。qkv_stride 同样生效：
+     * 投影融合后 q/k/v 是同一个张量的三段，每 token 跨 stride 个元素。 */
     size_t es = hip_dtype_info(&d->dtype_table, dtype)->size;
     if (es == 0) return ACE_ERROR_INVALID;
-    hip_buffer_t* sq = (hip_buffer_t*)args[5];
-    hip_buffer_t* skb = (hip_buffer_t*)args[6];
-    hip_buffer_t* sv = (hip_buffer_t*)args[7];
-    hip_buffer_t* sg = (hip_buffer_t*)args[8];
-    hip_buffer_t* sb = (hip_buffer_t*)args[9];
-    hip_buffer_t* so = (hip_buffer_t*)args[11];
+    int qkv_stride = *(const int*)args[5];
+    size_t qs = (qkv_stride > 0) ? (size_t)qkv_stride : (size_t)h_k * S;
+    size_t vs = (qkv_stride > 0) ? (size_t)qkv_stride : (size_t)h_v * S;
+    hip_buffer_t* sq = (hip_buffer_t*)args[6];
+    hip_buffer_t* skb = (hip_buffer_t*)args[7];
+    hip_buffer_t* sv = (hip_buffer_t*)args[8];
+    hip_buffer_t* sg = (hip_buffer_t*)args[9];
+    hip_buffer_t* sb = (hip_buffer_t*)args[10];
+    hip_buffer_t* so = (hip_buffer_t*)args[12];
     for (int t = 0; t < T; t++) {
         hip_buffer_t qv = *sq, kv = *skb, vv = *sv, gv = *sg, bv = *sb, ov = *so;
-        qv.ptr = (char*)qv.ptr + (size_t)t * h_k * S * es;
-        kv.ptr = (char*)kv.ptr + (size_t)t * h_k * S * es;
-        vv.ptr = (char*)vv.ptr + (size_t)t * h_v * S * es;
+        qv.ptr = (char*)qv.ptr + (size_t)t * qs * es;
+        kv.ptr = (char*)kv.ptr + (size_t)t * qs * es;
+        vv.ptr = (char*)vv.ptr + (size_t)t * vs * es;
         ov.ptr = (char*)ov.ptr + (size_t)t * h_v * S * es;
         gv.ptr = (char*)gv.ptr + (size_t)t * h_v * sizeof(float);
         bv.ptr = (char*)bv.ptr + (size_t)t * h_v * sizeof(float);
-        void* a2[11] = {&S, &h_k, &h_v, &pair_mode, &qv, &kv, &vv, &gv, &bv, args[10], &ov};
+        void* a2[11] = {&S, &h_k, &h_v, &pair_mode, &qv, &kv, &vv, &gv, &bv, args[11], &ov};
         int s2[11] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
         ace_error_t e = hip_builtin_gdn_step_launch(dev, dtype, cfg, a2, s2, 11, stream);
         if (e != ACE_OK) return e;
@@ -767,7 +771,7 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
 #endif
         ace_kernel_def_t qdef;
         memset(&qdef, 0, sizeof(qdef));
-        qdef.id = -1004;
+        qdef.id = -1012;   /* 不与 builtin_attention(-1004) 共用 id */
         qdef.name = "builtin_gemv_batch_q8";
         qdef.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
         qdef.dtype = (int)dtype;
@@ -1011,7 +1015,8 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
          * bdim=M*gq*ws 超过 __launch_bounds__(512) 而掉回 legacy 路径。 */
         hipFunction_t gfm = NULL;
         long bdim_m = (long)gq * (long)ws;
-        if (M >= 2 && gq >= 2) {
+        const char* gqme = getenv("ACE_ATTN_GQAM");
+        if (M >= 2 && gq >= 2 && !(gqme && gqme[0] == '0')) {
             if (e->gqam[slot] && D <= 128) gfm = e->gqam[slot];
             else if (e->gqam256[slot] && D <= 256) gfm = e->gqam256[slot];
         }

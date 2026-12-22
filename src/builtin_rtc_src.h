@@ -217,7 +217,7 @@
  * 摊薄（每个 token 仍读写 state），只用于没有专用分块内核的后端。 */
 #define ACE_BUILTIN_GDN_SCAN_SRC \
     "void builtin_gdn_scan(int S, int h_k, int h_v, int pair_mode, int n_tok, \n" \
-    "                      T* q, T* k, T* v, \n" \
+    "                      int qkv_stride, T* q, T* k, T* v, \n" \
     "                      float* gate, float* beta, \n" \
     "                      float* state, T* o) { \n" \
     "    int idx = GID; \n" \
@@ -226,8 +226,9 @@
     "    int h = idx / S; \n" \
     "    int j = idx - h * S; \n" \
     "    int qh = (pair_mode == 0) ? (h / (h_v / h_k)) : (h % h_k); \n" \
-    "    int qs = h_k * S; \n" \
-    "    int vs = h_v * S; \n" \
+    "    int qs = (qkv_stride > 0) ? qkv_stride : (h_k * S); \n" \
+    "    int vs = (qkv_stride > 0) ? qkv_stride : (h_v * S); \n" \
+    "    int os = h_v * S; \n" \
     "    for (int t = 0; t < n_tok; t++) { \n" \
     "        float g = kexp(gate[t * h_v + h]); \n" \
     "        float b = beta[t * h_v + h]; \n" \
@@ -244,7 +245,7 @@
     "            state[off] = si; \n" \
     "            ov += si * k_to_float(q[t * qs + qh * S + i]); \n" \
     "        } \n" \
-    "        o[t * vs + h * S + j] = k_from_float(ov * krsqrt((float)S)); \n" \
+    "        o[t * os + h * S + j] = k_from_float(ov * krsqrt((float)S)); \n" \
     "    } \n" \
     "} \n"
 

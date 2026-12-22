@@ -111,28 +111,31 @@ static ace_error_t cpu_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
     (void)cfg;
     (void)stream;
     (void)sizes;
-    if (!args || nargs != 12) return ACE_ERROR_INVALID;
+    if (!args || nargs != 13) return ACE_ERROR_INVALID;
     int S = *(const int*)args[0];
     int h_k = *(const int*)args[1];
     int h_v = *(const int*)args[2];
     int pair_mode = *(const int*)args[3];
     int T = *(const int*)args[4];
+    int qkv_stride = *(const int*)args[5];
     if (S <= 0 || h_k <= 0 || h_v <= 0 || T <= 0) return ACE_ERROR_INVALID;
 
-    const unsigned char* q = (const unsigned char*)args[5];
-    const unsigned char* k = (const unsigned char*)args[6];
-    const unsigned char* v = (const unsigned char*)args[7];
-    const float* gate = (const float*)args[8];
-    const float* beta = (const float*)args[9];
-    float* state = (float*)args[10];
-    unsigned char* o = (unsigned char*)args[11];
+    const unsigned char* q = (const unsigned char*)args[6];
+    const unsigned char* k = (const unsigned char*)args[7];
+    const unsigned char* v = (const unsigned char*)args[8];
+    const float* gate = (const float*)args[9];
+    const float* beta = (const float*)args[10];
+    float* state = (float*)args[11];
+    unsigned char* o = (unsigned char*)args[12];
     size_t es = ace_dtype_size(dtype);
     if (es == 0) return ACE_ERROR_INVALID;
+    size_t qs = (qkv_stride > 0) ? (size_t)qkv_stride : (size_t)h_k * S;
+    size_t vs = (qkv_stride > 0) ? (size_t)qkv_stride : (size_t)h_v * S;
 
     for (int t = 0; t < T; t++) {
         cpu_gdn_step_one(dtype, S, h_k, h_v, pair_mode,
-                         q + (size_t)t * h_k * S * es, k + (size_t)t * h_k * S * es,
-                         v + (size_t)t * h_v * S * es,
+                         q + (size_t)t * qs * es, k + (size_t)t * qs * es,
+                         v + (size_t)t * vs * es,
                          gate + (size_t)t * h_v, beta + (size_t)t * h_v,
                          state, o + (size_t)t * h_v * S * es);
     }

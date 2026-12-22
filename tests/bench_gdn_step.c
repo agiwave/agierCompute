@@ -120,7 +120,7 @@ static int run_scan_case(ace_device_t dev, const char* dev_name, ace_dtype_t dty
         do {
             for (int i = 0; i < iters; i++) {
                 if (ace_builtin_gdn_scan(dev, dtype, S, h_k, h_v, 0, T, bq, bk, bv,
-                                         bg, bb, bs, bo) != ACE_OK) break;
+                                         bg, bb, bs, bo, 0) != ACE_OK) break;
             }
             ace_finish(dev);
             done += iters;

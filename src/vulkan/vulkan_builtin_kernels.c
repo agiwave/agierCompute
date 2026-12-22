@@ -78,7 +78,7 @@ ace_error_t vk_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
                                        void** args, int* sizes, int nargs,
                                        void* stream) {
     (void)cfg;
-    if (!dev || nargs != 12 || !args || !sizes) return ACE_ERROR_INVALID;
+    if (!dev || nargs != 13 || !args || !sizes) return ACE_ERROR_INVALID;
 
     int S = *(const int*)args[0];
     int h_v = *(const int*)args[2];
@@ -120,7 +120,7 @@ ace_error_t vk_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
-    def.id = -3003;
+    def.id = -3014;   /* 与 builtin_gdn_scan 区分开（模块按 id 缓存） */
     def.name = "builtin_gemv";
     def.src = ACE_BUILTIN_GEMV_SRC;
     def.dtype = (int)dtype;
@@ -156,7 +156,7 @@ ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
         ace_kernel_def_t qdef;
         memset(&qdef, 0, sizeof(qdef));
-        qdef.id = -3005;
+        qdef.id = -3013;   /* 不与其它内核共用 id：Vulkan 按 id 缓存模块 */
         qdef.name = "builtin_gemv_batch_q8";
         qdef.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
         qdef.dtype = (int)dtype;

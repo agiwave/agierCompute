@@ -1031,7 +1031,7 @@ static int run_gdn_scan(ace_device_t dev, const llm_cfg_t* cfg, int S_val, int T
 
     /* 被测：一次 scan 推进 T 个 token。 */
     ACE_TEST_CHECK(ace_builtin_gdn_scan(dev, cfg->dtype, S, h_k, h_v, 0, T,
-                                        bq, bk, bv, bg, bb, bst_scan, bo) == ACE_OK);
+                                        bq, bk, bv, bg, bb, bst_scan, bo, 0) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bst_scan, hst_scan, st_bytes) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bo, ho_scan, v_bytes) == ACE_OK);
 

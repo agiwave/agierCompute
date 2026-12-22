@@ -59,6 +59,7 @@
 #define QSA_Q (QH * QD)
 #define QSA_KV (QKVH * QD)
 #define GDN_QK (HK * GDN_S)
+#define GDN_ROWS (2 * GDN_QK + 2 * (HV * GDN_S) + 2 * HV)   /* [q;k;v;z;ab] = 12352 */
 #define GDN_V (HV * GDN_S)
 #define KWH ((NW + 3) / 4)
 #define SCWH ((NW + 31) / 32)
@@ -98,10 +99,9 @@ typedef struct {
     ace_buffer_t sh;         /* 共享专家输出 [M][NW] */
     ace_buffer_t norm_w;
 
-    /* GDN（[M][seg] 布局，gdn_scan 要求每 token 段连续） */
-    ace_buffer_t g_wq, g_sq, g_wk, g_sk, g_wv, g_sv, g_wz, g_sz, g_wab, g_sab;
-    ace_buffer_t g_wout, g_sout;
-    ace_buffer_t g_q, g_k, g_v, g_z, g_ab, g_gate, g_beta, g_state, g_o;
+    /* GDN（融合投影 [q;k;v;z;ab] 一个张量，g_q/g_k/g_v 是它的基址切片视图） */
+    ace_buffer_t g_wf, g_sf, g_yf, g_wout, g_sout;
+    ace_buffer_t g_q, g_k, g_v, g_gate, g_beta, g_state, g_o;
 
     /* QSA */
     ace_buffer_t q_wq, q_sq, q_wk, q_sk, q_wv, q_sv, q_wout, q_sout;
@@ -200,24 +200,17 @@ static int mtp_init(q4m_t* q, ace_device_t dev, ace_dtype_t dt) {
     CK(make_fill(dev, mb, 6, &q->sh, NULL) == ACE_OK, "sh");
     CK(make_fill(dev, NW * es, 7, &q->norm_w, NULL) == ACE_OK, "norm_w");
 
-    /* GDN 投影（每段单独一个张量：gdn_scan 要每 token 的 q/k/v 段连续） */
-    CK(make_q8p(dev, GDN_QK, NW, 11, &q->g_wq, &q->g_sq, &tb) == ACE_OK, "g wq");
+    /* GDN 投影：真实 checkpoint 的 qkv(+z, decay/beta) 是一个 [12352, H] 张量。
+     * 这里拼成一个张量、一次 batch GEMV 出 M 行，再用基址切片 + qkv_stride
+     * 交给 gdn_scan（每 token 的 q/k/v 段在融合张量里跨 GDN_ROWS 行）。 */
+    CK(make_q8p(dev, GDN_ROWS, NW, 11, &q->g_wf, &q->g_sf, &tb) == ACE_OK, "g fused w");
     q->gdn_bytes += tb;
-    CK(make_q8p(dev, GDN_QK, NW, 12, &q->g_wk, &q->g_sk, &tb) == ACE_OK, "g wk");
-    q->gdn_bytes += tb;
-    CK(make_q8p(dev, GDN_V, NW, 13, &q->g_wv, &q->g_sv, &tb) == ACE_OK, "g wv");
-    q->gdn_bytes += tb;
-    CK(make_q8p(dev, GDN_V, NW, 14, &q->g_wz, &q->g_sz, &tb) == ACE_OK, "g wz");
-    q->gdn_bytes += tb;
-    CK(make_q8p(dev, 2 * HV, NW, 15, &q->g_wab, &q->g_sab, &tb) == ACE_OK, "g wab");
-    q->gdn_bytes += tb;
+    CK(make_fill(dev, (size_t)MAXM * GDN_ROWS * es, 21, &q->g_yf, NULL) == ACE_OK, "g fused y");
+    CK(ace_buffer_slice(q->g_yf, 0, es, &q->g_q) == ACE_OK, "g_q view");
+    CK(ace_buffer_slice(q->g_yf, (size_t)GDN_QK * es, es, &q->g_k) == ACE_OK, "g_k view");
+    CK(ace_buffer_slice(q->g_yf, (size_t)(2 * GDN_QK) * es, es, &q->g_v) == ACE_OK, "g_v view");
     CK(make_q8p(dev, NW, GDN_V, 16, &q->g_wout, &q->g_sout, &tb) == ACE_OK, "g wout");
     q->gdn_bytes += tb;
-    CK(make_fill(dev, (size_t)MAXM * GDN_QK * es, 21, &q->g_q, NULL) == ACE_OK, "g_q");
-    CK(make_fill(dev, (size_t)MAXM * GDN_QK * es, 22, &q->g_k, NULL) == ACE_OK, "g_k");
-    CK(make_fill(dev, (size_t)MAXM * GDN_V * es, 23, &q->g_v, NULL) == ACE_OK, "g_v");
-    CK(make_fill(dev, (size_t)MAXM * GDN_V * es, 24, &q->g_z, NULL) == ACE_OK, "g_z");
-    CK(make_fill(dev, (size_t)MAXM * 2 * HV * sizeof(float), 25, &q->g_ab, NULL) == ACE_OK, "g_ab");
     CK(make_fill(dev, (size_t)MAXM * HV * sizeof(float), 26, &q->g_gate, NULL) == ACE_OK, "g_gate");
     CK(make_fill(dev, (size_t)MAXM * HV * sizeof(float), 27, &q->g_beta, NULL) == ACE_OK, "g_beta");
     CK(make_fill(dev, (size_t)GDN_S * HV * GDN_S * sizeof(float), 28, &q->g_state, NULL) == ACE_OK, "g_state");
@@ -327,22 +320,17 @@ static int mtp_layer(q4m_t* q, int layer, int M) {
     }
 
     if (!is_qsa) {
-        ST(q, S_PROJ, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wq, q->g_sq, q->g_q,
-                                                GDN_QK, NW, M), "gdn q");
-        ST(q, S_PROJ, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wk, q->g_sk, q->g_k,
-                                                GDN_QK, NW, M), "gdn k");
-        ST(q, S_PROJ, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wv, q->g_sv, q->g_v,
-                                                GDN_V, NW, M), "gdn v");
-        ST(q, S_PROJ, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wab, q->g_sab, q->g_ab,
-                                                2 * HV, NW, M), "gdn ab");
+        ST(q, S_PROJ, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wf,
+                                             q->g_sf, q->g_yf, GDN_ROWS, NW, M), "gdn qkv");
         /* gdn_scan：一次推进 M 个 token，等价于顺序 M 次 step（同一 state 递推）。
+         * q/k/v 只是同一个融合张量里的三段，所以用基址切片 + qkv_stride=GDN_ROWS。
          * gate/beta 正常来自 ab 的投影，这里直接预置（与 decode 基准同一简化，
          * 该投影仍计入 proj）。 */
         ST(q, S_GDN, ace_builtin_gdn_scan(dev, dt, GDN_S, HK, HV, 0, M,
                                           q->g_q, q->g_k, q->g_v, q->g_gate, q->g_beta,
-                                          q->g_state, q->g_o), "gdn scan");
-        ST(q, S_PROJ, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->g_o, q->g_wout, q->g_sout,
-                                                q->mixer, NW, GDN_V, M), "gdn out");
+                                          q->g_state, q->g_o, GDN_ROWS), "gdn scan");
+        ST(q, S_PROJ, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->g_o, q->g_wout,
+                                             q->g_sout, q->mixer, NW, GDN_V, M), "gdn out");
     } else {
         ST(q, S_PROJ, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->q_wq, q->q_sq, q->q_q,
                                                 QSA_Q, NW, M), "qsa q");

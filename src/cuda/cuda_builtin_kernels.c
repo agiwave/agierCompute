@@ -372,7 +372,7 @@ ace_error_t cuda_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
                                          void** args, int* sizes, int nargs,
                                          void* stream) {
     (void)cfg;
-    if (!dev || nargs != 12 || !args || !sizes) return ACE_ERROR_INVALID;
+    if (!dev || nargs != 13 || !args || !sizes) return ACE_ERROR_INVALID;
 
     int S = *(const int*)args[0];
     int h_v = *(const int*)args[2];
@@ -384,7 +384,7 @@ ace_error_t cuda_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
 
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
-    def.id = -1002;                 /* 后端内置源码固定缓存键 */
+    def.id = -1015;                 /* 与 builtin_gemv(-1002) 区分：模块按 id 缓存 */
     def.name = "builtin_gdn_scan";
     def.src = ACE_BUILTIN_GDN_SCAN_SRC;
     def.dtype = (int)dtype;
@@ -589,7 +589,7 @@ ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
 #endif
         ace_kernel_def_t qdef;
         memset(&qdef, 0, sizeof(qdef));
-        qdef.id = -1004;
+        qdef.id = -1012;   /* 不与 builtin_attention(-1004) 共用 id */
         qdef.name = "builtin_gemv_batch_q8";
         qdef.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
         qdef.dtype = (int)dtype;
