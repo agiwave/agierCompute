@@ -249,7 +249,13 @@
  * 个线程分摊（每线程 8 个元素，一轮加载），实测见 docs/BACKEND_STATUS.md。
  *
  * 只用 GPU 后端可靠的 wave 原语；Vulkan 的 k_wave_size()/shuffle 不保证与硬件
- * lane 一致，所以那份仍走 DSL 的可移植实现（ace_llm_rmsnorm）。 */
+ * lane 一致，所以那份仍走 DSL 的可移植实现（ace_llm_rmsnorm）。
+ *
+ * v1.23.0：dim == BSIZE*8（decode 的 2048 = 256×8）时走寄存器快路径：x 与
+ * weight 都在第一遍读进寄存器（weight 的加载与归约重叠），第二遍完全不再读
+ * 内存。MI50 实测（rows=1、dim=2048、f16，单块，2000 次×5 轮）
+ * 6.63 → **3.46 us**（解码一个 token 有 97 次这样的调用）。其它 dim 仍走原来
+ * 的两遍扫描，语义不变。 */
 #define ACE_BUILTIN_RMSNORM_SRC \
     "void ace_llm_rmsnorm(int rows, int dim, float eps, T* x, T* weight, T* out) { \n" \
     "    __shared__ float red[32]; \n" \
@@ -263,9 +269,22 @@
     "    if (nw > 32) nw = 32; \n" \
     "    int base = row * dim; \n" \
     "    float s = 0.0f; \n" \
-    "    for (int j = lid; j < dim; j += BSIZE) { \n" \
-    "        float v = k_to_float(x[base + j]); \n" \
-    "        s += v * v; \n" \
+    "    int fast = (dim == BSIZE * 8); \n" \
+    "    float xv[8]; \n" \
+    "    float wv[8]; \n" \
+    "    if (fast) { \n" \
+    "        _Pragma(\"unroll\") \n" \
+    "        for (int r = 0; r < 8; r++) { \n" \
+    "            int j = lid + r * BSIZE; \n" \
+    "            xv[r] = k_to_float(x[base + j]); \n" \
+    "            wv[r] = k_to_float(weight[j]); \n" \
+    "            s += xv[r] * xv[r]; \n" \
+    "        } \n" \
+    "    } else { \n" \
+    "        for (int j = lid; j < dim; j += BSIZE) { \n" \
+    "            float v = k_to_float(x[base + j]); \n" \
+    "            s += v * v; \n" \
+    "        } \n" \
     "    } \n" \
     "    for (int off = ws / 2; off > 0; off >>= 1) s += k_shuffle_down(s, off); \n" \
     "    if (lane == 0) red[wid] = s; \n" \
@@ -273,8 +292,14 @@
     "    float tot = 0.0f; \n" \
     "    for (int i = 0; i < nw; i++) tot += red[i]; \n" \
     "    float inv = krsqrt(tot / (float)dim + eps); \n" \
-    "    for (int j = lid; j < dim; j += BSIZE) \n" \
-    "        out[base + j] = k_from_float(k_to_float(x[base + j]) * inv * k_to_float(weight[j])); \n" \
+    "    if (fast) { \n" \
+    "        _Pragma(\"unroll\") \n" \
+    "        for (int r = 0; r < 8; r++) \n" \
+    "            out[base + lid + r * BSIZE] = k_from_float(xv[r] * inv * wv[r]); \n" \
+    "    } else { \n" \
+    "        for (int j = lid; j < dim; j += BSIZE) \n" \
+    "            out[base + j] = k_from_float(k_to_float(x[base + j]) * inv * k_to_float(weight[j])); \n" \
+    "    } \n" \
     "} \n"
 
 /* MoE decode 的 gate/up + SwiGLU（T=1）。
