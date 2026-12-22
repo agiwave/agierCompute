@@ -1186,8 +1186,10 @@ __device__ __forceinline__ void ace_moe_gemm_decode_body(
 
 #if defined(__HIP__) || defined(__HIPCC__)
 #define ACE_SHDN_W(v, d, w) __shfl_down((v), (d), (w))
+#define ACE_SHFL_XOR_W(v, d, w) __shfl_xor((v), (d), (w))
 #else
 #define ACE_SHDN_W(v, d, w) __shfl_down_sync(0xffffffffu, (v), (d), (w))
+#define ACE_SHFL_XOR_W(v, d, w) __shfl_xor_sync(0xffffffffu, (v), (d), (w))
 #endif
 
 /* 列内 lane 数（LPC）与 block 覆盖列数的规划，host 侧（hip/cuda builtin_kernels.c
@@ -1244,31 +1246,58 @@ __device__ __forceinline__ void ace_moe_gemm_decode2_body(
         int rq = rows - rb;
         if (rq > ACE_MOE_DEC_RQ) rq = ACE_MOE_DEC_RQ;
 
-        /* ---- 阶段 1：rq 行的激活按 32 元素块量化/搬运进 LDS ---- */
-        for (int u = (int)threadIdx.x; u < rq * scw; u += bdim) {
-            int r = u / scw;
-            int kb = u - r * scw;
-            signed char* dst = sq + (size_t)r * (size_t)K + (size_t)(kb << 5);
-            const T* srow = sorted_x + (size_t)(row0 + rb + r) * (size_t)K
-                          + (size_t)(kb << 5);
-            if (AFMT == 1) {
-                const signed char* s8 = sorted_xq + (size_t)(row0 + rb + r) * (size_t)K
-                                      + (size_t)(kb << 5);
-                ssc[u] = sorted_xsc[(size_t)(row0 + rb + r) * (size_t)scw + kb];
-                for (int i = 0; i < 32; i++) dst[i] = s8[i];
-            } else {
-                float xv[32];
+        /* ---- 阶段 1：rq 行的激活按 32 元素块量化/搬运进 LDS ----
+         * afmt=INT8 只是一次拷贝：一个线程搬 32 字节（2 个 uint4），寄存器用得少。
+         * afmt=T 要算 amax 再量化：4 个 lane 合作一个 32 元素块（各 8 元素），
+         * amax 用 width=4 的 butterfly 归约，写 LDS 时每 lane 8 字节。每线程只让
+         * 8 个浮点值活着（32 个全活着时 dec2_f32 要 78 VGPR，每 CU 只剩 6 个
+         * block；改成 8 个之后实测 0.109 -> 0.098 ms）。 */
+        int units = rq * scw;                 /* 32 元素块数 */
+        if (AFMT == 1) {
+            for (int u = (int)threadIdx.x; u < units; u += bdim) {
+                int r = u / scw;
+                int kb = u - r * scw;
+                int gr = row0 + rb + r;
+                const uint4* s4 = (const uint4*)(sorted_xq + (size_t)gr * (size_t)K
+                                                 + (size_t)(kb << 5));
+                uint4* d4 = (uint4*)(sq + (size_t)r * (size_t)K + (size_t)(kb << 5));
+                uint4 a = s4[0], b = s4[1];
+                d4[0] = a;
+                d4[1] = b;
+                ssc[u] = sorted_xsc[(size_t)gr * (size_t)scw + kb];
+            }
+        } else {
+            for (int u4 = (int)threadIdx.x; u4 < units * 4; u4 += bdim) {
+                int u = u4 >> 2;                  /* 块号 */
+                int g8 = u4 & 3;                  /* 块内第几个 8 元素组 */
+                int r = u / scw;
+                int kb = u - r * scw;
+                int k0 = (kb << 5) + (g8 << 3);
+                int gr = row0 + rb + r;
+                signed char* dst = sq + (size_t)r * (size_t)K + (size_t)k0;
+                const T* srow = sorted_x + (size_t)gr * (size_t)K + (size_t)k0;
+                float xv[8];
                 float amax = 0.0f;
-                for (int i = 0; i < 32; i++) {
+                for (int i = 0; i < 8; i++) {
                     float v = ace_to_f32(srow[i]);
                     xv[i] = v;
                     float av = v < 0.0f ? -v : v;
                     if (av > amax) amax = av;
                 }
+                /* 32 元素块的 amax：4 个 lane 各 8 个，butterfly 两轮即全部一致 */
+                float o1 = ACE_SHFL_XOR_W(amax, 1, 4);
+                float o2 = ACE_SHFL_XOR_W(amax, 2, 4);
+                float t1 = ACE_SHFL_XOR_W(o1, 2, 4);
+                amax = fmaxf(fmaxf(amax, o1), fmaxf(o2, t1));
                 float xs = amax > 0.0f ? (amax / 127.0f) : 1.0f;
                 float inv = 1.0f / xs;
-                ssc[u] = xs;
-                for (int i = 0; i < 32; i++) dst[i] = (signed char)ace_q8_from_scaled(xv[i], inv);
+                if (g8 == 0) ssc[u] = xs;
+                int q[8];
+                for (int i = 0; i < 8; i++) q[i] = ace_q8_from_scaled(xv[i], inv) & 0xFF;
+                ((int*)dst)[0] = (int)((unsigned)q[0] | ((unsigned)q[1] << 8)
+                                     | ((unsigned)q[2] << 16) | ((unsigned)q[3] << 24));
+                ((int*)dst)[1] = (int)((unsigned)q[4] | ((unsigned)q[5] << 8)
+                                     | ((unsigned)q[6] << 16) | ((unsigned)q[7] << 24));
             }
         }
         __syncthreads();
