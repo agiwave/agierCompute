@@ -614,8 +614,11 @@ static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fm
         int rows_per_block = (256 / ws) * rq;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
         int ncu = (cu > 0) ? cu : 60;
+        /* v1.22.0 复测：每 CU 2 块仍是最优（4/6/8/12 块在 2048x2048 上 330 ->
+         * 324/316/286/281 GB/s，2048x4096 上 407 -> 366/363/366/341），保持不变。 */
         if (grid > (unsigned int)(2 * ncu)) grid = (unsigned int)(2 * ncu);
-    } else if (!batch && (fmt == (int)ACE_DTYPE_Q4_K || fmt == (int)ACE_DTYPE_Q5_K ||
+    } else if (!batch && (fmt == (int)ACE_DTYPE_Q4_K ||
+                          fmt == (int)ACE_DTYPE_Q5_K ||
                           fmt == (int)ACE_DTYPE_Q6_K)) {
         /* v1.14.0/v1.15.0：K 量化单列快路径每 wavefront 处理 RQ 行（行数规则
          * 与设备端 ace_gemv_kquant_rows_per_wave 一致），内核两条路径都是
