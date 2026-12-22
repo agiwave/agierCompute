@@ -266,6 +266,7 @@ typedef struct {
     CUmodule module;
     CUfunction gemv[3];
     CUfunction batch[3];
+    CUfunction kfmt[3][3];  /* [1..2][dtype]：Q5_K / Q6_K 单列专用入口 */
 } cuda_static_gemv_t;
 
 #define MAX_CUDA_STATIC_GEMV_DEVS 16
@@ -279,7 +280,7 @@ static int cuda_dtype_slot(ace_dtype_t dtype) {
     return -1;
 }
 
-static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch) {
+static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch, int group) {
     int slot = cuda_dtype_slot(dtype);
     if (slot < 0) return NULL;
     cuda_static_gemv_t* e = NULL;
@@ -300,10 +301,18 @@ static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch)
         cuModuleGetFunction(&e->batch[0], e->module, "builtin_gemv_batch_f32");
         cuModuleGetFunction(&e->batch[1], e->module, "builtin_gemv_batch_f16");
         cuModuleGetFunction(&e->batch[2], e->module, "builtin_gemv_batch_bf16");
+        cuModuleGetFunction(&e->kfmt[0][0], e->module, "builtin_gemv_q5k_f32");
+        cuModuleGetFunction(&e->kfmt[0][1], e->module, "builtin_gemv_q5k_f16");
+        cuModuleGetFunction(&e->kfmt[0][2], e->module, "builtin_gemv_q5k_bf16");
+        cuModuleGetFunction(&e->kfmt[1][0], e->module, "builtin_gemv_q6k_f32");
+        cuModuleGetFunction(&e->kfmt[1][1], e->module, "builtin_gemv_q6k_f16");
+        cuModuleGetFunction(&e->kfmt[1][2], e->module, "builtin_gemv_q6k_bf16");
         e->dev = dev;
         g_cuda_static_gemv_count++;
     }
-    return batch ? e->batch[slot] : e->gemv[slot];
+    if (batch) return e->batch[slot];
+    if (group > 0) return e->kfmt[group - 1][slot];
+    return e->gemv[slot];
 }
 #endif /* ACE_CUDA_STATIC_BUILTIN */
 
@@ -329,10 +338,11 @@ static ace_error_t cuda_static_launch_gemv(CUfunction fn, int N, int K, int fmt,
         int rows_per_block = (256 / 32) * rq;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
         if (grid > 512) grid = 512;   /* 持久块：每 wave grid-stride 多行组 */
-    } else if (!is_batch && fmt == (int)ACE_DTYPE_Q4_K) {
-        /* v1.14.0：Q4_K 单行快路径每 wavefront 处理 RQ 行（行数规则与设备端
-         * ace_gemv_q4k_rows_per_wave 一致），内核两条路径都是行组 grid-stride，
-         * grid 限制成持久块即可。 */
+    } else if (!is_batch && (fmt == (int)ACE_DTYPE_Q4_K || fmt == (int)ACE_DTYPE_Q5_K ||
+                            fmt == (int)ACE_DTYPE_Q6_K)) {
+        /* v1.14.0/v1.15.0：K 量化单列快路径每 wavefront 处理 RQ 行（行数规则
+         * 与设备端 ace_gemv_kquant_rows_per_wave 一致），内核两条路径都是
+         * 行组 grid-stride，grid 限制成持久块即可。 */
         int rq = (K < 1024 || (K & 255) != 0)
                      ? 1
                      : ((N >= 4096 && (N & 3) == 0)
@@ -377,7 +387,8 @@ ace_error_t cuda_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
     cuCtxSetCurrent(d->context);
 
 #ifdef ACE_CUDA_STATIC_BUILTIN
-    CUfunction fn = cuda_static_gemv_func(dev, dtype, 0);
+    int grp = (fmt == (int)ACE_DTYPE_Q5_K) ? 1 : ((fmt == (int)ACE_DTYPE_Q6_K) ? 2 : 0);
+    CUfunction fn = cuda_static_gemv_func(dev, dtype, 0, grp);
     if (fn) return cuda_static_launch_gemv(fn, N, K, fmt, args, sizes, nargs, 0, stream);
 #endif
 
@@ -417,7 +428,7 @@ ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     cuCtxSetCurrent(d->context);
 
 #ifdef ACE_CUDA_STATIC_BUILTIN
-    CUfunction fn = cuda_static_gemv_func(dev, dtype, 1);
+    CUfunction fn = cuda_static_gemv_func(dev, dtype, 1, 0);
     if (fn) return cuda_static_launch_gemv(fn, N, K, fmt, args, sizes, nargs, 1, stream);
 #endif
 

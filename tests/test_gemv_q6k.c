@@ -134,6 +134,12 @@ static int run_gemv_q6k(ace_device_t dev, void* user_data) {
     rc = run_shape(dev, cfg, 9, 300);
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_shape(dev, cfg, 16, 768);
+    if (rc != ACE_TEST_PASS) return rc;
+    /* v1.15.0 单列快路径：K>=2*wave*32 才满占用（wave64 即 K>=2048），
+     * 512x2048 覆盖 RQ=2、4096x2048 覆盖 RQ=4。 */
+    rc = run_shape(dev, cfg, 512, 2048);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_shape(dev, cfg, 4096, 2048);
     return rc;
 }
 

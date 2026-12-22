@@ -28,6 +28,51 @@ builtin_gemv_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc, a
     ace_gemv_dispatch<ace_bf16_t>(x, w, sc, y, N, K, fmt);
 }
 
+
+/* v1.15.0：Q5_K / Q6_K 单列专用入口（见 gemv_quant_device.h 的说明）。
+ * 与主入口分开是为了不让多条 K 量化快路径的寄存器需求互相叠加。 */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_q5k_f32(const float* x, const unsigned int* w, const float* sc, float* y,
+                          int N, int K, int fmt) {
+    (void)sc; (void)fmt;
+    ace_gemv_kfmt_entry<float, AceQ5KFastDec, AceFmtQ5K>(x, w, y, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_q5k_f16(const __half* x, const unsigned int* w, const float* sc, __half* y,
+                          int N, int K, int fmt) {
+    (void)sc; (void)fmt;
+    ace_gemv_kfmt_entry<__half, AceQ5KFastDec, AceFmtQ5K>(x, w, y, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_q5k_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc, ace_bf16_t* y,
+                          int N, int K, int fmt) {
+    (void)sc; (void)fmt;
+    ace_gemv_kfmt_entry<ace_bf16_t, AceQ5KFastDec, AceFmtQ5K>(x, w, y, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_q6k_f32(const float* x, const unsigned int* w, const float* sc, float* y,
+                          int N, int K, int fmt) {
+    (void)sc; (void)fmt;
+    ace_gemv_kfmt_entry<float, AceQ6KFastDec, AceFmtQ6K>(x, w, y, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_q6k_f16(const __half* x, const unsigned int* w, const float* sc, __half* y,
+                          int N, int K, int fmt) {
+    (void)sc; (void)fmt;
+    ace_gemv_kfmt_entry<__half, AceQ6KFastDec, AceFmtQ6K>(x, w, y, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_q6k_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc, ace_bf16_t* y,
+                          int N, int K, int fmt) {
+    (void)sc; (void)fmt;
+    ace_gemv_kfmt_entry<ace_bf16_t, AceQ6KFastDec, AceFmtQ6K>(x, w, y, N, K);
+}
+
 /* v1.12.0：batch 入口额外声明 LDS 激活切片工作区（8 行 × 512 元素 fp32 = 16KB），
  * 由 dispatch 下传到 LDS 分块快路径；旧回退路径不使用。 */
 extern "C" __global__ void __launch_bounds__(256, 4)

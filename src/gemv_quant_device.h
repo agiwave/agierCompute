@@ -889,39 +889,29 @@ __device__ __forceinline__ void ace_gemv_q8_0_body(const T* x, const unsigned in
     }
 }
 
-/* ---- v1.14.0：Q4_K 单行快路径（对齐读 + 点积形式 + 激活按行复用） ----
+/* ---- v1.14.0/v1.15.0：K 量化（Q4_K / Q5_K / Q6_K）单列快路径 ----
  *
- * 旧路径（ace_gemv_quant_body<AceFmtQ4K>）每 8 元素都要重算 super-block 基址、
- * b/kk/j/g 与 q 偏移，再在寄存器里逐元素合成 w = A*q + C 后与激活相乘：
- * MI50 实测 N=8192, K=4096, M=1, F16 只有 205.8 GB/s（同形状 Q8_PACKED
- * 483.5 GB/s），quadratic 的地址算术与 3x 的无效 ALU 是主因。
+ * 旧路径（ace_gemv_quant_body<AceFmt*>）每 8 个元素都要重算 super-block 基址、
+ * b/kk/j/g 与量化字偏移，再用非对齐拼字读出载荷，最后在寄存器里逐元素合成
+ * w = A*q + C 再乘激活。MI50 实测 N=8192、K=4096、M=1、F16：Q4_K 205.8、
+ * Q5_K 167.0、Q6_K 90.1 GB/s（同形状 Q8_PACKED 484 GB/s）。
  *
- * 新路径（K%256==0、K>=1024、x/wq 16 字节对齐时启用）：
- *   - 每 lane 一次处理 E 个元素；因为 W*E 是 256 的倍数，lane 在 super-block
- *     内的布局（j、g、量化字偏移、半字节位置）与 K 循环无关，全部提到外层；
- *   - Q4_K 的 144 字节步长让每个 super-block 16 字节对齐，量化载荷正好是
- *     16 字节对齐的 uint4 读（旧路径用两次非对齐 32 位读拼 8 个元素）；
- *   - 用点积形式代替逐元素合成：y += A*Σ(x·q) + C*Σx。Σx 每轮只算一次、
- *     RQ 行共享，每元素只剩 1 条移位/掩码 + 1 条 FMA；
- *   - 每 wavefront 处理 RQ 行，激活加载一次在 RQ 行间复用 —— Q4_K 每元素只有
- *     0.5625 字节权重，F16 激活是权重流量的 3.5 倍（F32 为 7 倍），行数越多
- *     越省；
- *   - 两条路径都是行组 grid-stride，因此 host 侧可以像 Q8 一样把 grid 限制成
- *     持久块（<=512）。
- * 逐元素语义与 AceFmtQ4K 一致（w = d*sc*q - dmin*mn），只有求和顺序不同。 */
-/* 每 lane 一次处理的元素数（16 或 32）：两者都让 W*E 是 256 的倍数。
- * K<2048 且 wave=64 时 E=32 会让一半 lane 空闲（nchunk<K/E 不足一个 wave），
- * 所以按 K 选档。 */
-#ifndef ACE_GEMV_Q4K_LANE_ELEMS_BIG
-#define ACE_GEMV_Q4K_LANE_ELEMS_BIG 32
-#endif
-#ifndef ACE_GEMV_Q4K_LANE_ELEMS_SMALL
-#define ACE_GEMV_Q4K_LANE_ELEMS_SMALL 16
-#endif
+ * 新路径（K%256==0、K>=1024、K/E 至少一个 wavefront、x/wq 16 字节对齐）：
+ *   - 每 lane 一次处理 E=32 个元素。因为 waveSize*32 是 256 的倍数，lane 在
+ *     super-block 内的布局（子块 j、量化字偏移、半字节/位位置）与 K 循环无关，
+ *     全部提到循环外（每个格式一个解码器结构体，见下面三个 FastDec）；
+ *   - Q4_K/Q5_K 的块步长 144/176 字节都是 16 的倍数，块内载荷是 16 字节对齐的
+ *     uint4 读；Q6_K 的 210 字节步长只保证 2 字节对齐，沿用 32 位拼字读；
+ *   - 用点积形式代替逐元素合成：y += A*Σ(x·q) + C*Σx。Σx 每轮只算一次、RQ 行
+ *     共享，每元素只剩 移位/掩码 + 转 float + FMA；
+ *   - 每 wavefront 处理 RQ 行，激活加载一次在行间复用 —— K 量化每元素只有
+ *     0.56~0.82 字节权重，F16 激活是权重流量的 2.4~3.5 倍（F32 为 5~7 倍）；
+ *   - 快路径与通用回退都是行组 grid-stride，host 侧可把 grid 限制成持久块。
+ * 逐元素语义与对应 AceFmt* 完全一致，只有求和顺序不同。 */
 
 /* 每 wavefront 处理的行数。上限由寄存器压力决定：点积形式下每行只多 2 个
  * 累加器（旧的 w 合成写法每行要 8 个权重寄存器）。 */
-__device__ __forceinline__ int ace_gemv_q4k_rows_per_wave(int N, int K) {
+__device__ __forceinline__ int ace_gemv_kquant_rows_per_wave(int N, int K) {
     if (K < 1024 || (K & 255) != 0) return 1;
     if (N >= 4096 && (N & 3) == 0) return 4;
     if (N >= 512 && (N & 1) == 0) return 2;
@@ -950,37 +940,169 @@ __device__ __forceinline__ void ace_q4k_dot16(uint4 q, const float* xv, int pp0,
     dq += xv[15] * (float)((q.w >> (pp0 + 24)) & 15u);
 }
 
-template <typename T, int RQ, int E>
-__device__ __forceinline__ void ace_gemv_q4k_fast(const T* x, const unsigned int* wq,
-                                                  T* y, int N, int K) {
+/* Q5_K 每个字节的量化值是「qs 的半字节 + qh 的一位」，先在整字里合成 4 个
+ * 4+1 位的值（一条移位/掩码/拼接覆盖 4 个元素），再逐元素转 float。 */
+__device__ __forceinline__ void ace_q5k_dot4(unsigned int qs, unsigned int qh,
+                                            const float* xv, int pp0, int p1, float& dq) {
+    unsigned int q = ((qs >> pp0) & 0x0F0F0F0Fu) | (((qh >> p1) & 0x01010101u) << 4);
+    dq += xv[0] * (float)((q >>  0) & 31u);
+    dq += xv[1] * (float)((q >>  8) & 31u);
+    dq += xv[2] * (float)((q >> 16) & 31u);
+    dq += xv[3] * (float)((q >> 24) & 31u);
+}
+
+__device__ __forceinline__ void ace_q5k_dot16(uint4 qs, uint4 qh, const float* xv,
+                                             int pp0, int p1, float& dq) {
+    ace_q5k_dot4(qs.x, qh.x, xv +  0, pp0, p1, dq);
+    ace_q5k_dot4(qs.y, qh.y, xv +  4, pp0, p1, dq);
+    ace_q5k_dot4(qs.z, qh.z, xv +  8, pp0, p1, dq);
+    ace_q5k_dot4(qs.w, qh.w, xv + 12, pp0, p1, dq);
+}
+
+/* Q6_K 的 ql/qh 只有 2 字节对齐保证（210 字节步长），用 32 位拼字读
+ * （HIP 允许非对齐；CUDA 由 ace_ld_u32_b2 拼两次 16 位读）。 */
+__device__ __forceinline__ void ace_q6k_dot4(const unsigned char* ql, const unsigned char* qh,
+                                            const float* xv, int p0, int p1, float& dq) {
+    unsigned int a = ace_ld_u32_b2((const unsigned short*)ql);
+    unsigned int b = ace_ld_u32_b2((const unsigned short*)qh);
+    unsigned int q = ((a >> p0) & 0x0F0F0F0Fu) | (((b >> p1) & 0x03030303u) << 4);
+    dq += xv[0] * (float)((q >>  0) & 63u);
+    dq += xv[1] * (float)((q >>  8) & 63u);
+    dq += xv[2] * (float)((q >> 16) & 63u);
+    dq += xv[3] * (float)((q >> 24) & 63u);
+}
+
+__device__ __forceinline__ void ace_q6k_dot16(const unsigned char* ql, const unsigned char* qh,
+                                             const float* xv, int p0, int p1, float& dq) {
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        ace_q6k_dot4(ql + 4 * i, qh + 4 * i, xv + 4 * i, p0, p1, dq);
+}
+
+/* ---- 三个格式的解码器（每个 lane 的块内布局在 init 里算一次） ---- */
+struct AceQ4KFastDec {
+    static const int ELEMS = 32;
+    static const int BLK_BYTES = 144;
+    static const int MAX_RQ = 4;
+    int pp0, jj, jm, qoff, sbidx;
+    __device__ __forceinline__ void init(int lane) {
+        int kk = (lane * ELEMS) & 255;
+        jj = kk >> 5;                       /* 32 元素子块号 */
+        jm = jj & 3;
+        pp0 = (jj & 1) ? 4 : 0;
+        qoff = 16 + 32 * (kk >> 6) + (kk & 31);   /* 量化载荷字节偏移（16B 对齐） */
+        sbidx = (lane * ELEMS) >> 8;
+    }
+    __device__ __forceinline__ float row(const unsigned char* sb, const float* xv,
+                                        float sx) const {
+        uint4 hd = *(const uint4*)sb;        /* d、dmin 与 8 组 6 位 sc/mn */
+        int s0j = (int)((hd.y >> (jm * 8)) & 255u);
+        int s1j = (int)((hd.z >> (jm * 8)) & 255u);
+        int sj = (int)((hd.w >> (jm * 8)) & 255u);
+        int sc = (jj < 4) ? (s0j & 63) : ((sj & 15) | ((s0j >> 6) << 4));
+        int mn = (jj < 4) ? (s1j & 63) : ((sj >> 4) | ((s1j >> 6) << 4));
+        float A = ace_f16bits_to_f32((unsigned short)(hd.x & 0xFFFFu)) * (float)sc;
+        float C = -ace_f16bits_to_f32((unsigned short)(hd.x >> 16)) * (float)mn;
+        float dq = 0.0f;
+        ace_q4k_dot16(*(const uint4*)(sb + qoff), xv, pp0, dq);
+        ace_q4k_dot16(*(const uint4*)(sb + qoff + 16), xv + 16, pp0, dq);
+        return A * dq + C * sx;
+    }
+};
+
+struct AceQ5KFastDec {
+    static const int ELEMS = 32;
+    static const int BLK_BYTES = 176;
+    static const int MAX_RQ = 4;
+    int pp0, p1, jj, jm, qoff, hoff, sbidx;
+    __device__ __forceinline__ void init(int lane) {
+        int kk = (lane * ELEMS) & 255;
+        jj = kk >> 5;
+        jm = jj & 3;
+        pp0 = (jj & 1) ? 4 : 0;
+        p1 = 2 * (kk >> 6) + ((kk >> 5) & 1);     /* qh 里的位号（0..7） */
+        qoff = 48 + 32 * (kk >> 6) + (kk & 31);   /* qs 字节偏移 */
+        hoff = 16 + (kk & 31);                    /* qh 字节偏移 */
+        sbidx = (lane * ELEMS) >> 8;
+    }
+    __device__ __forceinline__ float row(const unsigned char* sb, const float* xv,
+                                        float sx) const {
+        uint4 hd = *(const uint4*)sb;
+        int s0j = (int)((hd.y >> (jm * 8)) & 255u);
+        int s1j = (int)((hd.z >> (jm * 8)) & 255u);
+        int sj = (int)((hd.w >> (jm * 8)) & 255u);
+        int sc = (jj < 4) ? (s0j & 63) : ((sj & 15) | ((s0j >> 6) << 4));
+        int mn = (jj < 4) ? (s1j & 63) : ((sj >> 4) | ((s1j >> 6) << 4));
+        float A = ace_f16bits_to_f32((unsigned short)(hd.x & 0xFFFFu)) * (float)sc;
+        float C = -ace_f16bits_to_f32((unsigned short)(hd.x >> 16)) * (float)mn;
+        float dq = 0.0f;
+        ace_q5k_dot16(*(const uint4*)(sb + qoff), *(const uint4*)(sb + hoff), xv, pp0, p1, dq);
+        ace_q5k_dot16(*(const uint4*)(sb + qoff + 16), *(const uint4*)(sb + hoff + 16),
+                      xv + 16, pp0, p1, dq);
+        return A * dq + C * sx;
+    }
+};
+
+struct AceQ6KFastDec {
+    static const int ELEMS = 32;
+    static const int BLK_BYTES = 210;
+    static const int MAX_RQ = 4;
+    int p0, p1, qloff, qhoff, schalf, sbidx;
+    __device__ __forceinline__ void init(int lane) {
+        int kk = (lane * ELEMS) & 255;
+        int n = kk >> 7;
+        int seg = (kk >> 5) & 3;
+        p0 = (seg >> 1) * 4;
+        p1 = seg * 2;
+        qloff = 2 + 64 * n + 32 * (seg & 1);
+        qhoff = 130 + 32 * n;
+        schalf = 194 + n * 8 + seg * 2;   /* 每 16 元素一个 int8 缩放 */
+        sbidx = (lane * ELEMS) >> 8;
+    }
+    __device__ __forceinline__ float row(const unsigned char* sb, const float* xv,
+                                        float sx) const {
+        float d = ace_f16bits_to_f32(
+            (unsigned short)((unsigned int)sb[0] | ((unsigned int)sb[1] << 8)));
+        float sc0 = (float)(int)(signed char)sb[schalf];
+        float sc1 = (float)(int)(signed char)sb[schalf + 1];
+        float sx0 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; i++) sx0 += xv[i];
+        float dq0 = 0.0f, dq1 = 0.0f;
+        ace_q6k_dot16(sb + qloff, sb + qhoff, xv, p0, p1, dq0);
+        ace_q6k_dot16(sb + qloff + 16, sb + qhoff + 16, xv + 16, p0, p1, dq1);
+        /* w = d*sc*(q - 32)，C 项折进每个 16 元素半区 */
+        return d * (sc0 * (dq0 - 32.0f * sx0) + sc1 * (dq1 - 32.0f * (sx - sx0)));
+    }
+};
+
+/* 共用骨架：行组 grid-stride，RQ 行共享一次激活加载与 Σx。 */
+template <typename T, typename DEC, int RQ>
+__device__ __forceinline__ void ace_gemv_kquant_fast(const T* x, const unsigned char* wq,
+                                                     T* y, int N, int K) {
     const int W = ACE_WAVEFRONT_SIZE;
+    const int E = DEC::ELEMS;
     const int lid = (int)threadIdx.x;
     const int lane = lid & (W - 1);
     const int wave = lid / W;
     const int nwaves = (int)blockDim.x / W;
     const int gstride = (int)gridDim.x * nwaves;
     const int gstart = (int)blockIdx.x * nwaves + wave;
-
-    const int nb = K >> 8;                 /* super-block 数 */
-    const int nchunk = K / E;              /* 每 lane 的 E 元素块数 */
+    const int nchunk = K / E;                    /* 每 lane 的 E 元素块数 */
     const int ngroups = N / RQ;
-    const size_t rowstride = (size_t)nb * 36u;
-    /* lane 在 super-block 内的固定布局（与 K 无关，提到循环外） */
-    const int kk = (lane * E) & 255;
-    const int jj = kk >> 5;                /* 32 元素子块号（决定缩放/最小值与半字节） */
-    const int jm = jj & 3;
-    const int pp0 = (jj & 1) ? 4 : 0;
-    const int qoff = (16 + 32 * (kk >> 6) + (kk & 31)) >> 2;  /* 量化载荷字偏移 */
-    const int sbidx = (lane * E) >> 8;     /* 该 lane 本轮落在第几个 super-block */
-    const int sbstep = (W * E >> 8) * 36;  /* 每轮前进的 super-block 字数 */
+    const size_t rowstride = (size_t)(K >> 8) * DEC::BLK_BYTES;
+    const int sbstep = (W * E >> 8) * DEC::BLK_BYTES;   /* 每轮前进的字节数 */
+    DEC dec;
+    dec.init(lane);
 
     for (int g = gstart; g < ngroups; g += gstride) {
         const int row0 = g * RQ;
-        const unsigned int* sbp[RQ];
+        const unsigned char* sbp[RQ];
         float sum[RQ];
 #pragma unroll
         for (int r = 0; r < RQ; r++) {
-            sbp[r] = wq + (size_t)(row0 + r) * rowstride + (size_t)sbidx * 36;
+            sbp[r] = wq + (size_t)(row0 + r) * rowstride +
+                     (size_t)dec.sbidx * DEC::BLK_BYTES;
             sum[r] = 0.0f;
         }
         for (int qi = lane; qi < nchunk; qi += W) {
@@ -988,27 +1110,12 @@ __device__ __forceinline__ void ace_gemv_q4k_fast(const T* x, const unsigned int
             float xv[E];
 #pragma unroll
             for (int i = 0; i < E; i += 8) AceXLoader<T>::load_aligned(x, k0 + i, xv + i);
-            float sx = 0.0f;      /* Σx：C 项（-dmin*mn）在 RQ 行间共享 */
+            float sx = 0.0f;
 #pragma unroll
             for (int i = 0; i < E; i++) sx += xv[i];
 #pragma unroll
             for (int r = 0; r < RQ; r++) {
-                /* 块头：d、dmin 与 8 组 6 位 sc/mn。同一 super-block 的多个 lane
-                 * 读同一处 16 字节，命中的是 L1 广播。 */
-                uint4 hd = *(const uint4*)sbp[r];
-                unsigned int dd = hd.x;
-                int sj = (int)((hd.w >> (jm * 8)) & 255u);
-                int s0j = (int)((hd.y >> (jm * 8)) & 255u);
-                int s1j = (int)((hd.z >> (jm * 8)) & 255u);
-                int sc = (jj < 4) ? (s0j & 63) : ((sj & 15) | ((s0j >> 6) << 4));
-                int mn = (jj < 4) ? (s1j & 63) : ((sj >> 4) | ((s1j >> 6) << 4));
-                float A = ace_f16bits_to_f32((unsigned short)(dd & 0xFFFFu)) * (float)sc;
-                float C = -ace_f16bits_to_f32((unsigned short)(dd >> 16)) * (float)mn;
-                float dq = 0.0f;
-#pragma unroll
-                for (int t = 0; t < E / 16; t++)
-                    ace_q4k_dot16(*(const uint4*)(sbp[r] + qoff + 4 * t), xv + (t << 4), pp0, dq);
-                sum[r] += A * dq + C * sx;
+                sum[r] += dec.row(sbp[r], xv, sx);
                 sbp[r] += sbstep;
             }
         }
@@ -1024,60 +1131,57 @@ __device__ __forceinline__ void ace_gemv_q4k_fast(const T* x, const unsigned int
     }
 }
 
-/* Q4_K 单列主体：快路径（K%256==0 且对齐）与通用路径都按行 grid-stride，
- * 因此 host 侧可把 grid 限制成持久块。 */
-template <typename T>
-__device__ __forceinline__ void ace_gemv_q4k_body(const T* x, const unsigned int* wq,
-                                                  T* y, int N, int K) {
+/* 通用路径（K%256!=0、K 太小或非对齐）：每 wavefront 一行，逐 8 元素块 +
+ * 标量尾部，逐元素解码与对应 AceFmt* 完全一致。 */
+template <typename T, typename FMT>
+__device__ __forceinline__ void ace_gemv_kquant_rows(const T* x, const unsigned int* wq,
+                                                     T* y, int N, int K) {
     const int W = ACE_WAVEFRONT_SIZE;
     const int lid = (int)threadIdx.x;
     const int lane = lid & (W - 1);
-    const int wave = lid / W;
     const int nwaves = (int)blockDim.x / W;
     const int gstride = (int)gridDim.x * nwaves;
-    const int gstart = (int)blockIdx.x * nwaves + wave;
-
-    if (K >= 1024 && (K & 255) == 0 && ((((size_t)x) & 15u) == 0u) &&
-        ((((size_t)wq) & 15u) == 0u)) {
-        int rq = ace_gemv_q4k_rows_per_wave(N, K);
-        /* E=32 时每轮的 32 元素块数必须够一个 wavefront 的 lane 都用上，
-         * 否则一半 lane 空闲（K>=W*32 才是满占用）。 */
-        if (K >= W * ACE_GEMV_Q4K_LANE_ELEMS_BIG) {
-            if (rq == 4)
-                ace_gemv_q4k_fast<T, 4, ACE_GEMV_Q4K_LANE_ELEMS_BIG>(x, wq, y, N, K);
-            else if (rq == 2)
-                ace_gemv_q4k_fast<T, 2, ACE_GEMV_Q4K_LANE_ELEMS_BIG>(x, wq, y, N, K);
-            else
-                ace_gemv_q4k_fast<T, 1, ACE_GEMV_Q4K_LANE_ELEMS_BIG>(x, wq, y, N, K);
-        } else {
-            if (rq == 4)
-                ace_gemv_q4k_fast<T, 4, ACE_GEMV_Q4K_LANE_ELEMS_SMALL>(x, wq, y, N, K);
-            else if (rq == 2)
-                ace_gemv_q4k_fast<T, 2, ACE_GEMV_Q4K_LANE_ELEMS_SMALL>(x, wq, y, N, K);
-            else
-                ace_gemv_q4k_fast<T, 1, ACE_GEMV_Q4K_LANE_ELEMS_SMALL>(x, wq, y, N, K);
-        }
-        return;
-    }
-
-    /* 通用路径（K%256!=0 或非对齐）：每 wavefront 一行，逐 8 元素块 + 标量尾部，
-     * 逐元素解码与 AceFmtQ4K 完全一致。 */
-    int nch = K >> 3;
+    const int gstart = (int)blockIdx.x * nwaves + lid / W;
+    const int nch = K >> 3;
     for (int row = gstart; row < N; row += gstride) {
         float sum = 0.0f;
         for (int c = lane; c < nch; c += W) {
             float xv[8];
             AceXLoader<T>::load(x, c << 3, xv);
-            ace_gemv_row_acc<AceFmtQ4K>(sum, wq, row, N, K, c << 3, xv);
+            ace_gemv_row_acc<FMT>(sum, wq, row, N, K, c << 3, xv);
         }
         if (lane == 0) {
             for (int kt = nch << 3; kt < K; kt++)
-                sum += ace_to_f32(x[kt]) * AceFmtQ4K::tail(wq, row, K, kt);
+                sum += ace_to_f32(x[kt]) * FMT::tail(wq, row, K, kt);
         }
 #pragma unroll
         for (int off = W >> 1; off > 0; off >>= 1) sum += ACE_SHDN(sum, off);
         if (lane == 0) ace_store_f32(&y[row], sum);
     }
+}
+
+/* K 量化单列主体：条件满足走快路径，否则回落通用路径。两条都是行组
+ * grid-stride，因此 host 侧可把 grid 限制成持久块。
+ * 注意：三种格式都内联进同一个内核入口，实例数与寄存器压力会互相影响
+ * （AQ4_K F32/BF16 实测会掉到 230/250 GB/s）。 */
+template <typename T, typename DEC, typename FMT>
+__device__ __forceinline__ void ace_gemv_kquant_body(const T* x, const unsigned int* wq,
+                                                     T* y, int N, int K) {
+    const int W = ACE_WAVEFRONT_SIZE;
+    if (K >= 1024 && (K & 255) == 0 && (K / DEC::ELEMS) >= W &&
+        ((((size_t)x) & 15u) == 0u) && ((((size_t)wq) & 15u) == 0u)) {
+        int rq = ace_gemv_kquant_rows_per_wave(N, K);
+        if (rq > DEC::MAX_RQ) rq = DEC::MAX_RQ;
+        const unsigned char* wb = (const unsigned char*)wq;
+        if (rq == 4)
+            ace_gemv_kquant_fast<T, DEC, 4>(x, wb, y, N, K);
+        else if (rq == 2)
+            ace_gemv_kquant_fast<T, DEC, 2>(x, wb, y, N, K);
+        else
+            ace_gemv_kquant_fast<T, DEC, 1>(x, wb, y, N, K);
+        return;
+    }
+    ace_gemv_kquant_rows<T, FMT>(x, wq, y, N, K);
 }
 
 template <typename T>
@@ -1413,15 +1517,29 @@ __device__ __forceinline__ void ace_gemv_dispatch(const T* x, const unsigned int
         return;
     }
     if (fmt == 11) {  /* ACE_DTYPE_Q4_K：对齐读 + 点积形式快路径 */
-        ace_gemv_q4k_body<T>(x, wq, y, N, K);
+        ace_gemv_kquant_body<T, AceQ4KFastDec, AceFmtQ4K>(x, wq, y, N, K);
         return;
     }
+    /* Q5_K/Q6_K 的快路径在独立入口 ace_gemv_k56_dispatch 里（见下），
+     * 这里只保留正确性兜底：host 未按 fmt 选入口时仍能算对。 */
+    if (fmt == 14) { ace_gemv_kquant_rows<T, AceFmtQ5K>(x, wq, y, N, K); return; }
+    if (fmt == 15) { ace_gemv_kquant_rows<T, AceFmtQ6K>(x, wq, y, N, K); return; }
     switch (fmt) {
-        case 14: ace_gemv_quant_body<T, AceFmtQ5K>(x, wq, y, N, K); break;
-        case 15: ace_gemv_quant_body<T, AceFmtQ6K>(x, wq, y, N, K); break;
         case 12: ace_gemv_quant_body<T, AceFmtQ40>(x, wq, y, N, K); break;
         default: break;
     }
+}
+
+/* ---- Q5_K/Q6_K 单列专用入口 ----
+ *
+ * 三种 K 量化的快路径如果都内联进同一个内核入口，寄存器分配会取三者的并集：
+ * MI50 实测 Q4_K F32/BF16 从 317/344 掉到 230/250 GB/s（F16 不受影响），
+ * Q6_K 的 F16 从 455 掉到 360。因此 host 按 fmt 选入口，每个入口只带一种
+ * 格式的快路径 + 通用兜底。 */
+template <typename T, typename DEC, typename FMT>
+__device__ __forceinline__ void ace_gemv_kfmt_entry(const T* x, const unsigned int* wq,
+                                                    T* y, int N, int K) {
+    ace_gemv_kquant_body<T, DEC, FMT>(x, wq, y, N, K);
 }
 
 template <typename T>

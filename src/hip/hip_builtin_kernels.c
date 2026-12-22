@@ -371,6 +371,7 @@ typedef struct {
     hipModule_t module;
     hipFunction_t gemv[3];
     hipFunction_t batch[3];
+    hipFunction_t kfmt[3][3];  /* [1..2][dtype]：Q5_K / Q6_K 单列专用入口 */
 } hip_static_gemv_t;
 
 #define MAX_HIP_STATIC_GEMV_DEVS 16
@@ -384,8 +385,9 @@ static int hip_dtype_slot(ace_dtype_t dtype) {
     return -1;
 }
 
+/* group：0 = 主入口（含 Q4_K/Q8 系列），1 = Q5_K 专用入口，2 = Q6_K 专用入口 */
 static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
-                                          ace_dtype_t dtype, int batch) {
+                                          ace_dtype_t dtype, int batch, int group) {
     int slot = hip_dtype_slot(dtype);
     if (slot < 0) return NULL;
     hip_static_gemv_t* e = NULL;
@@ -407,10 +409,18 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
         hipModuleGetFunction(&e->batch[0], e->module, "builtin_gemv_batch_f32");
         hipModuleGetFunction(&e->batch[1], e->module, "builtin_gemv_batch_f16");
         hipModuleGetFunction(&e->batch[2], e->module, "builtin_gemv_batch_bf16");
+        hipModuleGetFunction(&e->kfmt[0][0], e->module, "builtin_gemv_q5k_f32");
+        hipModuleGetFunction(&e->kfmt[0][1], e->module, "builtin_gemv_q5k_f16");
+        hipModuleGetFunction(&e->kfmt[0][2], e->module, "builtin_gemv_q5k_bf16");
+        hipModuleGetFunction(&e->kfmt[1][0], e->module, "builtin_gemv_q6k_f32");
+        hipModuleGetFunction(&e->kfmt[1][1], e->module, "builtin_gemv_q6k_f16");
+        hipModuleGetFunction(&e->kfmt[1][2], e->module, "builtin_gemv_q6k_bf16");
         e->dev = dev;
         g_hip_static_gemv_count++;
     }
-    return batch ? e->batch[slot] : e->gemv[slot];
+    if (batch) return e->batch[slot];
+    if (group > 0) return e->kfmt[group - 1][slot];
+    return e->gemv[slot];
 }
 #endif /* ACE_HIP_STATIC_BUILTIN */
 
@@ -437,10 +447,11 @@ static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fm
         int rows_per_block = (256 / ws) * rq;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
         if (grid > 512) grid = 512;   /* 持久块：每 wave grid-stride 多行组 */
-    } else if (!batch && fmt == (int)ACE_DTYPE_Q4_K) {
-        /* v1.14.0：Q4_K 单行快路径每 wavefront 处理 RQ 行（行数规则与设备端
-         * ace_gemv_q4k_rows_per_wave 一致），内核两条路径都是行组 grid-stride，
-         * grid 限制成持久块即可。 */
+    } else if (!batch && (fmt == (int)ACE_DTYPE_Q4_K || fmt == (int)ACE_DTYPE_Q5_K ||
+                          fmt == (int)ACE_DTYPE_Q6_K)) {
+        /* v1.14.0/v1.15.0：K 量化单列快路径每 wavefront 处理 RQ 行（行数规则
+         * 与设备端 ace_gemv_kquant_rows_per_wave 一致），内核两条路径都是
+         * 行组 grid-stride，grid 限制成持久块即可。 */
         int rq = (K < 1024 || (K & 255) != 0)
                      ? 1
                      : ((N >= 4096 && (N & 3) == 0)
@@ -490,9 +501,11 @@ ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
     int cu = (d->compute_units > 0) ? d->compute_units : 60;
     hipSetDevice(d->device_id);
+    /* Q5_K/Q6_K 单列走各自入口，避免多条 K 量化快路径的寄存器需求叠加 */
+    int grp = (fmt == (int)ACE_DTYPE_Q5_K) ? 1 : ((fmt == (int)ACE_DTYPE_Q6_K) ? 2 : 0);
 
 #ifdef ACE_HIP_STATIC_BUILTIN
-    hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0);
+    hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0, grp);
     if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, cu, args, sizes, nargs, stream, 0);
 #endif
 
@@ -534,7 +547,7 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     hipSetDevice(d->device_id);
 
 #ifdef ACE_HIP_STATIC_BUILTIN
-    hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 1);
+    hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 1, 0);
     if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, cu, args, sizes, nargs, stream, 1);
 #endif
 
