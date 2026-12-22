@@ -325,6 +325,37 @@ static inline ace_error_t ace_llm_kv_quantize(ace_device_t dev, ace_dtype_t dtyp
 }
 
 /* ============================================================================
+ * 稠密 SwiGLU FFN（单专家，decode 用）：
+ *   x[H] --gate/up (Q8_PACKED)--> [I] --swiglu--> [I] --down--> out[H]
+ *
+ * 为什么需要：`ace_llm_moe_ffn_i8` 一条链要 9 次内核启动（topk_softmax ->
+ * route -> tile_alloc -> gather -> gate/up grouped GEMM -> swiglu ->
+ * down grouped GEMM -> combine），其中 4 个只是搬 8/256 个元素。T=1 时这条链
+ * 在 MI50 上一层 460 us，而 E=1 的"共享专家"本质就是这条稠密链路（4 次启动，
+ * 实测 61 us）。MoE 的共享专家、以及任何单专家 FFN 都应该走这里。
+ *
+ * 只做 T=1（decode）：权重布局与 ace_llm_moe_ffn_i8 的 Q8_PACKED 完全一致，
+ * gate/up 是调用方给的 I 元素暂存（本头不分配缓冲区）。
+ * ============================================================================ */
+static inline ace_error_t ace_llm_ffn_i8(ace_device_t dev, ace_dtype_t dtype,
+                                         int H, int I, ace_buffer_t x,
+                                         ace_buffer_t gate_w, ace_buffer_t gate_sc,
+                                         ace_buffer_t up_w, ace_buffer_t up_sc,
+                                         ace_buffer_t down_w, ace_buffer_t down_sc,
+                                         ace_buffer_t gate, ace_buffer_t up,
+                                         ace_buffer_t out) {
+    if (!dev || H <= 0 || I <= 0) return ACE_ERROR_INVALID;
+    ace_error_t rc = ace_builtin_gemv(dev, dtype, ACE_DTYPE_Q8_PACKED, x, gate_w, gate_sc,
+                                      gate, I, H);
+    if (rc != ACE_OK) return rc;
+    rc = ace_builtin_gemv(dev, dtype, ACE_DTYPE_Q8_PACKED, x, up_w, up_sc, up, I, H);
+    if (rc != ACE_OK) return rc;
+    rc = ace_llm_swiglu(dev, dtype, I, gate, up, gate);   /* 原地：out[i] 只依赖 gate[i] */
+    if (rc != ACE_OK) return rc;
+    return ace_builtin_gemv(dev, dtype, ACE_DTYPE_Q8_PACKED, gate, down_w, down_sc, out, H, I);
+}
+
+/* ============================================================================
  * MoE 专家 FFN 全链路（单次调用完成一个 MoE 层的前向）
  *
  *   x[T, H] --topk_softmax--> idx[T, K_top], weights[T, K_top]

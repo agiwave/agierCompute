@@ -412,25 +412,25 @@ QSA H=16 Hkv=2 D=256 int8 KV ctx=4096、MoE 256 专家 top8 n_ff=512 + 共享专
 
 | 指标 | v1.18.0 | v1.19.0 |
 |------|---------|---------|
-| 单 token 前向 | 118.5 ms → 8.44 tok/s | **46.9 ms → 21.3 tok/s** |
+| 单 token 前向 | 118.5 ms → 8.44 tok/s | **38.8 ms → 25.8 tok/s** |
 | 每 token 权重流量 | 3.75 GB | 3.75 GB |
-| 有效权重带宽 | 31.7 GB/s | 80.0 GB/s |
+| 有效权重带宽 | 31.7 GB/s | 96.6 GB/s |
 | KV 流量 | 51.1 MB（12 层 QSA，int8，ctx 4096） | 同 |
-| 每层平均 | 2.47 ms | 0.976 ms |
+| 每层平均 | 2.47 ms | 0.808 ms |
 
 **逐阶段（`QWEN4_ABLATE=1`，逐个关掉一类阶段重跑整 token，差值是真实代价）**：
 
 | 阶段 | v1.18.0 ms/token | v1.19.0 ms/token | 占比 |
 |------|------------------|------------------|------|
-| RMSNorm（97 次） | 73.1 | **1.6** | 3.4% |
-| 投影 GEMV（300 次） | 6.1 | 5.1 | 11.0% |
-| gdn_step（48 次） | 0.8 | 0.7 | 1.5% |
-| 注意力（48 次） | 0.9 | 0.9 | 1.9% |
-| rope + KV 量化（24 次） | 1.5 | 1.3 | 2.8% |
+| RMSNorm（97 次） | 73.1 | **1.6** | 4.0% |
+| 投影 GEMV（300 次） | 6.1 | 5.6 | 14.3% |
+| gdn_step（48 次） | 0.8 | 0.7 | 1.8% |
+| 注意力（48 次） | 0.9 | 0.9 | 2.3% |
+| rope + KV 量化（24 次） | 1.5 | 1.4 | 3.7% |
 | router（48 次） | 0.6 | 0.5 | 1.2% |
-| MoE 专家 FFN（48 次） | 22.4 | 22.1 | **47.3%** |
-| 共享专家 FFN（48 次） | 10.7 | 10.4 | **22.1%** |
-| 残差/合并（144 次） | 1.3 | 1.3 | 2.7% |
+| MoE 专家 FFN（48 次） | 22.4 | 22.0 | **56.6%** |
+| 共享专家 FFN（48 次） | 10.7 | **2.3** | 5.9% |
+| 残差/合并（144 次） | 1.3 | 1.3 | 3.4% |
 
 注意：`QWEN4_PROFILE=1` 的"每次调用前后同步"表会把总时间放大 2.5 倍
 （一次 token 有 776 次调用，逐次同步本身就要几百 us），只能看单次调用的量级；
@@ -442,15 +442,23 @@ QSA H=16 Hkv=2 D=256 int8 KV ctx=4096、MoE 256 专家 top8 n_ff=512 + 共享专
    lane 在跑 2048 个元素的标量循环（每次加载都等满内存延迟），消融实测
    73.1 ms/token。v1.19.0 给 HIP/CUDA 注册同名内置内核
    （`ACE_BUILTIN_RMSNORM_SRC`，一个块一行、块内 shuffle 归约），1.6 ms/token。
-2. `ace_llm_kv_quantize`（N*H=2 个线程各扫 256 个元素）、`ace_llm_rope`
-   （128 个线程）同类几何，合计 1.3 ms/token（下一个目标）。
-3. `ace_llm_moe_ffn_i8` 每次调用自己 `ace_buffer_alloc/free` 13 块 scratch
-   （T=1 时都很小），host 端开销让一层 MoE 22.1 ms、共享专家 10.4 ms，
-   合计 32.5 ms/token = 69%——这是现在最大的瓶颈。
+2. 共享专家（E=1）原本也走 `ace_llm_moe_ffn_i8` 的 9 次启动（topk/route/
+   tile_alloc/gather/3×grouped GEMM/swiglu/combine），而它本质就是稠密
+   SwiGLU FFN。v1.19.0 新增 `ace_llm_ffn_i8`（4 次启动：gate/up 各一次
+   GEMV、swiglu、down GEMV），10.7 → 2.3 ms/token。
+3. 剩下的是路由专家 MoE：22.0 ms/token（56.6%）。链路逐步实测（T=1、
+   E=256、top8、H=2048、I=512，MI50）：
+   topk_softmax 32 us、moe_route 18 us、**moe_tile_alloc 66 us**、
+   moe_gather 18 us、每个 grouped GEMM ~100 us（三个共 300 us）、swiglu 10 us、
+   moe_combine 15 us，合计 ~460 us/层。其中前端四个内核（148 us）搬的只是
+   8 个 token 的路由信息；三个 GEMM 读 25 MB 权重用 300 us（80 GB/s，离
+   带宽地板还有 5 倍）。**注意：每层 13 块 scratch 的 alloc+free 实测只有
+   28 us**（我此前把它当主因是错的，v1.18.0 文档已按实测更正）。
+   下一步：T=1 时把 topk/route/tile_alloc/gather 合成一个内核（或直接走
+   "8 个专家的 GEMV"），并把 combine 融进 down GEMM 的结尾。
 
-内核本身不慢：同一次运行里 300 次投影 GEMV 平均 17 us、注意力 19 us、
-gdn_step 15 us，都在 `bench_strata` 的单算子范围内。所以剩下的活是
-kv 量化的 wave 并行几何、MoE 链路一个可复用的持久工作区（见更新日志）。
+内核本身不慢：同一次运行里 300 次投影 GEMV 平均 18 us、注意力 19 us、
+gdn_step 15 us，都在 `bench_strata` 的单算子范围内。
 
 ## 使用示例
 
@@ -517,6 +525,16 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   共享专家 10.4 ms（22.1%）为当前最大瓶颈，投影 GEMV 5.1 ms，其余合计 3.7 ms。
   正确性：`ctest` 24/24 全绿（`test_llm_ops` 覆盖五端 × 三种 dtype 的
   rmsnorm 精度，内置路径与 DSL 参考实现对齐）。
+- ✅ **共享专家改走稠密 FFN（`ace_llm_ffn_i8`）**：E=1 的"MoE"也是 9 次内核
+  启动，而它本质就是 gate/up/swiglu/down 四次。新增 `ace_llm_ffn_i8`
+  （T=1，Q8_PACKED 权重，gate/up 暂存由调用方给，不自己分配），共享专家
+  10.7 → 2.3 ms/token，端到端 46.9 → **38.8 ms/token（25.8 tok/s）**。
+- 实测更正：MoE 每层 13 块 scratch 的 alloc+free 只有 **28 us**（v1.18.0 把它
+  当主因是错的）；真正的大头是 9 次内核启动本身，其中 tile_alloc 66 us、
+  每个 grouped GEMM ~100 us（读 25 MB 权重 300 us，80 GB/s）。
+- 下一步（按收益）：① T=1 时把 MoE 前端四个内核（topk/route/tile_alloc/
+  gather，148 us/层）合成一个，或直接走"8 个专家的 GEMV"；② combine 融进
+  down GEMM 结尾；③ grouped GEMM 在 T=1 时的 4~5 倍带宽差距。
 
 ### v1.18.0 (最新)
 - ✅ **Qwen4 端到端 decode 链路基准（`bench_qwen4_decode`）**：把 48 层

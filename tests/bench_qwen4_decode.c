@@ -102,6 +102,8 @@ typedef struct {
     ace_buffer_t r_w, r_s, r_logits, r_logits1;
     ace_buffer_t ex_gw, ex_gsc, ex_uw, ex_usc, ex_dw, ex_dsc;
     ace_buffer_t sh_gw, sh_gsc, sh_uw, sh_usc, sh_dw, sh_dsc;
+    /* 共享专家的稠密 FFN 暂存（gate/up 各 IFF 个元素） */
+    ace_buffer_t sh_gate, sh_up;
     /* head */
     ace_buffer_t h_w, h_s, h_logits, h_idx, h_wt;
     ace_buffer_t norm_w;
@@ -276,6 +278,8 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
         CK(make_fill(dev, sgs, 74, &q->sh_usc, NULL) == ACE_OK, "sh up sc");
         CK(make_fill(dev, sdw, 75, &q->sh_dw, NULL) == ACE_OK, "sh down w");
         CK(make_fill(dev, sds, 76, &q->sh_dsc, NULL) == ACE_OK, "sh down sc");
+        CK(make_fill(dev, (size_t)IFF * es, 77, &q->sh_gate, NULL) == ACE_OK, "sh gate buf");
+        CK(make_fill(dev, (size_t)IFF * es, 78, &q->sh_up, NULL) == ACE_OK, "sh up buf");
         q->moe_bytes += sgw + sgs + sgw + sgs + sdw + sds;
     }
 
@@ -351,9 +355,10 @@ static int q4_layer(q4_t* q, int layer) {
     ST(q, ST_MOE, ace_llm_moe_ffn_i8(dev, dt, 1, NEXP, KTOP, NW, IFF, 8, q->xn, q->r_logits,
                                      q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc,
                                      q->ex_dw, q->ex_dsc, q->moe_out), "moe ffn");
-    ST(q, ST_SH, ace_llm_moe_ffn_i8(dev, dt, 1, 1, 1, NW, IFF, 8, q->xn, q->r_logits1,
-                                    q->sh_gw, q->sh_gsc, q->sh_uw, q->sh_usc,
-                                    q->sh_dw, q->sh_dsc, q->shared_out), "shared ffn");
+    ST(q, ST_SH, ace_llm_ffn_i8(dev, dt, NW, IFF, q->xn,
+                                q->sh_gw, q->sh_gsc, q->sh_uw, q->sh_usc,
+                                q->sh_dw, q->sh_dsc, q->sh_gate, q->sh_up,
+                                q->shared_out), "shared ffn");
     ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->moe_out, q->shared_out, q->z),
        "ffn add");
     ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->x2, q->z, q->x), "resid2");
