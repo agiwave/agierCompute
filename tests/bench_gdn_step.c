@@ -50,6 +50,92 @@ ACE_KERNEL(bench_gdn_step_legacy,
     }
 )
 
+/* 分块扫描对照：T 个 token 用 1 次 builtin_gdn_scan（一次调用推进整段，state
+ * 读写按 T 摊薄）对比逐 token 调用 builtin_gdn_step T 次。 */
+static int run_scan_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
+                         const char* dname, size_t esize, int S, int h_k, int h_v,
+                         int T, int iters) {
+    const int qk_tok = h_k * S, v_tok = h_v * S, st = S * h_v * S;
+    const size_t qk_bytes = (size_t)qk_tok * T * esize;
+    const size_t v_bytes = (size_t)v_tok * T * esize;
+    const size_t gb_bytes = (size_t)h_v * T * sizeof(float);
+    const size_t st_bytes = (size_t)st * sizeof(float);
+    unsigned char* hq = (unsigned char*)malloc(qk_bytes);
+    unsigned char* hk = (unsigned char*)malloc(qk_bytes);
+    unsigned char* hv = (unsigned char*)malloc(v_bytes);
+    unsigned char* ho = (unsigned char*)malloc(v_bytes);
+    float* hg = (float*)malloc(gb_bytes);
+    float* hb = (float*)malloc(gb_bytes);
+    float* hs = (float*)malloc(st_bytes);
+    if (!hq || !hk || !hv || !ho || !hg || !hb || !hs) return 1;
+    for (int i = 0; i < (int)(qk_bytes / (esize ? esize : 1)); i++) {
+        float v = 0.1f * sinf((float)i * 0.37f);
+        if (dtype == ACE_DTYPE_FLOAT32) memcpy(hq + (size_t)i * 4, &v, 4);
+        else { uint16_t h = dtype == ACE_DTYPE_FLOAT16 ? float_to_float16(v) : float_to_bfloat16(v); memcpy(hq + (size_t)i * 2, &h, 2); }
+    }
+    memcpy(hk, hq, qk_bytes);
+    for (int i = 0; i < (int)(v_bytes / (esize ? esize : 1)); i++) {
+        float v = 0.2f * cosf((float)i * 0.29f);
+        if (dtype == ACE_DTYPE_FLOAT32) memcpy(hv + (size_t)i * 4, &v, 4);
+        else { uint16_t h = dtype == ACE_DTYPE_FLOAT16 ? float_to_float16(v) : float_to_bfloat16(v); memcpy(hv + (size_t)i * 2, &h, 2); }
+    }
+    for (int i = 0; i < h_v * T; i++) { hg[i] = -0.2f; hb[i] = 0.5f; }
+    for (int i = 0; i < st; i++) hs[i] = 0.01f * sinf((float)i * 0.13f);
+
+    ace_buffer_t bq = NULL, bk = NULL, bv = NULL, bo = NULL, bg = NULL, bb = NULL, bs = NULL;
+    int ok = ace_buffer_alloc(dev, qk_bytes, &bq) == ACE_OK &&
+             ace_buffer_alloc(dev, qk_bytes, &bk) == ACE_OK &&
+             ace_buffer_alloc(dev, v_bytes, &bv) == ACE_OK &&
+             ace_buffer_alloc(dev, v_bytes, &bo) == ACE_OK &&
+             ace_buffer_alloc(dev, gb_bytes, &bg) == ACE_OK &&
+             ace_buffer_alloc(dev, gb_bytes, &bb) == ACE_OK &&
+             ace_buffer_alloc(dev, st_bytes, &bs) == ACE_OK;
+    if (!ok) { free(hq); free(hk); free(hv); free(ho); free(hg); free(hb); free(hs); return 1; }
+    ace_buffer_write(bq, hq, qk_bytes); ace_buffer_write(bk, hk, qk_bytes);
+    ace_buffer_write(bv, hv, v_bytes); ace_buffer_write(bg, hg, gb_bytes);
+    ace_buffer_write(bb, hb, gb_bytes); ace_buffer_write(bs, hs, st_bytes);
+
+    /* 逐 token 单步：每个 token 一次调用。 */
+    {
+        double w0 = ace_bench_ms();
+        int done = 0;
+        do {
+            for (int i = 0; i < iters; i++) {
+                for (int t = 0; t < T; t++) {
+                    if (ace_builtin_gdn_step(dev, dtype, S, h_k, h_v, 0, bq, bk, bv,
+                                             bg, bb, bs, bo) != ACE_OK) break;
+                }
+            }
+            ace_finish(dev);
+            done += iters;
+        } while (ace_bench_ms() - w0 < 200.0);
+        double elapsed = (ace_bench_ms() - w0) / (double)(done * T);
+        printf("  %-8s %-8s %-10s S=%-4d T=%-4d %8.4f us/token (step x T)\n",
+               dev_name, dname, "step", S, T, elapsed * 1000.0);
+    }
+    /* 分块扫描：整段一次调用。 */
+    {
+        double w0 = ace_bench_ms();
+        int done = 0;
+        do {
+            for (int i = 0; i < iters; i++) {
+                if (ace_builtin_gdn_scan(dev, dtype, S, h_k, h_v, 0, T, bq, bk, bv,
+                                         bg, bb, bs, bo) != ACE_OK) break;
+            }
+            ace_finish(dev);
+            done += iters;
+        } while (ace_bench_ms() - w0 < 200.0);
+        double elapsed = (ace_bench_ms() - w0) / (double)(done);
+        printf("  %-8s %-8s %-10s S=%-4d T=%-4d %8.4f us/token (scan, %6.2f us/chunk)\n",
+               dev_name, dname, "scan", S, T, elapsed * 1000.0 / (double)T, elapsed * 1000.0);
+    }
+
+    ace_buffer_free(bq); ace_buffer_free(bk); ace_buffer_free(bv); ace_buffer_free(bo);
+    ace_buffer_free(bg); ace_buffer_free(bb); ace_buffer_free(bs);
+    free(hq); free(hk); free(hv); free(ho); free(hg); free(hb); free(hs);
+    return 0;
+}
+
 static const char* dev_type_name(ace_device_type_t t) {
     switch (t) {
         case ACE_DEVICE_CPU: return "CPU";
@@ -167,6 +253,9 @@ int main(int argc, char** argv) {
         for (size_t d = 0; d < sizeof(dts) / sizeof(dts[0]); d++) {
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 128, 16, 32, 0, 10);
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 128, 16, 32, 1, 10);
+            run_scan_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 128, 16, 32, 8, 8);
+            run_scan_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 128, 16, 32, 32, 4);
+            run_scan_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz, 128, 16, 32, 64, 4);
         }
         ace_device_release(dev);
     }

@@ -108,18 +108,14 @@ typedef struct {
     hipModule_t module;
     hipFunction_t f32, f16, bf16;
     hipFunction_t s128_f32, s128_f16, s128_bf16;   /* S==128 快路径 */
+    hipFunction_t scan_f32, scan_f16, scan_bf16;   /* S==128 多 token 扫描 */
 } hip_static_gdn_t;
 
 #define MAX_HIP_STATIC_DEVS 16
 static hip_static_gdn_t g_hip_static_gdn[MAX_HIP_STATIC_DEVS];
 static int g_hip_static_gdn_count = 0;
 
-static hipFunction_t hip_static_gdn_func(void* dev, hip_device_t* d, ace_dtype_t dtype,
-                                         int fast) {
-    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
-        dtype != ACE_DTYPE_BFLOAT16) {
-        return NULL;  /* 其他 dtype 走 HIPRTC 源码路径 */
-    }
+static hip_static_gdn_t* hip_static_gdn_entry(void* dev, hip_device_t* d) {
     hip_static_gdn_t* e = NULL;
     for (int i = 0; i < g_hip_static_gdn_count; i++) {
         if (g_hip_static_gdn[i].dev == dev) { e = &g_hip_static_gdn[i]; break; }
@@ -139,9 +135,23 @@ static hipFunction_t hip_static_gdn_func(void* dev, hip_device_t* d, ace_dtype_t
         hipModuleGetFunction(&e->s128_f32, e->module, "builtin_gdn_step_s128_f32");
         hipModuleGetFunction(&e->s128_f16, e->module, "builtin_gdn_step_s128_f16");
         hipModuleGetFunction(&e->s128_bf16, e->module, "builtin_gdn_step_s128_bf16");
+        hipModuleGetFunction(&e->scan_f32, e->module, "builtin_gdn_scan_s128_f32");
+        hipModuleGetFunction(&e->scan_f16, e->module, "builtin_gdn_scan_s128_f16");
+        hipModuleGetFunction(&e->scan_bf16, e->module, "builtin_gdn_scan_s128_bf16");
         e->dev = dev;
         g_hip_static_gdn_count++;
     }
+    return e;
+}
+
+static hipFunction_t hip_static_gdn_func(void* dev, hip_device_t* d, ace_dtype_t dtype,
+                                         int fast) {
+    if (dtype != ACE_DTYPE_FLOAT32 && dtype != ACE_DTYPE_FLOAT16 &&
+        dtype != ACE_DTYPE_BFLOAT16) {
+        return NULL;  /* 其他 dtype 走 HIPRTC 源码路径 */
+    }
+    hip_static_gdn_t* e = hip_static_gdn_entry(dev, d);
+    if (!e) return NULL;
     if (fast) {
         if (dtype == ACE_DTYPE_FLOAT32) return e->s128_f32;
         if (dtype == ACE_DTYPE_FLOAT16) return e->s128_f16;
@@ -219,6 +229,96 @@ attn_legacy:;
         0
     };
     return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
+ * 内置 GDN 多 token 扫描（builtin_gdn_scan）
+ *
+ * 语义等价于按 token 顺序调用 builtin_gdn_step T 次：
+ *   q/k 形状 (T,h_k,S)，v/o 形状 (T,h_v,S)，gate/beta 形状 (T,h_v)，
+ *   state 形状 (S,h_v,S) 跨 token 共享。
+ * S==128 + wave64 时整段一次内核跑完（state 列条常驻寄存器，state 读写按
+ * T 摊薄）；其余情形由 host 逐 token 复用单步内核，语义一致、无跨 token 摊薄。
+ * args 布局：S,h_k,h_v,pair_mode,T,q,k,v,gate,beta,state,o
+ * -------------------------------------------------------------------------- */
+ace_error_t hip_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs,
+                                        void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 12 || !args || !sizes) return ACE_ERROR_INVALID;
+
+    int S = *(const int*)args[0];
+    int h_k = *(const int*)args[1];
+    int h_v = *(const int*)args[2];
+    int pair_mode = *(const int*)args[3];
+    int T = *(const int*)args[4];
+    if (S <= 0 || h_k <= 0 || h_v <= 0 || T <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    hipSetDevice(d->device_id);
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+    if (S == 128 && ws == 64 &&
+        (dtype == ACE_DTYPE_FLOAT32 || dtype == ACE_DTYPE_FLOAT16 ||
+         dtype == ACE_DTYPE_BFLOAT16)) {
+        hip_static_gdn_t* e = hip_static_gdn_entry(dev, d);
+        hipFunction_t fn = e ? ((dtype == ACE_DTYPE_FLOAT32) ? e->scan_f32
+                              : (dtype == ACE_DTYPE_FLOAT16) ? e->scan_f16
+                                                             : e->scan_bf16)
+                             : NULL;
+        if (fn) {
+            void* kargs[32];
+            void* ptrs[32];
+            for (int i = 0; i < nargs; i++) {
+                if (sizes[i] <= 0) {
+                    hip_buffer_t* buf = (hip_buffer_t*)args[i];
+                    ptrs[i] = buf ? buf->ptr : NULL;
+                    kargs[i] = &ptrs[i];
+                } else {
+                    kargs[i] = args[i];
+                }
+            }
+            hipError_t r = hipModuleLaunchKernel(fn,
+                (unsigned int)h_v, 8, 1, 64, 1, 1, 0,
+                stream ? (hipStream_t)stream : 0, kargs, NULL);
+            if (r != hipSuccess) {
+                printf("[HIP] static builtin hipModuleLaunchKernel failed: %s\n",
+                       hipGetErrorString(r));
+                return ACE_ERROR_LAUNCH;
+            }
+            if (stream) return ACE_OK;
+            return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
+        }
+    }
+#else
+    (void)ws;
+#endif
+
+    /* 落地点：逐 token 调用单步内核（等价语义）。 */
+    size_t es = hip_dtype_info(&d->dtype_table, dtype)->size;
+    if (es == 0) return ACE_ERROR_INVALID;
+    hip_buffer_t* sq = (hip_buffer_t*)args[5];
+    hip_buffer_t* skb = (hip_buffer_t*)args[6];
+    hip_buffer_t* sv = (hip_buffer_t*)args[7];
+    hip_buffer_t* sg = (hip_buffer_t*)args[8];
+    hip_buffer_t* sb = (hip_buffer_t*)args[9];
+    hip_buffer_t* so = (hip_buffer_t*)args[11];
+    for (int t = 0; t < T; t++) {
+        hip_buffer_t qv = *sq, kv = *skb, vv = *sv, gv = *sg, bv = *sb, ov = *so;
+        qv.ptr = (char*)qv.ptr + (size_t)t * h_k * S * es;
+        kv.ptr = (char*)kv.ptr + (size_t)t * h_k * S * es;
+        vv.ptr = (char*)vv.ptr + (size_t)t * h_v * S * es;
+        ov.ptr = (char*)ov.ptr + (size_t)t * h_v * S * es;
+        gv.ptr = (char*)gv.ptr + (size_t)t * h_v * sizeof(float);
+        bv.ptr = (char*)bv.ptr + (size_t)t * h_v * sizeof(float);
+        void* a2[11] = {&S, &h_k, &h_v, &pair_mode, &qv, &kv, &vv, &gv, &bv, args[10], &ov};
+        int s2[11] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
+        ace_error_t e = hip_builtin_gdn_step_launch(dev, dtype, cfg, a2, s2, 11, stream);
+        if (e != ACE_OK) return e;
+    }
+    return ACE_OK;
 }
 
 /* ----------------------------------------------------------------------------

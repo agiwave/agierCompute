@@ -204,4 +204,40 @@
     "    o[h * S + j] = k_from_float(ov * krsqrt((float)S)); \n" \
     "} \n"
 
+/* GDN 多 token 扫描的通用落地实现（一份源码五个后端通用）：
+ * 语义等价于按 token 顺序调用 builtin_gdn_step T 次。没有跨 token 的访存
+ * 摊薄（每个 token 仍读写 state），只用于没有专用分块内核的后端。 */
+#define ACE_BUILTIN_GDN_SCAN_SRC \
+    "void builtin_gdn_scan(int S, int h_k, int h_v, int pair_mode, int n_tok, \n" \
+    "                      T* q, T* k, T* v, \n" \
+    "                      float* gate, float* beta, \n" \
+    "                      float* state, T* o) { \n" \
+    "    int idx = GID; \n" \
+    "    int cols = h_v * S; \n" \
+    "    if (idx >= cols) return; \n" \
+    "    int h = idx / S; \n" \
+    "    int j = idx - h * S; \n" \
+    "    int qh = (pair_mode == 0) ? (h / (h_v / h_k)) : (h % h_k); \n" \
+    "    int qs = h_k * S; \n" \
+    "    int vs = h_v * S; \n" \
+    "    for (int t = 0; t < n_tok; t++) { \n" \
+    "        float g = kexp(gate[t * h_v + h]); \n" \
+    "        float b = beta[t * h_v + h]; \n" \
+    "        float sk = 0.0f; \n" \
+    "        for (int i = 0; i < S; i++) \n" \
+    "            sk += (state[((i * h_v) + h) * S + j] * g) \n" \
+    "                * k_to_float(k[t * qs + qh * S + i]); \n" \
+    "        float d = (k_to_float(v[t * vs + h * S + j]) - sk) * b; \n" \
+    "        float ov = 0.0f; \n" \
+    "        for (int i = 0; i < S; i++) { \n" \
+    "            float kk = k_to_float(k[t * qs + qh * S + i]); \n" \
+    "            int off = ((i * h_v) + h) * S + j; \n" \
+    "            float si = state[off] * g + kk * d; \n" \
+    "            state[off] = si; \n" \
+    "            ov += si * k_to_float(q[t * qs + qh * S + i]); \n" \
+    "        } \n" \
+    "        o[t * vs + h * S + j] = k_from_float(ov * krsqrt((float)S)); \n" \
+    "    } \n" \
+    "} \n"
+
 #endif /* ACE_BUILTIN_RTC_SRC_H */

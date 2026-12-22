@@ -44,6 +44,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     cuda_ops_init();
     /* 后端内置高性能内核：同名内核优先走这里，用户侧 ACE_INVOKE 不变。 */
     ace_builtin_register("CUDA", "builtin_gdn_step", cuda_builtin_gdn_step_launch);
+    ace_builtin_register("CUDA", "builtin_gdn_scan", cuda_builtin_gdn_scan_launch);
     ace_builtin_register("CUDA", "builtin_gemv", cuda_builtin_gemv_launch);
     ace_builtin_register("CUDA", "builtin_gemv_batch", cuda_builtin_gemv_batch_launch);
     ace_builtin_register("CUDA", "builtin_attention", cuda_builtin_attention_launch);

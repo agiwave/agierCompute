@@ -16,6 +16,7 @@
 
 static const char* const g_builtin_kernel_names[] = {
     "builtin_gdn_step",
+    "builtin_gdn_scan",
     "builtin_gemv",
     "builtin_gemv_batch",
     "builtin_attention",

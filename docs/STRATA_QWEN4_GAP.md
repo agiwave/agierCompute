@@ -797,3 +797,59 @@ MoE ffn 全链路 T=512 FP16 11.03 → **7.27 ms**；注意力 prefill 13.37 →
 
 逐热点 roofline、与 Strata 的分层对比、以及下一轮 P0（GQA head 合并、decode MoE
 单行内核、rocBLAS 互操作）见 [Qwen4 性能差距与 roofline 分析](QWEN4_ROOFLINE_2026-12.md)。
+
+## 3.17 GDN step 内核重写与多 token 扫描 `builtin_gdn_scan`（2026-12-22）
+
+GDN 约占 prefill 27%，每 token 一次状态更新，是本轮第一优先。原来 Qwen4 形状
+（S=128，h_k=16，h_v=32）的 `builtin_gdn_step` 在 MI50 上内核本体 19.2 us，只跑到
+152 GB/s，而 state 只要读一遍写一遍（4 MB）。
+
+**三个可复现的结论（都在 MI50 gfx906、`bench_gdn_step HIP`、rocprofv3 内核中位数下测）**：
+
+1. **同形状纯拷贝地板**：读 2 MB 写 2 MB 的 grid-stride 拷贝 7.0 us（约 600 GB/s）。
+   所以 19.2 us 里的差距不是"没有带宽可用"，而是内核形态问题。
+2. **向量化不是关键**：同一几何下 float4 与标量访存几乎同速（582 vs 584 GB/s）。
+   先把 state 改成 float4（每线程 8 行 x 4 列）只把 19.2 降到 11.8 us。
+3. **块内 barrier 才是**：11.8 us 里有约 5 us 花在两次 `__syncthreads` 上——sk 与 o
+   都要沿 i 归约全部 128 行，256 线程的 block 必须停下来等齐。改成**一个 wave 独吞
+   整个列条**（16 列 x 128 行）后归约全落在 wave 内，`__shfl_xor(4/8/16/32)` 蝶形一次
+   就让所有 lane 拿到总和，无共享内存、无 barrier：**19.2 → 8.5 us（2.26x）**，
+   等效带宽 152 → 245 GB/s。
+
+**多 token 扫描**：prefill 每个 token 都要把 4 MB state 读一遍写一遍，这 4 MB 本可以
+按 token 摊薄。新增内置内核 `builtin_gdn_scan`（`include/ace.h` 有 inline 封装）：
+
+```cpp
+// 语义等于按 token 顺序调用 ace_builtin_gdn_step T 次，state 跨 token 共享
+ace_builtin_gdn_scan(dev, dtype, S, h_k, h_v, pair_mode, T,
+                     q, k, v, gate, beta, state, o);   // q/k (T,h_k,S), v/o (T,h_v,S)
+```
+
+数学顺序不变，收益只来自访存：state 列条常驻寄存器，整段只读一次写一次。因为一个
+token 的依赖链（sk 归约 → d → 更新 → o 归约）是纯串行的，对下一个 token 的 k/q/v 做
+双缓冲预取把访存延迟藏进本 token 的计算（T≥64 时 2.34 → 1.58 us/token）。
+
+五端落地：HIP 在 S==128 且 wave64 时整段一次内核跑完；CPU / CUDA / OpenCL / Vulkan
+用逐 token 等价实现（`ACE_BUILTIN_GDN_SCAN_SRC` 一条源码三端共用 + CPU 直接循环），
+语义一致，只是没有跨 token 摊薄。
+
+**实测（MI50，Qwen4 形状，`bench_gdn_step HIP`）**：
+
+| 路径 | 每 token | 说明 |
+| --- | --- | --- |
+| `builtin_gdn_step` 逐 token | 17.3 us | 含每 token 一次调用的同步开销；内核本体 8.5 us |
+| `builtin_gdn_scan` T=8 | 5.1 us | |
+| `builtin_gdn_scan` T=32 | 3.3 us | |
+| `builtin_gdn_scan` T=64 | 3.1 us（193 us/段） | **5.7x** |
+
+128 token 的 prefill 段：1.09 ms（逐 token 内核本体）→ 0.20 ms。
+
+**验证**：`test_llm_kernels` 新增 `run_gdn_scan`（S=128 快路径 + S=32 通用路径，
+FLOAT32/FLOAT16/BFLOAT16），以 host 参考逐 token 递推比对 state 与 o；`ctest` 24/24、
+`test_llm_kernels` 24/24 全绿。
+
+**未解决**：同一内核在独立原型里是 1.58 us/token，进库后是 2.9 us/token（2.9 us 与
+独立复现库内源码的 2.70 us 一致，说明是编译产物差异而非测量口径）。已排除：运行期
+参数 vs 编译期常量（8%）、`__restrict__`、`(size_t)` 地址算术、内核参数个数、
+缓冲区对齐与尺寸、warmup/时钟、多架构 genco。待查指令调度差异。
+

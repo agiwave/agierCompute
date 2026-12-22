@@ -961,6 +961,27 @@ static inline ace_error_t ace_builtin_gdn_step(ace_device_t dev, ace_dtype_t dty
                              (size_t)h_v * (size_t)S, args, sizes, 11);
 }
 
+/* 内置内核：GDN 多 token 扫描，一次推进 T 个 token。
+ * 语义等价于按 token 顺序调用 ace_builtin_gdn_step T 次（同一 state 递推）：
+ *   q/k 形状 (T, h_k, S)，v/o 形状 (T, h_v, S)，gate/beta 形状 (T, h_v)，
+ *   state 形状 (S, h_v, S) 跨 token 共享（原地更新）。
+ * prefill 用它可让 state 的读写按 T 摊薄：GPU 后端在 S==128 时整段只读一遍
+ * state 写一遍，其余后端以逐 token 等价实现落地。T==1 与单步语义相同。 */
+#define _ace_get_builtin_gdn_scan() ace_builtin_kernel("builtin_gdn_scan")
+
+static inline ace_error_t ace_builtin_gdn_scan(ace_device_t dev, ace_dtype_t dtype,
+                                               int S, int h_k, int h_v, int pair_mode, int T,
+                                               ace_buffer_t q, ace_buffer_t k, ace_buffer_t v,
+                                               ace_buffer_t gate, ace_buffer_t beta,
+                                               ace_buffer_t state, ace_buffer_t o) {
+    int aS = S, aHK = h_k, aHV = h_v, aPair = pair_mode, aT = T;
+    void* args[] = {&aS, &aHK, &aHV, &aPair, &aT, q, k, v, gate, beta, state, o};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   0, 0, 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_gdn_scan(), dtype,
+                             (size_t)h_v * (size_t)S * (size_t)T, args, sizes, 12);
+}
+
 /* 内置内核：量化 GEMV（decode 权重带宽热点），统一入口 builtin_gemv。
  *   x[K] 激活，w 量化权重矩阵，y[N] 输出；布局由 fmt 决定：
  *   ACE_DTYPE_Q4_K / Q5_K / Q6_K / Q4_0 / Q8_0（GGUF 原生块布局），

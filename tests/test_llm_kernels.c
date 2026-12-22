@@ -973,6 +973,120 @@ static int run_gdn_step(ace_device_t dev, const llm_cfg_t* cfg, int pair_mode, i
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
+/* builtin_gdn_scan 的语义契约：一次调用推进 T 个 token，必须与按顺序调用
+ * builtin_gdn_step T 次的结果一致（state 递推与 o 都相同）。以单步路径为基准
+ * 比对，覆盖 FLOAT32/FLOAT16/BFLOAT16 与两处 S（128 走分块快路径，32 走通用）。 */
+static int run_gdn_scan(ace_device_t dev, const llm_cfg_t* cfg, int S_val, int T) {
+    const int S = S_val, h_k = 2, h_v = 4;
+    const int qk_tok = h_k * S, v_tok = h_v * S;
+    const size_t qk_bytes = (size_t)qk_tok * T * cfg->elem_size;
+    const size_t v_bytes = (size_t)v_tok * T * cfg->elem_size;
+    const size_t gb_bytes = (size_t)h_v * T * sizeof(float);
+    const size_t st_bytes = (size_t)S * h_v * S * sizeof(float);
+
+    unsigned char* hq = (unsigned char*)malloc(qk_bytes);
+    unsigned char* hk = (unsigned char*)malloc(qk_bytes);
+    unsigned char* hv = (unsigned char*)malloc(v_bytes);
+    unsigned char* ho_scan = (unsigned char*)malloc(v_bytes);
+    float* hg = (float*)malloc(gb_bytes);
+    float* hb = (float*)malloc(gb_bytes);
+    float* hst0 = (float*)malloc(st_bytes);
+    float* hst_scan = (float*)malloc(st_bytes);
+    if (!hq || !hk || !hv || !ho_scan || !hg || !hb || !hst0 || !hst_scan) {
+        free(hq); free(hk); free(hv); free(ho_scan);
+        free(hg); free(hb); free(hst0); free(hst_scan);
+        return ACE_TEST_FAIL;
+    }
+    for (int t = 0; t < T; t++) {
+        for (int i = 0; i < qk_tok; i++) {
+            host_write(hq, (size_t)t * qk_tok + i, cfg,
+                       0.3f * sinf((float)(i + t * 7) * 0.37f));
+            host_write(hk, (size_t)t * qk_tok + i, cfg,
+                       0.3f * cosf((float)(i + t * 5) * 0.29f + 0.1f));
+        }
+        for (int i = 0; i < v_tok; i++)
+            host_write(hv, (size_t)t * v_tok + i, cfg,
+                       0.4f * sinf((float)(i + t * 3) * 0.23f + 0.6f));
+        for (int h = 0; h < h_v; h++) {
+            hg[t * h_v + h] = -0.15f - 0.05f * (float)(h + t % 3);
+            hb[t * h_v + h] = 0.35f + 0.05f * (float)((h + t) % 4);
+        }
+    }
+    for (int i = 0; i < S * h_v * S; i++) {
+        hst0[i] = 0.02f * sinf((float)i * 0.11f);
+        hst_scan[i] = hst0[i];
+    }
+
+    ace_buffer_t bq = NULL, bk = NULL, bv = NULL, bo = NULL;
+    ace_buffer_t bg = NULL, bb = NULL, bst = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qk_bytes, hq, &bq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qk_bytes, hk, &bk) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, v_bytes, hv, &bv) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, v_bytes, ho_scan, &bo) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, gb_bytes, hg, &bg) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, gb_bytes, hb, &bb) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, st_bytes, hst0, &bst) == ACE_TEST_PASS);
+    ace_buffer_t bst_scan = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, st_bytes, hst0, &bst_scan) == ACE_TEST_PASS);
+
+    /* 被测：一次 scan 推进 T 个 token。 */
+    ACE_TEST_CHECK(ace_builtin_gdn_scan(dev, cfg->dtype, S, h_k, h_v, 0, T,
+                                        bq, bk, bv, bg, bb, bst_scan, bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bst_scan, hst_scan, st_bytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho_scan, v_bytes) == ACE_OK);
+
+    int failed = 0;
+    float* hst_host = (float*)malloc(st_bytes);
+    if (!hst_host) failed = 1;
+    if (!failed) {
+        for (int i = 0; i < S * h_v * S; i++) hst_host[i] = hst0[i];
+        for (int t = 0; t < T && !failed; t++) {
+            for (int h = 0; h < h_v && !failed; h++) {
+                int qh = h / (h_v / h_k);
+                float g = expf(hg[t * h_v + h]);
+                float b = hb[t * h_v + h];
+                for (int j = 0; j < S && !failed; j++) {
+                    float sk = 0.0f;
+                    for (int i = 0; i < S; i++)
+                        sk += (hst_host[(i * h_v + h) * S + j] * g) *
+                              host_read(hk, (size_t)t * qk_tok + qh * S + i, cfg);
+                    float d = (host_read(hv, (size_t)t * v_tok + h * S + j, cfg) - sk) * b;
+                    float ov = 0.0f;
+                    for (int i = 0; i < S; i++) {
+                        float kk = host_read(hk, (size_t)t * qk_tok + qh * S + i, cfg);
+                        float si_new = hst_host[(i * h_v + h) * S + j] * g + kk * d;
+                        hst_host[(i * h_v + h) * S + j] = si_new;
+                        ov += si_new * host_read(hq, (size_t)t * qk_tok + qh * S + i, cfg);
+                    }
+                    float expect = ov * (1.0f / sqrtf((float)S));
+                    float actual = host_read(ho_scan, t * v_tok + h * S + j, cfg);
+                    if (fabsf(actual - expect) > cfg->tolerance * 6.0f) {
+                        ace_test_failf(__FILE__, __LINE__,
+                                       "%s gdn_scan o[t=%d,%d,%d]: %g vs %g",
+                                       cfg->name, t, h, j, actual, expect);
+                        failed = 1;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < S * h_v * S && !failed; i++) {
+            if (fabsf(hst_scan[i] - hst_host[i]) > cfg->tolerance * 6.0f) {
+                ace_test_failf(__FILE__, __LINE__, "%s gdn_scan state[%d]: %g vs %g",
+                               cfg->name, i, hst_scan[i], hst_host[i]);
+                failed = 1;
+            }
+        }
+    }
+    free(hst_host);
+
+    ace_buffer_free(bq); ace_buffer_free(bk); ace_buffer_free(bv);
+    ace_buffer_free(bo); ace_buffer_free(bg); ace_buffer_free(bb);
+    ace_buffer_free(bst); ace_buffer_free(bst_scan);
+    free(hq); free(hk); free(hv); free(ho_scan);
+    free(hg); free(hb); free(hst0); free(hst_scan);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
 /* GDN conv + L2-norm reference.  Covers the 4-tap causal conv with SiLU and
  * in-place conv_state shift; L2 norm is exercised separately on a q/k row. */
 static int run_gdn_conv(ace_device_t dev, const llm_cfg_t* cfg) {
@@ -1116,6 +1230,10 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     rc = run_gdn_step(dev, cfg, 0, 3, 32);   /* builtin via ACE_INVOKE */
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gdn_step(dev, cfg, 1, 3, 160);  /* builtin S>128 generic path */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_scan(dev, cfg, 128, 4);     /* 多 token 扫描：S==128 分块快路径 */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gdn_scan(dev, cfg, 32, 3);      /* 多 token 扫描：通用 S 落地 */
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gdn_conv(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;

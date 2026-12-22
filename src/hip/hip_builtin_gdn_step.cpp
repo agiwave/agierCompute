@@ -11,7 +11,8 @@
  *    为 8 个行组，每线程持 S/8 行 state 寄存器。S<=128 寄存器快速路径，
  *    S>128 两遍扫描通用路径，任意 S 都有实现。
  * 构建期静态编译为多架构 hsaco 嵌入后端库，运行时不走 HIPRTC。每种 dtype
- * 两个 extern "C" 入口（通用 + S==128 快路径），host 按 S 选路。
+ * 三个 extern "C" 入口（通用 + S==128 快路径 + S==128 多 token 扫描），host
+ * 按 S/T 选路。
  */
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -123,6 +124,120 @@ __device__ __forceinline__ void gdn_step_s128_body(int h_k, int h_v, int pair_mo
         for (int c = 0; c < 4; c++)
             ace_store_f32(&o[head * S + col + c], ov[c] * rs);
     }
+}
+
+/* ---------------------------------------------------------------------------
+ * S == 128 多 token 扫描（一次调用推进 T 个 token）
+ *
+ * 与逐步调用的语义逐 token 完全一致，收益来自访存：state 列条常驻寄存器，
+ * 整段只在开头读一次、结尾写一次，state 的 4MB 读写按 T 摊薄（原来是每
+ * token 4MB）。数学顺序不变，因此不需要 chunked scan 的 Gram 矩阵与三角求解。
+ *
+ * 几何同上：block=64 线程=1 个 wave，独占 16 列 x 128 行，grid=(h_v,8)。
+ * 一个 token 的依赖链是 sk 归约 -> d -> state 更新 -> o 归约，纯串行；单
+ * slot 只有一个 wave 时无处隐藏，故对下一个 token 的 k/q/v 做双缓冲预取
+ * （MI50 实测 T>=64 时 2.34 -> 1.58 us/token）。
+ * ------------------------------------------------------------------------- */
+template <typename T>
+__device__ __forceinline__ void gdn_scan_s128_body(int h_k, int h_v, int pair_mode, int n_tok,
+                                                   const T* q, const T* k, const T* v,
+                                                   const float* gate, const float* beta,
+                                                   float* state, T* o) {
+    const int S = 128;
+    int head = blockIdx.x;
+    int lane = threadIdx.x;
+    int cx = lane % 4;
+    int rg = lane / 4;
+    int qh = (pair_mode == 0) ? (head / (h_v / h_k)) : (head % h_k);
+    int col = blockIdx.y * 16 + cx * 4;
+    int c4 = col / 4;
+    int r0 = rg * 8;
+    int row = qh * S + r0;                /* q/k 内的行偏移 */
+    int cls = head * S + col;             /* v/o 内的列偏移 */
+    float4* sp = (float4*)(state + head * S);
+    int rstride = h_v * (S / 4);
+
+    float4 s[8];
+#pragma unroll
+    for (int r = 0; r < 8; r++) s[r] = sp[(r0 + r) * rstride + c4];
+
+    float kk[8], qq[8], vb[4];
+#pragma unroll
+    for (int r = 0; r < 8; r++) { kk[r] = ace_to_f32(k[row + r]); qq[r] = ace_to_f32(q[row + r]); }
+#pragma unroll
+    for (int c = 0; c < 4; c++) vb[c] = ace_to_f32(v[cls + c]);
+
+    for (int t = 0; t < n_tok; t++) {
+        float g = expf(gate[(size_t)t * h_v + head]);
+        float b = beta[(size_t)t * h_v + head];
+        /* 预取下一个 token 的 k/q/v，把它们的访存延迟藏进本 token 的计算。 */
+        float nk[8], nq[8], nv[4];
+        if (t + 1 < n_tok) {
+            const T* kn = k + (size_t)(t + 1) * h_k * S;
+            const T* qn = q + (size_t)(t + 1) * h_k * S;
+            const T* vn = v + (size_t)(t + 1) * h_v * S;
+#pragma unroll
+            for (int r = 0; r < 8; r++) {
+                nk[r] = ace_to_f32(kn[row + r]);
+                nq[r] = ace_to_f32(qn[row + r]);
+            }
+#pragma unroll
+            for (int c = 0; c < 4; c++) nv[c] = ace_to_f32(vn[cls + c]);
+        }
+
+        float sk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int r = 0; r < 8; r++) {
+            float w = g * kk[r];
+            sk[0] += s[r].x * w;
+            sk[1] += s[r].y * w;
+            sk[2] += s[r].z * w;
+            sk[3] += s[r].w * w;
+        }
+#pragma unroll
+        for (int off = 32; off >= 4; off >>= 1) {
+            sk[0] += __shfl_xor(sk[0], off);
+            sk[1] += __shfl_xor(sk[1], off);
+            sk[2] += __shfl_xor(sk[2], off);
+            sk[3] += __shfl_xor(sk[3], off);
+        }
+        float d[4];
+#pragma unroll
+        for (int c = 0; c < 4; c++) d[c] = (vb[c] - sk[c]) * b;
+
+        float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int r = 0; r < 8; r++) {
+            s[r].x = s[r].x * g + kk[r] * d[0];
+            s[r].y = s[r].y * g + kk[r] * d[1];
+            s[r].z = s[r].z * g + kk[r] * d[2];
+            s[r].w = s[r].w * g + kk[r] * d[3];
+            ov[0] += s[r].x * qq[r];
+            ov[1] += s[r].y * qq[r];
+            ov[2] += s[r].z * qq[r];
+            ov[3] += s[r].w * qq[r];
+        }
+#pragma unroll
+        for (int off = 32; off >= 4; off >>= 1) {
+            ov[0] += __shfl_xor(ov[0], off);
+            ov[1] += __shfl_xor(ov[1], off);
+            ov[2] += __shfl_xor(ov[2], off);
+            ov[3] += __shfl_xor(ov[3], off);
+        }
+        if (rg == 0) {
+            float rs = rsqrtf((float)S);
+            T* ot = o + (size_t)t * h_v * S + cls;
+#pragma unroll
+            for (int c = 0; c < 4; c++) ace_store_f32(&ot[c], ov[c] * rs);
+        }
+#pragma unroll
+        for (int r = 0; r < 8; r++) { kk[r] = nk[r]; qq[r] = nq[r]; }
+#pragma unroll
+        for (int c = 0; c < 4; c++) vb[c] = nv[c];
+    }
+
+#pragma unroll
+    for (int r = 0; r < 8; r++) sp[(r0 + r) * rstride + c4] = s[r];
 }
 
 /* ---------------------------------------------------------------------------
@@ -245,28 +360,64 @@ builtin_gdn_step_bf16(int S, int h_k, int h_v, int pair_mode,
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gdn_step_s128_f32(int S, int h_k, int h_v, int pair_mode,
-                          const float* q, const float* k, const float* v,
-                          const float* gate, const float* beta,
-                          float* state, float* o) {
+                          const float* __restrict__ q, const float* __restrict__ k,
+                          const float* __restrict__ v,
+                          const float* __restrict__ gate, const float* __restrict__ beta,
+                          float* __restrict__ state, float* __restrict__ o) {
     (void)S;
     gdn_step_s128_body<float>(h_k, h_v, pair_mode, q, k, v, gate, beta, state, o);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gdn_step_s128_f16(int S, int h_k, int h_v, int pair_mode,
-                          const __half* q, const __half* k, const __half* v,
-                          const float* gate, const float* beta,
-                          float* state, __half* o) {
+                          const __half* __restrict__ q, const __half* __restrict__ k,
+                          const __half* __restrict__ v,
+                          const float* __restrict__ gate, const float* __restrict__ beta,
+                          float* __restrict__ state, __half* __restrict__ o) {
     (void)S;
     gdn_step_s128_body<__half>(h_k, h_v, pair_mode, q, k, v, gate, beta, state, o);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gdn_step_s128_bf16(int S, int h_k, int h_v, int pair_mode,
-                           const __hip_bfloat16* q, const __hip_bfloat16* k,
-                           const __hip_bfloat16* v,
-                           const float* gate, const float* beta,
-                           float* state, __hip_bfloat16* o) {
+                           const __hip_bfloat16* __restrict__ q,
+                           const __hip_bfloat16* __restrict__ k,
+                           const __hip_bfloat16* __restrict__ v,
+                           const float* __restrict__ gate, const float* __restrict__ beta,
+                           float* __restrict__ state, __hip_bfloat16* __restrict__ o) {
     (void)S;
     gdn_step_s128_body<__hip_bfloat16>(h_k, h_v, pair_mode, q, k, v, gate, beta, state, o);
+}
+
+/* ---------------- S == 128 多 token 扫描入口（block=64，grid=(h_v,8)） ---------------- */
+
+extern "C" __global__ void __launch_bounds__(64)
+builtin_gdn_scan_s128_f32(int S, int h_k, int h_v, int pair_mode, int T,
+                          const float* __restrict__ q, const float* __restrict__ k,
+                          const float* __restrict__ v,
+                          const float* __restrict__ gate, const float* __restrict__ beta,
+                          float* __restrict__ state, float* __restrict__ o) {
+    (void)S;
+    gdn_scan_s128_body<float>(h_k, h_v, pair_mode, T, q, k, v, gate, beta, state, o);
+}
+
+extern "C" __global__ void __launch_bounds__(64)
+builtin_gdn_scan_s128_f16(int S, int h_k, int h_v, int pair_mode, int T,
+                          const __half* __restrict__ q, const __half* __restrict__ k,
+                          const __half* __restrict__ v,
+                          const float* __restrict__ gate, const float* __restrict__ beta,
+                          float* __restrict__ state, __half* __restrict__ o) {
+    (void)S;
+    gdn_scan_s128_body<__half>(h_k, h_v, pair_mode, T, q, k, v, gate, beta, state, o);
+}
+
+extern "C" __global__ void __launch_bounds__(64)
+builtin_gdn_scan_s128_bf16(int S, int h_k, int h_v, int pair_mode, int T,
+                           const __hip_bfloat16* __restrict__ q,
+                           const __hip_bfloat16* __restrict__ k,
+                           const __hip_bfloat16* __restrict__ v,
+                           const float* __restrict__ gate, const float* __restrict__ beta,
+                           float* __restrict__ state, __hip_bfloat16* __restrict__ o) {
+    (void)S;
+    gdn_scan_s128_body<__hip_bfloat16>(h_k, h_v, pair_mode, T, q, k, v, gate, beta, state, o);
 }

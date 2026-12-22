@@ -156,6 +156,10 @@ ace_error_t vk_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                        const ace_launch_config_t* cfg,
                                        void** args, int* sizes, int nargs,
                                        void* stream);
+ace_error_t vk_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
+                                       const ace_launch_config_t* cfg,
+                                       void** args, int* sizes, int nargs,
+                                       void* stream);
 ace_error_t vk_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                    const ace_launch_config_t* cfg,
                                    void** args, int* sizes, int nargs,

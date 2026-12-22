@@ -42,6 +42,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     hip_ops_init();
     /* 后端内置高性能内核：wave64 特化的 GDN step，用户侧 ACE_INVOKE 不变。 */
     ace_builtin_register("HIP", "builtin_gdn_step", hip_builtin_gdn_step_launch);
+    ace_builtin_register("HIP", "builtin_gdn_scan", hip_builtin_gdn_scan_launch);
     ace_builtin_register("HIP", "builtin_gemv", hip_builtin_gemv_launch);
     ace_builtin_register("HIP", "builtin_gemv_batch", hip_builtin_gemv_batch_launch);
     ace_builtin_register("HIP", "builtin_attention", hip_builtin_attention_launch);

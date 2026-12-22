@@ -47,28 +47,9 @@ static void cpu_gdn_store_elem(void* base, size_t idx, ace_dtype_t dtype, float 
     }
 }
 
-static ace_error_t cpu_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
-                                               const ace_launch_config_t* cfg,
-                                               void** args, int* sizes, int nargs,
-                                               void* stream) {
-    (void)dev;
-    (void)cfg;
-    (void)stream;
-    (void)sizes;
-    if (!args || nargs != 11) return ACE_ERROR_INVALID;
-    int S = *(const int*)args[0];
-    int h_k = *(const int*)args[1];
-    int h_v = *(const int*)args[2];
-    int pair_mode = *(const int*)args[3];
-    const void* q = args[4];
-    const void* k = args[5];
-    const void* v = args[6];
-    const float* gate = (const float*)args[7];
-    const float* beta = (const float*)args[8];
-    float* state = (float*)args[9];
-    void* o = args[10];
-    if (S <= 0 || h_k <= 0 || h_v <= 0) return ACE_ERROR_INVALID;
-
+static void cpu_gdn_step_one(ace_dtype_t dtype, int S, int h_k, int h_v, int pair_mode,
+                             const void* q, const void* k, const void* v,
+                             const float* gate, const float* beta, float* state, void* o) {
     /* 每列独立：decay 先于 rank-1 更新，从更新后的 state 读出 o。 */
     for (int head = 0; head < h_v; head++) {
         int qh = (pair_mode == 0) ? (head / (h_v / h_k)) : (head % h_k);
@@ -92,6 +73,68 @@ static ace_error_t cpu_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
             cpu_gdn_store_elem(o, (size_t)head * S + col, dtype,
                                ov * (1.0f / sqrtf((float)S)));
         }
+    }
+}
+
+static ace_error_t cpu_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
+                                               const ace_launch_config_t* cfg,
+                                               void** args, int* sizes, int nargs,
+                                               void* stream) {
+    (void)dev;
+    (void)cfg;
+    (void)stream;
+    (void)sizes;
+    if (!args || nargs != 11) return ACE_ERROR_INVALID;
+    int S = *(const int*)args[0];
+    int h_k = *(const int*)args[1];
+    int h_v = *(const int*)args[2];
+    int pair_mode = *(const int*)args[3];
+    const void* q = args[4];
+    const void* k = args[5];
+    const void* v = args[6];
+    const float* gate = (const float*)args[7];
+    const float* beta = (const float*)args[8];
+    float* state = (float*)args[9];
+    void* o = args[10];
+    if (S <= 0 || h_k <= 0 || h_v <= 0) return ACE_ERROR_INVALID;
+
+    cpu_gdn_step_one(dtype, S, h_k, h_v, pair_mode, q, k, v, gate, beta, state, o);
+    return ACE_OK;
+}
+
+/* 内置 GDN 多 token 扫描：逐 token 顺序推进，与单步调用完全等价。 */
+static ace_error_t cpu_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
+                                               const ace_launch_config_t* cfg,
+                                               void** args, int* sizes, int nargs,
+                                               void* stream) {
+    (void)dev;
+    (void)cfg;
+    (void)stream;
+    (void)sizes;
+    if (!args || nargs != 12) return ACE_ERROR_INVALID;
+    int S = *(const int*)args[0];
+    int h_k = *(const int*)args[1];
+    int h_v = *(const int*)args[2];
+    int pair_mode = *(const int*)args[3];
+    int T = *(const int*)args[4];
+    if (S <= 0 || h_k <= 0 || h_v <= 0 || T <= 0) return ACE_ERROR_INVALID;
+
+    const unsigned char* q = (const unsigned char*)args[5];
+    const unsigned char* k = (const unsigned char*)args[6];
+    const unsigned char* v = (const unsigned char*)args[7];
+    const float* gate = (const float*)args[8];
+    const float* beta = (const float*)args[9];
+    float* state = (float*)args[10];
+    unsigned char* o = (unsigned char*)args[11];
+    size_t es = ace_dtype_size(dtype);
+    if (es == 0) return ACE_ERROR_INVALID;
+
+    for (int t = 0; t < T; t++) {
+        cpu_gdn_step_one(dtype, S, h_k, h_v, pair_mode,
+                         q + (size_t)t * h_k * S * es, k + (size_t)t * h_k * S * es,
+                         v + (size_t)t * h_v * S * es,
+                         gate + (size_t)t * h_v, beta + (size_t)t * h_v,
+                         state, o + (size_t)t * h_v * S * es);
     }
     return ACE_OK;
 }
@@ -767,6 +810,7 @@ static ace_error_t cpu_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
 
 void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gdn_step", cpu_builtin_gdn_step_launch);
+    ace_builtin_register("CPU", "builtin_gdn_scan", cpu_builtin_gdn_scan_launch);
     ace_builtin_register("CPU", "builtin_gemv", cpu_builtin_gemv_launch);
     ace_builtin_register("CPU", "builtin_gemv_batch", cpu_builtin_gemv_batch_launch);
     ace_builtin_register("CPU", "builtin_attention", cpu_builtin_attention_launch);

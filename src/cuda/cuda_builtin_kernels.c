@@ -209,6 +209,43 @@ ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
 }
 
 /* ----------------------------------------------------------------------------
+ * 内置 GDN 多 token 扫描（builtin_gdn_scan）
+ *
+ * 语义等价于按 token 顺序调用 builtin_gdn_step T 次：
+ *   q/k 形状 (T,h_k,S)，v/o 形状 (T,h_v,S)，gate/beta 形状 (T,h_v)，
+ *   state 形状 (S,h_v,S) 跨 token 共享。
+ * CUDA 当前以通用源码落地（每 token 仍读写 state），与 HIP 的
+ * S==128 分块内核语义一致；专用分块内核等有 NVIDIA 卡时再补。
+ * args 布局：S,h_k,h_v,pair_mode,T,q,k,v,gate,beta,state,o
+ * -------------------------------------------------------------------------- */
+ace_error_t cuda_builtin_gdn_scan_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs,
+                                         void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 12 || !args || !sizes) return ACE_ERROR_INVALID;
+
+    int S = *(const int*)args[0];
+    int h_v = *(const int*)args[2];
+    int T = *(const int*)args[4];
+    if (S <= 0 || h_v <= 0 || T <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1002;                 /* 后端内置源码固定缓存键 */
+    def.name = "builtin_gdn_scan";
+    def.src = ACE_BUILTIN_GDN_SCAN_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)h_v * (size_t)S, 256);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
  * 内置量化 GEMV（builtin_gemv / builtin_gemv_batch）
  *
  * 首选路径：构建期 nvcc 静态编译的 fatbin（与 GDN 相同的嵌入方式），
