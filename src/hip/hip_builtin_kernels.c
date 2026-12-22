@@ -8,6 +8,7 @@
  * ACE_INVOKE / inline 封装，不区分设备。
  */
 #include "hip_backend.h"
+#include "../builtin_rtc_src.h"
 
 #include <string.h>
 
@@ -215,18 +216,7 @@ attn_legacy:;
  * 每个 wave 处理 4 行输出（batch 2 行），8 元素分块共享 x，shuffle 归约。
  * ---------------------------------------------------------------------------- */
 
-static const char* HIP_BUILTIN_GEMV_SRC =
-    "void builtin_gemv(T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt) {\n"
-    "    ACE_SHARED(float, work, 256);\n"
-    "    if (fmt == 10) { k_gemv_q8(x, w, sc, y, N, K, work); }\n"
-    "    else { k_gemv_quant(x, w, fmt, y, N, K, work); }\n"
-    "}\n";
 
-static const char* HIP_BUILTIN_GEMV_BATCH_SRC =
-    "void builtin_gemv_batch(T* x, unsigned int* w, T* y, int N, int K, int M, int fmt) {\n"
-    "    ACE_SHARED(float, work, 256);\n"
-    "    k_gemv_quant_batch(x, w, fmt, y, N, K, M, work);\n"
-    "}\n";
 
 #ifdef ACE_HIP_STATIC_BUILTIN
 #include "hip_builtin_gemv_hsaco.h"
@@ -347,7 +337,7 @@ ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -1002;
     def.name = "builtin_gemv";
-    def.src = HIP_BUILTIN_GEMV_SRC;
+    def.src = ACE_BUILTIN_GEMV_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
@@ -388,7 +378,7 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -1003;
     def.name = "builtin_gemv_batch";
-    def.src = HIP_BUILTIN_GEMV_BATCH_SRC;
+    def.src = ACE_BUILTIN_GEMV_BATCH_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
@@ -410,52 +400,6 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
  *    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc, T* O)
  * ---------------------------------------------------------------------------- */
 
-/* v1.16.0：acc 上界 256（原来只有 128），D=256（Qwen4 head_dim=256）
- * 时不再写穿私有栈；D<=128 的行为与之前一致。 */
-static const char* HIP_BUILTIN_ATTENTION_SRC =
-    "void builtin_attention(int M, int N, int H, int Hkv, int D, \n"
-    "                       float scale, int causal, int winsz, \n"
-    "                       T* Q, signed char* Kq, signed char* Vq, \n"
-    "                       float* Ksc, float* Vsc, T* O) { \n"
-    "    int idx = GID; \n"
-    "    if (idx >= M * H) return; \n"
-    "    int m = idx / H; \n"
-    "    int h = idx - m * H; \n"
-    "    int gq = H / Hkv; \n"
-    "    int hk = h / gq; \n"
-    "    float acc[256]; \n"
-    "    float mx = -1e30f; \n"
-    "    float den = 0.0f; \n"
-    "    for (int d = 0; d < 256; d++) acc[d] = 0.0f; \n"
-    "    int qbase = idx * D; \n"
-    "    int cur = N - M + m; \n"
-    "    int lo = 0; \n"
-    "    int hi = N; \n"
-    "    if (causal != 0 && hi > cur + 1) hi = cur + 1; \n"
-    "    if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; } \n"
-    "    if (lo < 0) lo = 0; \n"
-    "    for (int n = lo; n < hi; n++) { \n"
-    "        int kvbase = (n * Hkv + hk) * D; \n"
-    "        float ks = Ksc[n * Hkv + hk]; \n"
-    "        float vs = Vsc[n * Hkv + hk]; \n"
-    "        float score = 0.0f; \n"
-    "        for (int d = 0; d < D; d++) \n"
-    "            score += k_to_float(Q[qbase + d]) * (float)Kq[kvbase + d] * ks; \n"
-    "        score = score * scale; \n"
-    "        float nmx = kmax(score, mx); \n"
-    "        float alpha = kexp(mx - nmx); \n"
-    "        float p = kexp(score - nmx); \n"
-    "        for (int d = 0; d < D; d++) { \n"
-    "            float v = (float)Vq[kvbase + d] * vs; \n"
-    "            acc[d] = acc[d] * alpha + p * v; \n"
-    "        } \n"
-    "        den = den * alpha + p; \n"
-    "        mx = nmx; \n"
-    "    } \n"
-    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n"
-    "    for (int d = 0; d < D; d++) \n"
-    "        O[qbase + d] = k_from_float(acc[d] * inv); \n"
-    "} \n";
 
 #ifdef ACE_HIP_STATIC_BUILTIN
 #include "hip_builtin_attention_hsaco.h"
@@ -1031,7 +975,7 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -1004;
     def.name = "builtin_attention";
-    def.src = HIP_BUILTIN_ATTENTION_SRC;
+    def.src = ACE_BUILTIN_ATTENTION_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
@@ -1047,37 +991,6 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
  * 源码为一工作项一 token 的串行实现。
  * ---------------------------------------------------------------------------- */
 
-static const char* HIP_BUILTIN_TOPK_SOFTMAX_SRC =
-    "void builtin_topk_softmax(int nt, int ne, int nk, int normalize, \n"
-    "                          float* logits, int* idx, float* weights) { \n"
-    "    int t = GID; \n"
-    "    if (t >= nt) return; \n"
-    "    int base = t * ne; \n"
-    "    float mx = -1e30f; \n"
-    "    for (int e = 0; e < ne; e++) { float v = logits[base + e]; if (v > mx) mx = v; } \n"
-    "    float den = 0.0f; \n"
-    "    for (int e = 0; e < ne; e++) den += kexp(logits[base + e] - mx); \n"
-    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n"
-    "    float prev_v = 1e30f; int prev_e = -1; \n"
-    "    float wsum = 0.0f; \n"
-    "    for (int k = 0; k < nk; k++) { \n"
-    "        float bv = -1e30f; int be = 0; \n"
-    "        for (int e = 0; e < ne; e++) { \n"
-    "            float v = logits[base + e]; \n"
-    "            if (!(v < prev_v || (v == prev_v && e > prev_e))) continue; \n"
-    "            if (v > bv) { bv = v; be = e; } \n"
-    "        } \n"
-    "        idx[t * nk + k] = be; \n"
-    "        float w = kexp(bv - mx) * inv; \n"
-    "        weights[t * nk + k] = w; \n"
-    "        wsum += w; \n"
-    "        prev_v = bv; prev_e = be; \n"
-    "    } \n"
-    "    if (normalize != 0 && wsum > 0.0f) { \n"
-    "        float wi = 1.0f / wsum; \n"
-    "        for (int k = 0; k < nk; k++) weights[t * nk + k] *= wi; \n"
-    "    } \n"
-    "} \n";
 
 static const char* HIP_BUILTIN_MOE_GEMM_SRC =
     "void builtin_moe_gemm(int E, int N, int K, int TM, int cap, int fmt, int afmt, \n"
@@ -1291,7 +1204,7 @@ ace_error_t hip_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -1005;
     def.name = "builtin_topk_softmax";
-    def.src = HIP_BUILTIN_TOPK_SOFTMAX_SRC;
+    def.src = ACE_BUILTIN_TOPK_SOFTMAX_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
@@ -1347,22 +1260,6 @@ static const char* HIP_BUILTIN_MOE_GATHER_SRC =
     "    for (int d = 0; d < D; d++) sorted_x[slot * D + d] = x[t * D + d]; \n"
     "} \n";
 
-static const char* HIP_BUILTIN_MOE_COMBINE_SRC =
-    "void builtin_moe_combine(int Tn, int K, int D, T* sorted_y, int* slot_map, \n"
-    "                         float* weights, T* out) { \n"
-    "    int idx = GID; \n"
-    "    int total = Tn * D; \n"
-    "    if (idx >= total) return; \n"
-    "    int t = idx / D; \n"
-    "    int d = idx - t * D; \n"
-    "    float acc = 0.0f; \n"
-    "    for (int k = 0; k < K; k++) { \n"
-    "        int pos = t * K + k; \n"
-    "        int slot = slot_map[pos]; \n"
-    "        acc += weights[pos] * k_to_float(sorted_y[slot * D + d]); \n"
-    "    } \n"
-    "    out[idx] = k_from_float(acc); \n"
-    "} \n";
 
 static const char* HIP_BUILTIN_GEMM_SRC =
     "void builtin_gemm(int M, int N, int K, int fmt, int afmt, \n"
@@ -1522,7 +1419,7 @@ ace_error_t hip_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -1009;
     def.name = "builtin_moe_combine";
-    def.src = HIP_BUILTIN_MOE_COMBINE_SRC;
+    def.src = ACE_BUILTIN_MOE_COMBINE_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
     ace_launch_config_t c = ace_launch_1d((size_t)T * (size_t)D, 64);

@@ -7,87 +7,13 @@
  * 切换为无屏障串行变体）；S>128 走一线程一列的通用路径，任意形状都有实现。
  */
 #include "vulkan_backend.h"
+#include "../builtin_rtc_src.h"
 
 #include <string.h>
 
 #ifdef VULKAN_AVAILABLE
 
-static const char* VK_BUILTIN_GDN_STEP_ROWGROUP_SRC =
-    "void builtin_gdn_step(int S, int h_k, int h_v, int pair_mode, \n"
-    "                      T* q, T* k, T* v, \n"
-    "                      float* gate, float* beta, \n"
-    "                      float* state, T* o) { \n"
-    "    ACE_SHARED(float, work, 256); \n"
-    "    int head = BID_X; \n"
-    "    int col = BID_Y * 32 + LID_X; \n"
-    "    int rg = LID_Y; \n"
-    "    int qh = (pair_mode == 0) ? (head / (h_v / h_k)) : (head % h_k); \n"
-    "    int rpg = (S + 7) / 8; \n"
-    "    float s[16]; \n"
-    "    for (int r = 0; r < 16; r++) { \n"
-    "        int i = rg * rpg + r; \n"
-    "        s[r] = (r < rpg && col < S && i < S) \n"
-    "            ? state[((i * h_v) + head) * S + col] : 0.0f; \n"
-    "    } \n"
-    "    float g = kexp(gate[head]); \n"
-    "    float b = beta[head]; \n"
-    "    float sk = 0.0f; \n"
-    "    for (int r = 0; r < rpg; r++) { \n"
-    "        int i = rg * rpg + r; \n"
-    "        if (col < S && i < S) \n"
-    "            sk += (s[r] * g) * k_to_float(k[qh * S + i]); \n"
-    "    } \n"
-    "    work[rg * 32 + LID_X] = sk; \n"
-    "    BARRIER(); \n"
-    "    float tot = 0.0f; \n"
-    "    for (int grp = 0; grp < 8; grp++) tot += work[grp * 32 + LID_X]; \n"
-    "    float d = (col < S) ? (k_to_float(v[head * S + col]) - tot) * b : 0.0f; \n"
-    "    float ov = 0.0f; \n"
-    "    for (int r = 0; r < rpg; r++) { \n"
-    "        int i = rg * rpg + r; \n"
-    "        if (col < S && i < S) { \n"
-    "            float kk = k_to_float(k[qh * S + i]); \n"
-    "            float si = s[r] * g + kk * d; \n"
-    "            state[((i * h_v) + head) * S + col] = si; \n"
-    "            ov += si * k_to_float(q[qh * S + i]); \n"
-    "        } \n"
-    "    } \n"
-    "    work[rg * 32 + LID_X] = ov; \n"
-    "    BARRIER(); \n"
-    "    if (rg == 0 && col < S) { \n"
-    "        float tot_o = 0.0f; \n"
-    "        for (int grp = 0; grp < 8; grp++) tot_o += work[grp * 32 + LID_X]; \n"
-    "        o[head * S + col] = k_from_float(tot_o * krsqrt((float)S)); \n"
-    "    } \n"
-    "} \n";
 
-static const char* VK_BUILTIN_GDN_STEP_SERIAL_SRC =
-    "void builtin_gdn_step(int S, int h_k, int h_v, int pair_mode, \n"
-    "                      T* q, T* k, T* v, \n"
-    "                      float* gate, float* beta, \n"
-    "                      float* state, T* o) { \n"
-    "    int idx = GID; \n"
-    "    int cols = h_v * S; \n"
-    "    if (idx >= cols) return; \n"
-    "    int h = idx / S; \n"
-    "    int j = idx - h * S; \n"
-    "    int qh = (pair_mode == 0) ? (h / (h_v / h_k)) : (h % h_k); \n"
-    "    float g = kexp(gate[h]); \n"
-    "    float b = beta[h]; \n"
-    "    float sk = 0.0f; \n"
-    "    for (int i = 0; i < S; i++) \n"
-    "        sk += (state[((i * h_v) + h) * S + j] * g) * k_to_float(k[qh * S + i]); \n"
-    "    float d = (k_to_float(v[h * S + j]) - sk) * b; \n"
-    "    float ov = 0.0f; \n"
-    "    for (int i = 0; i < S; i++) { \n"
-    "        float kk = k_to_float(k[qh * S + i]); \n"
-    "        int off = ((i * h_v) + h) * S + j; \n"
-    "        float si = state[off] * g + kk * d; \n"
-    "        state[off] = si; \n"
-    "        ov += si * k_to_float(q[qh * S + i]); \n"
-    "    } \n"
-    "    o[h * S + j] = k_from_float(ov * krsqrt((float)S)); \n"
-    "} \n";
 
 /* 提交封装：Vulkan 内置路径为同步提交；若传入流，先等待流上先前工作完成
  * （保证与流内先前操作顺序一致；无异步重叠，语义正确）。 */
@@ -126,7 +52,7 @@ ace_error_t vk_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = fast ? -3001 : -3002;
     def.name = "builtin_gdn_step";
-    def.src = fast ? VK_BUILTIN_GDN_STEP_ROWGROUP_SRC : VK_BUILTIN_GDN_STEP_SERIAL_SRC;
+    def.src = fast ? ACE_BUILTIN_GDN_STEP_ROWGROUP_SRC : ACE_BUILTIN_GDN_STEP_SERIAL_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
@@ -152,18 +78,7 @@ ace_error_t vk_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
  *   builtin_gemv_batch(T* x, unsigned int* w, T* y, int N, int K, int M, int fmt)
  * ---------------------------------------------------------------------------- */
 
-static const char* VK_BUILTIN_GEMV_SRC =
-    "void builtin_gemv(T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt) {\n"
-    "    ACE_SHARED(float, work, 256);\n"
-    "    if (fmt == 10) { k_gemv_q8(x, w, sc, y, N, K, work); }\n"
-    "    else { k_gemv_quant(x, w, fmt, y, N, K, work); }\n"
-    "}\n";
 
-static const char* VK_BUILTIN_GEMV_BATCH_SRC =
-    "void builtin_gemv_batch(T* x, unsigned int* w, T* y, int N, int K, int M, int fmt) {\n"
-    "    ACE_SHARED(float, work, 256);\n"
-    "    k_gemv_quant_batch(x, w, fmt, y, N, K, M, work);\n"
-    "}\n";
 
 ace_error_t vk_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                    const ace_launch_config_t* cfg,
@@ -180,7 +95,7 @@ ace_error_t vk_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -3003;
     def.name = "builtin_gemv";
-    def.src = VK_BUILTIN_GEMV_SRC;
+    def.src = ACE_BUILTIN_GEMV_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
@@ -214,7 +129,7 @@ ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -3004;
     def.name = "builtin_gemv_batch";
-    def.src = VK_BUILTIN_GEMV_BATCH_SRC;
+    def.src = ACE_BUILTIN_GEMV_BATCH_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
@@ -235,52 +150,6 @@ ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
  *    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc, T* O)
  * ---------------------------------------------------------------------------- */
 
-/* v1.16.0：acc 上界 256（原来只有 128），D=256（Qwen4 head_dim=256）
- * 时不再写穿私有栈；D<=128 的行为与之前一致。 */
-static const char* VK_BUILTIN_ATTENTION_SRC =
-    "void builtin_attention(int M, int N, int H, int Hkv, int D, \n"
-    "                       float scale, int causal, int winsz, \n"
-    "                       T* Q, signed char* Kq, signed char* Vq, \n"
-    "                       float* Ksc, float* Vsc, T* O) { \n"
-    "    int idx = GID; \n"
-    "    if (idx >= M * H) return; \n"
-    "    int m = idx / H; \n"
-    "    int h = idx - m * H; \n"
-    "    int gq = H / Hkv; \n"
-    "    int hk = h / gq; \n"
-    "    float acc[256]; \n"
-    "    float mx = -1e30f; \n"
-    "    float den = 0.0f; \n"
-    "    for (int d = 0; d < 256; d++) acc[d] = 0.0f; \n"
-    "    int qbase = idx * D; \n"
-    "    int cur = N - M + m; \n"
-    "    int lo = 0; \n"
-    "    int hi = N; \n"
-    "    if (causal != 0 && hi > cur + 1) hi = cur + 1; \n"
-    "    if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; } \n"
-    "    if (lo < 0) lo = 0; \n"
-    "    for (int n = lo; n < hi; n++) { \n"
-    "        int kvbase = (n * Hkv + hk) * D; \n"
-    "        float ks = Ksc[n * Hkv + hk]; \n"
-    "        float vs = Vsc[n * Hkv + hk]; \n"
-    "        float score = 0.0f; \n"
-    "        for (int d = 0; d < D; d++) \n"
-    "            score += k_to_float(Q[qbase + d]) * (float)Kq[kvbase + d] * ks; \n"
-    "        score = score * scale; \n"
-    "        float nmx = kmax(score, mx); \n"
-    "        float alpha = kexp(mx - nmx); \n"
-    "        float p = kexp(score - nmx); \n"
-    "        for (int d = 0; d < D; d++) { \n"
-    "            float v = (float)Vq[kvbase + d] * vs; \n"
-    "            acc[d] = acc[d] * alpha + p * v; \n"
-    "        } \n"
-    "        den = den * alpha + p; \n"
-    "        mx = nmx; \n"
-    "    } \n"
-    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n"
-    "    for (int d = 0; d < D; d++) \n"
-    "        O[qbase + d] = k_from_float(acc[d] * inv); \n"
-    "} \n";
 
 ace_error_t vk_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
@@ -302,7 +171,7 @@ ace_error_t vk_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -3005;
     def.name = "builtin_attention";
-    def.src = VK_BUILTIN_ATTENTION_SRC;
+    def.src = ACE_BUILTIN_ATTENTION_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
@@ -319,37 +188,6 @@ ace_error_t vk_builtin_attention_launch(void* dev, ace_dtype_t dtype,
  *    float* logits, int* idx, float* weights)
  * ---------------------------------------------------------------------------- */
 
-static const char* VK_BUILTIN_TOPK_SOFTMAX_SRC =
-    "void builtin_topk_softmax(int nt, int ne, int nk, int normalize, \n"
-    "                          float* logits, int* idx, float* weights) { \n"
-    "    int t = GID; \n"
-    "    if (t >= nt) return; \n"
-    "    int base = t * ne; \n"
-    "    float mx = -1e30f; \n"
-    "    for (int e = 0; e < ne; e++) { float v = logits[base + e]; if (v > mx) mx = v; } \n"
-    "    float den = 0.0f; \n"
-    "    for (int e = 0; e < ne; e++) den += kexp(logits[base + e] - mx); \n"
-    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n"
-    "    float prev_v = 1e30f; int prev_e = -1; \n"
-    "    float wsum = 0.0f; \n"
-    "    for (int k = 0; k < nk; k++) { \n"
-    "        float bv = -1e30f; int be = 0; \n"
-    "        for (int e = 0; e < ne; e++) { \n"
-    "            float v = logits[base + e]; \n"
-    "            if (!(v < prev_v || (v == prev_v && e > prev_e))) continue; \n"
-    "            if (v > bv) { bv = v; be = e; } \n"
-    "        } \n"
-    "        idx[t * nk + k] = be; \n"
-    "        float w = kexp(bv - mx) * inv; \n"
-    "        weights[t * nk + k] = w; \n"
-    "        wsum += w; \n"
-    "        prev_v = bv; prev_e = be; \n"
-    "    } \n"
-    "    if (normalize != 0 && wsum > 0.0f) { \n"
-    "        float wi = 1.0f / wsum; \n"
-    "        for (int k = 0; k < nk; k++) weights[t * nk + k] *= wi; \n"
-    "    } \n"
-    "} \n";
 
 ace_error_t vk_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
                                            const ace_launch_config_t* cfg,
@@ -366,7 +204,7 @@ ace_error_t vk_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -3006;
     def.name = "builtin_topk_softmax";
-    def.src = VK_BUILTIN_TOPK_SOFTMAX_SRC;
+    def.src = ACE_BUILTIN_TOPK_SOFTMAX_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 
@@ -429,22 +267,6 @@ static const char* VK_BUILTIN_MOE_GATHER_SRC =
     "        sorted_x[slot * D + d] = k_from_float(k_to_float(x[t * D + d])); \n"
     "} \n";
 
-static const char* VK_BUILTIN_MOE_COMBINE_SRC =
-    "void builtin_moe_combine(int Tn, int K, int D, T* sorted_y, int* slot_map, \n"
-    "                         float* weights, T* out) { \n"
-    "    int idx = GID; \n"
-    "    int total = Tn * D; \n"
-    "    if (idx >= total) return; \n"
-    "    int t = idx / D; \n"
-    "    int d = idx - t * D; \n"
-    "    float acc = 0.0f; \n"
-    "    for (int k = 0; k < K; k++) { \n"
-    "        int pos = t * K + k; \n"
-    "        int slot = slot_map[pos]; \n"
-    "        acc += weights[pos] * k_to_float(sorted_y[slot * D + d]); \n"
-    "    } \n"
-    "    out[idx] = k_from_float(acc); \n"
-    "} \n";
 
 static const char* VK_BUILTIN_GEMM_SRC =
     "void builtin_gemm(int M, int N, int K, int fmt, int afmt, \n"
@@ -629,7 +451,7 @@ ace_error_t vk_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
     memset(&def, 0, sizeof(def));
     def.id = -3010;
     def.name = "builtin_moe_combine";
-    def.src = VK_BUILTIN_MOE_COMBINE_SRC;
+    def.src = ACE_BUILTIN_MOE_COMBINE_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
     ace_launch_config_t c = ace_launch_1d((size_t)T * (size_t)D, 64);
