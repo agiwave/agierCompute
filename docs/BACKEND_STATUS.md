@@ -382,7 +382,24 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.11.0 (最新)
+### v1.15.0 (最新)
+- ✅ **decode 注意力支持 D=256（Qwen4 QSA head_dim）**：第一代 GQA 合并路径
+  写死 D<=128，D=256 只能落回 split 路径——每个 (m,h) 各读一遍 KV，MI50
+  N=4096 Hkv=2 实测 0.329 ms（有效 KV 带宽 12.8 GB/s，而 KV 只有 4 MB）。
+  把每 lane 的 D 槽位数与 LDS tile 行宽提成模板参数，按 D<=128 / D<=256
+  各实例化一份；同时修掉 tile 搬运轮数写死 2 轮（D=256 时一个 tile 有
+  512 个 int4、blockDim=128 只搬一半）与 combine 启动 blockDim 没按 D 选
+  的旧问题。**0.329 → 0.115 ms**。
+- ✅ **decode 注意力第二代内核**（`ace_attention_gqa2_decode_body`，M=1 且
+  D == NC*waveSize）：tile 搬入时把 K/V 反量化成 fp32 并乘上量化缩放
+  （gq 个 q head 共用一份）、内循环无 per-token 分支、softmax 改成 tile 级
+  （一 tile 一次 max/exp/acc 缩放）、exp 走硬件 `v_exp_f32`、LDS 行宽错开
+  bank、去掉运行期整数除法。实测（MI50, `bin/bench_strata HIP`,
+  M=1 N=4096 H=16 Hkv=2）：**D=128 0.096 → 0.066 ms，D=256 0.115 → 0.078 ms**；
+  `bench_attention` window 形状 0.039 → 0.029 ms；prefill 不变。
+  回退开关 `ACE_ATTN_GQA2=0`。剩余空间见 `docs/QWEN4_ROOFLINE_2026-12.md` §3.5。
+
+### v1.11.0
 - ✅ **decode 注意力 GQA 合并（HIP）**：`builtin_attention` 在 M*H 很小
   （decode）时新增快路径——一个 block =（KV head, KV 分片），block 内一个
   wave 负责一个 (m, h)，同一个 KV head 组的 gq 个 q head 共享 LDS 里的同一份

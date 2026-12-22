@@ -169,10 +169,48 @@ KV 按 BK=32 分块进 LDS，P·V 直接在寄存器累加，P/V 往返与 split
 - 实测（MI50 gfx906，`bin/bench_attention HIP`，H=16 Hkv=4 D=128）：
   decode M=1 N=2048 **0.123 → 0.057 ms**（有效带宽 70 → 151 GB/s）；
   window M=1 N=4096 winsz=512 0.073 → 0.039 ms；prefill 不变。
-- 仍剩 ~10× 空间：gqa 主核 39.7 µs 里绝大部分是"每 token 6 次 shuffle 归约"
+- 仍剩空间：gqa 主核 39.7 µs 里绝大部分是"每 token 6 次 shuffle 归约"
   与每 token 的分支掩码（ISA 里 `s_and_saveexec`/`s_cbranch_execz` 占两成）。
-  下一步是换成"lane=token 做点积、lane=dim 做 P·V"的两段式（点积侧 1 条
-  half2 指令/token-head，无 shuffle 归约），预估主核 40 → 6 µs 量级。
+
+**v1.14.0 / v1.15.0：D=256 支持 + 第二代 decode 内核（已实施）**
+
+`bench_strata HIP`（Qwen4 q4_lite 形状：M=1 N=4096 H=16 Hkv=2，int8 KV）：
+
+| 形状 | v1.13 | v1.14（D=256 走 gqa） | v1.15（第二代） |
+|---|---|---|---|
+| decode D=128 | 0.096 ms | 0.096 ms | **0.066 ms** |
+| decode D=256 | 0.329 ms | 0.115 ms | **0.078 ms** |
+
+`bench_attention HIP`（H=16 Hkv=4 D=128）：window M=1 N=4096 winsz=512
+0.039 → **0.029 ms**；decode N=2048 0.057 → 0.057 ms（该形状 bdim=256，
+主核已不是瓶颈）；prefill 不变（0.290 ms / 7230 GFLOPS）。
+
+第一代的根因（rocprofv3 + 反汇编，D=256）：每个 token 约 156 条指令，
+真正做 MAC 的不到两成——8 次 `ds_read_i8` + 8 次 int8→float 转换（每个 q
+head 都重复付）、每 token 一次 6 步 shuffle 归约、每 token 一次在线 softmax
+更新、每 token 一组掩码分支，外加精确 `expf` 在 gfx906 上展开成 10 条指令。
+有效 KV 带宽只有 43 GB/s（KV 仅 4 MB）。
+
+第二代的四件事：
+
+1. tile 搬入时就把 K/V 反量化成 fp32 存进 LDS 并乘上 `Ksc*scale` / `Vsc`，
+   gq 个 q head 复用同一份反量化结果，转换与缩放每元素只付一次；
+2. 内循环按 TK 编译期展开且无 per-token 分支：尾部空槽搬入写 0、无效 token
+   的 score 置 -inf，`exp(-inf)=0` 自然把 p 归零；
+3. softmax 改成 tile 级（一个 tile 一次 max、一次 exp、一次 acc 缩放），
+   exp 走硬件 `v_exp_f32`，`alpha = __expf(mx-nmx)` 省掉 select；
+4. LDS 行宽 `DCAP+4` 让不同 token 的行错开 bank；tile 内下标用常量 `nq`
+   求商，去掉每次搬入都展开成倒数序列的运行期整数除法。
+
+TK（每 tile 的 token 数）实测最优：D=128 用 32、D=256 用 16（受 64 KB LDS
+上限约束）。分片数扫描（D=256）：NS=20/30/40/60 → 0.098/0.079/0.086/0.082 ms，
+NS=30 附近最优点；combine 随 NS 线性变贵（NS=30 约 11 µs），所以不宜盲目加块。
+
+剩余空间：4 MB KV 的内存下限约 6 µs，主核（D=256）当前 67 µs。瓶颈已从
+"并行度不够"变成"每 token 指令数"（LDS 8 次读 + 8 次 MAC + 6 步归约 + 2 次
+屏障）。下一步：K/V tile 改 fp16 + `v_dot2_f32_f16` 做 QK（每 token 少 4 条）、
+把归约从 6 步压到 4 步（每 lane 16 维、4 个 token 并行），以及 tile 双缓冲
+把全局读叠到计算上。
 
 ### 3.6 其它热点
 
