@@ -4,8 +4,9 @@
  *
  * 与 CUDA 版本共用 src/gemv_quant_device.h 的设备端模板实现：每 wave 处理
  * 4 行输出（batch 2 行），8 元素分块共享 x，wave 内 shuffle 归约（gfx906
- * wave64 自动多做一级 32 步归约）。构建期编译为多架构 hsaco 嵌入后端库，
- * 运行时不经过 HIPRTC。
+ * wave64 自动多做一级 32 步归约）。batch 路径 v1.12.0 起把激活按 512 元素
+ * 切片搬进 LDS（fp32），权重只从全局读一次，入口声明 16KB LDS 工作区。
+ * 构建期编译为多架构 hsaco 嵌入后端库，运行时不经过 HIPRTC。
  */
 #include "../gemv_quant_device.h"
 
@@ -27,20 +28,25 @@ builtin_gemv_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc, a
     ace_gemv_dispatch<ace_bf16_t>(x, w, sc, y, N, K, fmt);
 }
 
-extern "C" __global__ void __launch_bounds__(256)
+/* v1.12.0：batch 入口额外声明 LDS 激活切片工作区（8 行 × 512 元素 fp32 = 16KB），
+ * 由 dispatch 下传到 LDS 分块快路径；旧回退路径不使用。 */
+extern "C" __global__ void __launch_bounds__(256, 4)
 builtin_gemv_batch_f32(const float* x, const unsigned int* w, float* y,
                        int N, int K, int M, int fmt) {
-    ace_gemv_batch_dispatch<float>(x, w, y, N, K, M, fmt);
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_batch_dispatch<float>(x, w, y, N, K, M, fmt, xs);
 }
 
-extern "C" __global__ void __launch_bounds__(256)
+extern "C" __global__ void __launch_bounds__(256, 4)
 builtin_gemv_batch_f16(const __half* x, const unsigned int* w, __half* y,
                        int N, int K, int M, int fmt) {
-    ace_gemv_batch_dispatch<__half>(x, w, y, N, K, M, fmt);
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_batch_dispatch<__half>(x, w, y, N, K, M, fmt, xs);
 }
 
-extern "C" __global__ void __launch_bounds__(256)
+extern "C" __global__ void __launch_bounds__(256, 4)
 builtin_gemv_batch_bf16(const ace_bf16_t* x, const unsigned int* w, ace_bf16_t* y,
                         int N, int K, int M, int fmt) {
-    ace_gemv_batch_dispatch<ace_bf16_t>(x, w, y, N, K, M, fmt);
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_batch_dispatch<ace_bf16_t>(x, w, y, N, K, M, fmt, xs);
 }

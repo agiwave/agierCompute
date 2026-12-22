@@ -27,20 +27,25 @@ builtin_gemv_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc, a
     ace_gemv_dispatch<ace_bf16_t>(x, w, sc, y, N, K, fmt);
 }
 
+/* v1.12.0：batch 入口额外声明 LDS 激活切片工作区（8 行 × 512 元素 fp32 = 16KB），
+ * 由 dispatch 下传到 LDS 分块快路径；旧回退路径不使用。 */
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_batch_f32(const float* x, const unsigned int* w, float* y,
                        int N, int K, int M, int fmt) {
-    ace_gemv_batch_dispatch<float>(x, w, y, N, K, M, fmt);
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_batch_dispatch<float>(x, w, y, N, K, M, fmt, xs);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_batch_f16(const __half* x, const unsigned int* w, __half* y,
                        int N, int K, int M, int fmt) {
-    ace_gemv_batch_dispatch<__half>(x, w, y, N, K, M, fmt);
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_batch_dispatch<__half>(x, w, y, N, K, M, fmt, xs);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_batch_bf16(const ace_bf16_t* x, const unsigned int* w, ace_bf16_t* y,
                         int N, int K, int M, int fmt) {
-    ace_gemv_batch_dispatch<ace_bf16_t>(x, w, y, N, K, M, fmt);
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_batch_dispatch<ace_bf16_t>(x, w, y, N, K, M, fmt, xs);
 }

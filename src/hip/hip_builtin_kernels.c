@@ -281,7 +281,7 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
 
 static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fmt,
                                           int ws, void** args, int* sizes, int nargs,
-                                          void* stream) {
+                                          void* stream, int batch) {
     void* kargs[32];
     void* ptrs[32];
     for (int i = 0; i < nargs; i++) {
@@ -301,8 +301,14 @@ static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fm
         int rows_per_block = (256 / ws) * rq;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
         if (grid > 512) grid = 512;   /* 持久块：每 wave grid-stride 多行组 */
+    } else if (batch) {
+        /* v1.12.0：small-M batch（LDS 分块 + 4 行/wave，见 ACE_GEMV_BATCH_ROWS）
+         * 行组 grid-stride，持久 grid 上限 1024，避免大 N（head）时几万个块。 */
+        int rows_per_block = (256 / ws) * 2;
+        grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
+        if (grid > 1024) grid = 1024;
     } else {
-        int rows_per_block = (256 / ws) * 4;
+        int rows_per_block = (256 / ws) * 2;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
     }
     hipError_t r = hipModuleLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0,
@@ -334,7 +340,7 @@ ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 
 #ifdef ACE_HIP_STATIC_BUILTIN
     hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0);
-    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, args, sizes, nargs, stream);
+    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, args, sizes, nargs, stream, 0);
 #endif
 
     ace_kernel_def_t def;
@@ -375,7 +381,7 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
 
 #ifdef ACE_HIP_STATIC_BUILTIN
     hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 1);
-    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, args, sizes, nargs, stream);
+    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, args, sizes, nargs, stream, 1);
 #endif
 
     ace_kernel_def_t def;

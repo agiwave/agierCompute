@@ -814,6 +814,127 @@ __device__ __forceinline__ void ace_gemv_q8_body(const T* x, const unsigned int*
     }
 }
 
+/* ---- v1.12.0：small-M batch GEMV 的 LDS 分块快路径 ----
+ * 旧实现（ace_gemv_quant_batch_body）每个行组都从全局/L1 重读一遍 M 行激活：
+ * K=4096、M=7 时激活读取量约为权重字节的 12 倍，而 gfx906 的 L1 只有 16KB，
+ * 装不下 M×K 的激活，只能反复打 L2。MI50 实测 M=7 只有 33~48 GB/s
+ * （同形状单行 168 GB/s），rocprofv3 显示寄存器只有 2 waves/SIMD、
+ * 内存单元 31% 的周期在停等。
+ *
+ * 新实现把激活按 SLAB=512 元素切片搬进 LDS（fp32），权重仍从全局流式读取、
+ * 每个字节只读一次，激活的重复读取全部落在 LDS（gfx906 约 13 TB/s 量级）：
+ *   - 每个 wave 负责 R 行输出，MPAD 行激活的累加器跨整个 K 保留；
+ *   - block 内线程协作把 M×ns 个激活转成 fp32 写进 LDS（每次 8 元素向量化）；
+ *   - 每 8 元素块：解码 R 行权重（FMT::load8 + ext4，与单行路径同一段代码），
+ *     读 MPAD 行激活（float4 ×2 = 2 条 LDS.128），做 R×MPAD×8 次 FMA；
+ *   - 结束时 wave 内 shuffle 归约 R×MPAD 个部分和。
+ * 逐元素语义与单行/旧 batch 路径完全一致（同一 load8/ext4 与 A*q+C），只有
+ * 求和顺序不同。K%8!=0 或 M>8 时回退旧实现。
+ *
+ * xs 由 kernel 入口静态分配、按参数下传：fmt 分发里若各分支自行声明 __shared__
+ * 数组，LDS 会按实例数累加（3 MPAD × 5 fmt × 16KB），可能越过 64KB 上限。 */
+/* 每个 wave 负责的输出行数（host 的 grid 公式需与此一致：rows_per_block =
+ * (block/ws) * ACE_GEMV_BATCH_ROWS） */
+#define ACE_GEMV_BATCH_ROWS 2
+/* LDS 激活切片长度（元素）；一个 wave 在该切片内每 lane 处理
+ * ACE_GEMV_BATCH_SLAB / (8 * ws) 个 8 元素块 */
+#define ACE_GEMV_BATCH_SLAB 512
+
+template <typename T, typename FMT, int MPAD, int R>
+__device__ __forceinline__ void ace_gemv_quant_batch_lds_body(const T* x, const unsigned int* wq,
+                                                              T* y, int N, int K, int M,
+                                                              float* xs) {
+    const int SLAB = ACE_GEMV_BATCH_SLAB;
+    int ws = (int)warpSize;
+    int lid = (int)threadIdx.x;
+    int nthreads = (int)blockDim.x;
+    int lane = lid % ws;
+    int wid = lid / ws;
+    int nwarps = nthreads / ws;
+    int rows_per_block = nwarps * R;
+    int ntiles = (N + rows_per_block - 1) / rows_per_block;
+    for (int tile = (int)blockIdx.x; tile < ntiles; tile += (int)gridDim.x) {
+        /* 行号在整个 block 内按下标算出：块屏障要求所有 warp 走同样的路径，
+         * 因此超出 N 的 warp 收敛到 N-1 行冗余计算，只是不写回。 */
+        int rbase = tile * rows_per_block + wid * R;
+        if (rbase >= N) rbase = N - 1;
+        float acc[R][MPAD];
+        #pragma unroll
+        for (int r = 0; r < R; r++)
+            #pragma unroll
+            for (int m = 0; m < MPAD; m++) acc[r][m] = 0.0f;
+        for (int kb = 0; kb < K; kb += SLAB) {
+            int ns = (K - kb < SLAB) ? (K - kb) : SLAB;
+            __syncthreads();
+            int nvec = (M * ns) >> 3;
+            for (int i = lid; i < nvec; i += nthreads) {
+                int m = (i << 3) / ns;
+                int k = (i << 3) - m * ns;
+                float xv[8];
+                AceXLoader<T>::load(x + (size_t)m * K + kb + k, 0, xv);
+                float4* dst = (float4*)(xs + m * SLAB + k);
+                dst[0] = make_float4(xv[0], xv[1], xv[2], xv[3]);
+                dst[1] = make_float4(xv[4], xv[5], xv[6], xv[7]);
+            }
+            __syncthreads();
+            for (int c = lane; (c << 3) < ns; c += ws) {
+                int k0 = c << 3;
+                float wv[R][8];
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    int rr = (rbase + r < N) ? (rbase + r) : rbase;
+                    ace_gemv_row_weights<FMT>(wq, rr, N, K, kb + k0, wv[r]);
+                }
+                #pragma unroll
+                for (int m = 0; m < MPAD; m++) {
+                    /* m >= M 时读最后一行（合法地址），结果丢弃 */
+                    const float4* px = (const float4*)(xs + ((m < M) ? m : (M - 1)) * SLAB + k0);
+                    float4 a0 = px[0];
+                    float4 a1 = px[1];
+                    #pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        float d = a0.x * wv[r][0] + a0.y * wv[r][1] + a0.z * wv[r][2] +
+                                  a0.w * wv[r][3] + a1.x * wv[r][4] + a1.y * wv[r][5] +
+                                  a1.z * wv[r][6] + a1.w * wv[r][7];
+                        acc[r][m] += d;
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (rbase + r < N) {
+                #pragma unroll
+                for (int m = 0; m < MPAD; m++) {
+                    if (m < M) {
+                        float v = acc[r][m];
+                        for (int off = ws >> 1; off > 0; off >>= 1) v += ACE_SHDN(v, off);
+                        if (lane == 0) ace_store_f32(&y[(size_t)m * N + rbase + r], v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* MPAD 由 host 侧按 M 选定（2/4/8），R 固定 4 行/wave */
+template <typename T, typename FMT, int MPAD>
+__device__ __forceinline__ void ace_gemv_batch_lds_fmt(const T* x, const unsigned int* wq,
+                                                       T* y, int N, int K, int M, float* xs) {
+    ace_gemv_quant_batch_lds_body<T, FMT, MPAD, ACE_GEMV_BATCH_ROWS>(x, wq, y, N, K, M, xs);
+}
+template <typename T, int MPAD>
+__device__ __forceinline__ void ace_gemv_batch_lds(const T* x, const unsigned int* wq,
+                                                   T* y, int N, int K, int M, int fmt,
+                                                   float* xs) {
+    switch (fmt) {
+        case 11: ace_gemv_batch_lds_fmt<T, AceFmtQ4K, MPAD>(x, wq, y, N, K, M, xs); break;
+        case 14: ace_gemv_batch_lds_fmt<T, AceFmtQ5K, MPAD>(x, wq, y, N, K, M, xs); break;
+        case 15: ace_gemv_batch_lds_fmt<T, AceFmtQ6K, MPAD>(x, wq, y, N, K, M, xs); break;
+        default: break;
+    }
+}
+
 /* ---- fmt 运行期分发（block 内一致，分支开销可忽略；各分支编译期特化） ---- */
 template <typename T>
 __device__ __forceinline__ void ace_gemv_dispatch(const T* x, const unsigned int* wq,
@@ -834,7 +955,20 @@ __device__ __forceinline__ void ace_gemv_dispatch(const T* x, const unsigned int
 
 template <typename T>
 __device__ __forceinline__ void ace_gemv_batch_dispatch(const T* x, const unsigned int* wq,
-                                                        T* y, int N, int K, int M, int fmt) {
+                                                        T* y, int N, int K, int M, int fmt,
+                                                        float* xs) {
+    /* v1.12.0：M<=8 且 K%8==0 走 LDS 分块快路径（仅 K-quant：Q4_K/Q5_K/Q6_K，
+     * Q4_0/Q8_0 的 batch 用量极小，留在旧实现以压低寄存器压力）；其余回退。 */
+    if ((fmt == 11 || fmt == 14 || fmt == 15) && (K & 7) == 0 && M >= 1 && M <= 8) {
+        if (M <= 2) {
+            ace_gemv_batch_lds<T, 2>(x, wq, y, N, K, M, fmt, xs);
+        } else if (M <= 4) {
+            ace_gemv_batch_lds<T, 4>(x, wq, y, N, K, M, fmt, xs);
+        } else {
+            ace_gemv_batch_lds<T, 8>(x, wq, y, N, K, M, fmt, xs);
+        }
+        return;
+    }
     switch (fmt) {
         case 11: ace_gemv_quant_batch_body<T, AceFmtQ4K>(x, wq, y, N, K, M); break;
         case 14: ace_gemv_quant_batch_body<T, AceFmtQ5K>(x, wq, y, N, K, M); break;

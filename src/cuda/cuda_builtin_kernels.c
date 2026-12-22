@@ -283,8 +283,6 @@ static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch)
 static ace_error_t cuda_static_launch_gemv(CUfunction fn, int N, int K, int fmt,
                                            void** args, int* sizes, int nargs,
                                            int is_batch, void* stream) {
-    (void)is_batch;
-    (void)K;
     void* kargs[32];
     CUdeviceptr ptrs[32];
     for (int i = 0; i < nargs; i++) {
@@ -303,8 +301,14 @@ static ace_error_t cuda_static_launch_gemv(CUfunction fn, int N, int K, int fmt,
         int rows_per_block = (256 / 32) * rq;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
         if (grid > 512) grid = 512;   /* 持久块：每 wave grid-stride 多行组 */
+    } else if (is_batch) {
+        /* v1.12.0：small-M batch（LDS 分块 + 4 行/wave，见 ACE_GEMV_BATCH_ROWS）
+         * 行组 grid-stride，持久 grid 上限 1024，避免大 N（head）时几万个块。 */
+        int rows_per_block = (256 / 32) * 2;
+        grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
+        if (grid > 1024) grid = 1024;
     } else {
-        int rows_per_block = (256 / 32) * 4;  /* CUDA wave32：每 block 32 行 */
+        int rows_per_block = (256 / 32) * 2;  /* CUDA wave32：每 block 32 行 */
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
     }
     CUresult r = cuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0,
