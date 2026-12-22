@@ -392,7 +392,17 @@ __device__ __forceinline__ void ace_gqa_fetch_tile(
     }
 }
 
-template <typename T, int NC, int DCAP>
+/* v1.25.0：投机验证（M=2..4）的 GQA 路径。
+ *
+ * 原来的 block 内布局是 wave = m*gq + hh，M 越大 blockDim 越大（M=2、gq=8、
+ * ws=64 就顶到 1024，而入口声明的是 __launch_bounds__(512)，launch 直接失败，
+ * 于是这一档掉回 legacy 逐 (m,h) 路径：MI50 实测每层 0.49 ms，是 gqa 路径
+ * 0.07 ms 的 7 倍）。
+ *
+ * GQ_IN_GRID=1 时把 m 提到 grid.z，block 内只放 gq 个 wave，blockDim 恒为
+ * gq*ws（Qwen4 QSA 是 8*64=512），M 只影响 grid 大小；可见区间也只按本行算。
+ * GQ_IN_GRID=0 与旧行为逐位一致（默认路径不变）。 */
+template <typename T, int NC, int DCAP, int GQ_IN_GRID = 0>
 __device__ __forceinline__ void ace_attention_gqa_decode_body(
     int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
     const T* Q, const signed char* Kq, const signed char* Vq,
@@ -406,8 +416,8 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
     const int hk = (int)blockIdx.x;
     const int split = (int)blockIdx.y;
     const int gq = H / Hkv;
-    const int m = wave / gq;
-    const int h = hk * gq + (wave - m * gq);
+    const int m = GQ_IN_GRID ? (int)blockIdx.z : (wave / gq);
+    const int h = GQ_IN_GRID ? (hk * gq + wave) : (hk * gq + (wave - m * gq));
 
     /* 本 wave 自己那一行的可见区间（M>1 时各行不同） */
     int rlo = 0, rhi = N;
@@ -421,9 +431,13 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
         if (rlo < 0) rlo = 0;
         if (rhi < rlo) rhi = rlo;
     }
-    /* 整个 block 覆盖的区间：各行 lo 取最小、hi 取最大 */
+    /* 整个 block 覆盖的区间：各行 lo 取最小、hi 取最大（GQ_IN_GRID 下 block
+     * 只有一行，直接用该行的区间）。 */
     int lo_min = 0, hi_max = N;
-    {
+    if (GQ_IN_GRID) {
+        lo_min = rlo;
+        hi_max = rhi;
+    } else {
         int cur0 = N - M;
         int cur1 = N - 1;
         if (winsz > 0) {

@@ -112,7 +112,11 @@ typedef struct {
     ace_buffer_t r_w, r_s, r_logits, r_idx, r_wt;
     ace_buffer_t ex_gw, ex_gsc, ex_uw, ex_usc, ex_dw, ex_dsc;
     ace_buffer_t mo_act;
-    ace_buffer_t sh_dw, sh_dsc, sh_act;
+    ace_buffer_t sh_wg, sh_sg, sh_wu, sh_su, sh_wd, sh_sd;   /* 共享专家 */
+    ace_buffer_t sh_gate, sh_up, sh_act;
+    size_t sh_bytes;
+    /* 每 token 的切片视图（buf 句柄不能自己做指针算术，统一用 ace_buffer_slice） */
+    ace_buffer_t xn_s[MAXM], moe_s[MAXM], act_s[MAXM], idx_s[MAXM], wt_s[MAXM];
 
     /* head（[M][VOCAB] logits 太大，只给 2 行：head 的耗时与 M 有关，但输出
      * 只需要前几个位置就能验时间；这里按 M 行分配） */
@@ -245,7 +249,7 @@ static int mtp_init(q4m_t* q, ace_device_t dev, ace_dtype_t dt) {
     CK(make_fill(dev, (size_t)MAXM * KTOP * sizeof(int), 53, &q->r_idx, NULL) == ACE_OK, "idx");
     CK(make_fill(dev, (size_t)MAXM * KTOP * sizeof(float), 54, &q->r_wt, NULL) == ACE_OK, "wt");
     {
-        int rows = NEXP + 1;
+        int rows = NEXP;
         CK(make_q8p(dev, rows * IFF, NW, 55, &q->ex_gw, &q->ex_gsc, &tb) == ACE_OK, "ex gw");
         q->expert_bytes += tb;
         CK(make_q8p(dev, rows * IFF, NW, 56, &q->ex_uw, &q->ex_usc, &tb) == ACE_OK, "ex uw");
@@ -253,18 +257,39 @@ static int mtp_init(q4m_t* q, ace_device_t dev, ace_dtype_t dt) {
         CK(make_q8p(dev, rows * NW, IFF, 57, &q->ex_dw, &q->ex_dsc, &tb) == ACE_OK, "ex dw");
         q->expert_bytes += tb;
     }
-    CK(make_fill(dev, (size_t)MAXM * (KTOP + 1) * IFF * es, 58, &q->mo_act, NULL) == ACE_OK, "mo_act");
-    CK(make_fill(dev, (size_t)NW * es, 59, &q->sh_dw, NULL) == ACE_OK, "sh_dw");
-    {
-        ace_buffer_t tmp = NULL;
-        CK(make_q8p(dev, NW, IFF, 60, &tmp, &q->sh_dsc, &tb) == ACE_OK, "sh dw");
-        ace_buffer_free(q->sh_dw);
-        q->sh_dw = tmp;
-        q->moe_bytes = q->expert_bytes + tb;
+    CK(make_fill(dev, (size_t)MAXM * KTOP * IFF * es, 58, &q->mo_act, NULL) == ACE_OK, "mo_act");
+    /* 共享专家：gate/up 与 down 各一份权重（真实 checkpoint 里是独立的
+     * shared_expert 张量）。这里走 batch GEMV + swiglu，与路由专家解耦，
+     * 好处是不必给 gu 的 topk 槽留哨兵、也不用按 token 单独发射。 */
+    CK(make_q8p(dev, IFF, NW, 59, &q->sh_wg, &q->sh_sg, &tb) == ACE_OK, "sh wg");
+    q->sh_bytes += tb;
+    CK(make_q8p(dev, IFF, NW, 68, &q->sh_wu, &q->sh_su, &tb) == ACE_OK, "sh wu");
+    q->sh_bytes += tb;
+    CK(make_q8p(dev, NW, IFF, 60, &q->sh_wd, &q->sh_sd, &tb) == ACE_OK, "sh wd");
+    q->sh_bytes += tb;
+    CK(make_fill(dev, (size_t)MAXM * IFF * es, 65, &q->sh_gate, NULL) == ACE_OK, "sh gate");
+    CK(make_fill(dev, (size_t)MAXM * IFF * es, 66, &q->sh_up, NULL) == ACE_OK, "sh up");
+    CK(make_fill(dev, (size_t)MAXM * IFF * es, 67, &q->sh_act, NULL) == ACE_OK, "sh act");
+    /* 一层 MoE 读的字节：top-K 个路由专家 + 1 个共享专家 */
+    q->moe_bytes = (size_t)KTOP * q->expert_bytes / (size_t)NEXP + q->sh_bytes;
+
+    /* 每 token 的视图切片：MoE 的 gu/down 仍按单 token 调用，x/idx/wt/act/out
+     * 都要落到第 m 个 token 自己的那一块上。 */
+    for (int m = 0; m < MAXM; m++) {
+        CK(ace_buffer_slice(q->xn, (size_t)m * NW * es, (size_t)NW * es,
+                            &q->xn_s[m]) == ACE_OK, "xn slice");
+        CK(ace_buffer_slice(q->moe, (size_t)m * NW * es, (size_t)NW * es,
+                            &q->moe_s[m]) == ACE_OK, "moe slice");
+        CK(ace_buffer_slice(q->mo_act, (size_t)m * KTOP * IFF * es,
+                            (size_t)KTOP * IFF * es, &q->act_s[m]) == ACE_OK,
+           "act slice");
+        CK(ace_buffer_slice(q->r_idx, (size_t)m * KTOP * sizeof(int),
+                            (size_t)KTOP * sizeof(int), &q->idx_s[m]) == ACE_OK,
+           "idx slice");
+        CK(ace_buffer_slice(q->r_wt, (size_t)m * KTOP * sizeof(float),
+                            (size_t)KTOP * sizeof(float), &q->wt_s[m]) == ACE_OK,
+           "wt slice");
     }
-    /* 共享专家的 down 激活 = mo_act 的第 KTOP 槽 */
-    CK(ace_buffer_slice(q->mo_act, (size_t)KTOP * IFF * es, (size_t)IFF * es,
-                        &q->sh_act) == ACE_OK, "sh_act slice");
 
     /* head */
     CK(make_q8p(dev, VOCAB, NW, 61, &q->h_w, &q->h_s, &tb) == ACE_OK, "head w");
@@ -344,33 +369,30 @@ static int mtp_layer(q4m_t* q, int layer, int M) {
 
     /* MoE：router 与共享专家按 M 行一次发射；路由专家的 gu/down 每 token 一次
      * （两个 token 选中的专家集合几乎不重叠，合并只会多算）。 */
-    ST(q, S_ROUTER, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->r_w, q->r_s, q->r_logits,
-                                              NEXP, NW, M), "router");
+    ST(q, S_ROUTER, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->r_w,
+                                           q->r_s, q->r_logits, NEXP, NW, M), "router");
     ST(q, S_ROUTER, ace_builtin_topk_softmax(dev, M, NEXP, KTOP, 1, q->r_logits, q->r_idx,
                                              q->r_wt), "topk");
     for (int m = 0; m < M; m++) {
-        int ak = KTOP + 1, ah = NW, ai = IFF;
-        void* args[] = {&ak, &ah, &ai,
-                        (ace_buffer_t)((char*)q->xn + (size_t)m * NW * es),
-                        (ace_buffer_t)((char*)q->r_idx + (size_t)m * KTOP * sizeof(int)),
-                        q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc,
-                        (ace_buffer_t)((char*)q->mo_act + (size_t)m * (KTOP + 1) * IFF * es)};
+        int ak = KTOP, ah = NW, ai = IFF;
+        void* args[] = {&ak, &ah, &ai, q->xn_s[m], q->idx_s[m],
+                        q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc, q->act_s[m]};
         int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
         ST(q, S_MOE, ace_kernel_invoke(dev, _ace_get_ace_llm_moe_gu(), dt,
-                                       (size_t)(KTOP + 1) * IFF, args, sizes, 10), "moe gu");
-        int bk = KTOP;
-        void* dargs[] = {&bk, &ah, &ai,
-                         (ace_buffer_t)((char*)q->mo_act + (size_t)m * (KTOP + 1) * IFF * es),
-                         (ace_buffer_t)((char*)q->r_idx + (size_t)m * KTOP * sizeof(int)),
-                         (ace_buffer_t)((char*)q->r_wt + (size_t)m * KTOP * sizeof(float)),
-                         q->ex_dw, q->ex_dsc,
-                         (ace_buffer_t)((char*)q->moe + (size_t)m * NW * es)};
-        int dsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+                                       (size_t)KTOP * IFF, args, sizes, 10), "moe gu");
+        void* dargs[] = {&ak, &ah, &ai, q->act_s[m], q->idx_s[m], q->wt_s[m],
+                         q->ex_dw, q->ex_dsc, q->moe_s[m]};
+        int dsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
         ST(q, S_MOE, ace_kernel_invoke(dev, _ace_get_ace_llm_moe_down(), dt,
                                        (size_t)NW, dargs, dsizes, 9), "moe down");
     }
-    ST(q, S_SH, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->sh_act, q->sh_dw, q->sh_dsc, q->sh,
-                                          NW, IFF, 1), "sh down");
+    ST(q, S_SH, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->sh_wg,
+                                       q->sh_sg, q->sh_gate, IFF, NW, M), "sh gate");
+    ST(q, S_SH, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->sh_wu,
+                                       q->sh_su, q->sh_up, IFF, NW, M), "sh up");
+    ST(q, S_SH, ace_llm_swiglu(dev, dt, M * IFF, q->sh_gate, q->sh_up, q->sh_act), "swiglu");
+    ST(q, S_SH, ace_builtin_gemv_batch(dev, dt, ACE_DTYPE_Q8_PACKED, q->sh_act, q->sh_wd,
+                                       q->sh_sd, q->sh, NW, IFF, M), "sh down");
     ST(q, S_RESID, ace_llm_resid_rmsnorm(dev, dt, M, NW, 1e-5f, q->x2, q->moe, q->sh,
                                          q->norm_w, q->x, q->xn), "resid3+norm");
     return 0;
