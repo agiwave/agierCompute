@@ -144,13 +144,40 @@ ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                          void** args, int* sizes, int nargs,
                                          void* stream) {
     (void)cfg;
-    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
-    int N = *(const int*)args[3];
-    int K = *(const int*)args[4];
-    int M = *(const int*)args[5];
-    int fmt = *(const int*)args[6];
+    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int M = *(const int*)args[6];
+    int fmt = *(const int*)args[7];
     if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
-    if (fmt == (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;  /* batch ABI 无 sc */
+
+    /* Q8_PACKED 要行缩放，走带 sc 的源码；其余格式的内核没有 sc 参数，
+     * 把参数表压回 7 项后走原路径。 */
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
+        ace_kernel_def_t qdef;
+        memset(&qdef, 0, sizeof(qdef));
+        qdef.id = -3005;
+        qdef.name = "builtin_gemv_batch_q8";
+        qdef.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
+        qdef.dtype = (int)dtype;
+        qdef.config = NULL;
+        ace_launch_config_t qc = {
+            {(size_t)N, 1, 1},
+            {256, 1, 1},
+            0
+        };
+        return vk_builtin_submit(dev, &qdef, &qc, args, sizes, nargs, stream);
+    }
+
+    void* a7[8];
+    int s7[8];
+    int n7 = 0;
+    for (int i = 0; i < nargs; i++) {
+        if (i == 2) continue;   /* 跳过 sc */
+        a7[n7] = args[i];
+        s7[n7] = sizes[i];
+        n7++;
+    }
 
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
@@ -165,35 +192,7 @@ ace_error_t vk_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
         {256, 1, 1},
         0
     };
-    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
-}
-
-/* v1.25.0：Q8_PACKED 的 small-M（投机解码验证窗口），ABI 带 sc。 */
-ace_error_t vk_builtin_gemv_batch_q8_launch(void* dev, ace_dtype_t dtype,
-                                            const ace_launch_config_t* cfg,
-                                            void** args, int* sizes, int nargs,
-                                            void* stream) {
-    (void)cfg;
-    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
-    int N = *(const int*)args[4];
-    int K = *(const int*)args[5];
-    int M = *(const int*)args[6];
-    if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
-
-    ace_kernel_def_t def;
-    memset(&def, 0, sizeof(def));
-    def.id = -3005;
-    def.name = "builtin_gemv_batch_q8";
-    def.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
-    def.dtype = (int)dtype;
-    def.config = NULL;
-
-    ace_launch_config_t c = {
-        {(size_t)N, 1, 1},
-        {256, 1, 1},
-        0
-    };
-    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+    return vk_builtin_submit(dev, &def, &c, a7, s7, n7, stream);
 }
 
 /* ----------------------------------------------------------------------------

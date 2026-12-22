@@ -211,7 +211,7 @@ static int run_gemv_q4k_batch_shape(ace_device_t dev, const gemv_cfg_t* cfg,
     ACE_TEST_CHECK(ace_buffer_write(bw, hw, wbytes) == ACE_OK);
 
     ACE_TEST_CHECK(ace_builtin_gemv_batch(dev, cfg->dtype, ACE_DTYPE_Q4_K,
-                                          bx, bw, by, N, K, M) == ACE_OK);
+                                          bx, bw, NULL, by, N, K, M) == ACE_OK);
     ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(by, hy, ybytes) == ACE_OK);
 

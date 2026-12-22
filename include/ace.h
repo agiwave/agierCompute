@@ -1023,41 +1023,24 @@ static inline ace_error_t ace_builtin_gemv(ace_device_t dev, ace_dtype_t dtype,
                              (size_t)N, args, sizes, 7);
 }
 
-/* 内置内核：small-M 量化 GEMV（投机解码验证窗口）。
- * x 形状 (M, K)，y 形状 (M, N)，M 行激活共享同一份权重解码；
- * fmt 为 ACE_DTYPE_Q4_K / Q5_K / Q6_K / Q4_0 / Q8_0。
- * ACE_DTYPE_Q8_PACKED 需要额外缩放缓冲区，batch ABI 无此参数，
- * 五端统一返回 ACE_ERROR_INVALID，请使用单行 ace_builtin_gemv。 */
+/* 内置内核：small-M 量化 GEMV（投机解码 / MTP 的验证窗口）。
+ * x 形状 (M, K)，y 形状 (M, N)，M 行激活共享同一份权重解码。
+ * fmt 为 ACE_DTYPE_Q4_K / Q5_K / Q6_K / Q4_0 / Q8_0 / Q8_PACKED：
+ *   - Q8_PACKED 用 sc（每行 scw=(K+31)/32 个 float）；
+ *   - 其余格式忽略 sc（传 NULL 即可）。
+ * 调用方始终是这一个入口，不需要按格式换函数。 */
 #define _ace_get_builtin_gemv_batch() ace_builtin_kernel("builtin_gemv_batch")
 
 static inline ace_error_t ace_builtin_gemv_batch(ace_device_t dev, ace_dtype_t dtype,
                                                  ace_dtype_t fmt,
                                                  ace_buffer_t x, ace_buffer_t w,
-                                                 ace_buffer_t y,
+                                                 ace_buffer_t sc, ace_buffer_t y,
                                                  int N, int K, int M) {
     int aN = N, aK = K, aM = M, aFmt = (int)fmt;
-    void* args[] = {x, w, y, &aN, &aK, &aM, &aFmt};
-    int sizes[] = {0, 0, 0, sizeof(int), sizeof(int), sizeof(int), sizeof(int)};
+    void* args[] = {x, w, sc, y, &aN, &aK, &aM, &aFmt};
+    int sizes[] = {0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), sizeof(int)};
     return ace_kernel_invoke(dev, _ace_get_builtin_gemv_batch(), dtype,
-                             (size_t)N * (size_t)M, args, sizes, 7);
-}
-
-/* 内置内核：Q8_PACKED 的 small-M 量化 GEMV（v1.25.0，投机解码验证窗口）。
- * x 形状 (M, K)，y 形状 (M, N)，M 行激活共享同一份权重解码；
- * w 每行 kw=(K+3)/4 个 unsigned int，sc 每行 scw=(K+31)/32 个 float。
- * 与 ace_builtin_gemv_batch 的区别只是带上了行缩放：后者的 ABI 没有 sc，
- * 所以 Q8_PACKED 只能用这一条。所有后端都有实现，调用方不区分设备。 */
-#define _ace_get_builtin_gemv_batch_q8() ace_builtin_kernel("builtin_gemv_batch_q8")
-
-static inline ace_error_t ace_builtin_gemv_batch_q8(ace_device_t dev, ace_dtype_t dtype,
-                                                    ace_buffer_t x, ace_buffer_t w,
-                                                    ace_buffer_t sc, ace_buffer_t y,
-                                                    int N, int K, int M) {
-    int aN = N, aK = K, aM = M;
-    void* args[] = {x, w, sc, y, &aN, &aK, &aM};
-    int sizes[] = {0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int)};
-    return ace_kernel_invoke(dev, _ace_get_builtin_gemv_batch_q8(), dtype,
-                             (size_t)N * (size_t)M, args, sizes, 7);
+                             (size_t)N * (size_t)M, args, sizes, 8);
 }
 
 /* 内置内核：GQA + int8 KV cache 注意力（decode / prefill 共用，Qwen4 热点）。

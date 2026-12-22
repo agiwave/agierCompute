@@ -19,7 +19,7 @@ static int launch_fmt(ace_device_t dev, ace_dtype_t dtype,
                       int N, int K, int M) {
     if (M > 1)
         return ace_builtin_gemv_batch(dev, dtype, g_fmt,
-                                      bx, bw, by, N, K, M) == ACE_OK ? 0 : 1;
+                                      bx, bw, nullptr, by, N, K, M) == ACE_OK ? 0 : 1;
     return ace_builtin_gemv(dev, dtype, g_fmt,
                             bx, bw, nullptr, by, N, K) == ACE_OK ? 0 : 1;
 }

@@ -135,10 +135,6 @@ ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                            const ace_launch_config_t* cfg,
                                            void** args, int* sizes, int nargs,
                                          void* stream);
-ace_error_t cuda_builtin_gemv_batch_q8_launch(void* dev, ace_dtype_t dtype,
-                                              const ace_launch_config_t* cfg,
-                                              void** args, int* sizes, int nargs,
-                                              void* stream);
 ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                           const ace_launch_config_t* cfg,
                                           void** args, int* sizes, int nargs,

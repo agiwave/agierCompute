@@ -135,7 +135,7 @@ static int run_batch_case(ace_device_t dev, const char* dev_name,
 
     ace_error_t rc = ACE_OK;
     for (int i = 0; i < 20; i++)
-        rc = ace_builtin_gemv_batch_q8(dev, dtype, bx, bw, bs, by, N, K, M);
+        rc = ace_builtin_gemv_batch(dev, dtype, ACE_DTYPE_Q8_PACKED, bx, bw, bs, by, N, K, M);
     ace_finish(dev);
     if (rc != ACE_OK) {
         printf("  %-8s %-8s N=%-6d K=%-5d M=%d SETUP_FAIL\n", dev_name, dname, N, K, M);
@@ -146,7 +146,7 @@ static int run_batch_case(ace_device_t dev, const char* dev_name,
 
     double t0 = ace_bench_ms();
     for (int i = 0; i < iters; i++)
-        ace_builtin_gemv_batch_q8(dev, dtype, bx, bw, bs, by, N, K, M);
+        ace_builtin_gemv_batch(dev, dtype, ACE_DTYPE_Q8_PACKED, bx, bw, bs, by, N, K, M);
     ace_finish(dev);
     double elapsed = (ace_bench_ms() - t0) / (double)iters;
     double bytes = (double)wbytes + (double)sbytes;

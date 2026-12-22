@@ -742,22 +742,57 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                           void** args, int* sizes, int nargs,
                                           void* stream) {
     (void)cfg;
-    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
-    int N = *(const int*)args[3];
-    int K = *(const int*)args[4];
-    int M = *(const int*)args[5];
-    int fmt = *(const int*)args[6];
+    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int M = *(const int*)args[6];
+    int fmt = *(const int*)args[7];
     if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
-    if (fmt == (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;  /* batch ABI 无 sc */
 
     hip_device_t* d = (hip_device_t*)dev;
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
     int cu = (d->compute_units > 0) ? d->compute_units : 60;
     hipSetDevice(d->device_id);
 
+    /* Q8_PACKED 需要行缩放，走带 sc 的静态入口（同一份 small-M 几何）；
+     * 其余格式的内核没有 sc 参数，把参数表压回 7 项后走原路径。 */
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
+#ifdef ACE_HIP_STATIC_BUILTIN
+        hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0, 3);
+        if (fn) {
+            /* fmt 只用于选 grid 规则：传 0 让 launch 走 batch 分支
+             * （每 wave 2 行、持久 grid 上限 1024）。 */
+            return hip_static_launch_gemv(fn, N, K, 0, ws, 0, args, sizes, nargs, stream, 1);
+        }
+#endif
+        ace_kernel_def_t qdef;
+        memset(&qdef, 0, sizeof(qdef));
+        qdef.id = -1004;
+        qdef.name = "builtin_gemv_batch_q8";
+        qdef.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
+        qdef.dtype = (int)dtype;
+        qdef.config = NULL;
+        ace_launch_config_t qc = {
+            {(size_t)((N + 15) / 16), 1, 1},
+            {256, 1, 1},
+            0
+        };
+        return hip_builtin_submit(dev, &qdef, &qc, args, sizes, nargs, stream);
+    }
+
+    void* a7[8];
+    int s7[8];
+    int n7 = 0;
+    for (int i = 0; i < nargs; i++) {
+        if (i == 2) continue;   /* 跳过 sc：旧内核没有这个参数 */
+        a7[n7] = args[i];
+        s7[n7] = sizes[i];
+        n7++;
+    }
+
 #ifdef ACE_HIP_STATIC_BUILTIN
     hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 1, 0);
-    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, cu, args, sizes, nargs, stream, 1);
+    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, cu, a7, s7, n7, stream, 1);
 #endif
 
     ace_kernel_def_t def;
@@ -773,51 +808,7 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
         {256, 1, 1},
         0
     };
-    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
-}
-
-/* v1.25.0：Q8_PACKED 的 small-M batch（投机解码验证窗口）。
- * ABI：(T* x, unsigned int* w, float* sc, T* y, int N, int K, int M)
- * 与 builtin_gemv_batch 同几何（每 wave ACE_GEMV_BATCH_ROWS=2 行，LDS 分块），
- * 只是多带一份行缩放。 */
-ace_error_t hip_builtin_gemv_batch_q8_launch(void* dev, ace_dtype_t dtype,
-                                             const ace_launch_config_t* cfg,
-                                             void** args, int* sizes, int nargs,
-                                             void* stream) {
-    (void)cfg;
-    if (!dev || nargs != 7 || !args || !sizes) return ACE_ERROR_INVALID;
-    int N = *(const int*)args[4];
-    int K = *(const int*)args[5];
-    int M = *(const int*)args[6];
-    if (N <= 0 || K <= 0 || M <= 0) return ACE_ERROR_INVALID;
-
-    hip_device_t* d = (hip_device_t*)dev;
-    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
-    hipSetDevice(d->device_id);
-
-#ifdef ACE_HIP_STATIC_BUILTIN
-    hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0, 3);
-    if (fn) {
-        /* fmt 只用于选 grid 规则；这里固定传 Q8_PACKED 之外的值，让 launch
-         * 走 batch 分支（每 wave 2 行、持久 grid 上限 1024）。 */
-        return hip_static_launch_gemv(fn, N, K, 0, ws, 0, args, sizes, nargs, stream, 1);
-    }
-#endif
-
-    ace_kernel_def_t def;
-    memset(&def, 0, sizeof(def));
-    def.id = -1004;
-    def.name = "builtin_gemv_batch_q8";
-    def.src = ACE_BUILTIN_GEMV_BATCH_Q8_SRC;
-    def.dtype = (int)dtype;
-    def.config = NULL;
-
-    ace_launch_config_t c = {
-        {(size_t)((N + 15) / 16), 1, 1},
-        {256, 1, 1},
-        0
-    };
-    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+    return hip_builtin_submit(dev, &def, &c, a7, s7, n7, stream);
 }
 
 /* ----------------------------------------------------------------------------

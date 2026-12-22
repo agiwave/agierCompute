@@ -239,14 +239,14 @@ static inline ace_error_t ace_builtin_gemv_async(ace_device_t dev, ace_dtype_t d
 static inline ace_error_t ace_builtin_gemv_batch_async(ace_device_t dev, ace_dtype_t dtype,
                                                        ace_dtype_t fmt,
                                                        ace_buffer_t x, ace_buffer_t w,
-                                                       ace_buffer_t y,
+                                                       ace_buffer_t sc, ace_buffer_t y,
                                                        int N, int K, int M,
                                                        ace_stream_t stream) {
     int aN = N, aK = K, aM = M, aFmt = (int)fmt;
-    void* args[] = {x, w, y, &aN, &aK, &aM, &aFmt};
-    size_t sizes[] = {0, 0, 0, sizeof(int), sizeof(int), sizeof(int), sizeof(int)};
+    void* args[] = {x, w, sc, y, &aN, &aK, &aM, &aFmt};
+    size_t sizes[] = {0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), sizeof(int)};
     return ace_kernel_invoke_async(dev, _ace_get_builtin_gemv_batch(), dtype,
-                                   (size_t)N * (size_t)M, args, sizes, 7, stream);
+                                   (size_t)N * (size_t)M, args, sizes, 8, stream);
 }
 
 static inline ace_error_t ace_builtin_attention_async(ace_device_t dev, ace_dtype_t dtype,

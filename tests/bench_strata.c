@@ -137,19 +137,19 @@ static int bench_gemv_batch(ace_device_t dev, const char* dn, int N, int K,
     ace_buffer_write(bw, hw, wbytes);
 
     if (ace_builtin_gemv_batch(dev, ACE_DTYPE_FLOAT16, ACE_DTYPE_Q4_K,
-                               bx, bw, by, N, K, M) != ACE_OK) {
+                               bx, bw, NULL, by, N, K, M) != ACE_OK) {
         printf("  GEMVb %-8s M=%d %6d -> %-6d SETUP_FAIL (Q4_K)\n",
                dn, M, K, N);
         goto cleanup;
     }
     for (int i = 0; i < warm; i++)
         ace_builtin_gemv_batch(dev, ACE_DTYPE_FLOAT16, ACE_DTYPE_Q4_K,
-                               bx, bw, by, N, K, M);
+                               bx, bw, NULL, by, N, K, M);
     ace_finish(dev);
     double t0 = ace_bench_ms();
     for (int i = 0; i < iters; i++)
         ace_builtin_gemv_batch(dev, ACE_DTYPE_FLOAT16, ACE_DTYPE_Q4_K,
-                               bx, bw, by, N, K, M);
+                               bx, bw, NULL, by, N, K, M);
     ace_finish(dev);
     double elapsed = (ace_bench_ms() - t0) / (double)iters;
     double bytes = (double)wbytes + (double)xbytes + (double)ybytes;
