@@ -410,27 +410,28 @@ QSA H=16 Hkv=2 D=256 int8 KV ctx=4096、MoE 256 专家 top8 n_ff=512 + 共享专
 
 **实测**（MI50 / gfx906，`bench_qwen4_decode HIP`，3 次/iters）：
 
-| 指标 | v1.18.0 | v1.19.0 |
-|------|---------|---------|
-| 单 token 前向 | 118.5 ms → 8.44 tok/s | **38.8 ms → 25.8 tok/s** |
-| 每 token 权重流量 | 3.75 GB | 3.75 GB |
-| 有效权重带宽 | 31.7 GB/s | 96.6 GB/s |
-| KV 流量 | 51.1 MB（12 层 QSA，int8，ctx 4096） | 同 |
-| 每层平均 | 2.47 ms | 0.808 ms |
+| 指标 | v1.18.0 | v1.19.0 | v1.20.0 |
+|------|---------|---------|---------|
+| 单 token 前向 | 118.5 ms → 8.44 tok/s | 38.8 ms → 25.8 tok/s | **17.7 ms → 56.3 tok/s** |
+| 每 token 权重流量 | 3.75 GB | 3.75 GB | 3.75 GB |
+| 有效权重带宽 | 31.7 GB/s | 96.6 GB/s | **210.9 GB/s** |
+| KV 流量 | 51.1 MB（12 层 QSA，int8，ctx 4096） | 同 | 同 |
+| 每层平均 | 2.47 ms | 0.808 ms | 0.368 ms |
 
 **逐阶段（`QWEN4_ABLATE=1`，逐个关掉一类阶段重跑整 token，差值是真实代价）**：
 
-| 阶段 | v1.18.0 ms/token | v1.19.0 ms/token | 占比 |
-|------|------------------|------------------|------|
-| RMSNorm（97 次） | 73.1 | **1.6** | 4.0% |
-| 投影 GEMV（300 次） | 6.1 | 5.6 | 14.3% |
-| gdn_step（48 次） | 0.8 | 0.7 | 1.8% |
-| 注意力（48 次） | 0.9 | 0.9 | 2.3% |
-| rope + KV 量化（24 次） | 1.5 | 1.4 | 3.7% |
-| router（48 次） | 0.6 | 0.5 | 1.2% |
-| MoE 专家 FFN（48 次） | 22.4 | 22.0 | **56.6%** |
-| 共享专家 FFN（48 次） | 10.7 | **2.3** | 5.9% |
-| 残差/合并（144 次） | 1.3 | 1.3 | 3.4% |
+| 阶段 | v1.18.0 ms/token | v1.19.0 ms/token | v1.20.0 ms/token | 占比 |
+|------|------------------|------------------|------------------|------|
+| RMSNorm（97 次） | 73.1 | 1.6 | 0.76 | 4.3% |
+| 投影 GEMV（300 次） | 6.1 | 5.6 | 3.81 | 21.4% |
+| gdn_step（48 次） | 0.8 | 0.7 | 0.45 | 2.5% |
+| 注意力（48 次） | 0.9 | 0.9 | 0.82 | 4.6% |
+| rope + KV 量化（24 次） | 1.5 | 1.4 | 1.22 | 6.8% |
+| router（48 次） | 0.6 | 0.5 | 0.20 | 1.1% |
+| MoE 专家 FFN（48 次） | 22.4 | 22.0 | **6.65** | **37.4%** |
+| 共享专家 FFN（48 次） | 10.7 | 2.3 | 0.99 | 5.6% |
+| 残差/合并（144 次） | 1.3 | 1.3 | 0.10 | 0.6% |
+
 
 注意：`QWEN4_PROFILE=1` 的"每次调用前后同步"表会把总时间放大 2.5 倍
 （一次 token 有 776 次调用，逐次同步本身就要几百 us），只能看单次调用的量级；
@@ -456,6 +457,26 @@ QSA H=16 Hkv=2 D=256 int8 KV ctx=4096、MoE 256 专家 top8 n_ff=512 + 共享专
    28 us**（我此前把它当主因是错的，v1.18.0 文档已按实测更正）。
    下一步：T=1 时把 topk/route/tile_alloc/gather 合成一个内核（或直接走
    "8 个专家的 GEMV"），并把 combine 融进 down GEMM 的结尾。
+4. v1.20.0 按这个思路做掉：T=1 的专家 FFN 本质是"8 个不同权重矩阵、同一个
+   激活向量"的 GEMV 链，所以把整条链路压成 **2 个内核**
+   （`ace_llm_moe_gu`：每 wavefront 处理同一专家的 2 行 gate/up 并把 SwiGLU
+   就地算掉；`ace_llm_moe_down`：每 wavefront 一行输出，8 个专家行逐个累加、
+   路由权重提前乘进 lane 局部和，最后只做一次 wavefront 归约，combine 因此
+   不需要单独启动），加上原来的 topk_softmax 共 3 次启动。MoE 22.0 → 6.65
+   ms/token。同一份权重两种接口通用（Q8_PACKED 的字节布局就是行主序 int8）。
+   顺带修正了一处精度损失：旧分组 GEMM 走 dec2 时会先把激活量化成 int8，
+   与 float 参考值差 2.1（0.9%）；新内核直接算 float 点积，差 3.9e-05。
+5. v1.20.0 的另一半是**固定开销**：逐次同步（`hipDeviceSynchronize`）实测
+   **约 10 us/次且与内核大小无关**——resid_add 处理 8 个元素也要 10.4 us，
+   2048 元素 19.7 us，而 2048×2048 的 GEMV 才 21.4 us。一个 token 有 776 次
+   内核调用，所以固定开销占了数毫秒。新增 `ace_set_active_stream(dev, stream)`
+   （`include/ace.h`）：设置后 `ace_kernel_invoke` / `ace_kernel_launch` 把内核
+   异步入队到该流，只在调用方 `ace_finish` 时同步一次。同一内核流上连续发射
+   实测：resid 2048 19.7 → 2.2 us、GEMV 2048×2048 21.4 → 11.4 us。bench 的
+   `q4_run` 因此把整 token 放在一条流上，38.8 → 17.7 ms/token。
+   语义变化写在接口注释里：设置期间内核返回时结果不保证可见；后端不提供
+   `kernel_launch_async` 时该接口返回 `ACE_ERROR_NOT_SUPPORTED`，不改变任何状态。
+
 
 内核本身不慢：同一次运行里 300 次投影 GEMV 平均 18 us、注意力 19 us、
 gdn_step 15 us，都在 `bench_strata` 的单算子范围内。
@@ -505,7 +526,33 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.19.0 (最新)
+### v1.20.0 (最新)
+- ✅ **T=1 专家 FFN 压成 2 个内核：MoE 22.0 → 6.65 ms/token**。T=1 时
+  `ace_llm_moe_ffn_i8` 的 9 次启动里，route/tile_alloc/gather/combine 四个
+  只是在搬 8 个 token 的路由信息，三次分组 GEMM 的 tile 里每专家只有 1 行
+  有效。新增 `ace_llm_moe_gu`（gate/up 各 2 行一个 wavefront、SwiGLU 就地算）
+  与 `ace_llm_moe_down`（每 wavefront 一行输出、8 个专家行累加后只归约一次，
+  combine 融进来），HIP/CUDA 用同名内置内核覆盖（`ACE_BUILTIN_MOE_GU_SRC` /
+  `ACE_BUILTIN_MOE_DOWN_SRC`），CPU/OpenCL/Vulkan 走 `include/ace_llm.h` 的
+  可移植源码。宿主封装 `ace_llm_moe_decode_i8`（topk_softmax + 两个内核）。
+- ✅ **设备级活动流（`ace_set_active_stream`）**：逐次同步实测约 10 us/次且
+  与内核大小无关（resid_add 8 个元素 10.4 us、2048 元素 19.7 us，而 2048×2048
+  GEMV 21.4 us），一个 token 776 次调用使固定开销达数毫秒。设置活动流后内核
+  异步入队，只在 token 边界同步一次：resid 19.7 → 2.2 us、GEMV 21.4 → 11.4 us。
+- 实测（MI50，`bench_qwen4_decode HIP 6`，三轮 17.59 / 17.77 / 17.84 ms）：
+  **38.8 → 17.7 ms/token（25.8 → 56.3 tok/s）**，有效权重带宽 96.6 →
+  210.9 GB/s。消融：MoE 6.65 ms（37.4%）、投影 3.81（21.4%）、rope+kv 量化
+  1.22（6.8%）、共享专家 0.99（5.6%）、注意力 0.82、norm 0.76、gdn 0.45、
+  router 0.20、残差 0.10。
+- 正确性：新增的 `ace_llm_moe_decode_i8` 与旧链路的差异来自旧链路 dec2 的
+  int8 激活量化（相对 float 参考差 2.1，即 0.9%）；新内核差 3.9e-05，即更准。
+  `ctest` 24/24 全绿。
+- 已知未做：gu/down 在微基准里只有 75/89 GB/s（同机 GEMV 异步 397 GB/s），
+  topk_softmax 单次仍 37 us（1 token 一个 block 的串行 argmax）；试过把权重读
+  改成 16 字节向量读、把激活搬进 LDS，两者都让内核慢了 7~8 倍（局部数组落到
+  local memory / LDS 提高占用率压力），已回退，留作后续定位。
+
+### v1.19.0
 - ✅ **decode RMSNorm 走 block 并行内置内核：118.5 → 46.9 ms/token（8.44 → 21.3
   tok/s）**。`ace_llm_rmsnorm` 原来是"一工作项一行"，decode（rows=1）时整行
   两遍循环只有单 lane 在跑，每次加载都等满内存延迟——消融实测 2048 维一次

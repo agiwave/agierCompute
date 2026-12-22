@@ -172,6 +172,16 @@ ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,
         return ACE_ERROR_BACKEND;
     }
 
+    /* 设备级活动流：转给异步入口（不再逐次同步）。sizes 的 0 语义保持不变
+     * （<=0 表示 buffer），所以负数在这里统一收敛成 0。 */
+    if (dev->active_stream && nargs >= 0 && nargs <= 32) {
+        size_t async_sizes[32];
+        for (int i = 0; i < nargs; i++)
+            async_sizes[i] = (sizes && sizes[i] > 0) ? (size_t)sizes[i] : 0;
+        return ace_kernel_invoke_async(dev, kernel, dtype, n, args, async_sizes, nargs,
+                                       dev->active_stream);
+    }
+
     kernel_template_t* tmpl = engine_get_template(kernel);
     if (!tmpl) return ACE_ERROR_COMPILE;
 
@@ -285,15 +295,23 @@ ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
     const ace_launch_config_t* use_cfg = config ? config : &default_cfg;
 
     int handled = 0;
+    void* st = dev->active_stream ? dev->active_stream->handle : NULL;
     ace_error_t builtin_err = ace_engine_try_builtin(actual_dev, tmpl->name, tmpl->is_builtin,
                                                      dtype, use_cfg,
                                                      processed_args, arg_sizes, nargs,
-                                                     NULL, &handled);
+                                                     st, &handled);
     if (handled) return builtin_err;
     if (tmpl->is_builtin || !tmpl->src) {
         fprintf(stderr, "[ACE] builtin kernel '%s' has no backend implementation\n",
                 tmpl->name);
         return ACE_ERROR_BACKEND;
+    }
+
+    /* 活动流：DSL 内核走后端的异步入队（后端无异步实现时退回同步，语义一致） */
+    if (st && actual_dev->backend->ops.kernel_launch_async) {
+        return actual_dev->backend->ops.kernel_launch_async(actual_dev->handle, &kernel_def,
+                                                            use_cfg, processed_args,
+                                                            arg_sizes, nargs, st);
     }
 
     return actual_dev->backend->ops.kernel_launch(actual_dev->handle, &kernel_def,

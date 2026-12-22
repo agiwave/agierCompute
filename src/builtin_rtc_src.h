@@ -277,4 +277,162 @@
     "        out[base + j] = k_from_float(k_to_float(x[base + j]) * inv * k_to_float(weight[j])); \n" \
     "} \n"
 
+/* MoE decode 的 gate/up + SwiGLU（T=1）。
+ *
+ * 为什么需要它：T=1 时 DSL 版是"一工作项一行"，一个 2048 元素点积只有单 lane
+ * 在跑；`ace_llm_moe_ffn_i8` 的分组 GEMM 在每专家只有 1 行有效时也接近这个
+ * 形态（MI50 实测一层 543 us）。这里每个 wavefront 处理同一个专家的 2 行输出，
+ * lane 内 16 元素（4 个打包字），wavefront 内 shuffle 归约，lane 0 写 2 个 act 值。
+ *
+ * 权重按 Q8_PACKED 的字节布局当 int8 行主序读（每行 K 字节，32 元素一个 float
+ * 缩放），所以同一份权重与 ace_llm_moe_ffn_i8 通用。 */
+#define ACE_BUILTIN_MOE_GU_SRC \
+    "void ace_llm_moe_gu(int Ktop, int H, int I, T* x, int* idx, \n" \
+    "                    unsigned int* gate_w, float* gate_sc, \n" \
+    "                    unsigned int* up_w, float* up_sc, T* act) { \n" \
+    "    int ws = k_wave_size(); \n" \
+    "    int lane = LID & (ws - 1); \n" \
+    "    int wid = LID / ws; \n" \
+    "    int nw = BSIZE / ws; \n" \
+    "    int kw = (H + 3) >> 2; \n" \
+    "    int scw = (H + 31) >> 5; \n" \
+    "    int ih = (I + 1) >> 1; \n" \
+    "    int gtotal = Ktop * ih; \n" \
+    "    int gstride = NBLOCKS * nw; \n" \
+    "    int nqi = H >> 4; \n" \
+    "    for (int g = BID * nw + wid; g < gtotal; g += gstride) { \n" \
+    "        int slot = g / ih; \n" \
+    "        int row = (g - slot * ih) << 1; \n" \
+    "        int row1 = (row + 1 < I) ? (row + 1) : row; \n" \
+    "        int e = idx[slot]; \n" \
+    "        if (e < 0) continue; \n" \
+    "        int r0 = e * I + row; \n" \
+    "        int r1 = e * I + row1; \n" \
+    "        const unsigned int* g0 = gate_w + r0 * kw; \n" \
+    "        const unsigned int* g1 = gate_w + r1 * kw; \n" \
+    "        const unsigned int* u0 = up_w + r0 * kw; \n" \
+    "        const unsigned int* u1 = up_w + r1 * kw; \n" \
+    "        const float* fg0 = gate_sc + r0 * scw; \n" \
+    "        const float* fg1 = gate_sc + r1 * scw; \n" \
+    "        const float* fu0 = up_sc + r0 * scw; \n" \
+    "        const float* fu1 = up_sc + r1 * scw; \n" \
+    "        float sg0 = 0.0f, sg1 = 0.0f, su0 = 0.0f, su1 = 0.0f; \n" \
+    "        for (int qi = lane; qi < nqi; qi += ws) { \n" \
+    "            int k0 = qi << 4; \n" \
+    "            int sb = k0 >> 5; \n" \
+    "            int wi = k0 >> 2; \n" \
+    "            float xv[16]; \n" \
+    "            for (int t = 0; t < 16; t++) xv[t] = k_to_float(x[k0 + t]); \n" \
+    "            float mg0 = fg0[sb], mg1 = fg1[sb], mu0 = fu0[sb], mu1 = fu1[sb]; \n" \
+    "            float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f; \n" \
+    "            const unsigned int* p = g0 + wi; \n" \
+    "            for (int t = 0; t < 4; t++) { \n" \
+    "                unsigned int w0 = p[t]; \n" \
+    "                for (int j = 0; j < 4; j++) { \n" \
+    "                    int q0 = (int)((w0 >> (j << 3)) & 255u); if (q0 > 127) q0 -= 256; \n" \
+    "                    a0 += xv[(t << 2) + j] * (float)q0; \n" \
+    "                } \n" \
+    "            } \n" \
+    "            p = g1 + wi; \n" \
+    "            for (int t = 0; t < 4; t++) { \n" \
+    "                unsigned int w0 = p[t]; \n" \
+    "                for (int j = 0; j < 4; j++) { \n" \
+    "                    int q0 = (int)((w0 >> (j << 3)) & 255u); if (q0 > 127) q0 -= 256; \n" \
+    "                    a1 += xv[(t << 2) + j] * (float)q0; \n" \
+    "                } \n" \
+    "            } \n" \
+    "            p = u0 + wi; \n" \
+    "            for (int t = 0; t < 4; t++) { \n" \
+    "                unsigned int w0 = p[t]; \n" \
+    "                for (int j = 0; j < 4; j++) { \n" \
+    "                    int q0 = (int)((w0 >> (j << 3)) & 255u); if (q0 > 127) q0 -= 256; \n" \
+    "                    b0 += xv[(t << 2) + j] * (float)q0; \n" \
+    "                } \n" \
+    "            } \n" \
+    "            p = u1 + wi; \n" \
+    "            for (int t = 0; t < 4; t++) { \n" \
+    "                unsigned int w0 = p[t]; \n" \
+    "                for (int j = 0; j < 4; j++) { \n" \
+    "                    int q0 = (int)((w0 >> (j << 3)) & 255u); if (q0 > 127) q0 -= 256; \n" \
+    "                    b1 += xv[(t << 2) + j] * (float)q0; \n" \
+    "                } \n" \
+    "            } \n" \
+    "            sg0 += a0 * mg0; sg1 += a1 * mg1; \n" \
+    "            su0 += b0 * mu0; su1 += b1 * mu1; \n" \
+    "        } \n" \
+    "        for (int k = (nqi << 4) + lane; k < H; k += ws) { \n" \
+    "            int sb = k >> 5; \n" \
+    "            int sh = (k & 3) << 3; \n" \
+    "            int q0 = (int)((g0[k >> 2] >> sh) & 255u); if (q0 > 127) q0 -= 256; \n" \
+    "            int q1 = (int)((g1[k >> 2] >> sh) & 255u); if (q1 > 127) q1 -= 256; \n" \
+    "            int v0 = (int)((u0[k >> 2] >> sh) & 255u); if (v0 > 127) v0 -= 256; \n" \
+    "            int v1 = (int)((u1[k >> 2] >> sh) & 255u); if (v1 > 127) v1 -= 256; \n" \
+    "            float xq = k_to_float(x[k]); \n" \
+    "            sg0 += xq * (float)q0 * fg0[sb]; sg1 += xq * (float)q1 * fg1[sb]; \n" \
+    "            su0 += xq * (float)v0 * fu0[sb]; su1 += xq * (float)v1 * fu1[sb]; \n" \
+    "        } \n" \
+    "        for (int off = ws >> 1; off > 0; off >>= 1) { \n" \
+    "            sg0 += k_shuffle_down(sg0, off); sg1 += k_shuffle_down(sg1, off); \n" \
+    "            su0 += k_shuffle_down(su0, off); su1 += k_shuffle_down(su1, off); \n" \
+    "        } \n" \
+    "        if (lane == 0) { \n" \
+    "            act[slot * I + row] = k_from_float(sg0 / (1.0f + kexp(-sg0)) * su0); \n" \
+    "            if (row + 1 < I) \n" \
+    "                act[slot * I + row + 1] = k_from_float(sg1 / (1.0f + kexp(-sg1)) * su1); \n" \
+    "        } \n" \
+    "    } \n" \
+    "} \n"
+
+/* MoE decode 的 down + combine（T=1）：每个 wavefront 处理一行输出，
+ * K_top 个专家的 down 行逐个与各自 slot 的 act 做点积并按路由权重累加。
+ * 归约是线性的，所以权重提前乘进 lane 局部和、全部 slot 累加完只做一次
+ * wavefront 归约，combine 因此不需要单独启动。 */
+#define ACE_BUILTIN_MOE_DOWN_SRC \
+    "void ace_llm_moe_down(int Ktop, int H, int I, T* act, int* idx, float* wt, \n" \
+    "                      unsigned int* down_w, float* down_sc, T* out) { \n" \
+    "    int ws = k_wave_size(); \n" \
+    "    int lane = LID & (ws - 1); \n" \
+    "    int wid = LID / ws; \n" \
+    "    int nw = BSIZE / ws; \n" \
+    "    int kw = (I + 3) >> 2; \n" \
+    "    int scw = (I + 31) >> 5; \n" \
+    "    int hstride = NBLOCKS * nw; \n" \
+    "    int nfull = (I >> 3) << 3; \n" \
+    "    for (int h = BID * nw + wid; h < H; h += hstride) { \n" \
+    "        float dsum = 0.0f; \n" \
+    "        for (int s = 0; s < Ktop; s++) { \n" \
+    "            int e = idx[s]; \n" \
+    "            if (e < 0) continue; \n" \
+    "            int wrow = e * H + h; \n" \
+    "            const unsigned int* p = down_w + wrow * kw; \n" \
+    "            const float* sc = down_sc + wrow * scw; \n" \
+    "            const T* av = act + s * I; \n" \
+    "            float d = 0.0f; \n" \
+    "            for (int k0 = lane << 3; k0 < nfull; k0 += ws << 3) { \n" \
+    "                int wi = k0 >> 2; \n" \
+    "                float f = sc[k0 >> 5]; \n" \
+    "                unsigned int w0 = p[wi], w1 = p[wi + 1]; \n" \
+    "                float xv[8]; \n" \
+    "                for (int t = 0; t < 8; t++) xv[t] = k_to_float(av[k0 + t]); \n" \
+    "                float d0 = 0.0f, d1 = 0.0f; \n" \
+    "                for (int j = 0; j < 4; j++) { \n" \
+    "                    int q0 = (int)((w0 >> (j << 3)) & 255u); if (q0 > 127) q0 -= 256; \n" \
+    "                    int q1 = (int)((w1 >> (j << 3)) & 255u); if (q1 > 127) q1 -= 256; \n" \
+    "                    d0 += xv[j] * (float)q0; \n" \
+    "                    d1 += xv[4 + j] * (float)q1; \n" \
+    "                } \n" \
+    "                d += (d0 + d1) * f; \n" \
+    "            } \n" \
+    "            for (int k = nfull + lane; k < I; k += ws) { \n" \
+    "                int sh = (k & 3) << 3; \n" \
+    "                int q0 = (int)((p[k >> 2] >> sh) & 255u); if (q0 > 127) q0 -= 256; \n" \
+    "                d += k_to_float(av[k]) * (float)q0 * sc[k >> 5]; \n" \
+    "            } \n" \
+    "            dsum += wt[s] * d; \n" \
+    "        } \n" \
+    "        for (int off = ws >> 1; off > 0; off >>= 1) dsum += k_shuffle_down(dsum, off); \n" \
+    "        if (lane == 0) out[h] = k_from_float(dsum); \n" \
+    "    } \n" \
+    "} \n"
+
 #endif /* ACE_BUILTIN_RTC_SRC_H */

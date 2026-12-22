@@ -229,6 +229,79 @@ ace_error_t hip_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
     return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
+/* MoE decode 快路径（同名覆盖 DSL 版 ace_llm_moe_gu / ace_llm_moe_down）
+ *
+ * T=1 时专家 FFN 的本质是"8 个不同权重矩阵、同一个激活向量"的 GEMV 链：
+ *   gu  ：每 wavefront 处理同一专家的 2 行输出（gate/up 各 2 行），lane 内
+ *         16 元素，wavefront 归约后 lane 0 做 SwiGLU 写 act；
+ *   down：每 wavefront 处理一行输出，8 个专家行逐个累加并乘路由权重，
+ *         最后只做一次归约（combine 融进来）。
+ * 两者都是"行数"驱动的持久 grid（每 CU 2 个 block），不依赖 batch。
+ * args 布局：
+ *   gu  ：Ktop, H, I, x, idx, gate_w, gate_sc, up_w, up_sc, act
+ *   down：Ktop, H, I, act, idx, wt, down_w, down_sc, out */
+static ace_error_t hip_moe_dec_launch(void* dev, ace_dtype_t dtype,
+                                      void** args, int* sizes, int nargs,
+                                      void* stream, const char* name,
+                                      const char* src, int id, size_t rows,
+                                      size_t per_block) {
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = id;
+    def.name = name;
+    def.src = src;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    int ncu = (d->compute_units > 0) ? d->compute_units : 60;
+    size_t blocks = (rows + per_block - 1) / per_block;
+    if (blocks > (size_t)(2 * ncu)) blocks = (size_t)(2 * ncu);
+    if (blocks < 1) blocks = 1;
+
+    ace_launch_config_t c = {{blocks, 1, 1}, {256, 1, 1}, 0};
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t hip_builtin_moe_gu_launch(void* dev, ace_dtype_t dtype,
+                                      const ace_launch_config_t* cfg,
+                                      void** args, int* sizes, int nargs,
+                                      void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 10 || !args || !sizes) return ACE_ERROR_INVALID;
+    int Ktop = *(const int*)args[0];
+    int H = *(const int*)args[1];
+    int I = *(const int*)args[2];
+    if (Ktop <= 0 || H <= 0 || I <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    size_t groups = (size_t)Ktop * (size_t)((I + 1) / 2);
+    return hip_moe_dec_launch(dev, dtype, args, sizes, nargs, stream,
+                              "ace_llm_moe_gu", ACE_BUILTIN_MOE_GU_SRC, -1020,
+                              groups, (size_t)(256 / ws));
+}
+
+ace_error_t hip_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs,
+                                        void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 9 || !args || !sizes) return ACE_ERROR_INVALID;
+    int Ktop = *(const int*)args[0];
+    int H = *(const int*)args[1];
+    int I = *(const int*)args[2];
+    if (Ktop <= 0 || H <= 0 || I <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    return hip_moe_dec_launch(dev, dtype, args, sizes, nargs, stream,
+                              "ace_llm_moe_down", ACE_BUILTIN_MOE_DOWN_SRC, -1021,
+                              (size_t)H, (size_t)(256 / ws));
+}
+
 ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,

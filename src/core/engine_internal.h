@@ -46,6 +46,17 @@ typedef struct backend_entry_s backend_entry_t;
 struct ace_device_ {
     backend_entry_t* backend;
     void* handle;
+    /* 设备级活动流（ace_set_active_stream）：非空时所有内核调用改为在该流上
+     * 异步入队、不再逐次同步，调用方在需要结果时自行 ace_finish/stream_sync。
+     * 逐次同步在 MI50 上每次约 10 us（与内核大小无关），decode 一个 token 有
+     * 七百多次调用，是固定开销的主要来源。NULL = 默认（逐次同步）。 */
+    ace_stream_t active_stream;
+};
+
+/* 流句柄（ace_stream_t）：dev + 后端原生流 */
+struct ace_stream_ {
+    ace_device_t dev;
+    void* handle;   /* backend-native stream */
 };
 
 struct ace_buffer_ {

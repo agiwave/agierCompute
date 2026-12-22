@@ -183,6 +183,67 @@ ace_error_t cuda_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
     return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
+/* MoE decode 快路径（同名覆盖 DSL 版 ace_llm_moe_gu / ace_llm_moe_down）。
+ * 源码与 HIP 共用：每 wavefront 处理同一专家的 2 行 gate/up（SwiGLU 就地算），
+ * down 每 wavefront 处理一行输出并把 combine 融进累加。 */
+static ace_error_t cuda_moe_dec_launch(void* dev, ace_dtype_t dtype,
+                                       void** args, int* sizes, int nargs,
+                                       void* stream, const char* name,
+                                       const char* src, int id, size_t rows,
+                                       size_t per_block) {
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = id;
+    def.name = name;
+    def.src = src;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    size_t blocks = (rows + per_block - 1) / per_block;
+    if (blocks > 1024) blocks = 1024;
+    if (blocks < 1) blocks = 1;
+
+    ace_launch_config_t c = {{blocks, 1, 1}, {256, 1, 1}, 0};
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t cuda_builtin_moe_gu_launch(void* dev, ace_dtype_t dtype,
+                                       const ace_launch_config_t* cfg,
+                                       void** args, int* sizes, int nargs,
+                                       void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 10 || !args || !sizes) return ACE_ERROR_INVALID;
+    int Ktop = *(const int*)args[0];
+    int H = *(const int*)args[1];
+    int I = *(const int*)args[2];
+    if (Ktop <= 0 || H <= 0 || I <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+    size_t groups = (size_t)Ktop * (size_t)((I + 1) / 2);
+    return cuda_moe_dec_launch(dev, dtype, args, sizes, nargs, stream,
+                               "ace_llm_moe_gu", ACE_BUILTIN_MOE_GU_SRC, -1020,
+                               groups, 8);
+}
+
+ace_error_t cuda_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs,
+                                         void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 9 || !args || !sizes) return ACE_ERROR_INVALID;
+    int Ktop = *(const int*)args[0];
+    int H = *(const int*)args[1];
+    int I = *(const int*)args[2];
+    if (Ktop <= 0 || H <= 0 || I <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+    return cuda_moe_dec_launch(dev, dtype, args, sizes, nargs, stream,
+                               "ace_llm_moe_down", ACE_BUILTIN_MOE_DOWN_SRC, -1021,
+                               (size_t)H, 8);
+}
+
 ace_error_t cuda_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
                                          void** args, int* sizes, int nargs,

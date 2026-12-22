@@ -50,6 +50,7 @@
 
 #include "ace.h"
 #include "ace_llm.h"
+#include "ace_runtime.h"
 #include "lib/ace_bench.h"
 
 /* ---- 模型几何 ---- */
@@ -100,6 +101,8 @@ typedef struct {
     ace_buffer_t kv_kq, kv_vq, kv_ksc, kv_vsc;
     /* MoE */
     ace_buffer_t r_w, r_s, r_logits, r_logits1;
+    /* T=1 专家 FFN 快路径的 top-k 结果与 act 暂存（ace_llm_moe_decode_i8） */
+    ace_buffer_t r_idx, r_wt, mo_act;
     ace_buffer_t ex_gw, ex_gsc, ex_uw, ex_usc, ex_dw, ex_dsc;
     ace_buffer_t sh_gw, sh_gsc, sh_uw, sh_usc, sh_dw, sh_dsc;
     /* 共享专家的稠密 FFN 暂存（gate/up 各 IFF 个元素） */
@@ -252,6 +255,9 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
     q->moe_bytes += tb;
     CK(make_fill(dev, (size_t)NEXP * sizeof(float), 62, &q->r_logits, NULL) == ACE_OK, "router 256");
     CK(make_fill(dev, sizeof(float), 63, &q->r_logits1, NULL) == ACE_OK, "router 1");
+    CK(make_fill(dev, (size_t)KTOP * sizeof(int), 631, &q->r_idx, NULL) == ACE_OK, "moe idx");
+    CK(make_fill(dev, (size_t)KTOP * sizeof(float), 632, &q->r_wt, NULL) == ACE_OK, "moe wt");
+    CK(make_fill(dev, (size_t)KTOP * IFF * es, 633, &q->mo_act, NULL) == ACE_OK, "moe act");
     {
         size_t gw = (size_t)NEXP * IFF * KWH * sizeof(unsigned int);
         size_t gs = (size_t)NEXP * IFF * SCWH * sizeof(float);
@@ -352,9 +358,10 @@ static int q4_layer(q4_t* q, int layer) {
        "rmsnorm2");
     ST(q, ST_ROUTER, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->r_w, q->r_s,
                                       q->r_logits, NEXP, NW), "router");
-    ST(q, ST_MOE, ace_llm_moe_ffn_i8(dev, dt, 1, NEXP, KTOP, NW, IFF, 8, q->xn, q->r_logits,
-                                     q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc,
-                                     q->ex_dw, q->ex_dsc, q->moe_out), "moe ffn");
+    ST(q, ST_MOE, ace_llm_moe_decode_i8(dev, dt, NEXP, KTOP, NW, IFF, q->xn, q->r_logits,
+                                        q->r_idx, q->r_wt, q->mo_act,
+                                        q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc,
+                                        q->ex_dw, q->ex_dsc, q->moe_out), "moe decode");
     ST(q, ST_SH, ace_llm_ffn_i8(dev, dt, NW, IFF, q->xn,
                                 q->sh_gw, q->sh_gsc, q->sh_uw, q->sh_usc,
                                 q->sh_dw, q->sh_dsc, q->sh_gate, q->sh_up,
@@ -445,6 +452,14 @@ int main(int argc, char** argv) {
         }
         const int want_prof = q.prof;
         q.prof = 0;   /* 计时阶段绝不能逐次同步 */
+        /* 流式发射：逐次同步每次约 10 us（与内核大小无关），一个 token 有七百
+         * 多次内核调用。设活动流后内核异步入队，只在 token 边界同步一次。
+         * 后端不支持异步发射时自动保持逐次同步的旧路径。 */
+        ace_stream_t st = NULL;
+        int streamed = 0;
+        if (ace_stream_create(dev, &st) == ACE_OK) {
+            streamed = (ace_set_active_stream(dev, st) == ACE_OK);
+        }
         double ms = q4_run(&q, iters);
         if (ms < 0.0) {
             printf("[QWEN4] 前向失败\n");
@@ -488,6 +503,7 @@ int main(int argc, char** argv) {
         }
         if (want_prof) {
             /* 逐次同步能看出单次调用的量级，但会放大总时间，只作定位参考 */
+            ace_set_active_stream(dev, NULL);
             memset(q.st_ms, 0, sizeof(q.st_ms));
             q.prof = 1;
             if (q4_token(&q) != 0) {
@@ -508,8 +524,14 @@ int main(int argc, char** argv) {
             }
         }
         printf("  说明：1 token 前向，不含投机解码与 embedding 查表；权重为合成数据。\n");
+        printf("        %s\n", streamed ? "内核在一条流上异步入队，只在 token 边界同步一次。"
+                                      : "后端不支持异步入队，内核逐次同步（含约 10 us/次固定开销）。");
         printf("        Strata-gfx906 公开的 decode 中位 115.9 tok/s 是 DFlash2 投机\n"
                "        （一次前向验证 2~3 token）的窗口结果，不是等价工况。\n");
+        if (st) {
+            ace_set_active_stream(dev, NULL);
+            ace_stream_destroy(st);
+        }
         ace_device_release(dev);
     }
     return 0;

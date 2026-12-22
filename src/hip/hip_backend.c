@@ -45,6 +45,9 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("HIP", "builtin_gdn_scan", hip_builtin_gdn_scan_launch);
     /* 同名覆盖可移植 RMSNorm：decode 时 rows=1，DSL 版只有单 lane 在跑整行 */
     ace_builtin_register("HIP", "ace_llm_rmsnorm", hip_builtin_rmsnorm_launch);
+    /* 同名覆盖 T=1 专家 FFN 快路径（gate/up+SwiGLU、down+combine） */
+    ace_builtin_register("HIP", "ace_llm_moe_gu", hip_builtin_moe_gu_launch);
+    ace_builtin_register("HIP", "ace_llm_moe_down", hip_builtin_moe_down_launch);
     ace_builtin_register("HIP", "builtin_gemv", hip_builtin_gemv_launch);
     ace_builtin_register("HIP", "builtin_gemv_batch", hip_builtin_gemv_batch_launch);
     ace_builtin_register("HIP", "builtin_attention", hip_builtin_attention_launch);

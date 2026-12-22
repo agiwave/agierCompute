@@ -456,6 +456,130 @@ static inline ace_error_t ace_llm_moe_ffn_i8(
     return rc;
 }
 
+/* ============================================================================
+ * T=1 专家 FFN 快路径（decode 专用，两个内核）
+ *
+ * 为什么需要：`ace_llm_moe_ffn_i8` 的链路是为 T>1 的分组 GEMM 设计的。T=1 时
+ * 它要跑 topk_softmax -> route -> tile_alloc -> gather -> 三次分组 GEMM ->
+ * swiglu -> combine 共 9 次内核启动，其中 route/tile_alloc/gather/combine
+ * 四个只是在搬 8~256 个元素，而三次分组 GEMM 的 tile 里每专家只有 1 行有效。
+ * MI50 实测一层 543 us（其中分组 GEMM 300 us，四个小前端内核 132 us）。
+ *
+ * T=1 的本质是"8 个不同权重矩阵、同一个激活向量"的 GEMV 链，因此这里把它
+ * 拆成两个内核：
+ *   ace_llm_moe_gu   K_top*I 行输出：每行取该 slot 专家的 gate/up 行做点积，
+ *                    同一处算 SwiGLU（省掉中间 gate/up 缓冲与一次 swiglu 启动）；
+ *   ace_llm_moe_down H 行输出：每行的 K_top 个专家 down 行点积后按路由权重
+ *                    加权求和（combine 融进这个内核，不再单独启动）。
+ * 两者都按"一工作项一行输出"给出可移植语义，GPU 后端注册同名内置内核
+ * （块内 wave 并行 + shuffle 归约，见 src/builtin_rtc_src.h），CPU/OpenCL/
+ * Vulkan 走这份源码。
+ *
+ * 权重布局与 ace_llm_moe_ffn_i8 的 Q8_PACKED 完全一致（Q8_PACKED 的字节
+ * 布局就是行主序 int8），所以同一份权重两个接口通用。
+ * ============================================================================ */
+
+/* gate/up + SwiGLU。act[s*I + r] = silu(gate) * up（s 为 slot，r 为行）。 */
+ACE_KERNEL(ace_llm_moe_gu,
+    void ace_llm_moe_gu(int Ktop, int H, int I, T* x, int* idx,
+                        signed char* gate_w, float* gate_sc,
+                        signed char* up_w, float* up_sc, T* act) {
+        int row = GID;
+        int total = Ktop * I;
+        if (row < total) {
+            int slot = row / I;
+            int r = row - slot * I;
+            int e = idx[slot];
+            int scw = (H + 31) / 32;
+            int wrow = e * I + r;
+            signed char* gw = gate_w + wrow * H;
+            signed char* uw = up_w + wrow * H;
+            float* gsc = gate_sc + wrow * scw;
+            float* usc = up_sc + wrow * scw;
+            float sg = 0.0f;
+            float su = 0.0f;
+            int kb = 0;
+            for (int b = 0; b < scw; b++) {
+                float fs = gsc[b];
+                float fu = usc[b];
+                int k1 = kb + 32;
+                if (k1 > H) k1 = H;
+                for (int k = kb; k < k1; k++) {
+                    float xv = k_to_float(x[k]);
+                    sg += xv * (float)gw[k] * fs;
+                    su += xv * (float)uw[k] * fu;
+                }
+                kb = k1;
+            }
+            act[row] = k_from_float(sg / (1.0f + kexp(-sg)) * su);
+        }
+    }
+)
+
+/* down + combine：out[h] = sum_s wt[s] * dot(down 行(e=idx[s], h), act[s])。 */
+ACE_KERNEL(ace_llm_moe_down,
+    void ace_llm_moe_down(int Ktop, int H, int I, T* act, int* idx, float* wt,
+                          signed char* down_w, float* down_sc, T* out) {
+        int h = GID;
+        if (h < H) {
+            int scw = (I + 31) / 32;
+            float acc = 0.0f;
+            for (int s = 0; s < Ktop; s++) {
+                int e = idx[s];
+                int wrow = e * H + h;
+                signed char* dw = down_w + wrow * I;
+                float* dsc = down_sc + wrow * scw;
+                float d = 0.0f;
+                int kb = 0;
+                for (int b = 0; b < scw; b++) {
+                    float fs = dsc[b];
+                    int k1 = kb + 32;
+                    if (k1 > I) k1 = I;
+                    for (int k = kb; k < k1; k++) {
+                        d += k_to_float(act[s * I + k]) * (float)dw[k] * fs;
+                    }
+                    kb = k1;
+                }
+                acc += wt[s] * d;
+            }
+            out[h] = k_from_float(acc);
+        }
+    }
+)
+
+/* 宿主封装：topk_softmax -> gu -> down。idx/wt/act 由调用方提供
+ * （idx[K_top] int、wt[K_top] float、act[K_top*I] 与激活同类型）。 */
+static inline ace_error_t ace_llm_moe_decode_i8(
+    ace_device_t dev, ace_dtype_t dtype,
+    int E, int K_top, int H, int I,
+    ace_buffer_t x, ace_buffer_t logits,
+    ace_buffer_t idx, ace_buffer_t wt, ace_buffer_t act,
+    ace_buffer_t gate_w, ace_buffer_t gate_sc,
+    ace_buffer_t up_w, ace_buffer_t up_sc,
+    ace_buffer_t down_w, ace_buffer_t down_sc,
+    ace_buffer_t out) {
+    if (!dev || E <= 0 || K_top <= 0 || K_top > E || H <= 0 || I <= 0)
+        return ACE_ERROR_INVALID;
+    ace_error_t rc = ace_builtin_topk_softmax(dev, 1, E, K_top, 1, logits, idx, wt);
+    if (rc != ACE_OK) return rc;
+    {
+        int ak = K_top, ah = H, ai = I;
+        void* args[] = {&ak, &ah, &ai, x, idx, gate_w, gate_sc, up_w, up_sc, act};
+        int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
+        rc = ace_kernel_invoke(dev, _ace_get_ace_llm_moe_gu(), dtype,
+                               (size_t)K_top * (size_t)I, args, sizes, 10);
+        if (rc != ACE_OK) return rc;
+    }
+    {
+        int ak = K_top, ah = H, ai = I;
+        void* args[] = {&ak, &ah, &ai, act, idx, wt, down_w, down_sc, out};
+        int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+        rc = ace_kernel_invoke(dev, _ace_get_ace_llm_moe_down(), dtype,
+                               (size_t)H, args, sizes, 9);
+    }
+    return rc;
+}
+
 #endif /* __cplusplus */
 
 #endif /* ACE_LLM_H */

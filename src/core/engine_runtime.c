@@ -16,10 +16,7 @@
  * Opaque core wrappers
  * ============================================================================ */
 
-struct ace_stream_ {
-    ace_device_t dev;
-    void* handle;   /* backend-native stream */
-};
+/* struct ace_stream_ 定义在 engine_internal.h（活动流需要跨编译单元访问 handle） */
 
 struct ace_event_ {
     ace_device_t dev;
@@ -64,11 +61,33 @@ ace_error_t ace_stream_create(ace_device_t dev, ace_stream_t* stream) {
 
 void ace_stream_destroy(ace_stream_t stream) {
     if (!stream) return;
+    if (stream->dev && stream->dev->active_stream == stream) {
+        stream->dev->active_stream = NULL;   /* 销毁活动流自动恢复逐次同步 */
+    }
     if (stream->dev && stream->dev->backend && stream->dev->backend->ops.streams &&
         stream->dev->backend->ops.streams->destroy) {
         stream->dev->backend->ops.streams->destroy(stream->handle);
     }
     free(stream);
+}
+
+/* 设备级活动流：设置后 ace_kernel_invoke / ace_kernel_launch 都把内核异步
+ * 入队到该流，不再逐次同步。逐次同步在 MI50 上约 10 us/次（与内核大小无关），
+ * decode 一个 token 有七百多次内核调用，固定开销因此占到数毫秒。
+ * 语义：设置期间调用返回时结果不保证可见，调用方在读取结果前必须
+ * ace_finish(dev) 或 ace_stream_sync(stream)；传 NULL 恢复默认（逐次同步）。
+ * 只有后端提供 kernel_launch_async 时才接受设置，其余返回 NOT_SUPPORTED。 */
+ace_error_t ace_set_active_stream(ace_device_t dev, ace_stream_t stream) {
+    if (!dev) return ACE_ERROR_INVALID;
+    if (!stream) {
+        dev->active_stream = NULL;
+        return ACE_OK;
+    }
+    if (stream->dev != dev) return ACE_ERROR_INVALID;
+    if (!dev->backend || !dev->backend->ops.kernel_launch_async)
+        return ACE_ERROR_NOT_SUPPORTED;
+    dev->active_stream = stream;
+    return ACE_OK;
 }
 
 ace_error_t ace_stream_sync(ace_stream_t stream) {

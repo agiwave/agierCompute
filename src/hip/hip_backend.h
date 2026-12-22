@@ -94,6 +94,16 @@ ace_error_t hip_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
                                        const ace_launch_config_t* cfg,
                                        void** args, int* sizes, int nargs,
                                        void* stream);
+/* T=1 专家 FFN 快路径：同名覆盖 include/ace_llm.h 的 ace_llm_moe_gu /
+ * ace_llm_moe_down（每 wavefront 2 行 gate/up；down 每 wavefront 1 行） */
+ace_error_t hip_builtin_moe_gu_launch(void* dev, ace_dtype_t dtype,
+                                      const ace_launch_config_t* cfg,
+                                      void** args, int* sizes, int nargs,
+                                      void* stream);
+ace_error_t hip_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs,
+                                        void* stream);
 ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,

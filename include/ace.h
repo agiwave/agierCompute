@@ -916,6 +916,15 @@ ACE_API ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
 /* 异步流句柄（创建/销毁见 ace_runtime.h 的 ace_stream_create/ace_stream_sync） */
 typedef struct ace_stream_* ace_stream_t;
 
+/* 设备级活动流：设置后 ace_kernel_invoke / ace_kernel_launch（以及所有基于
+ * 它们的内置/DSL 内核调用）都改为把内核异步入队到该流，不再逐次同步。
+ * 逐次同步在 MI50 上约 10 us/次且与内核大小无关，一个 decode token 有七百
+ * 多次内核调用，固定开销因此是数毫秒量级（实测 resid 2048 元素 19.7 -> 2.2 us）。
+ * 语义：设置期间内核调用返回时结果不保证可见，调用方在读取结果前必须
+ * ace_finish(dev) 或 ace_stream_sync(stream)。传 NULL 恢复默认逐次同步。
+ * 后端不提供异步发射能力时返回 ACE_ERROR_NOT_SUPPORTED（不改变任何状态）。 */
+ACE_API ace_error_t ace_set_active_stream(ace_device_t dev, ace_stream_t stream);
+
 /* 在流上异步执行内核（参数模型与 ace_kernel_invoke 相同）。
  * 内置内核由后端直接异步入队（CUDA/HIP 原生流，OpenCL 流队列）；其余后端
  * 可能同步执行（语义一致，仅无重叠）。返回前不保证结果可见，需由调用方
