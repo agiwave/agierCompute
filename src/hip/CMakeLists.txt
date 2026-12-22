@@ -99,15 +99,65 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
             /usr/local
             /usr/local/bin
     )
+    # 内置内核要打成 hsaco（多架构 code object 的 fatbin），运行时 hipModuleLoadData
+    # 自动挑当前设备匹配的那份。架构列表默认自动检测本机 GPU，不写死某一款卡：
+    # 先问 rocm_agent_enumerator 本机有哪些设备；构建机上没有 GPU（容器、CI）时
+    # 用一组常见架构兜底，多打包几份不影响本机性能。要精确控制就显式传
+    # `-DACE_HIP_ARCHS="gfx906;gfx90a;gfx1100"`（任一后端的架构都可以）。
+    set(ACE_HIP_ARCHS "" CACHE STRING
+        "HIP builtin kernel offload architectures (semicolon separated); empty = detect local GPUs")
+
+    if(NOT ACE_HIP_ARCHS)
+        find_program(ROCM_AGENT_ENUMERATOR NAMES rocm_agent_enumerator
+            HINTS
+                ${HIP_INCLUDE_DIR}/../bin
+                ${HIP_ROOT_DIR}/bin
+                $ENV{ROCM_PATH}/bin
+                /opt/rocm/bin
+                /usr/local/bin
+        )
+        if(ROCM_AGENT_ENUMERATOR)
+            execute_process(COMMAND "${ROCM_AGENT_ENUMERATOR}"
+                OUTPUT_VARIABLE _ace_agents
+                RESULT_VARIABLE _ace_agents_rc
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+            if(_ace_agents_rc EQUAL 0 AND _ace_agents)
+                string(REPLACE "\n" ";" _ace_agent_list "${_ace_agents}")
+                foreach(_a ${_ace_agent_list})
+                    string(STRIP "${_a}" _a)
+                    if(_a MATCHES "^gfx[0-9a-f]+" AND NOT _a STREQUAL "gfx000")
+                        list(FIND ACE_HIP_ARCHS "${_a}" _dup)
+                        if(_dup EQUAL -1)
+                            list(APPEND ACE_HIP_ARCHS "${_a}")
+                        endif()
+                    endif()
+                endforeach()
+            endif()
+        endif()
+        if(NOT ACE_HIP_ARCHS)
+            # 没有 GPU 可问（容器、CI）：退回一组长期受支持的架构，保证构建能过。
+            # 需要别的卡就显式传 -DACE_HIP_ARCHS（见上方说明）。
+            set(ACE_HIP_ARCHS "gfx906;gfx908;gfx90a")
+            message(STATUS
+                "HIP: no local GPU detected, offload archs fall back to ${ACE_HIP_ARCHS}; "
+                "set -DACE_HIP_ARCHS to override")
+        endif()
+    endif()
+
+    set(ACE_HIP_ARCH_FLAGS "")
+    foreach(_a ${ACE_HIP_ARCHS})
+        list(APPEND ACE_HIP_ARCH_FLAGS "--offload-arch=${_a}")
+    endforeach()
+    message(STATUS "HIP builtin kernel offload archs: ${ACE_HIP_ARCHS}")
+
     if(HIPCC_EXECUTABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gdn_step.cpp")
         set(HIP_BUILTIN_HSACO "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gdn_step.hsaco")
         set(HIP_BUILTIN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gdn_step_hsaco.h")
         add_custom_command(
             OUTPUT "${HIP_BUILTIN_HEADER}"
             COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
-                --offload-arch=gfx906
-                --offload-arch=gfx908
-                --offload-arch=gfx90a
+                ${ACE_HIP_ARCH_FLAGS}
                 -o "${HIP_BUILTIN_HSACO}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gdn_step.cpp"
             COMMAND "${CMAKE_COMMAND}"
@@ -129,9 +179,7 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         add_custom_command(
             OUTPUT "${HIP_GDN_SCAN_HEADER}"
             COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
-                --offload-arch=gfx906
-                --offload-arch=gfx908
-                --offload-arch=gfx90a
+                ${ACE_HIP_ARCH_FLAGS}
                 -o "${HIP_GDN_SCAN_HSACO}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gdn_scan.cpp"
             COMMAND "${CMAKE_COMMAND}"
@@ -156,9 +204,7 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         add_custom_command(
             OUTPUT "${HIP_GEMV_HEADER}"
             COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
-                --offload-arch=gfx906
-                --offload-arch=gfx908
-                --offload-arch=gfx90a
+                ${ACE_HIP_ARCH_FLAGS}
                 -o "${HIP_GEMV_HSACO}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gemv.cpp"
             COMMAND "${CMAKE_COMMAND}"
@@ -181,9 +227,7 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         add_custom_command(
             OUTPUT "${HIP_ATTN_HEADER}"
             COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
-                --offload-arch=gfx906
-                --offload-arch=gfx908
-                --offload-arch=gfx90a
+                ${ACE_HIP_ARCH_FLAGS}
                 -o "${HIP_ATTN_HSACO}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_attention.cpp"
             COMMAND "${CMAKE_COMMAND}"
@@ -208,9 +252,7 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         add_custom_command(
             OUTPUT "${HIP_MOE_HEADER}"
             COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
-                --offload-arch=gfx906
-                --offload-arch=gfx908
-                --offload-arch=gfx90a
+                ${ACE_HIP_ARCH_FLAGS}
                 -o "${HIP_MOE_HSACO}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_moe.cpp"
             COMMAND "${CMAKE_COMMAND}"
@@ -233,9 +275,7 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         add_custom_command(
             OUTPUT "${HIP_GEMM_HEADER}"
             COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
-                --offload-arch=gfx906
-                --offload-arch=gfx908
-                --offload-arch=gfx90a
+                ${ACE_HIP_ARCH_FLAGS}
                 -o "${HIP_GEMM_HSACO}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gemm.cpp"
             COMMAND "${CMAKE_COMMAND}"
