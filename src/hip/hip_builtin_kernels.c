@@ -615,7 +615,11 @@ static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fm
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
         int ncu = (cu > 0) ? cu : 60;
         /* v1.22.0 复测：每 CU 2 块仍是最优（4/6/8/12 块在 2048x2048 上 330 ->
-         * 324/316/286/281 GB/s，2048x4096 上 407 -> 366/363/366/341），保持不变。 */
+         * 324/316/286/281 GB/s，2048x4096 上 407 -> 366/363/366/341），保持不变。
+         * v1.23.0 解包改移位、寄存器下降后再扫一遍（2/3/4 块/CU，bench_strata
+         * 两轮均值）：2048->8192 440/433/452、2048->4096 367/335/347、
+         * 4096->2048 303/279/267、head 776/687/746 GB/s——只有 8192 宽这一档
+         * 4 块略好（+2.9%），其余都更差，仍然保持 2。 */
         if (grid > (unsigned int)(2 * ncu)) grid = (unsigned int)(2 * ncu);
     } else if (!batch && (fmt == (int)ACE_DTYPE_Q4_K ||
                           fmt == (int)ACE_DTYPE_Q5_K ||
