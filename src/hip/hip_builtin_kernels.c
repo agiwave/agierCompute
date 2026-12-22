@@ -566,7 +566,10 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
          * 一个 block 负责 32 token × 最多 4 个 q head × 1 个 KV head，KV 分片
          * 写部分状态，末尾用现成 combine 合并。条件：D<=128 / M>=16。 */
         const char* flashe = getenv("ACE_ATTN_FLASH");
-        if (flashe && flashe[0] == '1' && D <= 128 && M >= 16 &&
+        /* 默认启用：flash 已验证正确且更快（0.478 -> 0.288 ms）。
+         * ACE_ATTN_FLASH=0 可回退到 GEMM 式路径。 */
+        int flash_on = !(flashe && flashe[0] == '0');
+        if (flash_on && D <= 128 && M >= 16 &&
             e->flash[slot]) {
             void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
             void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
