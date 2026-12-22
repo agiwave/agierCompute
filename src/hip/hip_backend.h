@@ -93,6 +93,10 @@ ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,
                                           void* stream);
+/* 自研稠密 GEMM（builtin_gemm 稠密权重格式）；静态 hsaco 未启用时返回错误 */
+ace_error_t hip_builtin_dense_gemm_launch(void* dev, ace_dtype_t dtype,
+                                          int M, int N, int K, int trans_b,
+                                          void* a, void* b, void* c, void* stream);
 /* 可选加速：外部 BLAS（rocBLAS）互操作，未编译进来时返回 ACE_ERROR_BACKEND */
 ace_error_t hip_builtin_blas_gemm_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,

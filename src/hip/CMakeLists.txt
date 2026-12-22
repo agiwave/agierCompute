@@ -201,6 +201,31 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
             VERBATIM
         )
         target_sources(ace_be_hip PRIVATE "${HIP_MOE_HEADER}")
+
+        # 自研稠密 GEMM（builtin_gemm 稠密权重格式）：静态编译为 hsaco。
+        set(HIP_GEMM_HSACO "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gemm.hsaco")
+        set(HIP_GEMM_HEADER "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_gemm_hsaco.h")
+        add_custom_command(
+            OUTPUT "${HIP_GEMM_HEADER}"
+            COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
+                --offload-arch=gfx906
+                --offload-arch=gfx908
+                --offload-arch=gfx90a
+                -o "${HIP_GEMM_HSACO}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gemm.cpp"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${HIP_GEMM_HSACO}"
+                "-DOUTPUT=${HIP_GEMM_HEADER}"
+                "-DSYMBOL=g_hip_builtin_gemm_hsaco"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_gemm.cpp"
+                "${PROJECT_SOURCE_DIR}/src/gemm_dense_device.h"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling HIP builtin dense GEMM kernel (hsaco)"
+            VERBATIM
+        )
+        target_sources(ace_be_hip PRIVATE "${HIP_GEMM_HEADER}")
     else()
         message(STATUS "hipcc not found - HIP builtin kernels use HIPRTC source path")
     endif()

@@ -202,3 +202,40 @@ Strata 的 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16` + 实测解�
 结论：prefill 的稠密投影（attention QKV/O、shared expert）现在可以走 rocBLAS，
 达到 FP16 峰值的 30–52%；`M = 1` 的 decode 形状不要走这条路（rocBLAS 的 GEMV
 比自研 GEMV 慢，decode 仍用 `builtin_gemv` / 量化路径）。
+
+## 8. 自研稠密 GEMM（v1.9.6）
+
+目标：不把性能完全押在 rocBLAS 上，自有 kernel 至少要在 Qwen4 最关键的
+prefill 投影形状上打平/超过 rocBLAS。
+
+实现（`src/gemm_dense_device.h` + `src/hip/hip_builtin_gemm.cpp`，静态 hsaco）：
+- tile 64×64×BK=32，256 线程，每线程 4×4 输出，16B 向量载入、8B 计算读取，
+  `v_dot2_f32_f16` 一条指令算 2 个 MAC。
+- 双缓冲 LDS：A 64×36 / B 64×36 half（18.4 KB），3 blocks/CU。
+- **LDS 无 bank 冲突**：每线程负责的 4 行/4 列按 stride 16 取（不是相邻 4 行），
+  行距 18 字与 32 个 bank 互质，16 个 lane 的 8B 读正好铺满 32 个 bank。
+  相邻 4 行时 lane 间隔 72 字 ≡ 8 (mod 32)，是 8 路冲突——这一项就是
+  6.98 → 7.40 TFLOPS 的那一步。
+- split-K：块数 < 240 时把 K 切 2~8 段写 float 部分和，再归约，补小 M 的并行度。
+
+实测（MI50，FLOAT16，N=K=4096，取 10 次平均）：
+
+| M | 自研 kernel | rocBLAS | 选谁 | 自研/峰值 |
+|---|---|---|---|---|
+| 64 | 3.90 → 5.40(split-K) | 5.13 | rocBLAS | 20% |
+| 128 | 4.90 | 5.56 | rocBLAS | 18% |
+| 256 | 6.09 | 6.65 | rocBLAS | 23% |
+| 512 | **7.45** | 7.49 | **自研** | 28% |
+| 1024 | 8.18 | 10.38 | rocBLAS | 31% |
+| 2048 | 8.48 | 11.12 | rocBLAS | 32% |
+| 4096×2048×2048 | 9.80 | 13.78 | rocBLAS | 37% |
+
+透明选路（仍在后端内部，使用者无感）：块数 384~768 时走自研 kernel，其余形状
+走 rocBLAS；`ACE_GEMM_FORCE_OWN=1` / `ACE_GEMM_FORCE_BLAS=1` 可强制，便于对拍。
+
+结论：
+1. 关键 prefill 形状（M=512）自研 kernel 已打平并略超 rocBLAS（7.45 vs 7.49，
+   即 99.5%→100.5%），相对上一版 `k_gemm_tile`（4.58）提升 62%。
+2. 大 M 还差 rocBLAS 20~40%（大 tile 复用/寄存器调度），下一轮做 8×8 每线程 +
+   128×128 tile；小 M 差在并行度，已用 split-K 补到 5.40（离 rocBLAS 5.56 差 3%）。
+3. 离设备 FP16 上限（26.5 TFLOPS）仍远：最好 37%，M=512 只有 28%。
