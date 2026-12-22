@@ -124,3 +124,25 @@ builtin_gemv_batch_q8_bf16(const ace_bf16_t* x, const unsigned int* w, const flo
     __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
     ace_gemv_batch_q8_dispatch<ace_bf16_t>(x, w, sc, y, N, K, M, xs);
 }
+
+/* v1.26.0：SLAB=1024 的变体（小 N 用：屏障次数减半）。 */
+extern "C" __global__ void __launch_bounds__(256, 4)
+builtin_gemv_batch_q8s_f32(const float* x, const unsigned int* w, const float* sc, float* y,
+                            int N, int K, int M) {
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_Q8_SLAB];
+    ace_gemv_batch_q8_dispatch_s1024<float>(x, w, sc, y, N, K, M, xs);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+builtin_gemv_batch_q8s_f16(const __half* x, const unsigned int* w, const float* sc, __half* y,
+                            int N, int K, int M) {
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_Q8_SLAB];
+    ace_gemv_batch_q8_dispatch_s1024<__half>(x, w, sc, y, N, K, M, xs);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+builtin_gemv_batch_q8s_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc,
+                             ace_bf16_t* y, int N, int K, int M) {
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_Q8_SLAB];
+    ace_gemv_batch_q8_dispatch_s1024<ace_bf16_t>(x, w, sc, y, N, K, M, xs);
+}

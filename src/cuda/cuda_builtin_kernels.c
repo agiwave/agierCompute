@@ -416,6 +416,7 @@ typedef struct {
     CUfunction gemv[3];
     CUfunction batch[3];
     CUfunction bq8[3];      /* v1.25.0：Q8_PACKED 的 small-M batch（带缩放） */
+    CUfunction bq8s[3];    /* v1.26.0：同上，SLAB=1024（小 N 用） */
     CUfunction kfmt[3][3];  /* [1..2][dtype]：Q5_K / Q6_K 单列专用入口 */
 } cuda_static_gemv_t;
 
@@ -454,6 +455,9 @@ static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch,
         cuModuleGetFunction(&e->bq8[0], e->module, "builtin_gemv_batch_q8_f32");
         cuModuleGetFunction(&e->bq8[1], e->module, "builtin_gemv_batch_q8_f16");
         cuModuleGetFunction(&e->bq8[2], e->module, "builtin_gemv_batch_q8_bf16");
+        cuModuleGetFunction(&e->bq8s[0], e->module, "builtin_gemv_batch_q8s_f32");
+        cuModuleGetFunction(&e->bq8s[1], e->module, "builtin_gemv_batch_q8s_f16");
+        cuModuleGetFunction(&e->bq8s[2], e->module, "builtin_gemv_batch_q8s_bf16");
         cuModuleGetFunction(&e->kfmt[0][0], e->module, "builtin_gemv_q5k_f32");
         cuModuleGetFunction(&e->kfmt[0][1], e->module, "builtin_gemv_q5k_f16");
         cuModuleGetFunction(&e->kfmt[0][2], e->module, "builtin_gemv_q5k_bf16");
@@ -463,6 +467,7 @@ static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch,
         e->dev = dev;
         g_cuda_static_gemv_count++;
     }
+    if (group == 4) return e->bq8s[slot];
     if (group == 3) return e->bq8[slot];
     if (batch) return e->batch[slot];
     if (group > 0) return e->kfmt[group - 1][slot];

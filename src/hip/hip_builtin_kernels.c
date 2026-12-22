@@ -565,6 +565,7 @@ typedef struct {
     hipFunction_t gemv[3];
     hipFunction_t batch[3];
     hipFunction_t bq8[3];      /* v1.25.0：Q8_PACKED 的 small-M batch（带缩放） */
+    hipFunction_t bq8s[3];    /* v1.26.0：同上，SLAB=1024（小 N 用） */
     hipFunction_t kfmt[3][3];  /* [1..2][dtype]：Q5_K / Q6_K 单列专用入口 */
 } hip_static_gemv_t;
 
@@ -607,6 +608,9 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
         hipModuleGetFunction(&e->bq8[0], e->module, "builtin_gemv_batch_q8_f32");
         hipModuleGetFunction(&e->bq8[1], e->module, "builtin_gemv_batch_q8_f16");
         hipModuleGetFunction(&e->bq8[2], e->module, "builtin_gemv_batch_q8_bf16");
+        hipModuleGetFunction(&e->bq8s[0], e->module, "builtin_gemv_batch_q8s_f32");
+        hipModuleGetFunction(&e->bq8s[1], e->module, "builtin_gemv_batch_q8s_f16");
+        hipModuleGetFunction(&e->bq8s[2], e->module, "builtin_gemv_batch_q8s_bf16");
         hipModuleGetFunction(&e->kfmt[0][0], e->module, "builtin_gemv_q5k_f32");
         hipModuleGetFunction(&e->kfmt[0][1], e->module, "builtin_gemv_q5k_f16");
         hipModuleGetFunction(&e->kfmt[0][2], e->module, "builtin_gemv_q5k_bf16");
@@ -616,6 +620,7 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
         e->dev = dev;
         g_hip_static_gemv_count++;
     }
+    if (group == 4) return e->bq8s[slot];
     if (group == 3) return e->bq8[slot];
     if (batch) return e->batch[slot];
     if (group > 0) return e->kfmt[group - 1][slot];
@@ -762,11 +767,42 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
      * 其余格式的内核没有 sc 参数，把参数表压回 7 项后走原路径。 */
     if (fmt == (int)ACE_DTYPE_Q8_PACKED) {
 #ifdef ACE_HIP_STATIC_BUILTIN
-        hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0, 3);
+        /* v1.26.0：小 N（<=4096）用 SLAB=1024 的入口（屏障次数减半），大 N 用
+         * 512（32KB 的静态 LDS 会把每 CU 的 block 数压到 2，大 N 反而慢）。
+         * 可用环境变量扫参，默认即上面的选择。 */
+        int th = 256, small = (N <= 4096) ? 1 : 0;
+        {
+            const char* e = getenv("ACE_BQ8_T");
+            if (e) th = atoi(e);
+            e = getenv("ACE_BQ8_SMALL");
+            if (e) small = atoi(e);
+        }
+        if (th < 64) th = 64;
+        if (th > 1024) th = 1024;
+        th = (th / ws) * ws;
+        int rpb = (th / ws) * 2;
+        hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0, small ? 4 : 3);
         if (fn) {
-            /* fmt 只用于选 grid 规则：传 0 让 launch 走 batch 分支
-             * （每 wave 2 行、持久 grid 上限 1024）。 */
-            return hip_static_launch_gemv(fn, N, K, 0, ws, 0, args, sizes, nargs, stream, 1);
+            void* kargs[16];
+            void* ptrs[16];
+            for (int i = 0; i < nargs && i < 16; i++) {
+                if (sizes[i] <= 0) {
+                    hip_buffer_t* buf = (hip_buffer_t*)args[i];
+                    ptrs[i] = buf ? buf->ptr : NULL;
+                    kargs[i] = &ptrs[i];
+                } else {
+                    kargs[i] = args[i];
+                }
+            }
+            int nblk = (N + rpb - 1) / rpb;
+            if (nblk > 1024) nblk = 1024;
+            if (nblk < 1) nblk = 1;
+            hipError_t hr = hipModuleLaunchKernel(fn, (unsigned)nblk, 1, 1, (unsigned)th, 1, 1,
+                                                  0, stream ? (hipStream_t)stream : 0,
+                                                  kargs, NULL);
+            if (hr != hipSuccess) return ACE_ERROR_LAUNCH;
+            if (stream) return ACE_OK;
+            return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
         }
 #endif
         ace_kernel_def_t qdef;

@@ -1370,6 +1370,8 @@ __device__ __forceinline__ void ace_gemv_q8_body(const T* x, const unsigned int*
 /* LDS 激活切片长度（元素）；一个 wave 在该切片内每 lane 处理
  * ACE_GEMV_BATCH_SLAB / (8 * ws) 个 8 元素块 */
 #define ACE_GEMV_BATCH_SLAB 512
+/* Q8 small-M 的分块：v1.26.0 单独一档，用 32KB LDS 换一半的屏障次数 */
+#define ACE_GEMV_Q8_SLAB 1024
 
 template <typename T, typename FMT, int MPAD, int R>
 __device__ __forceinline__ void ace_gemv_quant_batch_lds_body(const T* x, const unsigned int* wq,
@@ -1581,11 +1583,19 @@ __device__ __forceinline__ void ace_gemv_q4k_batch_lds_body(const T* x, const un
  *   - 符号扩展用“左移 24 + 算术右移 24”，与单列快路径同一套指令。
  * 要求 K%8==0 且 wq 8 字节对齐（uint2 读）；其余形状回退
  * ace_gemv_q8_batch_rows（每 wave 一行、M 行循环、标量尾）。 */
-template <typename T, int MPAD, int R>
+/* V16=1 时每个 lane 一次处理 16 个元素（一次 uint4 读 = 16 个 int8），
+ * 未完成访存请求翻倍、指令数减半。这解决了中小 N 的带宽问题：v1.25.0 的
+ * 8 元素版本在 N=2048 只有 158 GB/s（每 wave 每轮只发起 8 字节读，K 循环
+ * 无法流水），N=248320 却有 527 GB/s。16 元素块不跨 32 元素的缩放块，
+ * 所以整块仍共用一个缩放（索引 k0>>1）。要求 K%16==0 且 wq 16 字节对齐。 */
+template <typename T, int MPAD, int R, int V16 = 0, int SLABV = ACE_GEMV_BATCH_SLAB>
 __device__ __forceinline__ void ace_gemv_q8_batch_lds_body(const T* x, const unsigned int* wq,
                                                            const float* sc, T* y, int N, int K,
                                                            int M, float* xs) {
-    const int SLAB = ACE_GEMV_BATCH_SLAB;   /* 512，是 32 的倍数 -> 块内同缩放 */
+    /* SLABV 是 host 按 N 选的：小 N 用 1024（屏障次数减半，MI50 实测
+     * N=256 0.023->0.017 ms、N=2048 0.060->0.052），大 N 用 512（1024 的
+     * 32KB LDS 会把每 CU 的 block 数压到 2，head 1.085->1.365 ms）。 */
+    const int SLAB = SLABV;
     int ws = (int)warpSize;
     int lid = (int)threadIdx.x;
     int nthreads = (int)blockDim.x;
@@ -1627,6 +1637,47 @@ __device__ __forceinline__ void ace_gemv_q8_batch_lds_body(const T* x, const uns
                 dst[1] = make_float4(xv[4], xv[5], xv[6], xv[7]);
             }
             __syncthreads();
+            if (V16) {
+                /* 每 lane 16 个元素：一次 uint4 读 16 个 int8，缩放索引 k0>>1
+                 * （16 元素块不跨 32 元素的缩放块），LDS 侧读 4 个 float4。 */
+                for (int c = lane; (c << 4) < ns; c += ws) {
+                    int k0 = (kb >> 4) + c;
+                    float wv[R][16];
+                    #pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        uint4 w4 = *(const uint4*)(wp[r] + (k0 << 2));
+                        float s = sp[r][k0 >> 1];
+                        unsigned int w[4] = {w4.x, w4.y, w4.z, w4.w};
+                        #pragma unroll
+                        for (int j = 0; j < 4; j++) {
+                            wv[r][j * 4 + 0] = (float)(((int)(w[j] << 24)) >> 24) * s;
+                            wv[r][j * 4 + 1] = (float)(((int)(w[j] << 16)) >> 24) * s;
+                            wv[r][j * 4 + 2] = (float)(((int)(w[j] << 8)) >> 24) * s;
+                            wv[r][j * 4 + 3] = (float)(((int)w[j]) >> 24) * s;
+                        }
+                    }
+                    const float4* px = (const float4*)(xs + (c << 4));
+                    #pragma unroll
+                    for (int m = 0; m < MPAD; m++) {
+                        float4 a0 = px[0];
+                        float4 a1 = px[1];
+                        float4 a2 = px[2];
+                        float4 a3 = px[3];
+                        #pragma unroll
+                        for (int r = 0; r < R; r++) {
+                            acc[r][m] += a0.x * wv[r][0] + a0.y * wv[r][1] +
+                                         a0.z * wv[r][2] + a0.w * wv[r][3] +
+                                         a1.x * wv[r][4] + a1.y * wv[r][5] +
+                                         a1.z * wv[r][6] + a1.w * wv[r][7] +
+                                         a2.x * wv[r][8] + a2.y * wv[r][9] +
+                                         a2.z * wv[r][10] + a2.w * wv[r][11] +
+                                         a3.x * wv[r][12] + a3.y * wv[r][13] +
+                                         a3.z * wv[r][14] + a3.w * wv[r][15];
+                        }
+                        px += SLAB / 4;
+                    }
+                }
+            } else
             for (int c = lane; (c << 3) < ns; c += ws) {
                 int k0 = (kb >> 3) + c;          /* 该 lane 的 8 元素块序号 */
                 float wv[R][8];
@@ -1827,28 +1878,46 @@ __device__ __forceinline__ void ace_gemv_batch_dispatch(const T* x, const unsign
 
 /* Q8_PACKED 的 batch 入口分发（builtin_gemv_batch_q8）：M<=8、K%8==0、
  * wq 8 字节对齐时走 LDS 分块快路径，其余走通用回退。 */
-template <typename T>
+template <typename T, int SLABV = ACE_GEMV_BATCH_SLAB>
 __device__ __forceinline__ void ace_gemv_batch_q8_dispatch(const T* x, const unsigned int* wq,
                                                            const float* sc, T* y, int N, int K,
                                                            int M, float* xs) {
     if (sc && (K & 7) == 0 && ((((size_t)wq) & 7u) == 0u) && M >= 1 && M <= 8) {
         /* MPAD 按 M 精确选（1/2/3/4/8）：MPAD 决定每个 8 元素块的 FMA 次数，
          * 用大一档就是白算。MI50 实测 12352x2048 F16 M=1 用 MPAD=2 是
-         * 0.087 ms，用 MPAD=1 是 0.062 ms（与单列内核持平）。 */
+         * 0.087 ms，用 MPAD=1 是 0.062 ms（与单列内核持平）。
+         * V16（每 lane 16 元素）实测全面退步（MI50：12352x2048 M=1
+         * 360->268 GB/s、head 527->374），原因是 wv[16]+4 个 float4 让寄存器
+         * 溢出，所以默认一律走 8 元素。 */
         if (M <= 1) {
-            ace_gemv_q8_batch_lds_body<T, 1, ACE_GEMV_BATCH_ROWS>(x, wq, sc, y, N, K, M, xs);
+            ace_gemv_q8_batch_lds_body<T, 1, ACE_GEMV_BATCH_ROWS, 0, SLABV>(x, wq, sc, y, N, K, M, xs);
         } else if (M <= 2) {
-            ace_gemv_q8_batch_lds_body<T, 2, ACE_GEMV_BATCH_ROWS>(x, wq, sc, y, N, K, M, xs);
+            ace_gemv_q8_batch_lds_body<T, 2, ACE_GEMV_BATCH_ROWS, 0, SLABV>(x, wq, sc, y, N, K, M, xs);
         } else if (M <= 3) {
-            ace_gemv_q8_batch_lds_body<T, 3, ACE_GEMV_BATCH_ROWS>(x, wq, sc, y, N, K, M, xs);
+            ace_gemv_q8_batch_lds_body<T, 3, ACE_GEMV_BATCH_ROWS, 0, SLABV>(x, wq, sc, y, N, K, M, xs);
         } else if (M <= 4) {
-            ace_gemv_q8_batch_lds_body<T, 4, ACE_GEMV_BATCH_ROWS>(x, wq, sc, y, N, K, M, xs);
+            ace_gemv_q8_batch_lds_body<T, 4, ACE_GEMV_BATCH_ROWS, 0, SLABV>(x, wq, sc, y, N, K, M, xs);
         } else {
-            ace_gemv_q8_batch_lds_body<T, 8, ACE_GEMV_BATCH_ROWS>(x, wq, sc, y, N, K, M, xs);
+            ace_gemv_q8_batch_lds_body<T, 8, ACE_GEMV_BATCH_ROWS, 0, SLABV>(x, wq, sc, y, N, K, M, xs);
         }
         return;
     }
     ace_gemv_q8_batch_rows<T>(x, wq, sc, y, N, K, M);
+}
+
+/* Q8_PACKED batch 的小 N 变体（v1.26.0）：SLAB=1024。
+ *
+ * 中小 N 的瓶颈是 LDS 分块带来的屏障次数与并行度，而不是指令：N=2048 只有
+ * 256 个 block。分块翻倍后 K=2048 只剩 2 次屏障，MI50 实测 N=256
+ * 0.023->0.017 ms、N=2048x4096 0.060->0.052 ms；但 32KB 的静态 LDS 会把每
+ * CU 的 block 数压到 2，N 大时反而慢（head 1.085->1.365 ms），所以 host 只在
+ * N<=4096 时选这个入口。 */
+template <typename T>
+__device__ __forceinline__ void ace_gemv_batch_q8_dispatch_s1024(const T* x,
+                                                                 const unsigned int* wq,
+                                                                 const float* sc, T* y,
+                                                                 int N, int K, int M, float* xs) {
+    ace_gemv_batch_q8_dispatch<T, ACE_GEMV_Q8_SLAB>(x, wq, sc, y, N, K, M, xs);
 }
 
 #endif /* ACE_GEMV_QUANT_DEVICE_H */

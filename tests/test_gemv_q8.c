@@ -220,6 +220,9 @@ static int run_gemv_q8(ace_device_t dev, void* user_data) {
     rc = run_gemv_q8_batch_shape(dev, cfg, 37, 70, 4);   /* K%8!=0 -> 通用回退 */
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gemv_q8_batch_shape(dev, cfg, 7, 33, 1);    /* 单行 batch 与单列等价 */
+    if (rc != ACE_TEST_PASS) return rc;
+    /* N>4096 走 SLAB=512 的入口（小 N 走 SLAB=1024），两条分支都要覆盖 */
+    rc = run_gemv_q8_batch_shape(dev, cfg, 8192, 256, 2);
     return rc;
 }
 
