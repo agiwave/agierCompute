@@ -138,6 +138,40 @@ Q5_K/Q6_K 补 512×2048（RQ=2）、4096×2048（RQ=4）；原有 N=37/1/9/16 �
 **回退条件**：`M>8`、`K%8!=0`、`Q4_0/Q8_0`（batch 用量极小）仍走旧
 `ace_gemv_quant_batch_body`；`Q5_K/Q6_K` 走通用 LDS 分块路径。
 
+#### Q8_PACKED 的 small-M（v1.25.0）
+
+投机验证窗口的投影 / head / 共享专家都是 Q8_PACKED，而旧的 batch ABI 里没有
+行缩放 `sc`，五端一律 `ACE_ERROR_INVALID`——等于没有这条路径。
+
+**API**：仍是唯一的 `ace_builtin_gemv_batch(dev, dtype, fmt, x, w, sc, y, N, K, M)`
+（`include/ace.h`）。`ACE_DTYPE_Q8_PACKED` 用 `sc`（每行 `(K+31)/32` 个 float），
+其余格式传 `NULL`。按格式换函数的事由后端 launcher 自己分流，调用方不感知：
+Q8_PACKED 走带缩放的静态入口 `builtin_gemv_batch_q8`，其余把参数表压回 7 项
+交给原内核（原内核源码与行为一字未改）。
+
+**做法**：`ace_gemv_q8_batch_lds_body`（`src/gemv_quant_device.h`），与 Q4_K 的
+LDS 分块同构——激活按 `SLAB=512` 切片进 LDS、每 wave `R=2` 行、每 8 元素块解
+`R` 行权重后对 `MPAD` 行激活做 FMA。Q8_PACKED 的 8 元素块正好 2 个字（一次
+`uint2` 读），整块共用一个缩放，符号扩展用左移 24 + 算术右移 24。`MPAD` 按 M
+精确取 1/2/3/4/8（用大一档就是白算 FMA）。`K%8!=0` 或 `w` 非 8 字节对齐回退
+`ace_gemv_q8_batch_rows`（每 wave 一行、M 行顺序、标量尾）。
+
+**性能**（`bench_gemv_q8 HIP`，F16，iters=10，权重字节只算一次）：
+
+| 形状（Qwen4 decode 实际用的） | M=1 | M=2 | M=3 | M=4 |
+|------|-----|-----|-----|-----|
+| 12352×2048 GDN 融合投影 | 0.079 ms / 360 GB/s | 0.091 / 312 | 0.110 / 258 | 0.116 / 246 |
+| 5120×2048 QSA 融合投影 | 0.048 / 247 | 0.050 / 237 | 0.059 / 199 | 0.059 / 199 |
+| 2048×4096 out 投影 | 0.060 / 158 | 0.058 / 162 | 0.071 / 132 | 0.065 / 144 |
+| 248320×2048 lm head | 1.085 / 527 | 1.285 / 445 | 1.628 / 351 | 1.777 / 322 |
+
+同样形状做两次单列调用要 2×0.079=0.158 ms，M=2 一次 batch 是 0.091 ms，
+即投影层面 2 token 只多付 15%。**小 N 是地板**：N=2048/512/256 时 batch 只有
+130~250 GB/s，明显低于单列内核的同形状（335~367 GB/s），所以 M=1 的 batch
+比单列慢约 30%，小 N 的调用（router、共享专家）也吃这个地板。
+
+**正确性**：`test_gemv_q8` 新增 5 个 batch 形状（16×256 M=2、24×512 M=3、
+9×40 M=5、37×70 M=4 走回退、7×33 M=1），三档 dtype × 全部后端。
 
 ### MoE GEMM（v1.8.9 staging 优化）
 
@@ -567,7 +601,46 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.24.0 (最新)
+### v1.25.0 (最新)
+- ✅ **Q8_PACKED 的 small-M batch GEMV**（投机验证窗口的投影 / head / 共享专家）。
+  旧 batch ABI 没有行缩放 `sc`，Q8_PACKED 在五端一律 `ACE_ERROR_INVALID`，多
+  token 前向等于没有投影路径。现在 `ace_builtin_gemv_batch` 带上 `sc`（Q8_PACKED
+  用它，其余格式传 NULL），调用方只用一个入口；后端 launcher 自己按 fmt 分流到
+  带缩放的静态入口或把参数表压回 7 项交给原内核（原内核一字未改）。
+  设备端新增 `ace_gemv_q8_batch_lds_body`（与 Q4_K 的 LDS 分块同构，8 元素块
+  一次 `uint2` 读、整块共用一个缩放、MPAD 按 M 精确取 1/2/3/4/8）。
+  实测（MI50 F16，权重字节只算一次）：12352×2048 投影 M=1/2/3/4 =
+  0.079/0.091/0.110/0.116 ms（360/312/258/246 GB/s），5120×2048 =
+  0.048/0.050/0.059/0.059，2048×4096 = 0.060/0.058/0.071/0.065，
+  head 248320×2048 = 1.085/1.285/1.628/1.777。同样形状做两次单列调用要
+  0.158 ms，M=2 一次 batch 是 0.091 ms。小 N（≤2048）仍是地板：
+  batch 只有 130~250 GB/s，低于单列同形状的 335~367 GB/s。
+- ✅ **投机验证窗口（M≥2）的注意力路径**。gqa 内核的 block 内布局是
+  `wave = m*gq+hh`，Qwen4 QSA（H=16/Hkv=2/D=256）下 M=2 就是 bdim=1024，
+  而入口是 `__launch_bounds__(512)` → launch 失败并回退到 legacy 逐 (m,h)
+  路径，每层 0.49 ms（gqa 是 0.07 ms）。新增 `GQ_IN_GRID` 模板参数与
+  `builtin_attention_gqam_*` / `gqam256_*` 入口：m 进 `grid.z`、block 内只放
+  gq 个 wave，blockDim 与 M 无关。`GQ_IN_GRID=0` 与旧行为逐位一致。
+  MTP 基准里注意力阶段 5.90 → 2.16 ms（含每次同步开销，仅供定位）。
+- ✅ **新增 `bench_qwen4_mtp`（Qwen4 MTP / 投机验证端到端）**：一次前向吃
+  M = 1 + 草稿数个 token（投影/head/共享专家/router 走 batch Q8、GDN 用
+  `gdn_scan` 一次推进 M 步、QSA 用 M 查询注意力、MoE 的 gu/down 仍按 token
+  分别调用），并单独测 MTP head（enorm/hnorm + eh_proj + 一层 + lm head）与
+  各接受率下的有效吞吐 / 盈亏平衡接受率。
+  实测（MI50 F16，iters=3）：同一套 batch 代码的 1 token 基线 14.62 ms
+  （68.4 tok/s），验证 2 token 20.48 ms（1.40×）、3 token 26.93 ms（1.84×），
+  MTP head 一次草稿 1.45 ms；盈亏平衡接受率 1 草稿 0.50、2 草稿 0.52，
+  接受率 1.0 时 91.2 / 100.6 tok/s。
+  **否定结论（实测）**：与 `bench_qwen4_decode` 的单 token 前向 9.53 ms
+  （单列内核）相比，M=2 验证 20.48 ms 已超过两次单 token 的 19.1 ms——MoE 的
+  专家权重按 token 线性增长（每 token 8 个专家，占单 token 的 37%），batch
+  摊不掉这部分。投机要在本机成立，得先做 MoE 的多 token 合并（同专家复用）
+  与 M=1 的 batch 小 N 地板，这两项都还没做。
+- 验证：ctest 24/24 全绿；`bench_qwen4_decode HIP 3` 仍 9.534 ms /
+  104.89 tok/s（单 token 路径无回归）；`test_gemv_q8` 覆盖 batch 的快路径与
+  回退路径（三档 dtype × 全部后端）。
+
+### v1.24.0
 - ✅ **共享专家并入路由专家的 gu 内核**（−0.24 ms）：专家张量多留一个槽给
   共享专家（下标 `NEXP`），`topk_softmax` 仍只写 KTOP 个路由专家，第 KTOP 个
   槽在初始化时写死一次；gate/up 一次内核算 8 路由 + 1 共享，共享专家的 down
