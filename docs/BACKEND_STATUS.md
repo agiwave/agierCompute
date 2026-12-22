@@ -436,7 +436,8 @@ QSA H=16 Hkv=2 D=256 int8 KV ctx=4096、MoE 256 专家 top8 n_ff=512 + 共享专
 
 "九阶段之外"的差额是 LM head 与采样：v1.23.0 单 token 10.65 ms − 九阶段
 9.6 ms = 1.05 ms，其中 head GEMV 约 0.76 ms（572 MB，736~759 GB/s）、
-vocab 采样 27 us；v1.22.0 时 head GEMV 是 846 us（677 GB/s）。
+vocab 采样 27 us，剩下约 0.26 ms 是消融差值不完全可加的部分（关掉一个阶段时
+它自己的启动开销也一起消失）。v1.22.0 时 head GEMV 是 846 us（677 GB/s）。
 
 
 
