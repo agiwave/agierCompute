@@ -211,6 +211,127 @@ __device__ __forceinline__ void ace_moe_route_body(
  * pidx=INT_MAX，参与归并时贡献 0（exp(pmax-gmax) 下溢为 0）。
  * K <= E 与 T == 1 由调用方保证；K 很大时（> 64）仍走单 block 版。
  * ============================================================================ */
+/* 蝶形交换与 lane 广播（HIP 的 __shfl 已含 sync 语义；CUDA 需要显式 mask） */
+#if defined(__HIP__) || defined(__HIPCC__)
+#define ACE_SHDX(v, d) __shfl_xor((v), (d))
+#define ACE_SHDB(v, src) __shfl((v), (src))
+#else
+#define ACE_SHDX(v, d) __shfl_xor_sync(0xffffffffu, (v), (d))
+#define ACE_SHDB(v, src) __shfl_sync(0xffffffffu, (v), (src))
+#endif
+
+/* ============================================================================
+ * 单 wave 版 top-K softmax（builtin_topk_softmax_w，小 E 用）
+ *
+ * 2-wave（block=128）+ LDS 树的版本每轮 top-K 要 9 次 __syncthreads()，而
+ * gfx906 上 128 线程（2 个 wavefront）的块内屏障实测约 0.18 us：E=256、K=8
+ * 的 MoE 路由因此要 23 us（K=1 只要 8 us，空的内核地板是 8 us）。改成
+ * **一个 wave 一个 token**，所有归约都用 __shfl_xor 蝶形完成，K 轮里一次
+ * 屏障都没有（只在需要归一化时用一次 __syncthreads() 保证 lane 0 写的
+ * weights 对其他 lane 可见）。语义与 LDS 版逐位一致（同一比较器）。
+ *
+ * 并行几何：grid = T，block = warpSize（一个 wave）。
+ * RC > 0 时每 lane 先把 E <= ws*RC 个 logit 读进 RC 个寄存器（E 不足的部分填
+ * -FLT_MAX），K 轮只在寄存器里比较——每一轮省掉 E/ws 次全局读，而 MoE 路由
+ * 的 E=256 恰好是 ws=64 的 4 个/ lane、ws=32 的 8 个/ lane。RC == 0 是通用的
+ * 全局读版本（E 任意）。 */
+template <int RC>
+__device__ __forceinline__ void ace_topk_softmax_wave_body(
+    int T, int E, int K, int normalize,
+    const float* logits, int* idx, float* weights) {
+    const int t = (int)blockIdx.x;
+    if (t >= T) return;
+    const int lane = (int)threadIdx.x;
+    const int ws = (int)warpSize;
+    const float* row = logits + (size_t)t * (size_t)E;
+    int* irow = idx + (size_t)t * (size_t)K;
+    float* wrow = weights + (size_t)t * (size_t)K;
+    float xr[(RC > 0) ? RC : 1];
+
+    if (RC > 0) {
+        #pragma unroll
+        for (int r = 0; r < RC; r++) {
+            int e = lane + r * ws;
+            xr[r] = (e < E) ? row[e] : -3.402823466e+38f;
+        }
+    }
+
+    /* 1) max */
+    float lmax = -3.402823466e+38f;
+    if (RC > 0) {
+        #pragma unroll
+        for (int r = 0; r < RC; r++) if (xr[r] > lmax) lmax = xr[r];
+    } else {
+        for (int e = lane; e < E; e += ws) {
+            float v = row[e];
+            if (v > lmax) lmax = v;
+        }
+    }
+    for (int off = ws >> 1; off > 0; off >>= 1) {
+        float o = ACE_SHDX(lmax, off);
+        if (o > lmax) lmax = o;
+    }
+    const float gmax = lmax;
+
+    /* 2) sum of exp(logit - gmax) */
+    float lsum = 0.0f;
+    if (RC > 0) {
+        #pragma unroll
+        for (int r = 0; r < RC; r++) lsum += expf(xr[r] - gmax);
+    } else {
+        for (int e = lane; e < E; e += ws) lsum += expf(row[e] - gmax);
+    }
+    for (int off = ws >> 1; off > 0; off >>= 1) lsum += ACE_SHDX(lsum, off);
+    const float inv_den = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+
+    /* 3) K 轮 argmax（wave 内蝶形归约，无块内屏障） */
+    float prev_v = 3.402823466e+38f;
+    int prev_e = -1;
+    float wsum = 0.0f;
+    for (int k = 0; k < K; k++) {
+        float bv = -3.402823466e+38f;
+        int be = 0x7fffffff;
+        if (RC > 0) {
+            #pragma unroll
+            for (int r = 0; r < RC; r++) {
+                int e = lane + r * ws;
+                float v = xr[r];
+                int avail = (v < prev_v) || (v == prev_v && e > prev_e);
+                if (!avail) continue;
+                if (v > bv || (v == bv && e < be)) { bv = v; be = e; }
+            }
+        } else {
+            for (int e = lane; e < E; e += ws) {
+                float v = row[e];
+                int avail = (v < prev_v) || (v == prev_v && e > prev_e);
+                if (!avail) continue;
+                if (v > bv || (v == bv && e < be)) { bv = v; be = e; }
+            }
+        }
+        for (int off = ws >> 1; off > 0; off >>= 1) {
+            float ov = ACE_SHDX(bv, off);
+            int oe = (int)ACE_SHDX(be, off);
+            if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
+        }
+        prev_v = bv;
+        prev_e = be;
+        if (lane == 0) {
+            irow[k] = be;
+            float w = expf(bv - gmax) * inv_den;
+            wrow[k] = w;
+            wsum += w;
+        }
+    }
+
+    /* 4) 可选重新归一化（lane 0 已在 K 轮里累加；一次屏障保证 weights 可见） */
+    if (normalize) {
+        float s = ACE_SHDB(wsum, 0);
+        float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+        __syncthreads();
+        for (int k = lane; k < K; k += ws) wrow[k] *= inv;
+    }
+}
+
 #define ACE_TOPK_SH 256   /* 两段的 block 上界（共享内存树归约） */
 
 /* 段 max / 段 sumexp / 段内 top-K 的块内归约公共部分：

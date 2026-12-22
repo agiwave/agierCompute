@@ -236,10 +236,20 @@ ace_error_t hip_builtin_rmsnorm_launch(void* dev, ace_dtype_t dtype,
  *         16 元素，wavefront 归约后 lane 0 做 SwiGLU 写 act；
  *   down：每 wavefront 处理一行输出，8 个专家行逐个累加并乘路由权重，
  *         最后只做一次归约（combine 融进来）。
- * 两者都是"行数"驱动的持久 grid（每 CU 2 个 block），不依赖 batch。
+ * 两者都是"行数"驱动的持久 grid，不依赖 batch。
+ *
+ * v1.21.0：grid 上限从每 CU 2 个 block 提到 gu 4 / down 8。原来的 2 是在
+ * "每 wavefront 每次只发 8~16 字节、内层还有串行累加链"的前提下定的，实测
+ * 每个 wavefront 的在途读太少、等满延迟：MI50（Ktop=8、H=2048、I=512）
+ *   gu  51.7 us（183 GB/s）→ 40.6 us（233 GB/s）@4/CU（6/CU 反而 43.4）；
+ *   down 40.4 us（234 GB/s）→ 23.8 us（396 GB/s）@≥5/CU（5~24 都在 396）。
+ * 两个内核的最优点不同，所以分开给。block 大小 128/256 无差别。
+ *
  * args 布局：
  *   gu  ：Ktop, H, I, x, idx, gate_w, gate_sc, up_w, up_sc, act
  *   down：Ktop, H, I, act, idx, wt, down_w, down_sc, out */
+#define ACE_MOE_GU_GRID_MULT 4
+#define ACE_MOE_DOWN_GRID_MULT 8
 #ifdef ACE_HIP_STATIC_BUILTIN
 /* 实现在文件末尾（静态 MoE 内核表之后）：尝试用构建期 hsaco 执行 T=1 专家
  * FFN 的两段之一；不可用时返回 ACE_ERROR_NOT_SUPPORTED 由调用方走 RTC。 */
@@ -252,7 +262,7 @@ static ace_error_t hip_moe_dec_launch(void* dev, ace_dtype_t dtype,
                                       void** args, int* sizes, int nargs,
                                       void* stream, const char* name,
                                       const char* src, int id, size_t rows,
-                                      size_t per_block, unsigned gy) {
+                                      size_t per_block, int grid_mult) {
     ace_kernel_def_t def;
     memset(&def, 0, sizeof(def));
     def.id = id;
@@ -264,7 +274,7 @@ static ace_error_t hip_moe_dec_launch(void* dev, ace_dtype_t dtype,
     hip_device_t* d = (hip_device_t*)dev;
     int ncu = (d->compute_units > 0) ? d->compute_units : 60;
     size_t blocks = (rows + per_block - 1) / per_block;
-    if (blocks > (size_t)(2 * ncu)) blocks = (size_t)(2 * ncu);
+    if (blocks > (size_t)(grid_mult * ncu)) blocks = (size_t)(grid_mult * ncu);
     if (blocks < 1) blocks = 1;
 
     ace_launch_config_t c = {{blocks, 1, 1}, {256, 1, 1}, 0};
@@ -295,10 +305,12 @@ ace_error_t hip_builtin_moe_gu_launch(void* dev, ace_dtype_t dtype,
     hip_device_t* d = (hip_device_t*)dev;
     hipSetDevice(d->device_id);
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
-    size_t groups = (size_t)Ktop * (size_t)((I + 1) / 2);
+    /* 迭代数是 Ktop*I（每个 wavefront 一次迭代产出 1 个 act），grid 由它定，
+     * 上限是每 CU 4 个 block（v1.21.0 扫描结果，见 hip_moe_dec_launch）。 */
+    size_t rows = (size_t)Ktop * (size_t)I;
     return hip_moe_dec_launch(dev, dtype, args, sizes, nargs, stream,
                               "ace_llm_moe_gu", ACE_BUILTIN_MOE_GU_SRC, -1020,
-                              groups, (size_t)(256 / ws), 0);
+                              rows, (size_t)(256 / ws), ACE_MOE_GU_GRID_MULT);
 }
 
 ace_error_t hip_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
@@ -317,7 +329,7 @@ ace_error_t hip_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
     return hip_moe_dec_launch(dev, dtype, args, sizes, nargs, stream,
                               "ace_llm_moe_down", ACE_BUILTIN_MOE_DOWN_SRC, -1021,
-                              (size_t)H, (size_t)(256 / ws), 0);
+                              (size_t)H, (size_t)(256 / ws), ACE_MOE_DOWN_GRID_MULT);
 }
 
 /* int8 KV 量化（同名覆盖 DSL 版 ace_llm_kv_quantize）：一个线程块处理一个
@@ -1413,6 +1425,9 @@ typedef struct {
     hipFunction_t moe_dec_dn16[3];   /* v1.20.1 16 元素/lane（I%16==0） */
     hipFunction_t topk_p1;           /* v1.21.0 大词表两段式 top-K 的第一段 */
     hipFunction_t topk_p2;           /* v1.21.0 归并段 */
+    hipFunction_t topk_w;            /* v1.21.0 一个 wave 一个 token（小 E） */
+    hipFunction_t topk_w4;           /* v1.21.0 同上，logit 进 4 个寄存器/lane */
+    hipFunction_t topk_w8;           /* v1.21.0 同上，logit 进 8 个寄存器/lane */
 } hip_static_moe_t;
 
 #define MAX_HIP_STATIC_MOE_DEVS 16
@@ -1432,6 +1447,9 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
         return NULL;
     }
     hipModuleGetFunction(&e->topk, e->module, "builtin_topk_softmax");
+    hipModuleGetFunction(&e->topk_w, e->module, "builtin_topk_softmax_w");
+    hipModuleGetFunction(&e->topk_w4, e->module, "builtin_topk_softmax_w4");
+    hipModuleGetFunction(&e->topk_w8, e->module, "builtin_topk_softmax_w8");
     hipModuleGetFunction(&e->topk_p1, e->module, "builtin_topk_softmax_p1");
     hipModuleGetFunction(&e->topk_p2, e->module, "builtin_topk_softmax_p2");
     hipModuleGetFunction(&e->route, e->module, "builtin_moe_route");
@@ -1494,6 +1512,7 @@ static int hip_moe_decode_pick(int E, int TM, int cap) {
 #define ACE_TOPK_SPLIT_KMAX 64      /* 候选上限；更大的 K 走单 block 版 */
 #define ACE_TOPK_SPLIT_BD 128       /* 与内核 __launch_bounds__ 一致 */
 #define ACE_TOPK_SPLIT_SH 256       /* moe_device.h 的 ACE_TOPK_SH */
+#define ACE_TOPK_WAVE_MAX_E 512     /* 单 wave 版的上界；更大的 E 走两段式或 LDS 版 */
 
 typedef struct {
     void* dev;
@@ -1583,6 +1602,40 @@ ace_error_t hip_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
         int normalize = *(const int*)args[3];
         hipFunction_t p1 = me->topk_p1;
         hipFunction_t p2 = me->topk_p2;
+        /* v1.21.0：小 E 走"一个 wave 一个 token"，K 轮里没有块内屏障
+         * （2-wave 版 E=256/K=8 是 23 us，其中每轮 9 次屏障约 15 us）。 */
+        int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+        hipFunction_t fw = NULL;
+        if (E <= ACE_TOPK_WAVE_MAX_E && ws >= 32) {
+            int per_lane = (E + ws - 1) / ws;
+            fw = (per_lane <= 4 && me->topk_w4) ? me->topk_w4
+                 : (per_lane <= 8 && me->topk_w8) ? me->topk_w8
+                                                  : me->topk_w;
+        }
+        if (fw) {
+            void* kargs[16];
+            void* ptrs[16];
+            for (int i = 0; i < nargs; i++) {
+                if (sizes[i] <= 0) {
+                    hip_buffer_t* buf = (hip_buffer_t*)args[i];
+                    ptrs[i] = buf ? buf->ptr : NULL;
+                    kargs[i] = &ptrs[i];
+                } else {
+                    kargs[i] = args[i];
+                }
+            }
+            hipError_t r = hipModuleLaunchKernel(fw, (unsigned int)T, 1, 1,
+                                                 (unsigned int)ws, 1, 1, 0,
+                                                 stream ? (hipStream_t)stream : 0,
+                                                 kargs, NULL);
+            if (r != hipSuccess) {
+                printf("[HIP] static builtin topk_softmax wave launch failed: %s\n",
+                       hipGetErrorString(r));
+                return ACE_ERROR_LAUNCH;
+            }
+            if (stream) return ACE_OK;
+            return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
+        }
         /* v1.21.0：大词表（head 采样）走两段式，见 hip_topk_split_scratch。
          * 单 block 版在 E=248320 时是 1.38 ms，两段式只需几十微秒。 */
         if (p1 && p2 && T == 1 && E >= ACE_TOPK_SPLIT_MIN_E &&

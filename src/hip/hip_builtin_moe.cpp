@@ -12,6 +12,26 @@ builtin_topk_softmax(int T, int E, int K, int normalize,
     ace_topk_softmax_body(T, E, K, normalize, logits, idx, weights);
 }
 
+/* v1.21.0：一个 wave 一个 token 的小 E 版（K 轮里没有块内屏障）。
+ * w4 / w8 是"logit 进寄存器"的两个形状（每 lane 4 / 8 个），w 是通用版。 */
+extern "C" __global__ void __launch_bounds__(64)
+builtin_topk_softmax_w(int T, int E, int K, int normalize,
+                       const float* logits, int* idx, float* weights) {
+    ace_topk_softmax_wave_body<0>(T, E, K, normalize, logits, idx, weights);
+}
+
+extern "C" __global__ void __launch_bounds__(64)
+builtin_topk_softmax_w4(int T, int E, int K, int normalize,
+                        const float* logits, int* idx, float* weights) {
+    ace_topk_softmax_wave_body<4>(T, E, K, normalize, logits, idx, weights);
+}
+
+extern "C" __global__ void __launch_bounds__(64)
+builtin_topk_softmax_w8(int T, int E, int K, int normalize,
+                        const float* logits, int* idx, float* weights) {
+    ace_topk_softmax_wave_body<8>(T, E, K, normalize, logits, idx, weights);
+}
+
 /* v1.21.0：大词表两段式 top-K（见 moe_device.h 的注释）。T=1 专用。 */
 extern "C" __global__ void __launch_bounds__(128)
 builtin_topk_softmax_p1(int E, int K, int nblk, const float* logits,
