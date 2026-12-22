@@ -463,7 +463,7 @@ typedef struct {
     hipFunction_t deqv_f;
     hipFunction_t softmax_f;
     hipFunction_t unpack_w[2]; /* 0 = f32, 1 = bf16 */
-    hipFunction_t cvtq_h, deqk_h, softmax_h;   /* ACE_ATTN_S16 变体 */
+    hipFunction_t cvtq_h, deqk_h, softmax_h, prep_h;   /* ACE_ATTN_S16 变体 */
     void* gs;                 /* GEMM 路径 scratch（只增不减） */
     size_t gs_bytes;
     hipStream_t st;           /* GEMM 路径专用流：避免每个子 GEMM 内部同步 */
@@ -509,6 +509,7 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->cvtq_h, e->module, "builtin_attn_cvtq_h");
     hipModuleGetFunction(&e->deqk_h, e->module, "builtin_attn_deqk_h");
     hipModuleGetFunction(&e->softmax_h, e->module, "builtin_attn_softmax_h");
+    hipModuleGetFunction(&e->prep_h, e->module, "builtin_attn_prep_h");
     e->dev = dev;
     g_hip_static_attn_count++;
     return e;
@@ -639,7 +640,19 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                         (void)pQc; (void)pKc; (void)pSc;
                         hipFunction_t fu = wide ? e->unpack_w[slot == 2 ? 1 : 0] : e->unpack;
                         ace_dtype_t pv_dt = wide ? ACE_DTYPE_FLOAT32 : ACE_DTYPE_FLOAT16;
-                        if (getenv("ACE_ATTN_DBG")) {
+                        int fused_prep = 0;
+                        if (s16 && e->prep_h) {
+                            void* pQh = (void*)Qf;
+                            void* pKh = (void*)Kf;
+                            int gp = (int)((nq + 2 * nk + 255) / 256);
+                            void* pb2[13] = {&pQh, &pQ, &aM, &aH, &aD,
+                                             &pKh, &pKq, &pKs,
+                                             &pV, &pVq, &pVs, &aN, &aHkv};
+                            hipModuleLaunchKernel(e->prep_h, (unsigned)gp, 1, 1, 256,
+                                                  1, 1, 0, hs, pb2, NULL);
+                            fused_prep = 1;
+                        }
+                        if (!fused_prep && getenv("ACE_ATTN_DBG")) {
                             hipError_t r1 = hipModuleLaunchKernel(fq, (unsigned)g1, 1, 1, 256, 1, 1, 0, hs, cq, NULL);
                             printf("[attn] cvtq %d\n", (int)r1);
                             hipError_t r2 = hipModuleLaunchKernel(fk, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, ck, NULL);
@@ -647,7 +660,7 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                             hipError_t r3 = hipModuleLaunchKernel(fv, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, cv, NULL);
                             printf("[attn] deqv %d\n", (int)r3);
                             hipDeviceSynchronize();
-                        } else {
+                        } else if (!fused_prep) {
                         hipModuleLaunchKernel(fq, (unsigned)g1, 1, 1, 256, 1, 1,
                                               0, hs, cq, NULL);
                         hipModuleLaunchKernel(e->deqk, (unsigned)g2, 1, 1, 256, 1, 1,

@@ -364,3 +364,33 @@ builtin_attn_softmax_h(__half* P, const __half* S, int M, int N,
         prow[n] = __float2half(p);
     }
 }
+
+/* 三合一准备内核（f16 快速路径）：Q 重排 + K 反量化 + V 反量化，一次发射。
+ * 三段用同一个线性下标区间拼接，省掉两次 kernel 启动。 */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_attn_prep_h(__half* Qh, const __half* Q, int M, int H, int D,
+                    __half* Kh, const signed char* Kq, const float* Ksc,
+                    __half* Vh, const signed char* Vq, const float* Vsc,
+                    int N, int Hkv) {
+    int id = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int nq = H * M * D;
+    const int nk = N * Hkv * D;
+    if (id < nq) {
+        int d = id % D, r = id / D, m = r % M, h = r / M;
+        Qh[id] = Q[((size_t)m * H + h) * D + d];
+        return;
+    }
+    id -= nq;
+    if (id < nk) {
+        int d = id % D, r = id / D, n = r % N, hk = r / N;
+        Kh[id] = __float2half((float)Kq[((size_t)n * Hkv + hk) * D + d] *
+                              Ksc[(size_t)n * Hkv + hk]);
+        return;
+    }
+    id -= nk;
+    if (id < nk) {
+        int d = id % D, r = id / D, n = r % N, hk = r / N;
+        Vh[id] = __float2half((float)Vq[((size_t)n * Hkv + hk) * D + d] *
+                              Vsc[(size_t)n * Hkv + hk]);
+    }
+}
