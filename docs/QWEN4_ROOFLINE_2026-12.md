@@ -174,3 +174,31 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
 - Strata 的数字来自其仓库文档（不同日期、同一台 MI50），不是同场 A/B。
 - bench 的 GB/s 列按「每 tile 读取量」计，不等于 DRAM 实际流量；本文 §3 的内存
   下限按「实际权重/KV 字节数」重算过。
+
+## 7. 外部 BLAS 互操作（v1.9.5）
+
+Strata 的 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16` + 实测解表），
+这是我们之前缺的一环。现在已接入，但**对使用者完全透明**：没有新增接口，
+仍然是同一个 `ace_builtin_gemm` 调用，只是 `fmt` 传稠密权重格式
+（`ACE_DTYPE_FLOAT32` / `FLOAT16` / `BFLOAT16`，权重布局 `w[N, K]`）。
+
+- HIP 后端内部把稠密 `builtin_gemm` 交给 rocBLAS（`rocblas_gemm_ex`）。
+  行主序按列主序 BLAS 的标准做法换位调用（`C^T = B^T A^T`），不做转置拷贝。
+- 构建期探测 rocBLAS（`src/hip/CMakeLists.txt`）：找不到时不注册这条快路径，
+  行为与改动前一致（返回 `ACE_ERROR_INVALID`），量化路径完全不受影响。
+- 正确性：`M=64 K=128 N=96` 的 FLOAT16 用例与 CPU 参考逐元素完全一致
+  （max abs err = 0）。
+
+实测（MI50，MI50 的 FP16 峰值 26.5 TFLOPS）：
+
+| 形状（FLOAT16 稠密） | 自研 `k_gemm_tile` | rocBLAS（`builtin_gemm` 稠密） | 加速 |
+|---|---|---|---|
+| 512 × 4096 × 4096 | 4.58 TFLOPS | **7.50 TFLOPS** | 1.64× |
+| 512 × 2048 × 1024 | 4.31 TFLOPS | **9.46 TFLOPS** | 2.19× |
+| 4096 × 2048 × 2048 | — | **13.78 TFLOPS**（FP16 峰值 52%） | — |
+| 128 × 4096 × 4096 | — | 6.35 TFLOPS | — |
+| 1 × 4096 × 4096 | — | 0.12 TFLOPS（GEMV 形状，rocBLAS 不擅长） | — |
+
+结论：prefill 的稠密投影（attention QKV/O、shared expert）现在可以走 rocBLAS，
+达到 FP16 峰值的 30–52%；`M = 1` 的 decode 形状不要走这条路（rocBLAS 的 GEMV
+比自研 GEMV 慢，decode 仍用 `builtin_gemv` / 量化路径）。

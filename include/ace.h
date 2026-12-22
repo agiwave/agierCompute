@@ -1119,6 +1119,10 @@ static inline ace_error_t ace_builtin_moe_combine(ace_device_t dev, ace_dtype_t 
  *       ACE_DTYPE_Q8_PACKED：打包 int8 权重 + 每 32 K 元素 float 缩放
  *       （每行 kw=(K+3)/4 个 unsigned int，4 个 int8/字；sc[N, scw]，
  *       scw=(K+31)/32）；
+ *       ACE_DTYPE_FLOAT32 / FLOAT16 / BFLOAT16：稠密权重 w[N, K]（行主序，
+ *       与 dtype 同类型，sc 忽略），即不做反量化的普通 GEMM；只支持
+ *       afmt = ACE_ACT_FMT_T。后端可自行决定是否调用厂商库实现（例如 HIP
+ *       的大形状走 rocBLAS），对使用者透明，不需要新增接口；
  *   - afmt 为激活格式（ace_act_fmt_t）：
  *       ACE_ACT_FMT_T：x 为类型 T 激活，xsc 忽略（可传 NULL）；
  *       ACE_ACT_FMT_INT8：x 为 int8 量化激活 [M, K]，xsc[M, scw] 为每 32

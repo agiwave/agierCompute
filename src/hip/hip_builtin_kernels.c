@@ -1083,6 +1083,19 @@ ace_error_t hip_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
     int fmt = *(const int*)args[3];
     int afmt = *(const int*)args[4];
     if (M <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    /* 稠密权重格式（FLOAT32/FLOAT16/BFLOAT16）：权重 w 为 [N, K] 行主序，
+     * 语义与量化路径一致（y[m,n] = sum_k x[m,k] * w[n,k]），只是不做反量化。
+     * 大形状直接交给厂商 BLAS（rocBLAS）—— 对使用者透明：仍然是同一个
+     * builtin_gemm 调用，没有新增接口；rocBLAS 未链接时返回错误（与之前一致，
+     * 量化路径不受影响）。 */
+    if (fmt == (int)ACE_DTYPE_FLOAT32 || fmt == (int)ACE_DTYPE_FLOAT16 ||
+        fmt == (int)ACE_DTYPE_BFLOAT16) {
+        if (afmt != (int)ACE_ACT_FMT_T) return ACE_ERROR_INVALID;
+        int dM = M, dN = N, dK = K, dtb = 1;   /* 权重布局 [N, K] */
+        void* dargs[7] = {&dM, &dN, &dK, &dtb, args[5], args[8], args[10]};
+        int dsizes[7] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
+        return hip_builtin_blas_gemm_launch(dev, dtype, cfg, dargs, dsizes, 7, stream);
+    }
     if (fmt != (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;
     if (afmt != (int)ACE_ACT_FMT_T && afmt != (int)ACE_ACT_FMT_INT8)
         return ACE_ERROR_INVALID;

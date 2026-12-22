@@ -93,6 +93,11 @@ ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,
                                           void* stream);
+/* 可选加速：外部 BLAS（rocBLAS）互操作，未编译进来时返回 ACE_ERROR_BACKEND */
+ace_error_t hip_builtin_blas_gemm_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs,
+                                        void* stream);
 ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
                                     const ace_launch_config_t* cfg,
                                     void** args, int* sizes, int nargs,

@@ -61,6 +61,7 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         hip_dtype_table.c
         hip_kernel_ops_table.c
         hip_builtin_kernels.c
+        hip_builtin_blas.c
     )
 
     target_include_directories(ace_be_hip
@@ -202,6 +203,26 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         target_sources(ace_be_hip PRIVATE "${HIP_MOE_HEADER}")
     else()
         message(STATUS "hipcc not found - HIP builtin kernels use HIPRTC source path")
+    endif()
+
+    # 可选加速：rocBLAS 互操作（builtin_blas_gemm）。找到就链接并注册，
+    # 否则该内核不注册，调用方用 ace_blas_gemm_available() 判断后回退。
+    find_path(ROCBLAS_INCLUDE_DIR rocblas/rocblas.h
+        HINTS ${HIP_INCLUDE_DIR} ${HIP_ROOT_DIR} $ENV{ROCM_PATH} /opt/rocm
+        PATH_SUFFIXES include)
+    find_library(ROCBLAS_LIBRARY rocblas
+        HINTS ${HIP_ROOT_DIR} $ENV{ROCM_PATH} /opt/rocm
+              ${HIP_INCLUDE_DIR}/..
+        PATH_SUFFIXES lib lib64)
+    if(ROCBLAS_INCLUDE_DIR AND ROCBLAS_LIBRARY)
+        target_include_directories(ace_be_hip PRIVATE ${ROCBLAS_INCLUDE_DIR})
+        target_compile_definitions(ace_be_hip PRIVATE ACE_HIP_ROCBLAS=1)
+        target_link_libraries(ace_be_hip PRIVATE ${ROCBLAS_LIBRARY})
+        get_filename_component(_rocblas_dir "${ROCBLAS_LIBRARY}" DIRECTORY)
+        list(APPEND _hip_rpath_dirs "${_rocblas_dir}")
+        message(STATUS "HIP rocBLAS interop: enabled (${ROCBLAS_LIBRARY})")
+    else()
+        message(STATUS "HIP rocBLAS interop: disabled (rocBLAS not found)")
     endif()
 
     if(HIPRTC_INCLUDE_DIR AND HIPRTC_LIBRARY)
