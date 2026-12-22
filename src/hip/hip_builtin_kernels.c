@@ -168,8 +168,8 @@ ace_error_t hip_builtin_gdn_step_launch(void* dev, ace_dtype_t dtype,
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
     int warps = 128 / ws;
     if (warps < 1) warps = 1;
-    /* S==128 快路径：几何固定为 64 列 x 128 行，且归约依赖 64 lane 的 wave，
-     * 故只在 wave64 设备上启用。 */
+    /* S==128 快路径：一个 block 就是一个 wave（16 列 x 128 行），归约依赖
+     * 64 lane 的 wave，故只在 wave64 设备上启用。 */
     int fast = (S == 128 && ws == 64);
     hipSetDevice(d->device_id);
 
@@ -191,8 +191,8 @@ attn_legacy:;
             }
         }
         hipError_t r = hipModuleLaunchKernel(fn,
-            (unsigned int)h_v, (unsigned int)(fast ? 2 : (S + 31) / 32), 1,
-            (unsigned int)(fast ? 16 : 32), (unsigned int)(fast ? 16 : 8), 1,
+            (unsigned int)h_v, (unsigned int)(fast ? 8 : (S + 31) / 32), 1,
+            (unsigned int)(fast ? 64 : 32), (unsigned int)(fast ? 1 : 8), 1,
             0, stream ? (hipStream_t)stream : 0, kargs, NULL);
         if (r != hipSuccess) {
             printf("[HIP] static builtin hipModuleLaunchKernel failed: %s\n",
