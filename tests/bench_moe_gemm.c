@@ -20,6 +20,7 @@
 #include <string.h>
 #include "ace.h"
 #include "ace_llm.h"
+#include "ace_runtime.h"
 #include "lib/ace_bench.h"
 
 static const char* dev_type_name(ace_device_type_t t) {
@@ -81,6 +82,24 @@ static int moe_plan_build(int rows, int E, int TM, moe_plan_t* p) {
     return 0;
 }
 
+/* MoE GEMM 提交封装：有流时异步入队，无流时同步调用。 */
+static ace_error_t moe_gemm_launch(ace_device_t dev, ace_stream_t st, ace_dtype_t dt,
+                                   ace_act_fmt_t afmt, int E, int N, int K, int TM, int cap,
+                                   ace_buffer_t bte, ace_buffer_t btr, ace_buffer_t boff,
+                                   ace_buffer_t bnt, ace_buffer_t a_in, ace_buffer_t a_sc,
+                                   ace_buffer_t bw, ace_buffer_t bsc, ace_buffer_t bsy) {
+    if (!st)
+        return ace_builtin_moe_gemm(dev, dt, ACE_DTYPE_Q8_PACKED, afmt, E, N, K, TM, cap,
+                                    bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
+    return ace_builtin_moe_gemm_async(dev, dt, ACE_DTYPE_Q8_PACKED, afmt, E, N, K, TM, cap,
+                                      bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy, st);
+}
+
+static void moe_gemm_sync(ace_device_t dev, ace_stream_t st) {
+    if (st) ace_stream_sync(st);
+    else ace_finish(dev);
+}
+
 typedef struct { ace_dtype_t t; const char* n; size_t es; } dt_cfg_t;
 
 /* ------------------------------------------------------------------ */
@@ -110,8 +129,12 @@ static int bench_moe_gemm_shape(ace_device_t dev, const char* dev_name,
     ace_buffer_t bsxsc = NULL, bw = NULL, bsc = NULL, bsy = NULL, boff = NULL;
     ace_act_fmt_t afmt = is_int8 ? ACE_ACT_FMT_INT8 : ACE_ACT_FMT_T;
     ace_buffer_t a_in = NULL, a_sc = NULL;
+    /* 计时走异步接口 + 流同步：同步接口每次调用都做一次设备同步（MI50 上约
+     * 13 us 固定开销），decode 形状只有 0.1 ms 量级，会把它抬高一到两成。 */
+    ace_stream_t st = NULL;
     double w0 = 0.0, t0 = 0.0, elapsed = 0.0, flops = 0.0, tflops = 0.0;
     int iters = 0;
+    if (ace_stream_create(dev, &st) != ACE_OK) st = NULL;
     if (!hsx || !hxq || !hxsc || !hw || !hsc ||
         ace_buffer_alloc(dev, (size_t)plan.cap * sizeof(int), &bte) != ACE_OK ||
         ace_buffer_alloc(dev, (size_t)plan.cap * sizeof(int), &btr) != ACE_OK ||
@@ -153,36 +176,32 @@ static int bench_moe_gemm_shape(ace_device_t dev, const char* dev_name,
     a_in = is_int8 ? bsxq : bsx;
     a_sc = is_int8 ? bsxsc : NULL;
 
-    if (ace_builtin_moe_gemm(dev, dt->t, ACE_DTYPE_Q8_PACKED, afmt,
-                             E, N, K, TM, plan.cap,
-                             bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy)
+    if (moe_gemm_launch(dev, st, dt->t, afmt, E, N, K, TM, plan.cap,
+                        bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy)
         != ACE_OK) {
         printf("  %-8s %-6s %5dx%-5dx%-5d rows=%-5d TM=%-3d LAUNCH_FAIL\n",
                dev_name, dt->n, E, N, K, rows, TM);
         goto cleanup;
     }
     for (int i = 0; i < 5; i++)
-        ace_builtin_moe_gemm(dev, dt->t, ACE_DTYPE_Q8_PACKED, afmt,
-                             E, N, K, TM, plan.cap,
-                             bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
-    ace_finish(dev);
+        moe_gemm_launch(dev, st, dt->t, afmt, E, N, K, TM, plan.cap,
+                        bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
+    moe_gemm_sync(dev, st);
 
     w0 = ace_bench_ms();
     do {
         for (int i = 0; i < 20; i++)
-            ace_builtin_moe_gemm(dev, dt->t, ACE_DTYPE_Q8_PACKED, afmt,
-                                 E, N, K, TM, plan.cap,
-                                 bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
-        ace_finish(dev);
+            moe_gemm_launch(dev, st, dt->t, afmt, E, N, K, TM, plan.cap,
+                            bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
+        moe_gemm_sync(dev, st);
     } while (ace_bench_ms() - w0 < (double)warm_ms);
 
     t0 = ace_bench_ms();
     do {
         for (int i = 0; i < 20; i++)
-            ace_builtin_moe_gemm(dev, dt->t, ACE_DTYPE_Q8_PACKED, afmt,
-                                 E, N, K, TM, plan.cap,
-                                 bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
-        ace_finish(dev);
+            moe_gemm_launch(dev, st, dt->t, afmt, E, N, K, TM, plan.cap,
+                            bte, btr, boff, bnt, a_in, a_sc, bw, bsc, bsy);
+        moe_gemm_sync(dev, st);
         iters += 20;
     } while (ace_bench_ms() - t0 < 200.0);
     elapsed = (ace_bench_ms() - t0) / (double)iters;
@@ -195,6 +214,7 @@ static int bench_moe_gemm_shape(ace_device_t dev, const char* dev_name,
     rc = 0;
 
 cleanup:
+    if (st) ace_stream_destroy(st);
     ace_buffer_free(bte); ace_buffer_free(btr); ace_buffer_free(bnt);
     ace_buffer_free(boff);
     ace_buffer_free(bsx); ace_buffer_free(bsxq); ace_buffer_free(bsxsc);

@@ -784,6 +784,7 @@ typedef struct {
     CUfunction gemm[3];
     CUfunction moe_gemm[3];
     CUfunction moe_gemm_dec[3];   /* v1.10.0 MoE decode 快路径 */
+    CUfunction moe_gemm_dec2[3];  /* v1.11.0 整 wave 一列 + LDS 量化 */
 } cuda_static_moe_t;
 
 #define MAX_CUDA_STATIC_MOE_DEVS 16
@@ -819,6 +820,9 @@ static cuda_static_moe_t* cuda_static_moe_entry(void* dev) {
     cuModuleGetFunction(&e->moe_gemm_dec[0], e->module, "builtin_moe_gemm_dec_f32");
     cuModuleGetFunction(&e->moe_gemm_dec[1], e->module, "builtin_moe_gemm_dec_f16");
     cuModuleGetFunction(&e->moe_gemm_dec[2], e->module, "builtin_moe_gemm_dec_bf16");
+    cuModuleGetFunction(&e->moe_gemm_dec2[0], e->module, "builtin_moe_gemm_dec2_f32");
+    cuModuleGetFunction(&e->moe_gemm_dec2[1], e->module, "builtin_moe_gemm_dec2_f16");
+    cuModuleGetFunction(&e->moe_gemm_dec2[2], e->module, "builtin_moe_gemm_dec2_bf16");
     e->dev = dev;
     g_cuda_static_moe_count++;
     return e;
@@ -842,7 +846,8 @@ static int cuda_moe_decode_pick(int E, int TM, int cap) {
 /* 静态 MoE/GEMM 内核统一启动：组装参数、按 stream 同步或异步。 */
 static ace_error_t cuda_static_launch_moe(CUfunction fn, unsigned gx, unsigned gy,
                                           unsigned bx, void** args, int* sizes,
-                                          int nargs, void* stream, const char* tag) {
+                                          int nargs, void* stream, const char* tag,
+                                          unsigned shmem) {
     void* kargs[32];
     CUdeviceptr ptrs[32];
     for (int i = 0; i < nargs; i++) {
@@ -854,7 +859,7 @@ static ace_error_t cuda_static_launch_moe(CUfunction fn, unsigned gx, unsigned g
             kargs[i] = args[i];
         }
     }
-    CUresult r = cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0,
+    CUresult r = cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, (unsigned)shmem,
                                 stream ? (CUstream)stream : CU_STREAM_LEGACY,
                                 kargs, NULL);
     if (r != CUDA_SUCCESS) {
@@ -1032,7 +1037,7 @@ ace_error_t cuda_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
     cuda_static_moe_t* me = cuda_static_moe_entry(dev);
     if (me && me->route) {
         return cuda_static_launch_moe(me->route, 1, 1, 128, args, sizes, nargs,
-                                      stream, "moe_route");
+                                      stream, "moe_route", 0);
     }
 #endif
     ace_kernel_def_t def;
@@ -1062,7 +1067,7 @@ ace_error_t cuda_builtin_moe_tile_alloc_launch(void* dev, ace_dtype_t dtype,
     cuda_static_moe_t* me = cuda_static_moe_entry(dev);
     if (me && me->tile_alloc) {
         return cuda_static_launch_moe(me->tile_alloc, 1, 1, 1, args, sizes, nargs,
-                                      stream, "moe_tile_alloc");
+                                      stream, "moe_tile_alloc", 0);
     }
 #endif
     ace_kernel_def_t def;
@@ -1095,7 +1100,7 @@ ace_error_t cuda_builtin_moe_gather_launch(void* dev, ace_dtype_t dtype,
     cuda_static_moe_t* me = cuda_static_moe_entry(dev);
     if (me && me->gather[slot]) {
         return cuda_static_launch_moe(me->gather[slot], (unsigned)(T * K), 1, 128,
-                                      args, sizes, nargs, stream, "moe_gather");
+                                      args, sizes, nargs, stream, "moe_gather", 0);
     }
 #endif
     ace_kernel_def_t def;
@@ -1130,7 +1135,7 @@ ace_error_t cuda_builtin_moe_combine_launch(void* dev, ace_dtype_t dtype,
         unsigned total = (unsigned)((size_t)T * (size_t)D);
         unsigned grid = (total + 127u) / 128u;
         return cuda_static_launch_moe(me->combine[slot], grid, 1, 128,
-                                      args, sizes, nargs, stream, "moe_combine");
+                                      args, sizes, nargs, stream, "moe_combine", 0);
     }
 #endif
     ace_kernel_def_t def;
@@ -1176,7 +1181,7 @@ ace_error_t cuda_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
         unsigned gx = (unsigned)((N + 127) / 128);
         unsigned gy = (unsigned)((M + 3) / 4);
         return cuda_static_launch_moe(me->gemm[slot], gx, gy, 128,
-                                      arg_ptrs, sizes, nargs, stream, "gemm");
+                                      arg_ptrs, sizes, nargs, stream, "gemm", 0);
     }
 #endif
     ace_kernel_def_t def;
@@ -1225,13 +1230,29 @@ ace_error_t cuda_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
         /* v1.10.0：decode 形态改走 lane 分块的 dp4a 快路径（独立内核符号）。
          * ACE_MOE_DECODE=0 可强制回退到 v1.9.x 的几何。 */
         if (me->moe_gemm_dec[slot] && cuda_moe_decode_pick(E, TM, cap)) {
-            gx = (unsigned)((N + 31) / 32);    /* block 覆盖 4 组 x 8 列 = 32 列 */
+            /* v1.11.0：K % 32 == 0 时走整 wave 一列 + 激活量化进 LDS 的路径。
+             * 列内 lane 数按 scw 选 64/32/16（与 moe_device.h 的
+             * ace_moe_gemm_decode2_entry 同式）；一个 block（128 线程）覆盖
+             * (128/lpc)*CPW 列，LDS = 2 行 int8 + 2 行缩放。该式在 wave32
+             * （CUDA）与 wave64（AMD）设备上都是覆盖列数的下界，因此网格
+             * 只会多出空块、不会漏列。其余形状走 v1.10.0 的 grid-stride 几何。 */
+            int scw = (K + 31) >> 5;
+            unsigned shmem = (unsigned)(2 * K + 2 * scw * 4);
+            if (me->moe_gemm_dec2[slot] && (K & 31) == 0 && shmem <= 32768u) {
+                int lpc = (scw >= 64) ? 64 : (scw >= 32 ? 32 : 16);
+                unsigned per = (unsigned)((128 / lpc) * 2);
+                gx = (unsigned)((N + (int)per - 1) / (int)per);
+                return cuda_static_launch_moe(me->moe_gemm_dec2[slot], gx, gy, 128,
+                                              arg_ptrs, sizes, nargs, stream,
+                                              "moe_gemm_dec2", shmem);
+            }
+            gx = (unsigned)((N + 31) / 32);
             return cuda_static_launch_moe(me->moe_gemm_dec[slot], gx, gy, 128,
                                           arg_ptrs, sizes, nargs, stream,
-                                          "moe_gemm_dec");
+                                          "moe_gemm_dec", 0);
         }
         return cuda_static_launch_moe(me->moe_gemm[slot], gx, gy, 128,
-                                      arg_ptrs, sizes, nargs, stream, "moe_gemm");
+                                      arg_ptrs, sizes, nargs, stream, "moe_gemm", 0);
     }
 #endif
     ace_kernel_def_t def;

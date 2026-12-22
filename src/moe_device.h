@@ -1152,6 +1152,225 @@ __device__ __forceinline__ void ace_moe_gemm_decode_body(
 }
 
 /* ============================================================================
+ * MoE decode 快路径 v1.11.0：整 wave 一列 + 激活量化进 LDS
+ *
+ * v1.10.0（下面 ace_moe_gemm_decode_body）的几何是"32 lane 一组负责一列、
+ * 每组 NC 列同时算"。它的两个瓶颈在 MI50 上实测可分开：
+ *   - lane 只覆盖半个 wave，K 行被切成 2 次迭代，每次 wave 只有 1 KB 在飞；
+ *   - 激活量化跟着"列组"走：N=768、每组 8 列时同一 (行, tile) 要量化 96 次，
+ *     激活的重复读放大到权重流量的 3 倍以上（F32），把带宽压在 361 GB/s
+ *     （0.157 ms；同形状 32 个活跃专家的权重 56.6 MB，线性读实测 0.059 ms）。
+ *
+ * v1.11.0 的几何：
+ *   - 整 wave（ACE_WAVEFRONT_SIZE，gfx906 = 64，其他 32）负责一列：lane 负责
+ *     该列的一个 32 元素 sector（一个 32 字节权重 sector + 一个缩放），一次
+ *     迭代覆盖整条 K 行；K 更大时按 wave 宽度续步。scw 不足一个 wave 时
+ *     （K < 2048）按 LPC = 16/32 拆 wave，一个 wave 同时算 WS/LPC 列，避免
+ *     一半以上 lane 空转。
+ *   - 激活先按 32 元素块量化（afmt=T 的 amax/127；afmt=INT8 直接搬 int8）写进
+ *     LDS，block 内所有列复用。量化/搬运的重复次数从"每列一次"降到"每 block
+ *     一次"（block 覆盖 hw/WS*LPW*CPW 列）。
+ *   - 每个 lane 一次把 CPW 列在当前 sector 的 8 字权重全部取进寄存器，行循环
+ *     在寄存器内复用权重（decode 每 tile 通常 1~2 行，ACE_MOE_DEC_RQ = 2）。
+ *   - 块末在 LPC lane 内做 width=LPC 的 shuffle 归约，只有 sl == 0 回写。
+ *
+ * 实测（MI50，E=64 N=768 K=2048 rows=32，32 个活跃专家 = 56.6 MB）：
+ *   F32 0.157 -> 0.085 ms（361 -> 666 GB/s），INT8 激活 0.120 -> 0.073 ms
+ *   （780 GB/s）。LDS 取 2 行而非 TM 行是刻意的：18 KB LDS 会把每 CU 的
+ *   block 数压到 3，实测掉到 369 GB/s。
+ *
+ * 前提：K % 32 == 0（一个 32 元素块完整落在 K 内，权重 sector 读不越界）。
+ * 否则由 ace_moe_gemm_decode_entry 回落到 v1.10.0 的几何。
+ * ============================================================================ */
+#define ACE_MOE_DEC_RQ 2   /* LDS 一次暂存的行数 */
+
+#if defined(__HIP__) || defined(__HIPCC__)
+#define ACE_SHDN_W(v, d, w) __shfl_down((v), (d), (w))
+#else
+#define ACE_SHDN_W(v, d, w) __shfl_down_sync(0xffffffffu, (v), (d), (w))
+#endif
+
+/* 列内 lane 数（LPC）与 block 覆盖列数的规划，host 侧（hip/cuda builtin_kernels.c
+ * 的启动参数）按同一式复算，改这里必须同步改那两处。
+ *   lpc = 64（gfx9xx wave64 且 scw >= 64）/ 32 / 16
+ *   lpcols = (WS / lpc) * CPW，CPW = 2
+ * 同时给出 LDS 字节数 = RQ * K + RQ * scw * 4。 */
+#define ACE_MOE_DEC_CPW 2
+
+template <typename T, int AFMT, int LPC>
+__device__ __forceinline__ void ace_moe_gemm_decode2_body(
+    int E, int N, int K, int TM, int cap,
+    const int* tile_expert, const int* tile_row0, const int* offsets,
+    const int* num_tiles,
+    const T* sorted_x, const signed char* sorted_xq, const float* sorted_xsc,
+    const unsigned int* w, const float* sc, T* sorted_y) {
+    (void)E; (void)cap;
+    const int WS = ACE_WAVEFRONT_SIZE;
+    const int CPW = ACE_MOE_DEC_CPW;
+    const int LPW = WS / LPC;          /* 一个 wave 同时算的列数 */
+
+    int nt = num_tiles[0];
+    int tile = (int)blockIdx.y;
+    if (tile >= nt) return;            /* block 内一致：可安全提前返回 */
+
+    int kw = (K + 3) >> 2;
+    int scw = (K + 31) >> 5;
+
+    extern __shared__ __align__(16) signed char ace_moe_dec_lds[];
+    signed char* sq = ace_moe_dec_lds;                       /* RQ 行 int8 */
+    float* ssc = (float*)(ace_moe_dec_lds + (size_t)ACE_MOE_DEC_RQ * (size_t)K);
+
+    int e = tile_expert[tile];
+    int row0 = tile_row0[tile];
+    int row_end = row0 + TM;
+    int lim = offsets[e + 1];
+    if (row_end > lim) row_end = lim;
+    int rows = row_end - row0;
+    if (rows <= 0) return;             /* block 内一致 */
+
+    int lane = (int)threadIdx.x % WS;
+    int wv = (int)threadIdx.x / WS;
+    int nw = (int)blockDim.x / WS;
+    if (nw < 1) nw = 1;
+    int sub = lane / LPC;              /* wave 内第几列 */
+    int sl = lane % LPC;               /* 列内 sector 号 */
+    int c0 = ((int)blockIdx.x * nw + wv) * (LPW * CPW) + sub;
+
+    const unsigned int* wexp = w + (size_t)e * (size_t)N * (size_t)kw;
+    const float* sexp = sc + (size_t)e * (size_t)N * (size_t)scw;
+    int bdim = (int)blockDim.x;
+
+    for (int rb = 0; rb < rows; rb += ACE_MOE_DEC_RQ) {
+        int rq = rows - rb;
+        if (rq > ACE_MOE_DEC_RQ) rq = ACE_MOE_DEC_RQ;
+
+        /* ---- 阶段 1：rq 行的激活按 32 元素块量化/搬运进 LDS ---- */
+        for (int u = (int)threadIdx.x; u < rq * scw; u += bdim) {
+            int r = u / scw;
+            int kb = u - r * scw;
+            signed char* dst = sq + (size_t)r * (size_t)K + (size_t)(kb << 5);
+            const T* srow = sorted_x + (size_t)(row0 + rb + r) * (size_t)K
+                          + (size_t)(kb << 5);
+            if (AFMT == 1) {
+                const signed char* s8 = sorted_xq + (size_t)(row0 + rb + r) * (size_t)K
+                                      + (size_t)(kb << 5);
+                ssc[u] = sorted_xsc[(size_t)(row0 + rb + r) * (size_t)scw + kb];
+                for (int i = 0; i < 32; i++) dst[i] = s8[i];
+            } else {
+                float xv[32];
+                float amax = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    float v = ace_to_f32(srow[i]);
+                    xv[i] = v;
+                    float av = v < 0.0f ? -v : v;
+                    if (av > amax) amax = av;
+                }
+                float xs = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                float inv = 1.0f / xs;
+                ssc[u] = xs;
+                for (int i = 0; i < 32; i++) dst[i] = (signed char)ace_q8_from_scaled(xv[i], inv);
+            }
+        }
+        __syncthreads();
+
+        /* ---- 阶段 2：整 wave 一列，本 sector 的 CPW 列权重一次取齐 ---- */
+        float acc[ACE_MOE_DEC_RQ][CPW];
+        for (int r = 0; r < ACE_MOE_DEC_RQ; r++)
+            for (int c = 0; c < CPW; c++) acc[r][c] = 0.0f;
+
+        for (int kb = sl; kb < scw; kb += LPC) {
+            int ww[CPW][8];
+            float wsc[CPW];
+            int nc = 0;
+            for (int c = 0; c < CPW; c++) {
+                int col = c0 + c * LPW;
+                if (col >= N) break;
+                nc = c + 1;
+                const int4* w4 = (const int4*)(wexp + (size_t)col * (size_t)kw
+                                               + (size_t)(kb << 3));
+                int4 a = w4[0], b = w4[1];
+                ww[c][0] = a.x; ww[c][1] = a.y; ww[c][2] = a.z; ww[c][3] = a.w;
+                ww[c][4] = b.x; ww[c][5] = b.y; ww[c][6] = b.z; ww[c][7] = b.w;
+                wsc[c] = sexp[(size_t)col * (size_t)scw + kb];
+            }
+            /* 行/列循环用常量上界 + 判断（而不是运行时的 rq/nc）：数组下标必须是
+             * 编译期常量，否则 acc[][] 会落到 scratch，每次累加都变成一次全局
+             * 读写（实测 32 B scratch 让 F32 decode 从 666 GB/s 掉到 360）。 */
+            for (int r = 0; r < ACE_MOE_DEC_RQ; r++) {
+                if (r >= rq) continue;
+                int qx[8];
+                const int* xb = (const int*)(sq + (size_t)r * (size_t)K + (size_t)(kb << 5));
+                for (int i = 0; i < 8; i++) qx[i] = xb[i];
+                float xs = ssc[r * scw + kb];
+                for (int c = 0; c < CPW; c++) {
+                    if (c >= nc) continue;
+                    int idot = 0;
+                    for (int i = 0; i < 8; i++) idot = ace_dp4a_i8(qx[i], ww[c][i], idot);
+                    acc[r][c] += (float)idot * xs * wsc[c];
+                }
+            }
+        }
+
+        for (int r = 0; r < ACE_MOE_DEC_RQ; r++) {
+            if (r >= rq) continue;
+            for (int c = 0; c < CPW; c++) {
+                int col = c0 + c * LPW;
+                if (col >= N) break;
+                float v = acc[r][c];
+                for (int o = LPC >> 1; o > 0; o >>= 1) v += ACE_SHDN_W(v, o, LPC);
+                if (sl == 0)
+                    ace_store_f32(&sorted_y[(size_t)(row0 + rb + r) * (size_t)N
+                                            + (size_t)col], v);
+            }
+        }
+        __syncthreads();   /* 下一轮覆盖 LDS 前等待 */
+    }
+}
+
+/* v1.11.0 独立入口（独立内核符号）：只含 decode2 的三个 LPC 变体。
+ * 与 v1.10.0 的 decode 内核分开编译符号是必要的——实测把两条路径编进同一个
+ * kernel 时，寄存器分配取两者最大值（124 VGPR + 32 B scratch），每 CU 只剩
+ * 4 个 block，带宽从 666 GB/s 掉到 340 GB/s 量级。 */
+template <typename T>
+__device__ __forceinline__ void ace_moe_gemm_decode2_entry(
+    int E, int N, int K, int TM, int cap, int fmt, int afmt,
+    const int* tile_expert, const int* tile_row0, const int* offsets,
+    const int* num_tiles,
+    const T* sorted_x, const signed char* sorted_xq, const float* sorted_xsc,
+    const unsigned int* w, const float* sc, T* sorted_y) {
+    if (fmt != 10) return;
+    int scw = (K + 31) >> 5;
+    int lpc = (ACE_WAVEFRONT_SIZE >= 64 && scw >= 64) ? 64 : (scw >= 32 ? 32 : 16);
+    if (afmt == 1) {
+        if (lpc == 64)
+            ace_moe_gemm_decode2_body<T, 1, 64>(E, N, K, TM, cap, tile_expert,
+                tile_row0, offsets, num_tiles, sorted_x, sorted_xq, sorted_xsc,
+                w, sc, sorted_y);
+        else if (lpc == 32)
+            ace_moe_gemm_decode2_body<T, 1, 32>(E, N, K, TM, cap, tile_expert,
+                tile_row0, offsets, num_tiles, sorted_x, sorted_xq, sorted_xsc,
+                w, sc, sorted_y);
+        else
+            ace_moe_gemm_decode2_body<T, 1, 16>(E, N, K, TM, cap, tile_expert,
+                tile_row0, offsets, num_tiles, sorted_x, sorted_xq, sorted_xsc,
+                w, sc, sorted_y);
+    } else {
+        if (lpc == 64)
+            ace_moe_gemm_decode2_body<T, 0, 64>(E, N, K, TM, cap, tile_expert,
+                tile_row0, offsets, num_tiles, sorted_x, sorted_xq, sorted_xsc,
+                w, sc, sorted_y);
+        else if (lpc == 32)
+            ace_moe_gemm_decode2_body<T, 0, 32>(E, N, K, TM, cap, tile_expert,
+                tile_row0, offsets, num_tiles, sorted_x, sorted_xq, sorted_xsc,
+                w, sc, sorted_y);
+        else
+            ace_moe_gemm_decode2_body<T, 0, 16>(E, N, K, TM, cap, tile_expert,
+                tile_row0, offsets, num_tiles, sorted_x, sorted_xq, sorted_xsc,
+                w, sc, sorted_y);
+    }
+}
+
+/* ============================================================================
  * 统一入口分发（builtin_gemm / builtin_moe_gemm）
  *   fmt  : 权重格式（ace_dtype_t；当前 10 = ACE_DTYPE_Q8_PACKED）
  *   afmt : 激活格式（0 = ACE_ACT_FMT_T，1 = ACE_ACT_FMT_INT8）
@@ -1186,7 +1405,8 @@ __device__ __forceinline__ void ace_moe_gemm_body(
 
 /* v1.10.0 独立入口：decode 快路径单独一个内核符号，不进入 ace_moe_gemm_body，
  * 这样 v1.9.x 的 prefill 内核寄存器分配与发布版本保持一致（实测把两条路径
- * 编进同一个 kernel 会让 prefill 的 f16 形状从 1.34 ms 退到 1.56 ms）。 */
+ * 编进同一个 kernel 会让 prefill 的 f16 形状从 1.34 ms 退到 1.56 ms）。
+ * v1.11.0 的整 wave 一列几何是另一个符号（ace_moe_gemm_decode2_entry）。 */
 template <typename T>
 __device__ __forceinline__ void ace_moe_gemm_decode_entry(
     int E, int N, int K, int TM, int cap, int fmt, int afmt,
