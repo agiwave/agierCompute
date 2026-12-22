@@ -1340,6 +1340,15 @@ ace_error_t hip_builtin_dense_gemm_launch(void* dev, ace_dtype_t dtype,
         if (ksplit > 16) ksplit = 16;
         if (ksplit < 1) ksplit = 1;
     }
+    {
+        const char* kse = getenv("ACE_GEMM_KS");   /* 调优用：强制 ksplit */
+        if (kse && kse[0] >= '1' && kse[0] <= '9') {
+            int f = kse[0] - '0';
+            if (f > K / 128) f = K / 128;
+            if (f < 1) f = 1;
+            ksplit = f;
+        }
+    }
     if (ksplit > 1) {
         size_t need = (size_t)ksplit * (size_t)M * (size_t)N * sizeof(float);
         if (e->scratch_bytes < need) {
