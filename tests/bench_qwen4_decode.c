@@ -1,0 +1,462 @@
+/**
+ * @file bench_qwen4_decode.c
+ * @brief Qwen4-35B-A3B 端到端 decode 单 token 链路（ace 公开接口拼装）
+ *
+ * 目的：此前只有单算子基准（bench_gemv / bench_moe_gemm / bench_attention /
+ * bench_gdn_step），没有"整层 + 整模型"的实测数字。本文件把一层 decode 需要的
+ * 全部算子按真实数据流串起来（上一步的输出是下一步的输入，中间只有真实存在的
+ * 归一化/残差），跑 48 层 + LM head，给出 ms/token 与 tok/s。
+ *
+ * 模型几何（与 docs/QWEN4_ROOFLINE_2026-12.md §0、bench_strata.c 记录的一致）：
+ *   n_embd = 2048，48 层，其中 12 层 QSA（每 4 层一个）＋ 36 层 GDN（3:1 混合）
+ *   GDN：S=128、h_k=16、h_v=32、pair_mode=0（Qwen4 grouped）
+ *   QSA：H=16、Hkv=2、D=256、int8 KV、ctx=4096、causal
+ *   MoE：E=256 专家、K_top=8、n_ff=512；另有共享专家（用 E=1/K_top=1 的同一条
+ *        ace_llm_moe_ffn_i8 链路表示，权重独立）
+ *   词表 248320（LM head 2048 -> 248320）
+ *
+ * 一层 decode 的调用序列：
+ *   GDN 层：qkv(2048->8192 拆成 q/k/v 三个 gemv) -> gdn_step -> out(4096->2048)
+ *   QSA 层：q/k/v -> RoPE -> int8 KV 量化 -> builtin_attention -> out(4096->2048)
+ *   两层都有：x += mixer(xn)；xn2 = rmsnorm(x)；router(2048->256)；
+ *             moe_ffn_i8(256 专家 top8) + 共享专家；x += ffn(xn2)
+ * 最后：rmsnorm -> head(2048->248320) -> topk_softmax 采样。
+ *
+ * 权重是**合成数据**（随机填充，不是真实 checkpoint）：本文件只对时间、字节数
+ * 负责，不对模型质量负责。权重格式用 decode 实际会用的量化格式：投影走
+ * Q8_PACKED（int8 + 每 32 元素 float 缩放），专家走 ace_llm_moe_ffn_i8 的
+ * int8 打包布局。
+ *
+ * 已知简化（输出里也注明）：
+ *   - 每层复用同一份权重缓冲区（每层读的字节数与真实模型相同）；
+ *   - embedding 查表不在计时内（每 token 只有 4 KB）；
+ *   - KV cache 预填一次；每 token 的新 K/V 量化写到第 0 个槽位（位置无关，
+ *     只计每 token 的量化开销）；
+ *   - GDN 的 decay/beta 两个数直接预置（真实引擎来自 2048->64 的小投影，
+ *     该投影仍然计时，只是结果不参与递推）；
+ *   - 不做投机解码：本文件是 1 token 前向；Strata 公开的 115.9 tok/s 含
+ *     DFlash2 投机（一次前向验证 2~3 token），不是等价工况。
+ *
+ * Usage: bench_qwen4_decode [device_type] [iters]   e.g. bench_qwen4_decode HIP 3
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ace.h"
+#include "ace_llm.h"
+#include "lib/ace_bench.h"
+
+/* ---- 模型几何 ---- */
+#define NW 2048        /* n_embd */
+#define NLAYER 48      /* 层数 */
+#define QSA_EVERY 4    /* 每 4 层一个 QSA，其余 GDN */
+#define HK 16          /* GDN k heads */
+#define HV 32          /* GDN v heads */
+#define GDN_S 128      /* GDN state 每头维度 */
+#define QH 16          /* QSA q heads */
+#define QKVH 2         /* QSA kv heads */
+#define QD 256         /* QSA head_dim */
+#define NEXP 256       /* MoE 专家数 */
+#define KTOP 8         /* 每 token 激活专家数 */
+#define IFF 512        /* 专家中间维 */
+#define VOCAB 248320   /* 词表 */
+#define CTX 4096       /* KV 上下文长度 */
+#define NQSA_LAYER (NLAYER / QSA_EVERY)
+
+#define QSA_Q (QH * QD)  /* 4096 */
+#define QSA_KV (QKVH * QD) /* 512 */
+#define KWH ((NW + 3) / 4)
+#define SCWH ((NW + 31) / 32)
+#define KWI ((IFF + 3) / 4)
+#define SCWI ((IFF + 31) / 32)
+
+#define CK(cond, what)                                                      \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            printf("[QWEN4] 失败：%s (%s:%d)\n", what, __FILE__, __LINE__);  \
+            return -1;                                                      \
+        }                                                                   \
+    } while (0)
+
+typedef struct {
+    ace_device_t dev;
+    ace_dtype_t dt;
+    size_t es;
+    /* 激活 */
+    ace_buffer_t x, x2, xn, z, attn_out, moe_out, shared_out;
+    /* GDN */
+    ace_buffer_t g_wq, g_sq, g_wk, g_sk, g_wv, g_sv;    /* 2048->2048/2048/4096 */
+    ace_buffer_t g_wz, g_sz, g_wout, g_sout, g_wab, g_sab;
+    ace_buffer_t g_q, g_k, g_v, g_z, g_ab, g_gate, g_beta, g_state, g_o;
+    /* QSA */
+    ace_buffer_t q_wq, q_sq, q_wk, q_sk, q_wv, q_sv, q_wout, q_sout;
+    ace_buffer_t q_q, q_k, q_v, q_o, q_cos, q_sin;
+    ace_buffer_t kv_kq, kv_vq, kv_ksc, kv_vsc;
+    /* MoE */
+    ace_buffer_t r_w, r_s, r_logits, r_logits1;
+    ace_buffer_t ex_gw, ex_gsc, ex_uw, ex_usc, ex_dw, ex_dsc;
+    ace_buffer_t sh_gw, sh_gsc, sh_uw, sh_usc, sh_dw, sh_dsc;
+    /* head */
+    ace_buffer_t h_w, h_s, h_logits, h_idx, h_wt;
+    ace_buffer_t norm_w;
+    size_t gdn_bytes;      /* 一个 GDN 层读的权重字节 */
+    size_t qsa_bytes;      /* 一个 QSA 层读的权重字节 */
+    size_t moe_bytes;      /* 一层 MoE（专家 top8 + 共享专家）的字节 */
+    size_t expert_bytes;   /* 其中路由专家部分 */
+    size_t head_bytes;     /* LM head 的字节 */
+    size_t token_bytes;    /* 每 token 合计（上面三类按层数展开） */
+    /* 逐阶段 profiling（QWEN4_PROFILE=1） */
+    int prof;
+    double st_t0;
+    double st_ms[9];
+} q4_t;
+
+/* 阶段编号（与输出表一致） */
+enum { ST_NORM, ST_PROJ, ST_GDN, ST_ATTN, ST_ROPEKV, ST_ROUTER, ST_MOE, ST_SH, ST_RESID, ST_N };
+
+/* 计时包装：prof 时在调用前后各同步一次（会略高估单核耗时，但能定位瓶颈） */
+#define ST(q, idx, call, what)                                    \
+    do {                                                          \
+        if ((q)->prof) { ace_finish((q)->dev); (q)->st_t0 = ace_bench_ms(); } \
+        ace_error_t _rc = (call);                                 \
+        if ((q)->prof) { ace_finish((q)->dev); (q)->st_ms[idx] += ace_bench_ms() - (q)->st_t0; } \
+        CK(_rc == ACE_OK, what);                                  \
+    } while (0)
+
+/* ---------------------------------------------------------------- */
+/* 分配与填充                                                        */
+/* ---------------------------------------------------------------- */
+static ace_error_t make_fill(ace_device_t dev, size_t bytes, int seed,
+                             ace_buffer_t* out, size_t* pbytes) {
+    ace_error_t rc = ace_buffer_alloc(dev, bytes, out);
+    if (rc != ACE_OK) return rc;
+    unsigned char* h = (unsigned char*)malloc(bytes);
+    if (!h) return ACE_ERROR_MEM;
+    unsigned int r = 0x9e3779b9u ^ (unsigned int)seed;
+    for (size_t i = 0; i < bytes; i++) {
+        r = r * 1664525u + 1013904223u;
+        h[i] = (unsigned char)(r >> 24);
+    }
+    rc = ace_buffer_write(*out, h, bytes);
+    free(h);
+    if (pbytes) *pbytes = bytes;
+    return rc;
+}
+
+/* Q8_PACKED 权重：w[N][K] int8 打包成 unsigned int，缩放 float[N][K/32]。 */
+static ace_error_t make_q8p(ace_device_t dev, int N, int K, int seed,
+                            ace_buffer_t* w, ace_buffer_t* sc, size_t* pbytes) {
+    int kw = (K + 3) / 4;
+    int scw = (K + 31) / 32;
+    size_t wb = (size_t)N * (size_t)kw * sizeof(unsigned int);
+    size_t sb = (size_t)N * (size_t)scw * sizeof(float);
+    ace_error_t rc = make_fill(dev, wb, seed, w, NULL);
+    if (rc != ACE_OK) return rc;
+    float* hs = (float*)malloc(sb);
+    if (!hs) return ACE_ERROR_MEM;
+    for (size_t i = 0; i < sb / sizeof(float); i++) hs[i] = 0.0078125f; /* 1/128 */
+    rc = ace_buffer_alloc(dev, sb, sc);
+    if (rc == ACE_OK) rc = ace_buffer_write(*sc, hs, sb);
+    free(hs);
+    if (pbytes) *pbytes = wb + sb;
+    return rc;
+}
+
+/* ---------------------------------------------------------------- */
+/* 初始化：分配全部缓冲区（一层 + head 的权重，48 层复用）             */
+/* ---------------------------------------------------------------- */
+static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
+    memset(q, 0, sizeof(*q));
+    q->dev = dev;
+    q->dt = dt;
+    q->es = (dt == ACE_DTYPE_FLOAT32) ? 4u : 2u;
+    const size_t es = q->es;
+    size_t tb = 0;
+
+    /* 激活 */
+    CK(make_fill(dev, NW * es, 1, &q->x, NULL) == ACE_OK, "激活 x");
+    CK(make_fill(dev, NW * es, 2, &q->x2, NULL) == ACE_OK, "激活 x2");
+    CK(make_fill(dev, NW * es, 3, &q->xn, NULL) == ACE_OK, "激活 xn");
+    CK(make_fill(dev, NW * es, 4, &q->z, NULL) == ACE_OK, "激活 z");
+    CK(make_fill(dev, NW * es, 5, &q->attn_out, NULL) == ACE_OK, "attn_out");
+    CK(make_fill(dev, NW * es, 6, &q->moe_out, NULL) == ACE_OK, "moe_out");
+    CK(make_fill(dev, NW * es, 7, &q->shared_out, NULL) == ACE_OK, "shared_out");
+    CK(make_fill(dev, NW * es, 8, &q->norm_w, NULL) == ACE_OK, "norm_w");
+
+    /* GDN 投影。qkv 在真实引擎里是一个 2048->8192 的矩阵，这里按 q/k/v 三段
+     * 各自一个 gemv 写进各自的缓冲区（权重字节数相同）。 */
+    CK(make_q8p(dev, HK * GDN_S, NW, 11, &q->g_wq, &q->g_sq, &tb) == ACE_OK, "g wq");
+    q->gdn_bytes += tb;
+    CK(make_q8p(dev, HK * GDN_S, NW, 12, &q->g_wk, &q->g_sk, &tb) == ACE_OK, "g wk");
+    q->gdn_bytes += tb;
+    CK(make_q8p(dev, HV * GDN_S, NW, 13, &q->g_wv, &q->g_sv, &tb) == ACE_OK, "g wv");
+    q->gdn_bytes += tb;
+    CK(make_q8p(dev, HV * GDN_S, NW, 14, &q->g_wz, &q->g_sz, &tb) == ACE_OK, "g wz");
+    q->gdn_bytes += tb;
+    CK(make_q8p(dev, NW, HV * GDN_S, 15, &q->g_wout, &q->g_sout, &tb) == ACE_OK, "g wout");
+    q->gdn_bytes += tb;
+    CK(make_q8p(dev, 2 * HV, NW, 16, &q->g_wab, &q->g_sab, &tb) == ACE_OK, "g wab");
+    q->gdn_bytes += tb;
+    CK(make_fill(dev, (size_t)HK * GDN_S * es, 21, &q->g_q, NULL) == ACE_OK, "g q");
+    CK(make_fill(dev, (size_t)HK * GDN_S * es, 22, &q->g_k, NULL) == ACE_OK, "g k");
+    CK(make_fill(dev, (size_t)HV * GDN_S * es, 23, &q->g_v, NULL) == ACE_OK, "g v");
+    CK(make_fill(dev, (size_t)HV * GDN_S * es, 24, &q->g_z, NULL) == ACE_OK, "g z");
+    CK(make_fill(dev, (size_t)2 * HV * es, 25, &q->g_ab, NULL) == ACE_OK, "g ab");
+    CK(make_fill(dev, (size_t)HV * sizeof(float), 26, &q->g_gate, NULL) == ACE_OK, "g gate");
+    CK(make_fill(dev, (size_t)HV * sizeof(float), 27, &q->g_beta, NULL) == ACE_OK, "g beta");
+    CK(make_fill(dev, (size_t)GDN_S * HV * GDN_S * sizeof(float), 28, &q->g_state, NULL) == ACE_OK,
+       "g state");
+    CK(make_fill(dev, (size_t)HV * GDN_S * es, 29, &q->g_o, NULL) == ACE_OK, "g o");
+
+    /* QSA 投影 */
+    CK(make_q8p(dev, QSA_Q, NW, 31, &q->q_wq, &q->q_sq, &tb) == ACE_OK, "q wq");
+    q->qsa_bytes += tb;
+    CK(make_q8p(dev, QSA_KV, NW, 32, &q->q_wk, &q->q_sk, &tb) == ACE_OK, "q wk");
+    q->qsa_bytes += tb;
+    CK(make_q8p(dev, QSA_KV, NW, 33, &q->q_wv, &q->q_sv, &tb) == ACE_OK, "q wv");
+    q->qsa_bytes += tb;
+    CK(make_q8p(dev, NW, QSA_Q, 34, &q->q_wout, &q->q_sout, &tb) == ACE_OK, "q wout");
+    q->qsa_bytes += tb;
+    CK(make_fill(dev, (size_t)QSA_Q * es, 41, &q->q_q, NULL) == ACE_OK, "q q buf");
+    CK(make_fill(dev, (size_t)QSA_KV * es, 42, &q->q_k, NULL) == ACE_OK, "q k buf");
+    CK(make_fill(dev, (size_t)QSA_KV * es, 43, &q->q_v, NULL) == ACE_OK, "q v buf");
+    CK(make_fill(dev, (size_t)QSA_Q * es, 44, &q->q_o, NULL) == ACE_OK, "q o buf");
+    CK(make_fill(dev, (size_t)(QD / 2) * sizeof(float), 45, &q->q_cos, NULL) == ACE_OK, "cos");
+    CK(make_fill(dev, (size_t)(QD / 2) * sizeof(float), 46, &q->q_sin, NULL) == ACE_OK, "sin");
+    CK(make_fill(dev, (size_t)CTX * QKVH * QD, 51, &q->kv_kq, NULL) == ACE_OK, "kv kq");
+    CK(make_fill(dev, (size_t)CTX * QKVH * QD, 52, &q->kv_vq, NULL) == ACE_OK, "kv vq");
+    CK(make_fill(dev, (size_t)CTX * QKVH * sizeof(float), 53, &q->kv_ksc, NULL) == ACE_OK, "kv ksc");
+    CK(make_fill(dev, (size_t)CTX * QKVH * sizeof(float), 54, &q->kv_vsc, NULL) == ACE_OK, "kv vsc");
+
+    /* MoE 路由与专家 */
+    CK(make_q8p(dev, NEXP, NW, 61, &q->r_w, &q->r_s, &tb) == ACE_OK, "router");
+    q->moe_bytes += tb;
+    CK(make_fill(dev, (size_t)NEXP * sizeof(float), 62, &q->r_logits, NULL) == ACE_OK, "router 256");
+    CK(make_fill(dev, sizeof(float), 63, &q->r_logits1, NULL) == ACE_OK, "router 1");
+    {
+        size_t gw = (size_t)NEXP * IFF * KWH * sizeof(unsigned int);
+        size_t gs = (size_t)NEXP * IFF * SCWH * sizeof(float);
+        size_t dw = (size_t)NEXP * NW * KWI * sizeof(unsigned int);
+        size_t ds = (size_t)NEXP * NW * SCWI * sizeof(float);
+        CK(make_fill(dev, gw, 64, &q->ex_gw, NULL) == ACE_OK, "ex gate w");
+        CK(make_fill(dev, gs, 65, &q->ex_gsc, NULL) == ACE_OK, "ex gate sc");
+        CK(make_fill(dev, gw, 66, &q->ex_uw, NULL) == ACE_OK, "ex up w");
+        CK(make_fill(dev, gs, 67, &q->ex_usc, NULL) == ACE_OK, "ex up sc");
+        CK(make_fill(dev, dw, 68, &q->ex_dw, NULL) == ACE_OK, "ex down w");
+        CK(make_fill(dev, ds, 69, &q->ex_dsc, NULL) == ACE_OK, "ex down sc");
+        /* 每 token 实际只读 KTOP 个专家的一整行权重 */
+        q->expert_bytes = (size_t)KTOP * (gw / NEXP + gs / NEXP) * 2 +
+                          (size_t)KTOP * (dw / NEXP + ds / NEXP);
+        q->moe_bytes += q->expert_bytes;
+        /* 共享专家：E=1，等价 2048->512 gate/up + 512->2048 down */
+        size_t sgw = (size_t)IFF * KWH * sizeof(unsigned int);
+        size_t sgs = (size_t)IFF * SCWH * sizeof(float);
+        size_t sdw = (size_t)NW * KWI * sizeof(unsigned int);
+        size_t sds = (size_t)NW * SCWI * sizeof(float);
+        CK(make_fill(dev, sgw, 71, &q->sh_gw, NULL) == ACE_OK, "sh gate w");
+        CK(make_fill(dev, sgs, 72, &q->sh_gsc, NULL) == ACE_OK, "sh gate sc");
+        CK(make_fill(dev, sgw, 73, &q->sh_uw, NULL) == ACE_OK, "sh up w");
+        CK(make_fill(dev, sgs, 74, &q->sh_usc, NULL) == ACE_OK, "sh up sc");
+        CK(make_fill(dev, sdw, 75, &q->sh_dw, NULL) == ACE_OK, "sh down w");
+        CK(make_fill(dev, sds, 76, &q->sh_dsc, NULL) == ACE_OK, "sh down sc");
+        q->moe_bytes += sgw + sgs + sgw + sgs + sdw + sds;
+    }
+
+    /* LM head 2048 -> VOCAB */
+    CK(make_q8p(dev, VOCAB, NW, 81, &q->h_w, &q->h_s, &tb) == ACE_OK, "head");
+    q->head_bytes = tb;
+    CK(make_fill(dev, (size_t)VOCAB * sizeof(float), 82, &q->h_logits, NULL) == ACE_OK, "logits");
+    CK(make_fill(dev, sizeof(int), 83, &q->h_idx, NULL) == ACE_OK, "sample idx");
+    CK(make_fill(dev, sizeof(float), 84, &q->h_wt, NULL) == ACE_OK, "sample wt");
+
+    q->token_bytes = (size_t)(NLAYER - NQSA_LAYER) * q->gdn_bytes +
+                     (size_t)NQSA_LAYER * q->qsa_bytes +
+                     (size_t)NLAYER * q->moe_bytes + q->head_bytes;
+    q->prof = (getenv("QWEN4_PROFILE") != NULL);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- */
+/* 一层 decode                                                       */
+/* ---------------------------------------------------------------- */
+static int q4_layer(q4_t* q, int layer) {
+    ace_device_t dev = q->dev;
+    const ace_dtype_t dt = q->dt;
+    const int is_qsa = ((layer % QSA_EVERY) == (QSA_EVERY - 1));
+
+    ST(q, ST_NORM, ace_llm_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x, q->norm_w, q->xn), "rmsnorm");
+
+    if (!is_qsa) {
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wq, q->g_sq,
+                                        q->g_q, HK * GDN_S, NW), "gdn q");
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wk, q->g_sk,
+                                        q->g_k, HK * GDN_S, NW), "gdn k");
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wv, q->g_sv,
+                                        q->g_v, HV * GDN_S, NW), "gdn v");
+        /* 输出门控 z（2048->4096）与 decay/beta 小投影（2048->64） */
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wz, q->g_sz,
+                                        q->g_z, HV * GDN_S, NW), "gdn z");
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->g_wab, q->g_sab,
+                                        q->g_ab, 2 * HV, NW), "gdn ab");
+        ST(q, ST_GDN, ace_builtin_gdn_step(dev, dt, GDN_S, HK, HV, 0, q->g_q, q->g_k, q->g_v,
+                                           q->g_gate, q->g_beta, q->g_state, q->g_o),
+           "gdn step");
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->g_o, q->g_wout,
+                                        q->g_sout, q->attn_out, NW, HV * GDN_S), "gdn out");
+    } else {
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->q_wq, q->q_sq,
+                                        q->q_q, QSA_Q, NW), "qsa q");
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->q_wk, q->q_sk,
+                                        q->q_k, QSA_KV, NW), "qsa k");
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->q_wv, q->q_sv,
+                                        q->q_v, QSA_KV, NW), "qsa v");
+        ST(q, ST_ROPEKV, ace_llm_rope(dev, dt, 1, QD, 0, q->q_q, q->q_cos, q->q_sin, q->q_q),
+           "qsa rope");
+        /* 新 token 的 K/V 量化进 cache 第 0 槽（位置无关，只计每 token 开销） */
+        ST(q, ST_ROPEKV, ace_llm_kv_quantize(dev, dt, 1, QKVH, QD, q->q_k, q->q_v,
+                                             q->kv_kq, q->kv_vq, q->kv_ksc, q->kv_vsc),
+           "kv quant");
+        ST(q, ST_ATTN, ace_builtin_attention(dev, dt, 1, CTX, QH, QKVH, QD,
+                                            1.0f / sqrtf((float)QD), 1, 0,
+                                            q->q_q, q->kv_kq, q->kv_vq, q->kv_ksc,
+                                            q->kv_vsc, q->q_o), "qsa attn");
+        ST(q, ST_PROJ, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->q_o, q->q_wout,
+                                        q->q_sout, q->attn_out, NW, QSA_Q), "qsa out");
+    }
+
+    ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->x, q->attn_out, q->x2), "resid1");
+
+    /* MoE FFN：router -> 256 专家 top8 -> 共享专家 */
+    ST(q, ST_NORM, ace_llm_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x2, q->norm_w, q->xn),
+       "rmsnorm2");
+    ST(q, ST_ROUTER, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->r_w, q->r_s,
+                                      q->r_logits, NEXP, NW), "router");
+    ST(q, ST_MOE, ace_llm_moe_ffn_i8(dev, dt, 1, NEXP, KTOP, NW, IFF, 8, q->xn, q->r_logits,
+                                     q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc,
+                                     q->ex_dw, q->ex_dsc, q->moe_out), "moe ffn");
+    ST(q, ST_SH, ace_llm_moe_ffn_i8(dev, dt, 1, 1, 1, NW, IFF, 8, q->xn, q->r_logits1,
+                                    q->sh_gw, q->sh_gsc, q->sh_uw, q->sh_usc,
+                                    q->sh_dw, q->sh_dsc, q->shared_out), "shared ffn");
+    ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->moe_out, q->shared_out, q->z),
+       "ffn add");
+    ST(q, ST_RESID, ace_llm_residual_add(dev, dt, NW, q->x2, q->z, q->x), "resid2");
+    return 0;
+}
+
+static int q4_token(q4_t* q) {
+    for (int l = 0; l < NLAYER; l++) {
+        if (q4_layer(q, l) != 0) return -1;
+    }
+    CK(ace_llm_rmsnorm(q->dev, q->dt, 1, NW, 1e-5f, q->x, q->norm_w, q->xn) == ACE_OK,
+       "final norm");
+    CK(ace_builtin_gemv(q->dev, q->dt, ACE_DTYPE_Q8_PACKED, q->xn, q->h_w, q->h_s,
+                        q->h_logits, VOCAB, NW) == ACE_OK, "head");
+    CK(ace_builtin_topk_softmax(q->dev, 1, VOCAB, 1, 1, q->h_logits, q->h_idx,
+                                q->h_wt) == ACE_OK, "sample");
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    const char* filter = (argc > 1) ? argv[1] : NULL;
+    int iters = (argc > 2) ? atoi(argv[2]) : 3;
+    if (iters < 1) iters = 1;
+
+    int count = 0;
+    ace_device_count(ACE_DEVICE_ALL, &count);
+    for (int i = 0; i < count; i++) {
+        ace_device_t dev = NULL;
+        if (ace_device_get(ACE_DEVICE_ALL, i, &dev) != ACE_OK || !dev) continue;
+        ace_device_props_t props;
+        ace_device_props(dev, &props);
+        const char* dn = (props.type == ACE_DEVICE_CPU)      ? "CPU"
+                         : (props.type == ACE_DEVICE_CUDA)   ? "CUDA"
+                         : (props.type == ACE_DEVICE_OPENCL) ? "OPENCL"
+                         : (props.type == ACE_DEVICE_VULKAN) ? "VULKAN"
+                         : (props.type == ACE_DEVICE_HIP)    ? "HIP"
+                                                             : "GPU";
+        if (filter && strcmp(filter, dn) != 0) {
+            ace_device_release(dev);
+            continue;
+        }
+        if (props.type == ACE_DEVICE_CPU) { /* CPU 为等价模拟，不测吞吐 */
+            ace_device_release(dev);
+            continue;
+        }
+
+        printf("\n[QWEN4] %s %s：48 层（%d GDN + %d QSA）× MoE(%d 专家 top%d, n_ff=%d)\n",
+               dn, props.name, NLAYER - NQSA_LAYER, NQSA_LAYER, NEXP, KTOP, IFF);
+        q4_t q;
+        if (q4_init(&q, dev, ACE_DTYPE_FLOAT16) != 0) {
+            printf("[QWEN4] 初始化失败（显存不足？）\n");
+            ace_device_release(dev);
+            continue;
+        }
+        if (q4_token(&q) != 0) {
+            printf("[QWEN4] 前向失败\n");
+            ace_device_release(dev);
+            continue;
+        }
+        ace_finish(dev);
+        double t0 = ace_bench_ms();
+        int ok = 1;
+        for (int it = 0; it < iters; it++) {
+            if (q4_token(&q) != 0) { ok = 0; break; }
+        }
+        ace_finish(dev);
+        double ms = (ace_bench_ms() - t0) / (double)iters;
+        if (!ok) {
+            printf("[QWEN4] 前向失败\n");
+            ace_device_release(dev);
+            continue;
+        }
+
+        double kvmb = (double)((size_t)NQSA_LAYER * CTX * QKVH * QD * 2 +
+                               (size_t)NQSA_LAYER * CTX * QKVH * sizeof(float) * 2) / 1e6;
+        printf("  %-7s 单 token 前向 %8.3f ms  ->  %7.2f tok/s\n", dn, ms, 1000.0 / ms);
+        printf("  %-7s 每 token 权重 %6.2f GB（head %5.2f GB、MoE 专家 %5.2f GB），"
+               "有效权重带宽 %6.1f GB/s\n",
+               dn, (double)q.token_bytes / 1e9, (double)q.head_bytes / 1e9,
+               (double)q.expert_bytes * (double)NLAYER / 1e9,
+               (double)q.token_bytes / 1e9 / (ms / 1000.0));
+        printf("  %-7s 每层权重：GDN %5.1f MB × %d + QSA %5.1f MB × %d + MoE %5.1f MB × %d"
+               "（其中路由专家 %5.1f MB）\n",
+               dn, (double)q.gdn_bytes / 1e6, NLAYER - NQSA_LAYER,
+               (double)q.qsa_bytes / 1e6, NQSA_LAYER,
+               (double)q.moe_bytes / 1e6, NLAYER, (double)q.expert_bytes / 1e6);
+        printf("  %-7s KV（ctx=%d，%d 层 QSA，int8）：%5.2f MB；每层平均 %6.3f ms\n",
+               dn, CTX, NQSA_LAYER, kvmb, ms / (double)NLAYER);
+        if (q.prof) {
+            static const char* names[ST_N] = {"norm", "投影 gemv", "gdn_step", "注意力",
+                                              "rope+kv量化", "router", "MoE 专家", "共享专家",
+                                              "残差/归一"};
+            printf("  -- 逐阶段（每次调用前后同步，含同步开销）--\n");
+            double sum = 0.0;
+            for (int i = 0; i < ST_N; i++) sum += q.st_ms[i];
+            for (int i = 0; i < ST_N; i++) {
+                printf("     %-12s %8.2f ms / token  (%2d 次调用, 每次 %7.1f us)\n",
+                       names[i], q.st_ms[i] / (double)iters,
+                       (i == ST_GDN || i == ST_ATTN || i == ST_ROPEKV) ? NLAYER
+                           : (i == ST_MOE || i == ST_SH || i == ST_ROUTER) ? NLAYER
+                           : (i == ST_NORM) ? NLAYER * 2 + 1
+                           : (i == ST_PROJ) ? (NLAYER - NQSA_LAYER) * 7 + NQSA_LAYER * 4
+                           : NLAYER * 3,
+                       q.st_ms[i] / (double)iters * 1000.0 /
+                           ((i == ST_GDN || i == ST_ATTN) ? NLAYER
+                            : (i == ST_MOE || i == ST_SH || i == ST_ROUTER) ? NLAYER
+                            : (i == ST_NORM) ? (NLAYER * 2 + 1)
+                            : (i == ST_PROJ) ? ((NLAYER - NQSA_LAYER) * 7 + NQSA_LAYER * 4)
+                            : (i == ST_ROPEKV) ? (NQSA_LAYER * 2)
+                            : (NLAYER * 3)));
+            }
+            printf("     合计 %.2f ms/token\n", sum / (double)iters);
+        }
+        printf("  说明：1 token 前向，不含投机解码与 embedding 查表；权重为合成数据。\n");
+        printf("        Strata-gfx906 公开的 decode 中位 115.9 tok/s 是 DFlash2 投机\n"
+               "        （一次前向验证 2~3 token）的窗口结果，不是等价工况。\n");
+        ace_device_release(dev);
+    }
+    return 0;
+}

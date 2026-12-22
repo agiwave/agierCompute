@@ -395,6 +395,56 @@ M=4 从约 6.8 GB/s 提升到约 14.6 GB/s，M=8 从约 3.7 GB/s 提升到约 8.
 | 512×2048×1024, tb=0 | 897.64 GFLOPS（2.392 ms） | 976.85 GFLOPS（2.198 ms） | +8.8% |
 | 512×4096×4096, tb=1 | 666.94 GFLOPS（25.759 ms） | 941.15 GFLOPS（18.254 ms） | +41.1% |
 
+## Qwen4 端到端 decode 链路（v1.18.0，`bench_qwen4_decode`）
+
+此前只有单算子数字（`bench_gemv` / `bench_moe_gemm` / `bench_attention` /
+`bench_gdn_step`），没有"整层 + 整模型"的实测。`tests/bench_qwen4_decode.c` 用
+ace 公开接口把一层 decode 的全部算子按真实数据流串起来（前一步输出就是后一步
+输入），跑 48 层 + LM head + 采样，得到每 token 的时间。
+
+**几何**（与 `docs/QWEN4_ROOFLINE_2026-12.md` §0、`bench_strata.c` 一致）：
+n_embd 2048、48 层（36 GDN + 12 QSA，每 4 层一个 QSA）、GDN S=128 h_k=16 h_v=32、
+QSA H=16 Hkv=2 D=256 int8 KV ctx=4096、MoE 256 专家 top8 n_ff=512 + 共享专家、
+词表 248320。投影权重 Q8_PACKED、专家权重走 `ace_llm_moe_ffn_i8` 的 int8 布局，
+**权重是合成数据**（不对模型质量负责，只对时间/字节/流量负责）。
+
+**实测**（MI50 / gfx906，`bench_qwen4_decode HIP`，3 次/iters）：
+
+| 指标 | 值 |
+|------|-----|
+| 单 token 前向 | **118.5 ms → 8.44 tok/s** |
+| 每 token 权重流量 | 3.75 GB（head 0.57、MoE 路由专家 1.36、其余投影 1.6） |
+| 有效权重带宽 | 31.7 GB/s |
+| KV 流量 | 51.1 MB（12 层 QSA，int8，ctx 4096） |
+| 每层平均 | 2.47 ms |
+
+**逐阶段（`QWEN4_PROFILE=1`，每次调用前后同步，含同步开销）**：
+
+| 阶段 | ms/token | 每次调用 |
+|------|----------|----------|
+| RMSNorm（97 次） | 113.9 | **1174 us** |
+| 投影 GEMV（300 次） | 9.5 | 31.8 us |
+| gdn_step（48 次） | 1.2 | 24.5 us |
+| 注意力（48 次） | 2.3 | 48.0 us |
+| rope + KV 量化（48 次） | 14.3 | 596 us |
+| router（48 次） | 0.9 | 19.0 us |
+| MoE 专家 FFN（48 次） | 40.2 | **838 us** |
+| 共享专家 FFN（48 次） | 16.7 | 347 us |
+| 残差/合并（144 次） | 8.2 | 56.6 us |
+
+**三个根因（都不是内核算力问题）**：
+1. `ace_llm_rmsnorm` 是"每行一个线程"，decode 只有 1 行 → 整个 GPU 只有 1 个
+   lane 在跑 2048 个元素的标量循环，1.17 ms；
+2. `ace_llm_kv_quantize`（N*H=2 个线程各扫 256 个元素）、`ace_llm_rope`
+   （128 个线程）同类几何，合计 14.3 ms/token；
+3. `ace_llm_moe_ffn_i8` 每次调用自己 `ace_buffer_alloc/free` 13 块 scratch
+   （T=1 时都很小），host 端开销让一层 MoE 从 ~30 us 变成 838 us；共享专家
+   （E=1）同一条链 347 us。
+
+内核本身不慢：同一次运行里 300 次投影 GEMV 平均 31.8 us、注意力 48 us、
+gdn_step 24.5 us，都在 `bench_strata` 的单算子范围内。所以下一步是把
+norm/量化改成 wave 并行、给 MoE 链路一个可复用的持久工作区（见更新日志）。
+
 ## 使用示例
 
 ### FLOAT16 使用示例
@@ -440,7 +490,22 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.17.0 (最新)
+### v1.18.0 (最新)
+- ✅ **Qwen4 端到端 decode 链路基准（`bench_qwen4_decode`）**：把 48 层
+  （36 GDN + 12 QSA）+ MoE（256 专家 top8）+ LM head 的 decode 前向用 ace
+  公开接口串起来实测。MI50：**118.5 ms/token（8.44 tok/s）**，每 token 权重
+  流量 3.75 GB（有效 31.7 GB/s），其中 head 0.57 GB、路由专家 1.36 GB。
+  逐阶段见上文「Qwen4 端到端 decode 链路」。
+  这一步的价值是定位：内核算力都在单算子基准范围内（投影 GEMV 31.8 us、
+  注意力 48 us、gdn_step 24.5 us），**时间全花在 GEMM/GEMV 之外的框架开销上**
+  ——`ace_llm_rmsnorm` 每行一个线程（decode 只有 1 行，1.17 ms/次 × 97 次）、
+  `ace_llm_kv_quantize` 只有 2 个线程、`ace_llm_moe_ffn_i8` 每次调用自己
+  分配/释放 13 块 scratch（838 us/层）。
+  下一步（按收益）：① wave 并行的 decode RMSNorm/RoPE/KV 量化内核；
+  ② MoE FFN 的可复用持久工作区（去掉 per-call 分配）；③ norm+残差融合。
+  正确性：`ctest` 24/24 全绿（新基准是手动工具，不进 ctest）。
+
+### v1.17.0
 - ✅ **单列 GEMV 的 F32 激活搬进 LDS（Q8_0 / Q8_PACKED / Q4_K / Q5_K / Q6_K）**：
   F32 激活每元素 4 字节，单列快路径里每个行组都要把整行 `x` 读一遍——
   Q8_0（每 32 元素 34 字节权重）的激活读量是权重流的约 1.9 倍，K 量化
