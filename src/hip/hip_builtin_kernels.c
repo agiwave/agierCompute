@@ -415,7 +415,7 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
 #endif /* ACE_HIP_STATIC_BUILTIN */
 
 static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fmt,
-                                          int ws, void** args, int* sizes, int nargs,
+                                          int ws, int cu, void** args, int* sizes, int nargs,
                                           void* stream, int batch) {
     void* kargs[32];
     void* ptrs[32];
@@ -437,6 +437,22 @@ static ace_error_t hip_static_launch_gemv(hipFunction_t fn, int N, int K, int fm
         int rows_per_block = (256 / ws) * rq;
         grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
         if (grid > 512) grid = 512;   /* 持久块：每 wave grid-stride 多行组 */
+    } else if (!batch && fmt == (int)ACE_DTYPE_Q4_K) {
+        /* v1.14.0：Q4_K 单行快路径每 wavefront 处理 RQ 行（行数规则与设备端
+         * ace_gemv_q4k_rows_per_wave 一致），内核两条路径都是行组 grid-stride，
+         * grid 限制成持久块即可。 */
+        int rq = (K < 1024 || (K & 255) != 0)
+                     ? 1
+                     : ((N >= 4096 && (N & 3) == 0)
+                            ? 4
+                            : ((N >= 512 && (N & 1) == 0) ? 2 : 1));
+        int rows_per_block = (256 / ws) * rq;
+        grid = (unsigned int)((N + rows_per_block - 1) / rows_per_block);
+        /* 持久 grid：每 CU 2 个 block（gfx906 上 8 个 wave/CU，整张 grid 一次
+         * 驻留，wave 按行组 grid-stride），MI50 实测 N=8192/K=4096 F16 单列
+         * 362 GB/s，而 512 块时 331 GB/s、每 CU 1 块时 257 GB/s。 */
+        int ncu = (cu > 0) ? cu : 60;
+        if (grid > (unsigned int)(2 * ncu)) grid = (unsigned int)(2 * ncu);
     } else if (batch) {
         /* v1.12.0：small-M batch（LDS 分块 + 4 行/wave，见 ACE_GEMV_BATCH_ROWS）
          * 行组 grid-stride，持久 grid 上限 1024，避免大 N（head）时几万个块。 */
@@ -472,11 +488,12 @@ ace_error_t hip_builtin_gemv_launch(void* dev, ace_dtype_t dtype,
 
     hip_device_t* d = (hip_device_t*)dev;
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    int cu = (d->compute_units > 0) ? d->compute_units : 60;
     hipSetDevice(d->device_id);
 
 #ifdef ACE_HIP_STATIC_BUILTIN
     hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0);
-    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, args, sizes, nargs, stream, 0);
+    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, cu, args, sizes, nargs, stream, 0);
 #endif
 
     ace_kernel_def_t def;
@@ -513,11 +530,12 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
 
     hip_device_t* d = (hip_device_t*)dev;
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    int cu = (d->compute_units > 0) ? d->compute_units : 60;
     hipSetDevice(d->device_id);
 
 #ifdef ACE_HIP_STATIC_BUILTIN
     hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 1);
-    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, args, sizes, nargs, stream, 1);
+    if (fn) return hip_static_launch_gemv(fn, N, K, fmt, ws, cu, args, sizes, nargs, stream, 1);
 #endif
 
     ace_kernel_def_t def;

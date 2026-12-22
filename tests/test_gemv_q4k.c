@@ -249,6 +249,12 @@ static int run_gemv_q4k(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gemv_q4k_shape(dev, cfg, 16, 768, 0);
     if (rc != ACE_TEST_PASS) return rc;
+    /* v1.14.0 单列快路径的两档几何：N>=512 走 RQ=2、K>=W*32 走 E=32；
+     * N>=4096 走 RQ=4、K<W*32 走 E=16。 */
+    rc = run_gemv_q4k_shape(dev, cfg, 512, 4096, 0);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_gemv_q4k_shape(dev, cfg, 4096, 1024, 0);
+    if (rc != ACE_TEST_PASS) return rc;
     rc = run_gemv_q4k_batch_shape(dev, cfg, 5, 512, 1);
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_gemv_q4k_batch_shape(dev, cfg, 17, 512, 4);
