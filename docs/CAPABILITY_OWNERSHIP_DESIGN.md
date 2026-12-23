@@ -153,53 +153,63 @@ for 每个算子:
 INVALID 一律不回退，作为 bug 报出。
 ```
 
-## 3. 块描述补对齐字段
+## 3. 对齐是 dtype 的属性，不引入新类型（2026-12-23 定稿，撤回 _info2/_ex）
 
-### 3.1 现状与实测事实
+**撤回上一稿的做法**：不加 `ace_dtype_pack_t` 字段、不加 `ace_dtype_pack_info2()`、
+不加 `*_ex + struct_size`。理由：pack 的身份由 `ace_dtype_t` 承担，一个概念只对应
+一个类型；再加一层结构体会让"每新增一种量化格式"要同步改两处。
 
-`ace_dtype_pack_t`（`include/ace.h:296-301`）只有 `{bytes, elems}`。实际内核按
-最宽宽度取数：
-
-| 格式 | 块字节 | 块值数 | 内核的实际取数 | 需要的最小块对齐 |
-|---|---|---|---|---|
-| Q4_K | 144 | 256 | `uint4`（16 B）× 2 + 4 个 dword 头 | **16 B** |
-| Q5_K | 176 | 256 | 同上（decode 侧；prefill 无实现） | 16 B |
-| Q6_K | 210 | 256 | dword（210 不是 16 的倍数，块基址逐块错位，不能用 16 B 读） | **4 B** |
-| Q8_0 | 34 | 32 | dword | 4 B |
-| Q8_PACKED | 36 | 32 | `uint4`（码）+ float（旁路缩放，独立张量） | 16 B（行首 4 B） |
-| 标量 F16/BF16/F32 | 2/2/4 | 1 | 按类型 | 2/2/4 B |
-
-Q6_K 这一行是这条设计的存在理由：**210 不是 16 的倍数**，所以"块格式一律 16 字节
-对齐"是错的；调用方（或上层 GGUF 解析）如果把 Q6_K 紧密排布，第 2 个块的基址
-就是 210 ≡ 2 (mod 16)，16 字节读会越界。
-
-### 3.2 提议改动
+### 3.1 定稿接口
 
 ```c
-typedef struct {
-    size_t bytes;   /* 每个打包块的字节数（不变） */
-    size_t elems;   /* 每个打包块包含的逻辑元素数（不变） */
-    size_t align;   /* 新增：块基址的最小对齐（字节）；0 视为无要求 */
-} ace_dtype_pack_t;
+/* 该 dtype 的块基址最小对齐（字节）。0 表示无要求（不应出现）。
+ * 只是查询，不改任何既有符号的签名。 */
+ACE_API ace_error_t ace_dtype_align(ace_dtype_t dtype, size_t* align);
 ```
 
-- `ace_dtype_pack_info()` 的返回值补上 `align`（上表右列）。
-- 行步长：`row_bytes = ceil(K / elems) * bytes`，要求 `row_bytes % 4 == 0`
-  （dword 访问）；不满足的 K 由 `ace_capability_query` 的 `k_multiples` 提前挡。
-- **不对齐时的策略：直接拒绝**（`ACE_ERROR_INVALID`），不做自动慢路径。
-  理由：慢路径等于"每 token 路径上的格式转换"，违反既有铁律；需要时由上层
-  在加载期把张量对齐（GGUF 的每个张量本来就在 32 B 边界上，逐张量 wrap 不会
-  触发这个问题，只有在"把多个块紧凑拼在一起再 wrap"时才会）。
+- 返回 `ACE_ERROR_INVALID`：`align` 为空或 dtype 未知。
+- 现有 `ace_dtype_pack_info()` 与 `ace_dtype_pack_t` 原样不动。
 
-### 3.3 ABI 影响（必须单独说明）
+### 3.2 新增一种量化格式的操作路径（规范）
 
-`ace_dtype_pack_t` 由 `static inline` 函数按值返回，给它加字段会改变已编译调用方
-看到的 struct 大小与布局。处理方式：
+一处定义、四处引用，不允许再出现第二套类型：
 
-1. 单独一条提交，`tests/api_snapshot.txt` 显式更新并写明"struct 加字段"；
-2. 调用方必须重新编译（源码级兼容，二进制不兼容）；
-3. 若需要二进制兼容，替代方案是新增 `ace_dtype_pack_info2()` 返回新 struct，
-   旧的保持不变——**推荐这条**，代价是多一个符号。
+1. **`ace_dtype_t` 加一个枚举值**（`include/ace.h`）；
+2. **dtype 表加一行**：块字节、块值数（`ace_dtype_pack_info()`）、对齐
+   （`ace_dtype_align()`）、解码器入口（`src/gemv_quant_device.h` 里的
+   `Ace*FastDec` 类，或 prefill 侧的 stage 解码函数）；
+3. 各后端的能力表加一条（§2.3 的矩阵）；
+4. L1 对拍加一条用例。
+
+### 3.3 逐格式对齐表（实测，写死不得"整族统一"）
+
+| 格式 | 块字节 | 块值数 | align | 依据 |
+|---|---|---|---|---|
+| Q4_K | 144 | 256 | 16 | prefill 与 decode 都用 `uint4` 取载荷 |
+| Q5_K | 176 | 256 | 16 | 同上（decode 侧） |
+| Q6_K | 210 | 256 | **4** | **210 不是 16 的倍数**，第 2 个块基址 ≡ 2 (mod 16)，16 字节读会越界；内核只能 dword 取 |
+| Q4_0 | 18 | 32 | 2 | 块头是 fp16 |
+| Q8_0 | 34 | 32 | 4 | dword |
+| Q8_PACKED | 36 | 32 | 16 | 码用 `uint4` 读；旁路 float 缩放是独立张量 |
+| F16/BF16 | 2 | 1 | 2 | 按类型 |
+| F32/INT32 | 4 | 1 | 4 | 按类型 |
+| F64/INT64 | 8 | 1 | 8 | 按类型 |
+
+不对齐时的策略：**直接拒绝（`ACE_ERROR_INVALID`），不做慢路径**——慢路径等于
+每 token 路径上的格式转换，违反既有铁律。需要时由上层在加载期把张量对齐
+（GGUF 的每个张量本来就在 32 B 边界上，逐张量 wrap 不会触发）。
+
+### 3.4 现有代码里"同一件事被描述两遍"的地方（已核实，标注待收）
+
+| 描述对象 | 第一处 | 第二处 | 第三处 |
+|---|---|---|---|
+| Q4_K 块字节/块值数 | `include/ace.h:313`（`ace_dtype_pack_info` → {144, 256}） | `src/moe_device.h:1352-1353`（`ACE_Q4K_BLK_BYTES 144` / `ACE_Q4K_BLK_VALS 256`） | `src/gemv_quant_device.h:1203`（`AceQ4KFastDec::BLK_BYTES = 144`） |
+| Q5_K | `ace.h`（176/256） | `gemv_quant_device.h:1233`（`BLK_BYTES = 176`） | — |
+| Q6_K | `ace.h`（210/256） | `gemv_quant_device.h:1266`（`BLK_BYTES = 210`） | — |
+
+处理方式（下一轮做，不在本次）：`moe_device.h` 的宏与 `Ace*FastDec::BLK_BYTES`
+改为从 `ace_dtype_pack_info()` / `ace_dtype_align()` 派生，做到一处定义；
+在收掉之前，任何一处改动都必须在同一提交里同步另两处。
 
 ## 4. 对现有后端的影响
 
@@ -219,9 +229,10 @@ typedef struct {
 - 测试：`test_moe_ops` 里 Q4_K 用例当前的"INVALID 也算跳过"可以收回成
   `NOT_SUPPORTED` 才跳过；快照测试更新。
 
-## 5. 待确认的三个决定
+## 5. 定稿决定（2026-12-23）
 
-1. `ace_dtype_pack_t` 加字段，还是新增 `ace_dtype_pack_info2()`（推荐后者）。
-2. `ace_buffer_wrap` 的对齐不满足时：拒绝（本文推荐）还是允许慢路径。
-3. 能力查询的 `op` 用字符串还是枚举（字符串便于新增不改头，枚举便于编译期检查；
-   本文用字符串，与 `ace_builtin_kernel(name)` 一致）。
+1. **不引入新类型**：不加 `ace_dtype_pack_t` 字段、不加 `_info2`、不加 `*_ex`。
+   对齐走独立的 `ace_dtype_align(dtype, &align)`；既有符号只增不改。
+2. **wrap 对齐不满足直接拒绝**（`ACE_ERROR_INVALID`），不做慢路径。
+3. **能力查询用字符串 op 名**：未知名字返回 `ACE_ERROR_INVALID`，能力缺失返回
+   `ACE_ERROR_NOT_SUPPORTED`。

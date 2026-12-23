@@ -463,17 +463,34 @@ static int pf_init(pf_t* q, ace_device_t dev, ace_dtype_t dt, int M) {
          * 不提供"先展开成 int8 打包 + 旁路缩放"的选项：那种布局是内部形态，
          * 展开后的数字不能代表模型。读不了原始块的后端在这里直接报不支持，
          * 不回退到转换后的数据参与计时。 */
+        /* 默认用模型的原样 Q4_K 块。QWEN4_PREFILL_WQ8=1 是**唯一**允许的
+         * 例外：A（四段链路）只吃 Q8_PACKED，门槛要在共同布局上判 B 对 A，
+         * 所以这个布局只在 A/B 对照时打开，数字标注为"共同布局对照"，不代表
+         * 模型（见 docs/BACKEND_CONTRACT.md §1）。 */
         q->wfmt = ACE_DTYPE_Q4_K;
+        {
+            const char* e = getenv("QWEN4_PREFILL_WQ8");
+            if (e && e[0] == '1') q->wfmt = ACE_DTYPE_Q8_PACKED;
+        }
         if (!q->int8_act) {
-            printf("[PREFILL] Q4_K 表项的内核只吃 int8 激活，AFMT 改回 INT8\n");
+            printf("[PREFILL] 专家段内核只吃 int8 激活，AFMT 改回 INT8\n");
             q->int8_act = 1;
         }
-        CK(make_q4k(dev, NEXP * IFF, NW, 81, &q->ex_gw, &tb) == ACE_OK, "ex gate w4k");
-        q->ex_gsc = NULL;
-        CK(make_q4k(dev, NEXP * IFF, NW, 82, &q->ex_uw, &tb) == ACE_OK, "ex up w4k");
-        q->ex_usc = NULL;
-        CK(make_q4k(dev, NEXP * NW, IFF, 83, &q->ex_dw, &tb) == ACE_OK, "ex down w4k");
-        q->ex_dsc = NULL;
+        if (q->wfmt == ACE_DTYPE_Q4_K) {
+            CK(make_q4k(dev, NEXP * IFF, NW, 81, &q->ex_gw, &tb) == ACE_OK, "ex gate w4k");
+            q->ex_gsc = NULL;
+            CK(make_q4k(dev, NEXP * IFF, NW, 82, &q->ex_uw, &tb) == ACE_OK, "ex up w4k");
+            q->ex_usc = NULL;
+            CK(make_q4k(dev, NEXP * NW, IFF, 83, &q->ex_dw, &tb) == ACE_OK, "ex down w4k");
+            q->ex_dsc = NULL;
+        } else {
+            CK(make_q8p(dev, NEXP * IFF, NW, 81, &q->ex_gw, &q->ex_gsc, &tb) == ACE_OK,
+               "ex gate w8");
+            CK(make_q8p(dev, NEXP * IFF, NW, 82, &q->ex_uw, &q->ex_usc, &tb) == ACE_OK,
+               "ex up w8");
+            CK(make_q8p(dev, NEXP * NW, IFF, 83, &q->ex_dw, &q->ex_dsc, &tb) == ACE_OK,
+               "ex down w8");
+        }
 
         /* 共享专家（独立张量）：一次前向 M 行全算 */
         CK(make_dense_f16(dev, IFF, NW, 84, &q->sh_wg, &tb) == ACE_OK, "sh wg");
@@ -660,11 +677,16 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
     }
     /* down 段：Q4_K 表项按 128 个 entry 一块（与 gate/up 同一 tile 形态），
      * 走库内分段入口让它在需要时按 128 行重建 tile 列表；其它格式走公开链路。 */
-    ST(q, S_MOED, ace_moe_down_stage(dev, dt, q->wfmt, TK, NEXP, NW, IFF,
-                                     q->TM, q->cap,
-                                     q->m_te, q->m_tr, q->m_off, q->m_nt,
-                                     q->m_sq, q->m_ssc, q->ex_dw, NULL,
-                                     q->m_sy), "moe down kq");
+    if (q->wfmt == ACE_DTYPE_Q4_K) {
+        ST(q, S_MOED, ace_moe_down_stage(dev, dt, q->wfmt, TK, NEXP, NW, IFF,
+                                         q->TM, q->cap,
+                                         q->m_te, q->m_tr, q->m_off, q->m_nt,
+                                         q->m_sq, q->m_ssc, q->ex_dw, NULL,
+                                         q->m_sy), "moe down kq");
+    } else {
+        ST(q, S_MOED, pf_moe_gemm(q, NW, IFF, q->m_sa, q->m_sq, q->m_ssc,
+                                  q->ex_dw, q->ex_dsc, q->m_sy), "moe down");
+    }
     ST(q, S_MOED, ace_builtin_moe_combine(dev, dt, M, KTOP, NW, q->m_sy, q->m_slot,
                                           q->r_wt, q->moe), "moe combine");
 
@@ -788,7 +810,8 @@ int main(int argc, char** argv) {
                (double)q.weight_bytes / 1e9 / (ms / 1000.0));
         printf("  %-7s 投影权重 F16 稠密（gemm），MoE 专家 %s（afmt=%s），TM=%d"
                "（cap=%d tiles），每层专家权重 %.1f MB，专家 GU=%s\n",
-               dn, "Q4_K 原始块（144 B/256 值，模型布局）",
+               dn, q.wfmt == ACE_DTYPE_Q4_K ? "Q4_K 原始块（144 B/256 值，模型布局）"
+                                            : "Q8_PACKED（共同布局对照，不代表模型）",
                q.int8_act ? "INT8" : "T", q.TM, q.cap,
                (double)q.moe_bytes / 1e6,
                q.gu_fused_kind ? "B 融合内核（builtin_moe_gu_sw/kq，128 行 tile）"
