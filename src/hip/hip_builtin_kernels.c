@@ -2448,7 +2448,7 @@ typedef struct {
     hipFunction_t moe_dec_down_kq[3][3]; /* v1.40.0 K-quant down：[fmt][dtype] */
     hipFunction_t moe_gu_sw[2][3];   /* v1.46.0 gate/up 融合内核：按聚合策略分两档
                                         （0 = 打包 int8 的块外缩放，1 = 块内仿射） */
-    hipFunction_t moe_gemm_kq[3];    /* v1.43.0 Q4_K 原始块的分组 GEMM（down） */
+    hipFunction_t moe_gemm_t128[3];  /* v1.46.0 原始块的分组 GEMM（down，128 行 tile） */
     hipFunction_t topk_p1;           /* v1.21.0 大词表两段式 top-K 的第一段 */
     hipFunction_t topk_p2;           /* v1.21.0 归并段 */
     hipFunction_t topk_w;            /* v1.21.0 一个 wave 一个 token（小 E） */
@@ -2521,9 +2521,9 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_gu_sw[1][0], e->module, "builtin_moe_gu_sw_aff_f32");
     hipModuleGetFunction(&e->moe_gu_sw[1][1], e->module, "builtin_moe_gu_sw_aff_f16");
     hipModuleGetFunction(&e->moe_gu_sw[1][2], e->module, "builtin_moe_gu_sw_aff_bf16");
-    hipModuleGetFunction(&e->moe_gemm_kq[0], e->module, "builtin_moe_gemm_kq_f32");
-    hipModuleGetFunction(&e->moe_gemm_kq[1], e->module, "builtin_moe_gemm_kq_f16");
-    hipModuleGetFunction(&e->moe_gemm_kq[2], e->module, "builtin_moe_gemm_kq_bf16");
+    hipModuleGetFunction(&e->moe_gemm_t128[0], e->module, "builtin_moe_gemm_t128_f32");
+    hipModuleGetFunction(&e->moe_gemm_t128[1], e->module, "builtin_moe_gemm_t128_f16");
+    hipModuleGetFunction(&e->moe_gemm_t128[2], e->module, "builtin_moe_gemm_t128_bf16");
     {
         static const char* kq_fmt[3] = {"q4k", "q5k", "q6k"};
         static const char* kq_dt[3] = {"f32", "f16", "bf16"};
@@ -3245,6 +3245,17 @@ ace_error_t hip_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
     return hip_builtin_submit(dev, &def, &c, arg_ptrs, sizes, nargs, stream);
 }
 
+/* 原始块格式的"仿射解码面"：gate/up 的 builtin_moe_gu_sw_aff_* 与 down 的
+ * builtin_moe_gemm_t128_* 两个符号族当前实现了哪些 dtype。这是设计稿 §3.2 第 3 条
+ * "各后端的能力表加一条"在 HIP 上的落点：加一种格式只改这里一处（并在符号里加
+ * 同一个解码 case），路由本身按块值数与对齐从唯一表派生，不看格式名。 */
+static int hip_moe_aff_covered(int fmt) {
+    switch ((ace_dtype_t)fmt) {
+        case ACE_DTYPE_Q4_K: return 1;
+        default: return 0;
+    }
+}
+
 ace_error_t hip_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,
@@ -3259,29 +3270,37 @@ ace_error_t hip_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
     int fmt = *(const int*)args[5];
     int afmt = *(const int*)args[6];
     if (E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0) return ACE_ERROR_INVALID;
-    /* v1.43.0：Q4_K 原始块（权重每 256 值一个 144 字节块，缩放/最小值在块内）。
+    /* v1.43.0：原始块格式（权重每 256 个值一个自描述块，缩放与最小值在块内）。
      * 形态是 Strata 的 i8b_kernel<·,false>：128 个权重行 x 128 个 entry 一个
      * block、K 按 64 值一个 stage 双缓冲、LDS 53248 B。要求 K 是 256 的整数倍
-     * （块整块）、N 是 128 的整数倍、tile 行数不超过 128。 */
-    if (fmt == (int)ACE_DTYPE_Q4_K) {
-        if (afmt != (int)ACE_ACT_FMT_INT8) return ACE_ERROR_NOT_SUPPORTED;
-        if ((K % 256) != 0 || (N % 128) != 0 || TM > 128) return ACE_ERROR_NOT_SUPPORTED;
-        if (!args[13] || !args[14]) return ACE_ERROR_INVALID;
-        int slot_kq = hip_dtype_slot(dtype);
-        if (slot_kq < 0) return ACE_ERROR_INVALID;
-        void* kq_args[32];
-        for (int i = 0; i < nargs; i++) kq_args[i] = args[i];
-        hip_device_t* dk = (hip_device_t*)dev;
-        hipSetDevice(dk->device_id);
+     * （块整块）、N 是 128 的整数倍、tile 行数不超过 128。
+     * v1.46.0：判据从唯一表派生（块值数认形状、块字节数与该格式的对齐认取数约束），
+     * 不再写 fmt == Q4_K；"这个格式当前有没有实现"由能力表回答。 */
+    {
+        const ace_dtype_pack_t pack = ace_dtype_pack_info((ace_dtype_t)fmt);
+        if (pack.elems == 256 && hip_moe_aff_covered(fmt)) {
+            if (afmt != (int)ACE_ACT_FMT_INT8) return ACE_ERROR_NOT_SUPPORTED;
+            if ((K % 256) != 0 || (N % 128) != 0 || TM > 128) return ACE_ERROR_NOT_SUPPORTED;
+            if (!args[13] || !args[14]) return ACE_ERROR_INVALID;
+            size_t align = 1;
+            ace_dtype_align((ace_dtype_t)fmt, &align);
+            if (align > 1 && ((size_t)args[14] & (align - 1))) return ACE_ERROR_INVALID;
+            int slot_t128 = hip_dtype_slot(dtype);
+            if (slot_t128 < 0) return ACE_ERROR_INVALID;
+            void* t128_args[32];
+            for (int i = 0; i < nargs; i++) t128_args[i] = args[i];
+            hip_device_t* dk = (hip_device_t*)dev;
+            hipSetDevice(dk->device_id);
 #ifdef ACE_HIP_STATIC_BUILTIN
-        hip_static_moe_t* mek = hip_static_moe_entry(dev, dk);
-        if (mek && mek->moe_gemm_kq[slot_kq]) {
-            return hip_static_launch_moe(mek->moe_gemm_kq[slot_kq], (unsigned)cap,
-                                         (unsigned)(N / 128), 256, kq_args, sizes, nargs,
-                                         stream, "moe_gemm_kq", 53248u);
-        }
+            hip_static_moe_t* mek = hip_static_moe_entry(dev, dk);
+            if (mek && mek->moe_gemm_t128[slot_t128]) {
+                return hip_static_launch_moe(mek->moe_gemm_t128[slot_t128], (unsigned)cap,
+                                             (unsigned)(N / 128), 256, t128_args, sizes, nargs,
+                                             stream, "moe_gemm_t128", 53248u);
+            }
 #endif
-        return ACE_ERROR_NOT_SUPPORTED;
+            return ACE_ERROR_NOT_SUPPORTED;
+        }
     }
     if (fmt != (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;
     if (afmt != (int)ACE_ACT_FMT_T && afmt != (int)ACE_ACT_FMT_INT8)
@@ -3375,8 +3394,10 @@ ace_error_t hip_builtin_moe_gu_sw_launch(void* dev, ace_dtype_t dtype,
         if ((K & 63) != 0 || (N & 63) != 0) return ACE_ERROR_NOT_SUPPORTED;
     } else {
         /* 形状类约束：原始块格式都是 256 值一个块（与 moe_device.h 的
-         * ACE_KQ_BLK_VALS 同一件事，这里是 host 侧的可判定版本）。 */
+         * ACE_KQ_BLK_VALS 同一件事，这里是 host 侧的可判定版本）；表里有这一行
+         * 不等于内核实现了它，能力由 hip_moe_aff_covered 回答。 */
         if (pack.elems != 256 || (int)pack.bytes != wblk) return ACE_ERROR_INVALID;
+        if (!hip_moe_aff_covered(fmt)) return ACE_ERROR_NOT_SUPPORTED;
         if ((K % 256) != 0 || (N % 64) != 0 || TM > 128) return ACE_ERROR_NOT_SUPPORTED;
     }
     size_t align = 1;

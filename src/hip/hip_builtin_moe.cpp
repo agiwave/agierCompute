@@ -255,13 +255,14 @@ ACE_MOE_GU_SW_ENTRIES(__half, f16)
 ACE_MOE_GU_SW_ENTRIES(ace_bf16_t, bf16)
 
 /* v1.43.0：原始块的 prefill 专家段（权重保持 checkpoint 原样：每 256 值一个
- * 144 字节块，不再展开成 int8 + 独立缩放）。形态与 Strata-gfx906 的
+ * 自描述块，不再展开成 int8 + 独立缩放）。形态与 Strata-gfx906 的
  * `i8b_kernel<12,false>`（down）一致：128 行 x 128 entry tile、K 按 64 值一个
- * stage 双缓冲、激活在 LDS 里被整个 tile 共享。gate/up 已并入 builtin_moe_gu_sw
- * （同一符号、格式是参数），这里只剩 down 段；本提交仍只吃 Q4_K。 */
-#define ACE_MOE_GEMM_KQ_ENTRIES(DT, SFX) \
+ * stage 双缓冲、激活在 LDS 里被整个 tile 共享。
+ * v1.46.0：符号名改成几何名 t128（128 行 tile），不再带数据格式词；权重格式走
+ * fmt 参数，本符号族的解码实例化由 moe_device.h 的模板决定。 */
+#define ACE_MOE_GEMM_T128_ENTRIES(DT, SFX) \
 extern "C" __global__ void __launch_bounds__(256) \
-builtin_moe_gemm_kq_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afmt, \
+builtin_moe_gemm_t128_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afmt, \
                           const int* tile_expert, const int* tile_row0, \
                           const int* offsets, const int* num_tiles, \
                           const DT* sorted_x, const signed char* sorted_xq, \
@@ -272,9 +273,9 @@ builtin_moe_gemm_kq_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afm
                                 num_tiles, sorted_xq, sorted_xsc, w, sc, sorted_y); \
 }
 
-ACE_MOE_GEMM_KQ_ENTRIES(float, f32)
-ACE_MOE_GEMM_KQ_ENTRIES(__half, f16)
-ACE_MOE_GEMM_KQ_ENTRIES(ace_bf16_t, bf16)
+ACE_MOE_GEMM_T128_ENTRIES(float, f32)
+ACE_MOE_GEMM_T128_ENTRIES(__half, f16)
+ACE_MOE_GEMM_T128_ENTRIES(ace_bf16_t, bf16)
 
 /* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
 extern "C" __global__ void __launch_bounds__(256)

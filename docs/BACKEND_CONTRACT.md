@@ -153,9 +153,9 @@ gate-up 融合 128 行 tile / Strata `i8b_kernel` 移植的融合策略。**数�
 | 名字 | ① | ② | ③ | ④ | 结论 |
 |---|---|---|---|---|---|
 | `builtin_moe_gu_sw` | 形状 + 策略 | 否 | 半公开 | 否 | 保留，吸收全部数据格式 |
-| `builtin_moe_gu_kq` | 数据 | 是 | 半公开 | 是 | 删除（并入上一行） |
+| `builtin_moe_gu_kq` | 数据 | 是 | 半公开 | 是 | v1.46.0 已删除（并入 `builtin_moe_gu_sw`） |
 | `builtin_moe_gemm` | 形状 | 否 | 半公开 | 否 | 保留 |
-| `builtin_moe_gemm_kq`（hsaco 符号，未注册） | 数据 | 是 | 否 | 是 | 按几何改名（`_t128`） |
+| `builtin_moe_gemm_kq`（hsaco 符号，未注册） | 数据 | 是 | 否 | 是 | v1.46.0 已按几何改名 `builtin_moe_gemm_t128_*` |
 | `ace_llm_moe_gu_kq` / `ace_llm_moe_down_kq` | 数据 | 是 | 是（公开函数名） | 是 | 单列，涉及公开头改名 |
 | `builtin_moe_gu_kq5` / `_kq6` / `_kqi` | 数据 | 是 | 是 | 是 | 禁止 |
 
