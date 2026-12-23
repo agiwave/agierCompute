@@ -1,0 +1,38 @@
+
+=== PLE 微基准：只读大表按行随机取（ace_buffer_wrap 零拷贝）===
+口径：微基准，不代表端到端；不换算 tok/s；表大小/行宽是参数。
+
+[ACE] Found backend: /home/bing/agierCompute-wrap/build/bin/../lib/libace_be_vulkan.so
+[Vulkan] Backend initialized (with shaderc)
+[ACE] Loaded: Vulkan
+[ACE] Found backend: /home/bing/agierCompute-wrap/build/bin/../lib/libace_be_cuda.so
+[CUDA] Backend initialized (NVRTC 13.1)
+[ACE] Loaded: CUDA
+[ACE] Found backend: /home/bing/agierCompute-wrap/build/bin/../lib/libace_be_cpu.so
+[CPU] Backend initialized (static kernel execution)
+[ACE] Loaded: CPU
+[ACE] Found backend: /home/bing/agierCompute-wrap/build/bin/../lib/libace_be_hip.so
+[HIP] Backend initialized (hipRTC 9.0)
+[ACE] Loaded: HIP
+设备: HIP AMD Radeon Graphics；表: 1048576 行 × 4096 B = 4096.0 MiB；tokens/launch=1024 iters=30
+
+   case                                   median      per-row      eff BW
+  设备显存(HBM)，随机行号      0.056 ms       0.05 us     75.30 GB/s
+  设备显存(HBM)，顺序行号      0.032 ms       0.03 us    130.52 GB/s
+  锁页主机(F_DEVICE)，随机行号    0.198 ms       0.19 us     21.21 GB/s
+  锁页主机(F_DEVICE)，顺序行号    0.201 ms       0.20 us     20.83 GB/s
+
+单次随机行读延迟（tokens=1，含一次内核发射的墙钟）：
+  设备显存(HBM)              0.0163 ms
+  锁页主机(F_DEVICE)         0.0263 ms
+  空内核（不取数，只算一次发射）  0.0091 ms
+  扣掉发射开销后的一行：设备显存     7.26 us，锁页主机(F_DEVICE)    17.25 us
+  口径提醒：一行 4096 B 由 64 线程各取 16 次、彼此依赖，单 token 的墙钟 ≈ 16 次依赖加载，不是一次访存的延迟。
+  折算单次依赖加载：设备显存    454 ns，锁页主机(F_DEVICE)   1078 ns
+
+数值校验（8 个随机行，比值 1e-2）：设备显存 OK，锁页主机(F_DEVICE) OK
+
+离散度：行号在 [0, 1048576) 上均匀随机，一次发射 1024 个 token，去重后约 1024 个不同行（表共 1048576 行）。
+
+口径：微基准；表大小/行宽/token 数是参数；不含端到端；不换算 tok/s。
+

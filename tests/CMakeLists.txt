@@ -282,6 +282,21 @@ else()
     target_link_libraries(bench_qwen4_mtp PRIVATE ace_core m)
 endif()
 
+# 9j. PLE 表留在锁页主机内存、按行随机取（manual，不是 CTest）
+#     测的是 ace_buffer_wrap(F_DEVICE) + hipHostMalloc 这条零拷贝路径：需要 HIP 才能
+#     拿到锁页内存，没有 HIP 时目标照建（输出 "not run"），保证这个基准永远可编译。
+add_executable(bench_ple_wrap bench_ple_wrap.c)
+set_source_files_properties(bench_ple_wrap.c PROPERTIES LANGUAGE CXX)
+target_link_libraries(bench_ple_wrap PRIVATE ace_core)
+if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
+    target_include_directories(bench_ple_wrap PRIVATE ${HIP_INCLUDE_DIR})
+    target_compile_definitions(bench_ple_wrap PRIVATE ACE_BENCH_PLE_HIP=1 __HIP_PLATFORM_AMD__=1)
+    target_link_libraries(bench_ple_wrap PRIVATE ${HIP_RUNTIME_LIBRARY})
+endif()
+if(NOT WIN32)
+    target_link_libraries(bench_ple_wrap PRIVATE m)
+endif()
+
 # 9j. Qwen4 end-to-end prefill (M-row) benchmark (manual, C++ for ace_llm.h)
 add_executable(bench_qwen4_prefill bench_qwen4_prefill.c)
 set_source_files_properties(bench_qwen4_prefill.c PROPERTIES LANGUAGE CXX)
