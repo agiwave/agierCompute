@@ -1782,7 +1782,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
         for (int i = 0; i < 4; i++) acc[j][i] = 0.0f;
 
     const int ns = K / ACE_GU_KS;
-    const int ebase = 16 * wave;
+    /* E3：行到 wave 组交织（ej = j*8 + wave），8 个软件组都分到行。 */
 
     load_stage(0);
     store_stage(0);
@@ -1812,7 +1812,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
             }
             #pragma unroll
             for (int j = 0; j < 16; j++) {
-                const int ej = ebase + j;
+                const int ej = j * 8 + wave;
                 if (ej < nv) {          /* 同一 32 lane 组内一致，无 lane 分歧 */
                     const float ax = Da[blk * ACE_GU_BM + ej];
                     float as = 0.0f;
@@ -1857,7 +1857,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
     const int nq = N >> 5;
     #pragma unroll
     for (int j = 0; j < 16; j++) {
-        const int ej = ebase + j;
+                const int ej = j * 8 + wave;
         if (ej < nv) {
             const size_t gr = (size_t)(row0 + ej);
             /* 必须展开：`half` 一旦是运行期变量，`acc[j][half]` 就是动态下标，
