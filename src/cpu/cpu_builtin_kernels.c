@@ -854,6 +854,11 @@ static ace_error_t cpu_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
     const float* sc = (const float*)args[15];
     void* sorted_y = args[16];
     if (E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0) return ACE_ERROR_INVALID;
+    /* 256 值一块的原始块格式是"形状类"，本后端的仿射解码面没实现它们：能力缺失
+     * 返回 NOT_SUPPORTED（调用方可回退），不是调用方参数错
+     * （docs/CAPABILITY_OWNERSHIP_DESIGN.md §2.3）。 */
+    if (ace_dtype_pack_info((ace_dtype_t)fmt).elems == 256)
+        return ACE_ERROR_NOT_SUPPORTED;
     if (fmt != (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;
     if (afmt != (int)ACE_ACT_FMT_T && afmt != (int)ACE_ACT_FMT_INT8)
         return ACE_ERROR_INVALID;

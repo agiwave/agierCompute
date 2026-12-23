@@ -1513,6 +1513,65 @@ static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
+/* 块格式族（每 256 值一块）的返回码语义（v1.46.0）。
+ *
+ * 表里（ace_dtype_pack_info）有这一行、后端没有实现它 → 能力缺失，必须返回
+ * NOT_SUPPORTED，调用方才能回退；返回 INVALID 会把"没实现"说成"调用方参数写错"，
+ * 调用方按约定不会回退（docs/CAPABILITY_OWNERSHIP_DESIGN.md §2.3）。
+ * 这是"格式由执行证明"护栏的前置条件：先能区分"没实现"与"写错了"。
+ * 形状取最小的一组（E=1、N=128、K=512、TM=128、cap=2、nt=1）。 */
+static int run_moe_gemm_blockfmt_rc(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int E = 1, N = 128, K = 512, TM = 128, cap = 2, rows = 128;
+    const int nb = K / 256, scw = K / 32;
+    const ace_dtype_t fmts[3] = {ACE_DTYPE_Q4_K, ACE_DTYPE_Q5_K, ACE_DTYPE_Q6_K};
+
+    int hoff[2] = {0, rows};
+    int hte[1] = {0}, htr[1] = {0}, hnt = 1;
+    ace_buffer_t boff = NULL, bte = NULL, btr = NULL, bnt = NULL;
+    ace_buffer_t bxq = NULL, bxsc = NULL, bw = NULL, by = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(hoff), &boff) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(hte), &bte) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(htr), &btr) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(hnt), &bnt) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * K, &bxq) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * scw * sizeof(float), &bxsc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * N * nb * 144, &bw) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * N * sizeof(float), &by) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(boff, hoff, sizeof(hoff)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bte, hte, sizeof(hte)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(btr, htr, sizeof(htr)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bnt, &hnt, sizeof(hnt)) == ACE_OK);
+
+    int rc_ret = ACE_TEST_PASS;
+    for (int f = 0; f < 3; f++) {
+        ace_error_t rc = ace_builtin_moe_gemm(dev, ACE_DTYPE_FLOAT32, fmts[f],
+                                              ACE_ACT_FMT_INT8, E, N, K, TM, cap,
+                                              bte, btr, boff, bnt, bxq, bxsc,
+                                              bw, NULL, by);
+        if (rc == ACE_ERROR_INVALID) {
+            ace_test_failf(__FILE__, __LINE__,
+                           "%s 每 256 值一块、表里有这一行：后端没实现应返回 "
+                           "NOT_SUPPORTED（可回退），实际 INVALID(%d)",
+                           ace_dtype_name(fmts[f]), (int)rc);
+            rc_ret = ACE_TEST_FAIL;
+            break;
+        }
+        if (rc != ACE_OK && rc != ACE_ERROR_NOT_SUPPORTED) {
+            ace_test_failf(__FILE__, __LINE__, "%s 返回码 %d：既不是 OK 也不是 "
+                           "NOT_SUPPORTED", ace_dtype_name(fmts[f]), (int)rc);
+            rc_ret = ACE_TEST_FAIL;
+            break;
+        }
+        if (rc == ACE_OK) ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    }
+
+    ace_buffer_free(boff); ace_buffer_free(bte); ace_buffer_free(btr);
+    ace_buffer_free(bnt); ace_buffer_free(bxq); ace_buffer_free(bxsc);
+    ace_buffer_free(bw); ace_buffer_free(by);
+    return rc_ret;
+}
+
 int main(void) {
     ace_test_case_t cases[64];
     static char names[64][80];
@@ -1589,6 +1648,10 @@ int main(void) {
     cases[n].name = "moe_gemm Q4_K 原始块 vs CPU 反量化参考";
     cases[n].run = run_moe_gemm_q4k;
     cases[n].user_data = (void*)&g_q4k_cases[0];
+    n++;
+    cases[n].name = "moe_gemm 块格式：没实现返回 NOT_SUPPORTED 而非 INVALID";
+    cases[n].run = run_moe_gemm_blockfmt_rc;
+    cases[n].user_data = NULL;
     n++;
 
     return ace_test_run_devices("MoE Ops & INT8 GEMM Tests", cases, n);

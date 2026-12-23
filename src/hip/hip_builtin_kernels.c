@@ -3278,6 +3278,13 @@ ace_error_t hip_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
      * 不再写 fmt == Q4_K；"这个格式当前有没有实现"由能力表回答。 */
     {
         const ace_dtype_pack_t pack = ace_dtype_pack_info((ace_dtype_t)fmt);
+        /* 256 值一块 = 原始块格式这一"形状类"（Q4_K/Q5_K/Q6_K/IQ4_XS…）。形状类
+         * 认出来了，但本后端的仿射解码面没实现这一种（能力表没这一行）：能力缺失，
+         * 返回 NOT_SUPPORTED 让调用方回退。不能掉到下面的 Q8_PACKED 分支去报
+         * INVALID——那会让"没实现"看起来像"调用方参数写错"
+         * （docs/CAPABILITY_OWNERSHIP_DESIGN.md §2.3 的两条规则）。 */
+        if (pack.elems == 256 && !hip_moe_aff_covered(fmt))
+            return ACE_ERROR_NOT_SUPPORTED;
         if (pack.elems == 256 && hip_moe_aff_covered(fmt)) {
             if (afmt != (int)ACE_ACT_FMT_INT8) return ACE_ERROR_NOT_SUPPORTED;
             if ((K % 256) != 0 || (N % 128) != 0 || TM > 128) return ACE_ERROR_NOT_SUPPORTED;
