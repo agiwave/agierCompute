@@ -660,6 +660,7 @@ typedef struct {
     CUfunction split[3];
     CUfunction combine[3];
     CUfunction flash[3];      /* v1.11.0：融合式 prefill 路径（动态共享内存） */
+    CUfunction sel[3];        /* v1.30.0：稀疏选择路径（Qwen4 QSA），一行一 block */
     int flash_smem_ok;
     CUdeviceptr scratch;
     size_t scratch_bytes;
@@ -697,6 +698,9 @@ static cuda_static_attn_t* cuda_static_attn_entry(void* dev) {
     cuModuleGetFunction(&e->flash[0], e->module, "builtin_attention_flash_f32");
     cuModuleGetFunction(&e->flash[1], e->module, "builtin_attention_flash_f16");
     cuModuleGetFunction(&e->flash[2], e->module, "builtin_attention_flash_bf16");
+    cuModuleGetFunction(&e->sel[0], e->module, "builtin_attention_sel_f32");
+    cuModuleGetFunction(&e->sel[1], e->module, "builtin_attention_sel_f16");
+    cuModuleGetFunction(&e->sel[2], e->module, "builtin_attention_sel_bf16");
     /* 放开动态共享内存上限（sm_86 默认 48 KB，这里要约 58 KB）。 */
     e->flash_smem_ok = 0;
     if (e->flash[0] || e->flash[1] || e->flash[2]) {
@@ -900,6 +904,131 @@ ace_error_t cuda_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     def.id = -1004;
     def.name = "builtin_attention";
     def.src = ACE_BUILTIN_ATTENTION_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)H, 64);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
+ * 内置稀疏注意力（builtin_attention_sel，v1.30.0，与 HIP 同 ABI）
+ *
+ * 参数 ABI（17）：
+ *   (int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+ *    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc,
+ *    int* cells, int* ncells, int sel_stride, T* O)
+ * cells 形状 [M, sel_stride]，升序绝对位置；ncells[m] < 0 表示这一行不稀疏。
+ * 内核 18 参（末位换成 scratch / nsplit），分片状态由 combine 合并。
+ * ---------------------------------------------------------------------------- */
+ace_error_t cuda_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
+                                             const ace_launch_config_t* cfg,
+                                             void** args, int* sizes, int nargs,
+                                             void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 17 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int H = *(const int*)args[2];
+    int Hkv = *(const int*)args[3];
+    int D = *(const int*)args[4];
+    int sel_stride = *(const int*)args[15];
+    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 256) {
+        return ACE_ERROR_INVALID;
+    }
+    if (Hkv > H || (H % Hkv) != 0 || sel_stride <= 0) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    int slot = cuda_dtype_slot(dtype);
+    cuda_static_attn_t* e = (slot >= 0) ? cuda_static_attn_entry(dev) : NULL;
+    int gq = H / Hkv;
+    long bdim = (long)gq * 32L;   /* CUDA warp 恒 32 */
+    if (e && e->sel[slot] && e->combine[slot] && gq >= 2 && (D % 16) == 0 &&
+        bdim >= 32 && bdim <= 1024) {
+        CUdeviceptr pQ = ((cuda_buffer_t*)args[8]) ? ((cuda_buffer_t*)args[8])->ptr : 0;
+        CUdeviceptr pKq = ((cuda_buffer_t*)args[9]) ? ((cuda_buffer_t*)args[9])->ptr : 0;
+        CUdeviceptr pVq = ((cuda_buffer_t*)args[10]) ? ((cuda_buffer_t*)args[10])->ptr : 0;
+        CUdeviceptr pKs = ((cuda_buffer_t*)args[11]) ? ((cuda_buffer_t*)args[11])->ptr : 0;
+        CUdeviceptr pVs = ((cuda_buffer_t*)args[12]) ? ((cuda_buffer_t*)args[12])->ptr : 0;
+        CUdeviceptr pCells = ((cuda_buffer_t*)args[13]) ? ((cuda_buffer_t*)args[13])->ptr : 0;
+        CUdeviceptr pNc = ((cuda_buffer_t*)args[14]) ? ((cuda_buffer_t*)args[14])->ptr : 0;
+        CUdeviceptr pO = ((cuda_buffer_t*)args[16]) ? ((cuda_buffer_t*)args[16])->ptr : 0;
+        if (pQ && pKq && pVq && pKs && pVs && pCells && pNc && pO) {
+            int kcausal = *(const int*)args[6];
+            int kwinsz = *(const int*)args[7];
+            float sc = *(const float*)args[5];
+            /* 分片数口径与 HIP 一致：prefill 用 1 片，decode 按可见长度。 */
+            const char* nse = getenv("ACE_ATTN_SEL_NS");
+            int nsplit;
+            if (nse) {
+                nsplit = atoi(nse);
+            } else if (M >= 16) {
+                nsplit = 1;
+            } else {
+                int cur0 = N - M;
+                int cur1 = N - 1;
+                int lo0 = 0;
+                int hi1 = N;
+                if (kwinsz > 0) {
+                    lo0 = cur0 - kwinsz + 1;
+                    if (lo0 < 0) lo0 = 0;
+                }
+                if (kcausal && cur1 + 1 < hi1) hi1 = cur1 + 1;
+                int vis = (hi1 > lo0) ? (hi1 - lo0) : 0;
+                /* 每片至少 64 个可见位置，最多 32 片（与 gqa 路径同量级）。 */
+                int cap = vis / 64;
+                if (cap < 1) cap = 1;
+                nsplit = (cap < 20) ? cap : 20;
+            }
+            if (nsplit < 1) nsplit = 1;
+            if (nsplit > 64) nsplit = 64;
+            size_t need = (size_t)nsplit * (size_t)M * (size_t)H *
+                          (size_t)(D + 2) * sizeof(float);
+            if (e->scratch_bytes < need) {
+                if (e->scratch) cuMemFree(e->scratch);
+                e->scratch = 0;
+                e->scratch_bytes = 0;
+                if (cuMemAlloc(&e->scratch, need) == CUDA_SUCCESS)
+                    e->scratch_bytes = need;
+            }
+            if (e->scratch) {
+                CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
+                int fM = M, fN = N, fH = H, fHkv = Hkv, fD = D, fst = sel_stride;
+                CUdeviceptr pScr = e->scratch;
+                int fns = nsplit;
+                void* fargs[18] = {&fM, &fN, &fH, &fHkv, &fD, &sc,
+                                   &kcausal, &kwinsz, &pQ, &pKq, &pVq,
+                                   &pKs, &pVs, &pCells, &pNc, &fst,
+                                   &pScr, &fns};
+                CUresult r = cuLaunchKernel(e->sel[slot],
+                    (unsigned)Hkv, (unsigned)nsplit, (unsigned)M,
+                    (unsigned)bdim, 1, 1, 0, s, fargs, NULL);
+                if (r == CUDA_SUCCESS) {
+                    int cM = M, cH = H, cD = D, cns = nsplit;
+                    void* cargs[6] = {&cM, &cH, &cD, &cns, &pScr, &pO};
+                    unsigned cbd = (D > 128) ? 256u : 128u;
+                    r = cuLaunchKernel(e->combine[slot],
+                        (unsigned)(M * H), 1, 1, cbd, 1, 1, 0, s, cargs, NULL);
+                }
+                if (r != CUDA_SUCCESS) {
+                    printf("[CUDA] builtin attention sel launch failed: %d\n", (int)r);
+                    return ACE_ERROR_LAUNCH;
+                }
+                if (stream) return ACE_OK;
+                return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
+            }
+        }
+    }
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1013;
+    def.name = "builtin_attention_sel";
+    def.src = ACE_BUILTIN_ATTENTION_SEL_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 

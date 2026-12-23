@@ -189,6 +189,9 @@ LDS 分块同构——激活按 `SLAB=512` 切片进 LDS、每 wave `R=2` 行、
   D=128 的 decode 已做 GQA 合并（v1.11.0，bench_attention HIP M=1 N=2048
   0.057 ms）；prefill（M>=16）两侧都走融合式 flash 路径，同一形状 HIP
   0.29 ms / 7.2 TFLOPS、CUDA 0.61 ms / 3.4 TFLOPS。
+  v1.30.0 起长上下文有稀疏入口 `builtin_attention_sel`：同一形状（H=16 Hkv=2
+  D=256）prefill 32k 每层 256.5 → 18.0 ms、decode 128k 1.425 → 0.146 ms，
+  见上面的更新日志。（数字是 2048 个位置已知时的注意力本身，不含 indexer。）
 
 ## 数据类型支持矩阵
 
@@ -601,7 +604,39 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.25.0 (最新)
+### v1.30.0 (最新)
+- ✅ **新增内置内核 `builtin_attention_sel`（Qwen4 QSA 的稀疏注意力消费端）**。
+  长上下文（智能体场景一上来 30k 输入、窗口常到 256k）里 dense 注意力是绝对
+  主导：MI50 上 M=512/N=32768 dense 每层 256.5 ms、decode N=131072 每层
+  1.425 ms。QSA 的做法是每行 query 只 attend indexer 选出的 512 块 × 4 = 2048
+  个位置，注意力 FLOPs 直接除以 16。
+  新增入口 `ace_builtin_attention_sel(dev, dtype, M, N, H, Hkv, D, scale,
+  causal, winsz, Q, Kq, Vq, Ksc, Vsc, cells, ncells, sel_stride, O)`：
+  `cells` 是形状 `[M, sel_stride]` 的 int32 升序绝对位置，`ncells[m]` 是该行
+  有效个数，`ncells[m] < 0` 表示这一行不稀疏（按因果窗口全量算，短序列不必造
+  列表）。五个后端全部实现（不做隐式 JIT 回退）：CUDA/HIP 复用
+  `ace_attention_gqa_decode_body` 的新模板参数 `SEL`（位置由 `cells` 给出，
+  `SEL=0` 与旧行为逐位相同），一个 block 一行、block 内 gq 个 wave 各管一个
+  q head 共用 LDS KV tile；CPU 为等价的逐 (m,h) 实现；OpenCL/Vulkan 走
+  `ACE_BUILTIN_ATTENTION_SEL_SRC`。
+  实测（MI50 gfx906，`bin/bench_attention HIP`，每层，FLOAT32/16 一致）：
+  H=16 Hkv=2 D=256 下 prefill M=512 N=32768 dense 256.5 ms → 稀疏 18.0 ms
+  （14.2×，稀疏侧 948 GFLOPS）；decode M=1 N=131072 dense 1.425 ms → 稀疏
+  0.146 ms（9.8×）。真实 Qwen4 头布局（H=24 Hkv=2 D=256）稀疏单列：prefill
+  32k 32.5 ms/层、decode 128k 0.160 ms/层。
+  **口径**：2048 个位置是给定的选择结果，indexer 的投影/打分/top-512 选择
+  （`builtin_qsa_index`）还没做，端到端收益要扣掉这部分。
+- ✅ **HIP gq 快路径的 `__launch_bounds__` 检查修正**。launcher 原来一律按
+  1024 判断线程数，而 `gqa*` / `gqam*` 入口声明的是 512：H=24（Qwen4 QSA，
+  gq=12、wave64）给出 768 线程，launch 直接失败并返回 `ACE_ERROR_LAUNCH`，
+  dense 在 Qwen4 形状上整条快路径不可用（实测每层 1390 ms）。现在上限按入口
+  区分（gq* = 512、gqm2/fn/split = 1024），超出就落到下一条路径。
+- ✅ **测试**：`test_llm_kernels` 新增 5 个 `builtin_attention_sel` 用例
+  （选择列表、纯 dense、列表降序、D=256 的 prefill 形状、N=2060 跨池化块），
+  与 host 参考逐元素比对 4×tolerance；`bench_attention` 新增 Qwen4 QSA 形状的
+  dense/稀疏长上下文对照（32k prefill、128k decode）与 H=24 的稀疏单列数字。
+
+### v1.25.0
 - ✅ **Q8_PACKED 的 small-M batch GEMV**（投机验证窗口的投影 / head / 共享专家）。
   旧 batch ABI 没有行缩放 `sc`，Q8_PACKED 在五端一律 `ACE_ERROR_INVALID`，多
   token 前向等于没有投影路径。现在 `ace_builtin_gemv_batch` 带上 `sc`（Q8_PACKED

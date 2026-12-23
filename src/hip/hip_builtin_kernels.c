@@ -879,6 +879,7 @@ typedef struct {
     hipFunction_t gqam[3];    /* v1.25.0：M>=2，m 在 grid.z（D<=128） */
     hipFunction_t gqam256[3]; /* v1.25.0：同上，D<=256 宽 tile */
     hipFunction_t gqm2[3];    /* v1.28.0：prefill，每 block 2 个 m（1024 线程） */
+    hipFunction_t sel[3];     /* v1.30.0：稀疏选择路径（Qwen4 QSA），一行一 block */
     void* scratch;
     size_t scratch_bytes;
     /* prefill 的 GEMM 式路径 */
@@ -948,6 +949,9 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->gqm2[0], e->module, "builtin_attention_gqm2_f32");
     hipModuleGetFunction(&e->gqm2[1], e->module, "builtin_attention_gqm2_f16");
     hipModuleGetFunction(&e->gqm2[2], e->module, "builtin_attention_gqm2_bf16");
+    hipModuleGetFunction(&e->sel[0], e->module, "builtin_attention_sel_f32");
+    hipModuleGetFunction(&e->sel[1], e->module, "builtin_attention_sel_f16");
+    hipModuleGetFunction(&e->sel[2], e->module, "builtin_attention_sel_bf16");
     hipModuleGetFunction(&e->cvtq, e->module, "builtin_attn_cvtq_f16");
     hipModuleGetFunction(&e->deqk, e->module, "builtin_attn_deqk_f16");
     hipModuleGetFunction(&e->deqv, e->module, "builtin_attn_deqv_f16");
@@ -1077,8 +1081,13 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
         int use_m = (gfm != NULL) ? 1 : 0;
         hipFunction_t gsel = gqm ? gqm : (use_m ? gfm : gfn);
         long bsel = gqm ? bdim_m * 2 : (use_m ? bdim_m : bdim);
+        /* v1.30.0：上限必须与各入口的 __launch_bounds__ 一致——gq* 系列是 512、
+         * gqm2 与 fn/split 是 1024。原来一律按 1024 判断，H=24（Qwen4 QSA，
+         * gq=12、wave64）给出 768 线程，超过 512 的声明，启动直接失败并返回
+         * LAUNCH，dense 在 Qwen4 形状上整条快路径不可用。 */
+        long blim = gqm ? 1024 : 512;
         if (gq_on && gsel && gq >= 2 && (D % 16) == 0 &&
-            bsel >= 128 && bsel <= 1024) {
+            bsel >= 128 && bsel <= blim) {
             void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
             void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
             void* pVq = (hip_buffer_t*)args[10] ? ((hip_buffer_t*)args[10])->ptr : NULL;
@@ -1476,6 +1485,135 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     def.id = -1004;
     def.name = "builtin_attention";
     def.src = ACE_BUILTIN_ATTENTION_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)H, 64);
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
+ * 内置稀疏注意力（builtin_attention_sel，v1.30.0）
+ *
+ * Qwen4 QSA 的消费端：每行 query 只 attend indexer 选出的 KV 位置。
+ * 参数 ABI（17）：
+ *   (int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+ *    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc,
+ *    int* cells, int* ncells, int sel_stride, T* O)
+ * cells 形状 [M, sel_stride]，升序绝对位置；ncells[m] < 0 表示这一行不稀疏
+ * （按因果窗口全量算）。内核是 18 参（末位换成 scratch / nsplit），各分片的
+ * 部分在线 softmax 状态由现成的 combine 合并。
+ * ---------------------------------------------------------------------------- */
+ace_error_t hip_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
+                                             const ace_launch_config_t* cfg,
+                                             void** args, int* sizes, int nargs,
+                                             void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 17 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int H = *(const int*)args[2];
+    int Hkv = *(const int*)args[3];
+    int D = *(const int*)args[4];
+    int sel_stride = *(const int*)args[15];
+    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 256) {
+        return ACE_ERROR_INVALID;
+    }
+    if (Hkv > H || (H % Hkv) != 0 || sel_stride <= 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+    int slot = hip_dtype_slot(dtype);
+    hip_static_attn_t* e = (slot >= 0) ? hip_static_attn_entry(dev, d) : NULL;
+    int gq = H / Hkv;
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    long bdim = (long)gq * (long)ws;
+    if (e && e->sel[slot] && gq >= 2 && (D % 16) == 0 &&
+        bdim >= 128 && bdim <= 1024) {
+        void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
+        void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
+        void* pVq = (hip_buffer_t*)args[10] ? ((hip_buffer_t*)args[10])->ptr : NULL;
+        void* pKs = (hip_buffer_t*)args[11] ? ((hip_buffer_t*)args[11])->ptr : NULL;
+        void* pVs = (hip_buffer_t*)args[12] ? ((hip_buffer_t*)args[12])->ptr : NULL;
+        void* pCells = (hip_buffer_t*)args[13] ? ((hip_buffer_t*)args[13])->ptr : NULL;
+        void* pNc = (hip_buffer_t*)args[14] ? ((hip_buffer_t*)args[14])->ptr : NULL;
+        void* pO = (hip_buffer_t*)args[16] ? ((hip_buffer_t*)args[16])->ptr : NULL;
+        int kcausal = *(const int*)args[6];
+        int kwinsz = *(const int*)args[7];
+        float sc = *(const float*)args[5];
+        if (pQ && pKq && pVq && pKs && pVs && pCells && pNc && pO) {
+            /* 分片数：prefill（M 大）时 M*Hkv 个 block 已经填满 GPU，分片只会
+             * 放大 scratch（M=4096、H=24、D=256 每片约 100 MB）与 combine 开销。
+             * decode 时按可见长度的上界（dense 窗口长度）分片，与 gqa 路径同
+             * 口径；稀疏行的列表更短，只是每片 token 更少。 */
+            const char* nse = getenv("ACE_ATTN_SEL_NS");
+            int nsplit;
+            if (nse) {
+                nsplit = atoi(nse);
+            } else if (M >= 16) {
+                nsplit = 1;
+            } else {
+                int cur0 = N - M;
+                int cur1 = N - 1;
+                int lo0 = 0;
+                int hi1 = N;
+                if (kwinsz > 0) {
+                    lo0 = cur0 - kwinsz + 1;
+                    if (lo0 < 0) lo0 = 0;
+                }
+                if (kcausal && cur1 + 1 < hi1) hi1 = cur1 + 1;
+                nsplit = hip_attn_gqa_split((hi1 > lo0) ? (hi1 - lo0) : 0, Hkv, gq);
+            }
+            if (nsplit < 1) nsplit = 1;
+            if (nsplit > 64) nsplit = 64;
+            size_t need = (size_t)nsplit * (size_t)M * (size_t)H *
+                          (size_t)(D + 2) * sizeof(float);
+            if (e->scratch_bytes < need) {
+                if (e->scratch) hipFree(e->scratch);
+                e->scratch = NULL;
+                e->scratch_bytes = 0;
+                if (hipMalloc(&e->scratch, need) == hipSuccess) e->scratch_bytes = need;
+            }
+            if (e->scratch) {
+                int fM = M, fN = N, fH = H, fHkv = Hkv, fD = D;
+                int fst = sel_stride;
+                void* pScr = e->scratch;
+                int fns = nsplit;
+                void* fargs[18] = {&fM, &fN, &fH, &fHkv, &fD, &sc,
+                                   &kcausal, &kwinsz, &pQ, &pKq, &pVq,
+                                   &pKs, &pVs, &pCells, &pNc, &fst,
+                                   &pScr, &fns};
+                hipStream_t s = stream ? (hipStream_t)stream : 0;
+                hipError_t r = hipModuleLaunchKernel(e->sel[slot],
+                    (unsigned)Hkv, (unsigned)nsplit, (unsigned)M,
+                    (unsigned)bdim, 1, 1, 0, s, fargs, NULL);
+                if (r == hipSuccess) {
+                    int cM = M, cH = H, cD = D, cns = nsplit;
+                    void* cargs[6] = {&cM, &cH, &cD, &cns, &pScr, &pO};
+                    unsigned cbd = (D > 128) ? 256u : 128u;
+                    r = hipModuleLaunchKernel(e->combine[slot],
+                        (unsigned)(M * H), 1, 1, cbd, 1, 1, 0, s, cargs, NULL);
+                }
+                if (r != hipSuccess) {
+                    printf("[HIP] static builtin attention sel launch failed: %s\n",
+                           hipGetErrorString(r));
+                    return ACE_ERROR_LAUNCH;
+                }
+                if (stream) return ACE_OK;
+                return hipDeviceSynchronize() == hipSuccess ? ACE_OK
+                                                            : ACE_ERROR_LAUNCH;
+            }
+        }
+    }
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1013;
+    def.name = "builtin_attention_sel";
+    def.src = ACE_BUILTIN_ATTENTION_SEL_SRC;
     def.dtype = (int)dtype;
     def.config = NULL;
 

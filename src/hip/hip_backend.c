@@ -56,6 +56,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("HIP", "builtin_gemv", hip_builtin_gemv_launch);
     ace_builtin_register("HIP", "builtin_gemv_batch", hip_builtin_gemv_batch_launch);
     ace_builtin_register("HIP", "builtin_attention", hip_builtin_attention_launch);
+    ace_builtin_register("HIP", "builtin_attention_sel", hip_builtin_attention_sel_launch);
     ace_builtin_register("HIP", "builtin_topk_softmax", hip_builtin_topk_softmax_launch);
     ace_builtin_register("HIP", "builtin_moe_route", hip_builtin_moe_route_launch);
     ace_builtin_register("HIP", "builtin_moe_tile_alloc", hip_builtin_moe_tile_alloc_launch);

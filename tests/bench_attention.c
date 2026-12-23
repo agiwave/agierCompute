@@ -81,12 +81,14 @@ static const char* dev_type_name(ace_device_type_t t) {
 static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
                     const char* dname, size_t esize, const char* shape,
                     int M, int N, int H, int Hkv, int D,
-                    int causal, int winsz, int mode, int iters) {
+                    int causal, int winsz, int mode, int nblocks, int iters) {
     float scale = 1.0f / sqrtf((float)D);
     size_t qo_elems = (size_t)M * H * D;
     size_t kv_elems = (size_t)N * Hkv * D;
     size_t sc_elems = (size_t)N * Hkv;
     size_t qo_bytes = qo_elems * esize;
+    /* mode 2（稀疏选择）：每行 nblocks 个 4-token 块（QSA 的池化块大小）。 */
+    int sel_stride = (mode == 2) ? (nblocks * 4) : 0;
 
     unsigned char* hq = (unsigned char*)malloc(qo_bytes);
     unsigned char* ho = (unsigned char*)malloc(qo_bytes);
@@ -117,36 +119,90 @@ static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
     }
     memset(ho, 0, qo_bytes);
 
+    /* 稀疏选择列表：把 N 段等分成 nblocks 段，每段取开头 4 个位置（QSA 的
+     * 4-token 池化块），升序。这样 KV 访问模式与 QSA 的实施方式一致
+     * （scattered 4-token 块），而不只是一个尾部窗口。 */
+    int* hcells = NULL;
+    int* hnc = NULL;
+    if (mode == 2) {
+        hcells = (int*)malloc((size_t)M * (size_t)sel_stride * sizeof(int));
+        hnc = (int*)malloc((size_t)M * sizeof(int));
+        if (!hcells || !hnc) {
+            free(hcells); free(hnc);
+            free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+            return 1;
+        }
+        for (int m = 0; m < M; m++) {
+            int cur = N - M + m;
+            int hi = (causal) ? (cur + 1) : N;
+            if (hi > N) hi = N;
+            int* row = hcells + (size_t)m * (size_t)sel_stride;
+            int cnt = 0;
+            for (int b = 0; b < nblocks; b++) {
+                int base = (int)((long long)b * (long long)N / (long long)nblocks);
+                for (int j = 0; j < 4; j++) {
+                    int n = base + j;
+                    if (n < hi) row[cnt++] = n;
+                }
+            }
+            hnc[m] = cnt;
+        }
+    }
+
     ace_buffer_t bq = NULL, bo = NULL, bkq = NULL, bvq = NULL, bksc = NULL, bvsc = NULL;
+    ace_buffer_t bcells = NULL, bnc = NULL;
     int ok = ace_buffer_alloc(dev, qo_bytes, &bq) == ACE_OK &&
              ace_buffer_alloc(dev, qo_bytes, &bo) == ACE_OK &&
              ace_buffer_alloc(dev, kv_elems, &bkq) == ACE_OK &&
              ace_buffer_alloc(dev, kv_elems, &bvq) == ACE_OK &&
              ace_buffer_alloc(dev, sc_elems * sizeof(float), &bksc) == ACE_OK &&
              ace_buffer_alloc(dev, sc_elems * sizeof(float), &bvsc) == ACE_OK;
+    if (ok && mode == 2) {
+        ok = ace_buffer_alloc(dev, (size_t)M * (size_t)sel_stride * sizeof(int),
+                              &bcells) == ACE_OK &&
+             ace_buffer_alloc(dev, (size_t)M * sizeof(int), &bnc) == ACE_OK;
+    }
     if (!ok) {
         free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+        free(hcells); free(hnc);
         return 1;
     }
     ace_buffer_write(bq, hq, qo_bytes); ace_buffer_write(bo, ho, qo_bytes);
     ace_buffer_write(bkq, hkq, kv_elems); ace_buffer_write(bvq, hvq, kv_elems);
     ace_buffer_write(bksc, hksc, sc_elems * sizeof(float));
     ace_buffer_write(bvsc, hvsc, sc_elems * sizeof(float));
+    if (mode == 2) {
+        ace_buffer_write(bcells, hcells, (size_t)M * (size_t)sel_stride * sizeof(int));
+        ace_buffer_write(bnc, hnc, (size_t)M * sizeof(int));
+    }
 
     int aM = M, aN = N, aH = H, aHkv = Hkv, aD = D, aCausal = causal, aWin = winsz;
+    int aStride = sel_stride;
     void* args[] = {&aM, &aN, &aH, &aHkv, &aD, &scale, &aCausal, &aWin,
                     bq, bkq, bvq, bksc, bvsc, bo};
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                    sizeof(float), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
-    const char* label = (mode == 1) ? "builtin" : "legacy";
+    /* 稀疏入口 17 参：Ksc/Vsc 之后是 cells、ncells、sel_stride，最后是 O。 */
+    void* sargs[] = {&aM, &aN, &aH, &aHkv, &aD, &scale, &aCausal, &aWin,
+                     bq, bkq, bvq, bksc, bvsc, bcells, bnc, &aStride, bo};
+    int ssizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                    sizeof(float), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0,
+                    sizeof(int), 0};
+    const char* label = (mode == 1) ? "builtin" : (mode == 2 ? "sparse" : "legacy");
     ace_kernel_t kern = (mode == 1) ? ace_builtin_kernel("builtin_attention")
-                                    : _ace_get_bench_attn_legacy();
+                                    : (mode == 2 ? ace_builtin_kernel("builtin_attention_sel")
+                                                 : _ace_get_bench_attn_legacy());
     ace_launch_config_t launch = ace_launch_1d((size_t)M * (size_t)H, 64);
-    if (ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 14) != ACE_OK) {
+    void** use_args = (mode == 2) ? sargs : args;
+    int* use_sizes = (mode == 2) ? ssizes : sizes;
+    int use_nargs = (mode == 2) ? 17 : 14;
+    if (ace_kernel_launch(dev, kern, dtype, &launch, use_args, use_sizes, use_nargs) != ACE_OK) {
         printf("  %-8s %-8s %-8s %-10s SETUP_FAIL\n", dev_name, dname, label, shape);
         ace_buffer_free(bq); ace_buffer_free(bo); ace_buffer_free(bkq);
         ace_buffer_free(bvq); ace_buffer_free(bksc); ace_buffer_free(bvsc);
+        ace_buffer_free(bcells); ace_buffer_free(bnc);
         free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+        free(hcells); free(hnc);
         return 1;
     }
     ace_finish(dev);
@@ -154,7 +210,7 @@ static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
         double w0 = ace_bench_ms();
         do {
             for (int i = 0; i < 5; i++)
-                ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 14);
+                ace_kernel_launch(dev, kern, dtype, &launch, use_args, use_sizes, use_nargs);
             ace_finish(dev);
         } while (ace_bench_ms() - w0 < 300.0);
     }
@@ -164,7 +220,7 @@ static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
         int done = 0;
         do {
             for (int i = 0; i < iters; i++)
-                ace_kernel_launch(dev, kern, dtype, &launch, args, sizes, 14);
+                ace_kernel_launch(dev, kern, dtype, &launch, use_args, use_sizes, use_nargs);
             ace_finish(dev);
             done += iters;
             elapsed = (ace_bench_ms() - t0) / (double)done;
@@ -173,13 +229,17 @@ static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
 
     /* Visible KV tokens summed over all query rows (attention work). */
     double vis = 0.0;
-    for (int m = 0; m < M; m++) {
-        int cur = N - M + m;
-        int lo = 0, hi = N;
-        if (causal && hi > cur + 1) hi = cur + 1;
-        if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
-        if (lo < 0) lo = 0;
-        if (hi > lo) vis += (double)(hi - lo);
+    if (mode == 2) {
+        for (int m = 0; m < M; m++) vis += (double)hnc[m];
+    } else {
+        for (int m = 0; m < M; m++) {
+            int cur = N - M + m;
+            int lo = 0, hi = N;
+            if (causal && hi > cur + 1) hi = cur + 1;
+            if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
+            if (lo < 0) lo = 0;
+            if (hi > lo) vis += (double)(hi - lo);
+        }
     }
     double pairs = vis * (double)H;
     double bytes = pairs * ((double)D * 2.0 + 2.0 * sizeof(float)) +
@@ -192,7 +252,9 @@ static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
 
     ace_buffer_free(bq); ace_buffer_free(bo); ace_buffer_free(bkq);
     ace_buffer_free(bvq); ace_buffer_free(bksc); ace_buffer_free(bvsc);
+    ace_buffer_free(bcells); ace_buffer_free(bnc);
     free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+    free(hcells); free(hnc);
     return 0;
 }
 
@@ -214,17 +276,40 @@ int main(int argc, char** argv) {
         printf("\n[%s] %s  (H=16 Hkv=4 D=128)\n", dn, props.name);
         for (size_t d = 0; d < sizeof(dts) / sizeof(dts[0]); d++) {
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
-                     "decode", 1, 2048, 16, 4, 128, 1, 0, 0, 20);
+                     "decode", 1, 2048, 16, 4, 128, 1, 0, 0, 0, 20);
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
-                     "decode", 1, 2048, 16, 4, 128, 1, 0, 1, 20);
+                     "decode", 1, 2048, 16, 4, 128, 1, 0, 1, 0, 20);
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
-                     "prefill", 128, 2048, 16, 4, 128, 1, 0, 0, 2);
+                     "prefill", 128, 2048, 16, 4, 128, 1, 0, 0, 0, 2);
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
-                     "prefill", 128, 2048, 16, 4, 128, 1, 0, 1, 2);
+                     "prefill", 128, 2048, 16, 4, 128, 1, 0, 1, 0, 2);
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
-                     "window", 1, 4096, 16, 4, 128, 1, 512, 0, 20);
+                     "window", 1, 4096, 16, 4, 128, 1, 512, 0, 0, 20);
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
-                     "window", 1, 4096, 16, 4, 128, 1, 512, 1, 20);
+                     "window", 1, 4096, 16, 4, 128, 1, 512, 1, 0, 20);
+        }
+        /* Qwen4 QSA 形状（D=256）：长上下文 attention 是热点。
+         * 稀疏只用每行 512 块 × 4 = 2048 个位置（QSA_TOP_K 位置预算）。
+         * H=16 Hkv=2（gq=8）在 wave64 下刚好填满 gq 快路径的 512 线程，dense
+         * 有可比的最快路径；H=24 Hkv=2（gq=12 → 768 线程）超出 gq 系列的
+         * __launch_bounds__(512)，dense 只能退回逐 (m,h) 的 fn 路径，所以
+         * 单独列稀疏的绝对数字，不做同形状 A/B。 */
+        printf("\n[%s] Qwen4 QSA shape, dense vs sparse (512 blocks x 4 = 2048 pos)\n",
+               dn);
+        for (size_t d = 0; d < sizeof(dts) / sizeof(dts[0]); d++) {
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
+                     "p32k16", 512, 32768, 16, 2, 256, 1, 0, 1, 0, 1);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
+                     "p32k16", 512, 32768, 16, 2, 256, 1, 0, 2, 512, 1);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
+                     "d128k16", 1, 131072, 16, 2, 256, 1, 0, 1, 0, 20);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
+                     "d128k16", 1, 131072, 16, 2, 256, 1, 0, 2, 512, 20);
+            /* 真实 Qwen4 QSA 头布局（24 q head / 2 kv head），稀疏路径单列。 */
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
+                     "p32k24", 512, 32768, 24, 2, 256, 1, 0, 2, 512, 1);
+            run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
+                     "d128k24", 1, 131072, 24, 2, 256, 1, 0, 2, 512, 20);
         }
         ace_device_release(dev);
     }

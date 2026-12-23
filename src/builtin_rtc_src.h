@@ -59,6 +59,62 @@
     "        O[qbase + d] = k_from_float(acc[d] * inv); \n" \
     "} \n"
 
+/* ATTENTION_SEL（v1.30.0，Qwen4 QSA 稀疏注意力）
+ *
+ * 与 builtin_attention 相同的在线 softmax，但 KV 位置来自每行的选择列表：
+ *   cells 形状 [M, sel_stride]（升序绝对位置），ncells[m] 是该行有效个数；
+ *   ncells[m] < 0 表示这一行不稀疏，按因果区间 [lo, hi) 全量算。
+ * 一个工作项负责一个 (m, h)，串行遍历列表；这是各后端的等价实现，
+ * 高性能版本在各后端的静态内核里。 */
+#define ACE_BUILTIN_ATTENTION_SEL_SRC \
+    "void builtin_attention_sel(int M, int N, int H, int Hkv, int D, \n" \
+    "                           float scale, int causal, int winsz, \n" \
+    "                           T* Q, signed char* Kq, signed char* Vq, \n" \
+    "                           float* Ksc, float* Vsc, \n" \
+    "                           int* cells, int* ncells, int sel_stride, T* O) { \n" \
+    "    int idx = GID; \n" \
+    "    if (idx >= M * H) return; \n" \
+    "    int m = idx / H; \n" \
+    "    int h = idx - m * H; \n" \
+    "    int gq = H / Hkv; \n" \
+    "    int hk = h / gq; \n" \
+    "    float acc[256]; \n" \
+    "    float mx = -1e30f; \n" \
+    "    float den = 0.0f; \n" \
+    "    for (int d = 0; d < 256; d++) acc[d] = 0.0f; \n" \
+    "    int qbase = idx * D; \n" \
+    "    int cur = N - M + m; \n" \
+    "    int lo = 0; \n" \
+    "    int hi = N; \n" \
+    "    if (causal != 0 && hi > cur + 1) hi = cur + 1; \n" \
+    "    if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; } \n" \
+    "    if (lo < 0) lo = 0; \n" \
+    "    int nc = ncells[m]; \n" \
+    "    int nvis = (nc < 0) ? (hi - lo) : nc; \n" \
+    "    for (int i = 0; i < nvis; i++) { \n" \
+    "        int n = (nc < 0) ? (lo + i) : cells[m * sel_stride + i]; \n" \
+    "        int kvbase = (n * Hkv + hk) * D; \n" \
+    "        float ks = Ksc[n * Hkv + hk]; \n" \
+    "        float vs = Vsc[n * Hkv + hk]; \n" \
+    "        float score = 0.0f; \n" \
+    "        for (int d = 0; d < D; d++) \n" \
+    "            score += k_to_float(Q[qbase + d]) * (float)Kq[kvbase + d] * ks; \n" \
+    "        score = score * scale; \n" \
+    "        float nmx = kmax(score, mx); \n" \
+    "        float alpha = kexp(mx - nmx); \n" \
+    "        float p = kexp(score - nmx); \n" \
+    "        for (int d = 0; d < D; d++) { \n" \
+    "            float v = (float)Vq[kvbase + d] * vs; \n" \
+    "            acc[d] = acc[d] * alpha + p * v; \n" \
+    "        } \n" \
+    "        den = den * alpha + p; \n" \
+    "        mx = nmx; \n" \
+    "    } \n" \
+    "    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f; \n" \
+    "    for (int d = 0; d < D; d++) \n" \
+    "        O[qbase + d] = k_from_float(acc[d] * inv); \n" \
+    "} \n"
+
 /* GEMV */
 #define ACE_BUILTIN_GEMV_SRC \
     "void builtin_gemv(T* x, unsigned int* w, float* sc, T* y, int N, int K, int fmt) {\n" \

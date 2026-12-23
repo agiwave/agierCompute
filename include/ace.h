@@ -1069,6 +1069,37 @@ static inline ace_error_t ace_builtin_attention(ace_device_t dev, ace_dtype_t dt
                              (size_t)M * (size_t)H, args, sizes, 14);
 }
 
+/* 内置内核：稀疏选择注意力（Qwen4 QSA 的消费端，v1.30.0）。
+ *   Q/O 形状 (M, H, D)（dtype = T），Kq/Vq 形状 (N, Hkv, D)（signed char），
+ *   Ksc/Vsc 形状 (N, Hkv)（float），与 builtin_attention 相同。
+ *   cells 形状 (M, sel_stride)（int32，升序绝对 KV 位置），ncells 形状 (M)（int32）：
+ *   ncells[m] 是第 m 行 cells 中有效位置个数，< 0 表示这一行不稀疏（按因果窗口
+ *   [lo, hi) 全量算，语义同 builtin_attention）。每行只 attend 列出的位置，
+ *   数值上是普通 softmax 在这些位置上的归一化。
+ *   典型用法：长序列（> QSA_TOP_K）时由 indexer 选出 top-512 块 ×4 = 2048 个位置
+ *   加本地窗口；短序列直接传 ncells[m] = -1。
+ *   所有后端都有实现（CPU 为等价模拟），调用方不区分设备。 */
+#define _ace_get_builtin_attention_sel() ace_builtin_kernel("builtin_attention_sel")
+
+static inline ace_error_t ace_builtin_attention_sel(ace_device_t dev, ace_dtype_t dtype,
+                                                    int M, int N, int H, int Hkv, int D,
+                                                    float scale, int causal, int winsz,
+                                                    ace_buffer_t Q, ace_buffer_t Kq,
+                                                    ace_buffer_t Vq, ace_buffer_t Ksc,
+                                                    ace_buffer_t Vsc, ace_buffer_t cells,
+                                                    ace_buffer_t ncells, int sel_stride,
+                                                    ace_buffer_t O) {
+    int aM = M, aN = N, aH = H, aHkv = Hkv, aD = D, aCausal = causal, aWin = winsz;
+    int aStride = sel_stride;
+    void* args[] = {&aM, &aN, &aH, &aHkv, &aD, &scale, &aCausal, &aWin,
+                    Q, Kq, Vq, Ksc, Vsc, cells, ncells, &aStride, O};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   sizeof(float), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0,
+                   sizeof(int), 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_attention_sel(), dtype,
+                             (size_t)M * (size_t)H, args, sizes, 17);
+}
+
 /* 内置内核：MoE 路由 top-k softmax（Qwen4 MoE 每 token 选专家热点）。
  *   logits 形状 (T, E)（float），idx 形状 (T, K)（int），weights 形状 (T, K)（float）。
  *   每 token 对 E 个 logits 做数值稳定 softmax 后取 top-K（按 score 降序，

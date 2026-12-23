@@ -349,13 +349,16 @@ __device__ __forceinline__ void ace_attention_split_body(
  * v1.14.0：原来是写死的 2 轮（nv <= 2*128），D=256 时一个 tile 有
  * TK*D/16 = 512 个 int4，blockDim=128 只能覆盖一半，剩下的 token 全是零，
  * 表现为测试里部分维度根本没写回。改成按 DCAP 推导轮数 NR。 */
-template <int NR, int TK>
+/* v1.30.0：SEL=1 时 KV 的位置不再等于访问序号，而是由该行的选择列表 cells 给出
+ * （cells 里是 KV 缓存的绝对位置）。SEL=0 时位置就是访问序号 vi，与旧行为逐位
+ * 相同。 */
+template <int NR, int TK, int SEL = 0>
 __device__ __forceinline__ void ace_gqa_fetch_tile(
     int4* kreg, int4* vreg, float* ksreg, float* vsreg,
     int nv, int nthreads, int lid, int dv,
     const signed char* Kq, const signed char* Vq,
     const float* Ksc, const float* Vsc,
-    int kt0, int shi, int hk, int D, int Hkv) {
+    int kt0, int shi, int hk, int D, int Hkv, const int* cells = 0) {
     #pragma unroll
     for (int r = 0; r < NR; r++) {
         int i = lid + r * nthreads;
@@ -363,8 +366,9 @@ __device__ __forceinline__ void ace_gqa_fetch_tile(
         zk.x = 0; zk.y = 0; zk.z = 0; zk.w = 0;
         if (i < nv) {
             int t = i / dv;
-            int n = kt0 + t;
-            if (n < shi && t < TK) {
+            int vi = kt0 + t;
+            if (vi < shi && t < TK) {
+                int n = (SEL && cells) ? cells[vi] : vi;
                 size_t b = (size_t)n * Hkv + hk;
                 const int4* kp = (const int4*)(Kq + b * (size_t)D) + (i - t * dv);
                 const int4* vp = (const int4*)(Vq + b * (size_t)D) + (i - t * dv);
@@ -380,8 +384,9 @@ __device__ __forceinline__ void ace_gqa_fetch_tile(
         kreg[r] = zk;
     }
     if (lid < TK) {
-        int n = kt0 + lid;
-        if (n < shi) {
+        int vi = kt0 + lid;
+        if (vi < shi) {
+            int n = (SEL && cells) ? cells[vi] : vi;
             size_t b = (size_t)n * Hkv + hk;
             *ksreg = Ksc[b];
             *vsreg = Vsc[b];
@@ -402,11 +407,19 @@ __device__ __forceinline__ void ace_gqa_fetch_tile(
  * GQ_IN_GRID=1 时把 m 提到 grid.z，block 内只放 gq 个 wave，blockDim 恒为
  * gq*ws（Qwen4 QSA 是 8*64=512），M 只影响 grid 大小；可见区间也只按本行算。
  * GQ_IN_GRID=0 与旧行为逐位一致（默认路径不变）。 */
-template <typename T, int NC, int DCAP, int GQ_IN_GRID = 0, int MG = 1>
+/* v1.30.0：SEL=1 走稀疏选择路径（Qwen4 QSA）。每个 block 只放一行
+ * （必须是 GQ_IN_GRID=1、MG=1），KV 位置不再是区间 [lo, hi) 而是该行的
+ * 选择列表：sel_cells[m*sel_stride + i]（i < sel_n[m]，绝对位置，升序）。
+ * 区间版的 rlo/rhi 掩码在这里不用（列表已按因果 + 本地窗口裁剪过）。
+ * SEL=0 时与原路径逐位相同。 */
+template <typename T, int NC, int DCAP, int GQ_IN_GRID = 0, int MG = 1, int SEL = 0>
 __device__ __forceinline__ void ace_attention_gqa_decode_body(
     int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
     const T* Q, const signed char* Kq, const signed char* Vq,
-    const float* Ksc, const float* Vsc, float* scratch, int nsplit) {
+    const float* Ksc, const float* Vsc, float* scratch, int nsplit,
+    const int* sel_cells = 0, const int* sel_n = 0, int sel_stride = 0) {
+    static_assert(SEL == 0 || (GQ_IN_GRID == 1 && MG == 1),
+                  "稀疏选择路径要求一个 block 只放一行（m 在 grid.z）");
     const int ws = ACE_ATT_WARP_SIZE();
     const int lid = (int)threadIdx.x;
     const int nthreads = (int)blockDim.x;
@@ -468,6 +481,24 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
         if (hi_max < lo_min) hi_max = lo_min;
     }
 
+    /* v1.30.0：稀疏选择路径。访问序号空间是 [0, rvis)，位置由选择列表给出；
+     * 列表为空（rvis == 0）时本 block 不做任何访存，直接写空的在线状态。
+     * ncells[m] < 0 表示这一行不稀疏，按上面的区间 [lo_min, hi_max) 全量算
+     * （与 builtin_attention 的 dense 语义一致，短序列不必造列表）。 */
+    const int* rlist = 0;
+    int rvis = 0;
+    if (SEL) {
+        int cn = (sel_n && sel_cells) ? sel_n[m] : -1;
+        if (cn >= 0) {
+            if (cn > 0) {
+                rlist = sel_cells + (size_t)m * (size_t)sel_stride;
+                rvis = cn;
+            }
+            lo_min = 0;
+            hi_max = rvis;
+        }
+    }
+
     int len = hi_max - lo_min;
     int chunk = (len > 0) ? ((len + nsplit - 1) / nsplit) : 0;
     int slo = lo_min + split * chunk;
@@ -511,8 +542,9 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
             kreg[r].x = 0; kreg[r].y = 0; kreg[r].z = 0; kreg[r].w = 0;
             vreg[r] = kreg[r];
         }
-        ace_gqa_fetch_tile<NR, ACE_GQA_TK>(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
-                                           Kq, Vq, Ksc, Vsc, slo, shi, hk, D, Hkv);
+        ace_gqa_fetch_tile<NR, ACE_GQA_TK, SEL>(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
+                                               Kq, Vq, Ksc, Vsc, slo, shi, hk, D, Hkv,
+                                               rlist);
     }
 
     for (int ti = 0; ti < ntiles; ti++) {
@@ -535,8 +567,9 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
 
         /* ---- 发出下一个 tile 的全局读（与下面的计算重叠） ---- */
         if (ti + 1 < ntiles) {
-            ace_gqa_fetch_tile<NR, ACE_GQA_TK>(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
-                                               Kq, Vq, Ksc, Vsc, kt0 + ACE_GQA_TK, shi, hk, D, Hkv);
+            ace_gqa_fetch_tile<NR, ACE_GQA_TK, SEL>(kreg, vreg, &ksreg, &vsreg, nv, nthreads, lid, dv,
+                                                   Kq, Vq, Ksc, Vsc, kt0 + ACE_GQA_TK, shi, hk, D, Hkv,
+                                                   rlist);
         }
 
         /* ---- 计算本 tile：4 个 token 一组做点积 + 波内归约 ---- */
@@ -565,8 +598,10 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
             #pragma unroll
             for (int u = 0; u < 4; u++) {
                 int tt = t0 + u;
-                int n = kt0 + tt;
-                if (tt >= ntok || n < rlo || n >= rhi) continue;
+                if (tt >= ntok) continue;
+                /* SEL=1：位置来自选择列表；列表本身已裁剪，不再做区间掩码。 */
+                int n = rlist ? rlist[kt0 + tt] : (kt0 + tt);
+                if (!rlist && (n < rlo || n >= rhi)) continue;
                 float score = sc[u] * scale;
                 int up = (score > mx);
                 float nmx = up ? score : mx;

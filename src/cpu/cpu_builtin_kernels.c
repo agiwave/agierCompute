@@ -445,6 +445,92 @@ static ace_error_t cpu_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     return ACE_OK;
 }
 
+/* 稀疏选择注意力（v1.30.0，Qwen4 QSA 的消费端）：与 CPU 的 builtin_attention
+ * 同一套在线 softmax，只是 KV 位置来自每行的选择列表 cells（升序绝对位置），
+ * ncells[m] < 0 表示这一行不稀疏、按因果窗口全量算。
+ * args: (M, N, H, Hkv, D, float scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc,
+ *        int* cells, int* ncells, int sel_stride, O) */
+static ace_error_t cpu_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
+                                                    const ace_launch_config_t* cfg,
+                                                    void** args, int* sizes, int nargs,
+                                                    void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream;
+    if (!args || nargs != 17) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int H = *(const int*)args[2];
+    int Hkv = *(const int*)args[3];
+    int D = *(const int*)args[4];
+    float scale = *(const float*)args[5];
+    int causal = *(const int*)args[6];
+    int winsz = *(const int*)args[7];
+    const void* Q = args[8];
+    const signed char* Kq = (const signed char*)args[9];
+    const signed char* Vq = (const signed char*)args[10];
+    const float* Ksc = (const float*)args[11];
+    const float* Vsc = (const float*)args[12];
+    const int* cells = (const int*)args[13];
+    const int* ncells = (const int*)args[14];
+    int sel_stride = *(const int*)args[15];
+    void* O = args[16];
+    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 256) {
+        return ACE_ERROR_INVALID;
+    }
+    if (Hkv > H || (H % Hkv) != 0 || sel_stride <= 0) return ACE_ERROR_INVALID;
+    int gq = H / Hkv;
+
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int m = 0; m < M; m++) {
+        int cur = N - M + m;
+        int lo = 0;
+        int hi = N;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) {
+            int wl = cur - winsz + 1;
+            if (wl > lo) lo = wl;
+        }
+        if (lo < 0) lo = 0;
+        int nc = ncells ? ncells[m] : -1;
+        int nvis = (nc < 0) ? (hi - lo) : nc;
+        const int* list = cells ? (cells + (size_t)m * (size_t)sel_stride) : 0;
+        for (int h = 0; h < H; h++) {
+            int hk = h / gq;
+            size_t qbase = ((size_t)m * H + h) * D;
+            float acc[256];
+            for (int d = 0; d < D; d++) acc[d] = 0.0f;
+            float mx = -3.402823466e+38f;
+            float den = 0.0f;
+            for (int i = 0; i < nvis; i++) {
+                int n = (nc < 0) ? (lo + i) : list[i];
+                size_t kvbase = ((size_t)n * Hkv + hk) * D;
+                float ks = Ksc[(size_t)n * Hkv + hk];
+                float vs = Vsc[(size_t)n * Hkv + hk];
+                float score = 0.0f;
+                for (int d = 0; d < D; d++) {
+                    score += cpu_gdn_load_elem(Q, qbase + (size_t)d, dtype) *
+                             (float)Kq[kvbase + d] * ks;
+                }
+                score *= scale;
+                float nmx = (score > mx) ? score : mx;
+                float alpha = expf(mx - nmx);
+                float p = expf(score - nmx);
+                den = den * alpha + p;
+                for (int d = 0; d < D; d++) {
+                    acc[d] = acc[d] * alpha + p * ((float)Vq[kvbase + d] * vs);
+                }
+                mx = nmx;
+            }
+            float inv = (den > 0.0f) ? (1.0f / den) : 0.0f;
+            for (int d = 0; d < D; d++) {
+                cpu_gdn_store_elem(O, qbase + (size_t)d, dtype, acc[d] * inv);
+            }
+        }
+    }
+    return ACE_OK;
+}
+
 /* MoE 路由 top-k softmax（与 GPU 内置内核语义一致）。
  * args: (int T, int E, int K, int normalize, float* logits, int* idx, float* weights) */
 static ace_error_t cpu_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
@@ -844,6 +930,7 @@ void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gemv", cpu_builtin_gemv_launch);
     ace_builtin_register("CPU", "builtin_gemv_batch", cpu_builtin_gemv_batch_launch);
     ace_builtin_register("CPU", "builtin_attention", cpu_builtin_attention_launch);
+    ace_builtin_register("CPU", "builtin_attention_sel", cpu_builtin_attention_sel_launch);
     ace_builtin_register("CPU", "builtin_topk_softmax", cpu_builtin_topk_softmax_launch);
     ace_builtin_register("CPU", "builtin_moe_route", cpu_builtin_moe_route_launch);
     ace_builtin_register("CPU", "builtin_moe_tile_alloc", cpu_builtin_moe_tile_alloc_launch);

@@ -234,6 +234,45 @@ ace_error_t vk_builtin_attention_launch(void* dev, ace_dtype_t dtype,
 }
 
 /* ----------------------------------------------------------------------------
+ * 内置稀疏选择注意力（builtin_attention_sel，v1.30.0，Qwen4 QSA）
+ *
+ * 自包含源码：一工作项处理一个 (m, h)，串行遍历该行的选择列表（ncells[m] < 0
+ * 时按因果窗口全量算），在线 softmax 写回。参数 ABI：
+ *   (int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+ *    T* Q, signed char* Kq, signed char* Vq, float* Ksc, float* Vsc,
+ *    int* cells, int* ncells, int sel_stride, T* O)
+ * ---------------------------------------------------------------------------- */
+
+ace_error_t vk_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
+                                            const ace_launch_config_t* cfg,
+                                            void** args, int* sizes, int nargs,
+                                            void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 17 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int H = *(const int*)args[2];
+    int Hkv = *(const int*)args[3];
+    int D = *(const int*)args[4];
+    int sel_stride = *(const int*)args[15];
+    if (M <= 0 || N <= 0 || H <= 0 || Hkv <= 0 || D <= 0 || D > 256) {
+        return ACE_ERROR_INVALID;
+    }
+    if (Hkv > H || (H % Hkv) != 0 || sel_stride <= 0) return ACE_ERROR_INVALID;
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -3015;
+    def.name = "builtin_attention_sel";
+    def.src = ACE_BUILTIN_ATTENTION_SEL_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)H, 64);
+    return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
  * 内置 MoE 路由 top-k softmax（builtin_topk_softmax）
  *
  * 自包含源码：一工作项处理一个 token（串行扫描 E 个专家 + K 轮 argmax）。

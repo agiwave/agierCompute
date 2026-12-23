@@ -112,3 +112,46 @@ builtin_attention_combine_bf16(int M, int H, int D, int nsplit,
                                const float* scratch, ace_bf16_t* O) {
     ace_attention_combine_body<ace_bf16_t>(M, H, D, nsplit, scratch, O);
 }
+
+/* ---- 稀疏选择路径（v1.30.0，Qwen4 QSA，与 HIP 同一份模板）----
+ * 一个 block 一行（m 在 grid.z），block 内 gq 个 warp 各管一个 q head，
+ * 共用选择列表与 LDS tile。参数 ABI（18）：
+ * (int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+ *  Q, Kq, Vq, Ksc, Vsc, int* cells, int* ncells, int sel_stride,
+ *  float* scratch, int nsplit)。 */
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_attention_sel_f32(int M, int N, int H, int Hkv, int D, float scale,
+                          int causal, int winsz,
+                          const float* Q, const signed char* Kq, const signed char* Vq,
+                          const float* Ksc, const float* Vsc,
+                          const int* cells, const int* ncells, int sel_stride,
+                          float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<float, 2 * ACE_GQA_NC, 256, 1, 1, 1>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit,
+        cells, ncells, sel_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_attention_sel_f16(int M, int N, int H, int Hkv, int D, float scale,
+                          int causal, int winsz,
+                          const __half* Q, const signed char* Kq, const signed char* Vq,
+                          const float* Ksc, const float* Vsc,
+                          const int* cells, const int* ncells, int sel_stride,
+                          float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<__half, 2 * ACE_GQA_NC, 256, 1, 1, 1>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit,
+        cells, ncells, sel_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_attention_sel_bf16(int M, int N, int H, int Hkv, int D, float scale,
+                           int causal, int winsz,
+                           const ace_bf16_t* Q, const signed char* Kq, const signed char* Vq,
+                           const float* Ksc, const float* Vsc,
+                           const int* cells, const int* ncells, int sel_stride,
+                           float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<ace_bf16_t, 2 * ACE_GQA_NC, 256, 1, 1, 1>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit,
+        cells, ncells, sel_stride);
+}

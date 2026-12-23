@@ -770,6 +770,147 @@ static int run_attention_gqa_i8(ace_device_t dev, const llm_cfg_t* cfg,
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
+/* 内置内核 builtin_attention_sel（v1.30.0，Qwen4 QSA 的消费端）。
+ * sel_mode: 0 = 奇偶行混用（奇数行给选择列表、偶数行 ncells=-1 走 dense 区间），
+ *           1 = 全部走 dense 区间（ncells=-1，语义应与 builtin_attention 相同），
+ *           2 = 全部走选择列表，且列表按降序给出（位置与顺序无关）。 */
+static int run_attention_sel(ace_device_t dev, const llm_cfg_t* cfg,
+                             int M, int N, int H, int Hkv, int D,
+                             int causal, int winsz, int sel_mode) {
+    float scale = 1.0f / sqrtf((float)D);
+    const size_t qo_elems = (size_t)M * H * D;
+    const size_t kv_elems = (size_t)N * Hkv * D;
+    const size_t sc_elems = (size_t)N * Hkv;
+    const int sel_stride = N;
+
+    unsigned char* hq = (unsigned char*)malloc(qo_elems * cfg->elem_size);
+    unsigned char* ho = (unsigned char*)malloc(qo_elems * cfg->elem_size);
+    signed char* hkq = (signed char*)malloc(kv_elems);
+    signed char* hvq = (signed char*)malloc(kv_elems);
+    float* hksc = (float*)malloc(sc_elems * sizeof(float));
+    float* hvsc = (float*)malloc(sc_elems * sizeof(float));
+    int* hcells = (int*)malloc((size_t)M * (size_t)sel_stride * sizeof(int));
+    int* hnc = (int*)malloc((size_t)M * sizeof(int));
+    if (!hq || !ho || !hkq || !hvq || !hksc || !hvsc || !hcells || !hnc) {
+        free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+        free(hcells); free(hnc);
+        return ACE_TEST_FAIL;
+    }
+
+    for (size_t i = 0; i < qo_elems; i++)
+        host_write(hq, (int)i, cfg, 0.5f * sinf((float)i * 0.37f));
+    for (size_t i = 0; i < kv_elems; i++) {
+        hkq[i] = (signed char)(80.0f * sinf((float)i * 0.29f + 0.5f));
+        hvq[i] = (signed char)(90.0f * cosf((float)i * 0.23f));
+    }
+    for (size_t i = 0; i < sc_elems; i++) {
+        hksc[i] = 0.012f + 0.004f * sinf((float)i * 0.11f);
+        hvsc[i] = 0.010f + 0.003f * cosf((float)i * 0.13f);
+    }
+    for (size_t i = 0; i < qo_elems; i++) host_write(ho, (int)i, cfg, -999.0f);
+
+    /* 构造每行的选择列表：在可见区间 [lo, hi) 里每 3 个取 1 个，并保证最后
+     * 一个位置（本地窗口）一定在列表里。 */
+    memset(hcells, 0, (size_t)M * (size_t)sel_stride * sizeof(int));
+    for (int m = 0; m < M; m++) {
+        int cur = N - M + m;
+        int lo = 0, hi = N;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
+        if (lo < 0) lo = 0;
+        int dense = (sel_mode == 1) || (sel_mode == 0 && (m % 2) == 0);
+        if (dense) { hnc[m] = -1; continue; }
+        int* row = hcells + (size_t)m * (size_t)sel_stride;
+        int cnt = 0;
+        for (int n = lo; n < hi; n++) {
+            if (((n - lo) % 3) == 0 || n + 1 >= hi) row[cnt++] = n;
+        }
+        if (sel_mode == 2) {
+            for (int i = 0; i < cnt / 2; i++) {
+                int t = row[i];
+                row[i] = row[cnt - 1 - i];
+                row[cnt - 1 - i] = t;
+            }
+        }
+        hnc[m] = cnt;
+    }
+
+    ace_buffer_t bq = NULL, bo = NULL, bkq = NULL, bvq = NULL, bksc = NULL, bvsc = NULL;
+    ace_buffer_t bcells = NULL, bnc = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qo_elems * cfg->elem_size, hq, &bq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, qo_elems * cfg->elem_size, ho, &bo) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, kv_elems, hkq, &bkq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, kv_elems, hvq, &bvq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, sc_elems * sizeof(float), hksc, &bksc) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, sc_elems * sizeof(float), hvsc, &bvsc) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, (size_t)M * (size_t)sel_stride * sizeof(int),
+                                             hcells, &bcells) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, (size_t)M * sizeof(int), hnc, &bnc) == ACE_TEST_PASS);
+
+    ACE_TEST_CHECK(ace_builtin_attention_sel(dev, cfg->dtype, M, N, H, Hkv, D,
+                                             scale, causal, winsz,
+                                             bq, bkq, bvq, bksc, bvsc,
+                                             bcells, bnc, sel_stride, bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, qo_elems * cfg->elem_size) == ACE_OK);
+
+    /* host 参考：同一份位置集合上的两遍 softmax。 */
+    int gq = H / Hkv;
+    int failed = 0;
+    float* scores = (float*)malloc((size_t)N * sizeof(float));
+    for (int m = 0; m < M && !failed; m++) {
+        int cur = N - M + m;
+        int lo = 0, hi = N;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
+        if (lo < 0) lo = 0;
+        int nc = hnc[m];
+        int nvis = (nc < 0) ? (hi - lo) : nc;
+        const int* list = hcells + (size_t)m * (size_t)sel_stride;
+        for (int h = 0; h < H && !failed; h++) {
+            int hk = h / gq;
+            float mx = -1e30f;
+            for (int i = 0; i < nvis; i++) {
+                int n = (nc < 0) ? (lo + i) : list[i];
+                float s = 0.0f;
+                for (int d = 0; d < D; d++) {
+                    int qi = (m * H + h) * D + d;
+                    int ki = (n * Hkv + hk) * D + d;
+                    s += host_read(hq, qi, cfg) * (float)hkq[ki] * hksc[n * Hkv + hk];
+                }
+                scores[i] = s * scale;
+                if (scores[i] > mx) mx = scores[i];
+            }
+            float denom = 0.0f;
+            for (int i = 0; i < nvis; i++) denom += expf(scores[i] - mx);
+            for (int d = 0; d < D && !failed; d++) {
+                float num = 0.0f;
+                for (int i = 0; i < nvis; i++) {
+                    int n = (nc < 0) ? (lo + i) : list[i];
+                    float v = (float)hvq[(n * Hkv + hk) * D + d] * hvsc[n * Hkv + hk];
+                    num += expf(scores[i] - mx) * v;
+                }
+                float expect = (denom > 0.0f) ? (num / denom) : 0.0f;
+                float actual = host_read(ho, (m * H + h) * D + d, cfg);
+                if (fabsf(actual - expect) > cfg->tolerance * 4.0f) {
+                    ace_test_failf(__FILE__, __LINE__,
+                                   "%s attention_sel[%d] [%d,%d,%d] c=%d w=%d nc=%d: %g vs %g",
+                                   cfg->name, sel_mode, m, h, d, causal, winsz, nc,
+                                   actual, expect);
+                    failed = 1;
+                }
+            }
+        }
+    }
+    free(scores);
+
+    ace_buffer_free(bq); ace_buffer_free(bo); ace_buffer_free(bkq);
+    ace_buffer_free(bvq); ace_buffer_free(bksc); ace_buffer_free(bvsc);
+    ace_buffer_free(bcells); ace_buffer_free(bnc);
+    free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+    free(hcells); free(hnc);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
 static int run_rope(ace_device_t dev, const llm_cfg_t* cfg, int mode) {
     const int rows = 3, D = 16, half = D / 2;
     const int total = rows * half;
@@ -1303,6 +1444,19 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 2, 256, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention_gqa_i8(dev, cfg, 20, 36, 4, 4, 256, 0, 8, 2);
+    if (rc != ACE_TEST_PASS) return rc;
+
+    /* builtin_attention_sel（v1.30.0，Qwen4 QSA 的稀疏消费端）：
+     * 奇数行选择列表、偶数行 dense 混用；纯 dense；纯列表且降序。 */
+    rc = run_attention_sel(dev, cfg, 1, 64, 4, 2, 32, 1, 0, 2);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_sel(dev, cfg, 1, 2060, 4, 2, 64, 1, 0, 2);   /* > 一个池化块 */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_sel(dev, cfg, 4, 64, 8, 2, 128, 1, 0, 0);    /* 混用 */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_sel(dev, cfg, 2, 40, 4, 2, 16, 0, 0, 1);     /* 全 dense、非 causal */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_sel(dev, cfg, 17, 300, 8, 2, 256, 1, 0, 0);  /* prefill 形状、D=256 */
     if (rc != ACE_TEST_PASS) return rc;
 
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */

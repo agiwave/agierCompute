@@ -20,6 +20,7 @@ static const char* const g_builtin_kernel_names[] = {
     "builtin_gemv",
     "builtin_gemv_batch",
     "builtin_attention",
+    "builtin_attention_sel",
     "builtin_topk_softmax",
     "builtin_moe_route",
     "builtin_moe_tile_alloc",

@@ -230,6 +230,41 @@ NS=30 附近最优点；combine 随 NS 线性变贵（NS=30 约 11 µs），所�
 把归约从 6 步压到 4 步（每 lane 16 维、4 个 token 并行），以及 tile 双缓冲
 把全局读叠到计算上。
 
+### 3.5b 长上下文稀疏注意力（`builtin_attention_sel`，v1.30.0）
+
+智能体场景一上来就是 30k 输入、窗口常到 256k，attention 在长 N 下是绝对主导
+（§3.4b 之后仍如此：dense prefill M=512 N=32768 每层 250~257 ms，decode
+M=1 N=131072 每层 1.42~1.65 ms）。Strata 的做法是 QSA：每行 query 只用
+indexer 选出的 512 块 × 4 = 2048 个位置，attention 的 FLOPs 直接除以 16，
+剩下的是"不规则 gather 的 2048 个位置"和 indexer 本身。
+
+`builtin_attention_sel` 就是这个消费端（五端都实现，`cells`/`ncells` 描述
+每行的位置集合，`ncells[m] < 0` 退化为 dense）。MI50 实测（`bench_attention
+HIP`，每层，FLOAT32 与 FLOAT16 一致，dense 走同形状的最快路径）：
+
+| 形状（H=16 Hkv=2 D=256） | dense | 稀疏 2048 位置 | 加速 |
+|---|---|---|---|
+| prefill M=512 N=32768 | 256.5 ms（1063 GFLOPS） | 18.0 ms（948 GFLOPS） | 14.2× |
+| decode M=1 N=131072 | 1.425 ms | 0.146 ms | 9.8× |
+
+真实 Qwen4 头布局（H=24 Hkv=2，gq=12 → 768 线程）稀疏单列：prefill 32k
+32.5 ms/层（788 GFLOPS）、decode 128k 0.160 ms/层。这一档 dense 没有可比的
+快路径（`gqa*` 入口声明 512 线程，768 会被拒绝后落到逐 (m,h) 的 fn 路径，
+每层 1390 ms），所以不做同形状 A/B。
+
+读一下 roofline：稀疏 prefill 每层从 KV 只读 512 行 × 2048 位置 × 2 个 KV head
+× 256 B ≈ 537 MB，18.0 ms 对应 30 GB/s 的**唯一**流量——远低于 685 GB/s，
+也就是说现在既不 bound 在带宽上、也不 bound 在 FLOPs 上（948 GFLOPS 是 fp16
+峰值的 3.6%），而是和 dense prefill 一样的指令效率问题（每个 head 各付一遍
+int8→float 转换与 6 步归约）。下一步优先级：一个 wave 持多个 head 的 q、
+K/V tile 用 fp16 + `v_dot2_f32_f16`。
+
+**口径与未做的部分**：(1) 2048 个位置是给定的选择结果，indexer（Qwen4 QSA 的
+4×128 维投影 + norm/rope + 池化打分 + top-512 块选择，Strata 侧在
+`split/src/qsa.cuh`）还没实现，端到端收益要扣掉它；(2) bench 里的位置集合是
+"N 等分 512 段、每段取前 4 个"，与真实 top-512 的分布同类（scattered 4-token
+块）但不是同一条轨迹；(3) 36 层或 48 层换算、以及和其它阶段的重叠都还没测。
+
 ### 3.6 其它热点
 
 | 热点 | 现测 | 上限/参照 | 差距 |
@@ -358,6 +393,12 @@ Strata 的稠密 prompt 路径直接调 rocBLAS（`STRATA_HIP_PROMPT_F16`）+ �
    需要批量 GEMV 的 ABI（缺 sc）、MoE 的 M>1 slot 布局、KV 接受/回滚。
 8. **已做：buffer 视图**（v1.24.0 `ace_buffer_slice`，见上）。剩余可做的就是
    把 router（2048→256）与共享专家的 gate/up 也并进相邻的大矩阵。
+9. **进行中：QSA 的另一半是 indexer**。v1.30.0 已落地消费端
+   `builtin_attention_sel`（§3.5b，32k prefill 14.2×、128k decode 9.8×），
+   但"选哪些位置"还是调用方给的。下一步按 Strata 的 `qsa.cuh` 做
+   `builtin_qsa_index`：每 4 个 token 一个池化块、4 个 128 维 indexer head
+   打 relu 分、每行取 top-512 块，再拼上本地窗口写进 `cells`/`ncells`。
+   这一步决定端到端收益的折扣率。
 
 ## 6. 局限说明
 
