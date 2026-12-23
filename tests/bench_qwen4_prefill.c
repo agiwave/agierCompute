@@ -484,7 +484,11 @@ static int pf_init(pf_t* q, ace_device_t dev, ace_dtype_t dt, int M) {
     q->M = M;
     const size_t es = q->es;
 
-    q->TM = 16;
+    /* 默认 128：ace_moe_gu_stage 在原始块格式（kq）下会把 tile 列表**原地**按 128
+     * 行重建（src/core/engine_moe.c:162-168），down 段必须用同一份几何，否则每个
+     * tile 只会被 down 算头 TM 行——TM<128 时输出是错的（docs/KERNEL_BENCH.md
+     * §9.14.2）。QWEN4_PREFILL_TM 仍可覆盖，仅用于单变量 A/B。 */
+    q->TM = 128;
     {
         const char* e = getenv("QWEN4_PREFILL_TM");
         if (e && atoi(e) > 0) q->TM = atoi(e);
