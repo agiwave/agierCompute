@@ -303,6 +303,7 @@ void ace_graph_destroy(ace_graph_t graph) {
 ace_error_t ace_buffer_write_async(ace_buffer_t buf, const void* data,
                                    size_t size, ace_stream_t stream) {
     if (!buf || !buf->dev) return ACE_ERROR_INVALID;
+    if (buf->flags & ACE_BUF_F_READONLY) return ACE_ERROR_INVALID;
     if (!data && size > 0) return ACE_ERROR_INVALID;
     if (size > buf->size) return ACE_ERROR_INVALID;
     if (!stream || stream->dev != buf->dev) return ACE_ERROR_INVALID;
@@ -330,6 +331,7 @@ ace_error_t ace_buffer_copy_async(ace_buffer_t dst, size_t dst_offset,
                                   ace_buffer_t src, size_t src_offset,
                                   size_t size, ace_stream_t stream) {
     if (!dst || !src || !dst->dev || !src->dev) return ACE_ERROR_INVALID;
+    if (dst->flags & ACE_BUF_F_READONLY) return ACE_ERROR_INVALID;
     if (size > dst->size || size > src->size) return ACE_ERROR_INVALID;
     if (size == 0) return ACE_OK;
     if (!stream || stream->dev != dst->dev) return ACE_ERROR_INVALID;

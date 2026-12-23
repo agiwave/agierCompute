@@ -4,6 +4,7 @@
  */
 #include "engine_internal.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 
 ace_error_t ace_buffer_alloc(ace_device_t dev, size_t size, ace_buffer_t* buf) {
@@ -55,13 +56,90 @@ ace_error_t ace_buffer_slice(ace_buffer_t base, size_t offset, size_t size,
     b->size = size;
     b->owns_mem = 0;
     b->base = base->base ? base->base : base;
+    /* 切片不能把只读变可写 */
+    b->flags = base->flags & ACE_BUF_F_READONLY;
 
     *out = b;
     return ACE_OK;
 }
 
+/* 零拷贝导入：把调用方已有的内存包成 ace_buffer_t。
+ * 检查顺序写死为 参数 → 能力 → 对齐 → 分配（见 docs/CAPABILITY_OWNERSHIP_DESIGN.md
+ * §1.6）：参数错误优先，不然空指针会被"回退"掩盖；能力先于对齐，后端根本不做
+ * 这件事时返回可回退的码比返回调用方的 bug 更有用。任何失败都不写 *out。 */
+ace_error_t ace_buffer_wrap(ace_device_t dev, void* ptr, size_t size,
+                            ace_dtype_t dtype, ace_buffer_own_t own,
+                            unsigned int flags, ace_buffer_t* out) {
+    /* 1. 参数 */
+    if (!dev || !ptr || !out || size == 0) return ACE_ERROR_INVALID;
+    if (own != ACE_BUF_OWN_NONE && own != ACE_BUF_OWN_FREE) return ACE_ERROR_INVALID;
+    if (flags & ~(unsigned int)(ACE_BUF_F_READONLY | ACE_BUF_F_DEVICE)) return ACE_ERROR_INVALID;
+    if (!ace_dtype_is_valid(dtype)) return ACE_ERROR_INVALID;
+
+    /* 2. 能力：后端没有 wrap（OpenCL/Vulkan 的 ops 留 NULL） */
+    if (!dev->backend || !dev->backend->ops.mem_ext || !dev->backend->ops.mem_ext->wrap)
+        return ACE_ERROR_NOT_SUPPORTED;
+    const ace_mem_ext_ops_t* mx = dev->backend->ops.mem_ext;
+
+    /* 3~5. 地址空间与所有权：都是"这台机器/这个后端做不到"，可回退 */
+    const unsigned int need = (flags & ACE_BUF_F_DEVICE) ? ACE_CAPF_WRAP_DEVICE
+                                                         : ACE_CAPF_WRAP_HOST;
+    if (!(mx->wrap_caps & need)) return ACE_ERROR_NOT_SUPPORTED;
+    if (own == ACE_BUF_OWN_FREE && !(mx->wrap_caps & ACE_CAPF_WRAP_FREE))
+        return ACE_ERROR_NOT_SUPPORTED;
+
+    /* 6. 对齐：dtype 只声明基址对齐粒度，不校验 size % 块字节 */
+    size_t align = 1;
+    ace_dtype_align(dtype, &align);
+    if ((uintptr_t)ptr % align != 0) return ACE_ERROR_INVALID;
+
+    /* 7. 后端视图对象（CPU 不分配；HIP/CUDA 造一个视图对象） */
+    void* vptr = NULL;
+    ace_error_t err = mx->wrap(dev->handle, ptr, size, &vptr);
+    if (err != ACE_OK) return err;
+
+    ace_buffer_t b = (ace_buffer_t)calloc(1, sizeof(*b));
+    if (!b) {
+        /* 失败不变式：不接管所有权，底层内存原样留给调用方 */
+        if (mx->wrap_free) mx->wrap_free(dev->handle, vptr, 0);
+        return ACE_ERROR_MEM;
+    }
+
+    b->dev = dev;
+    b->ptr = vptr;
+    b->size = size;
+    b->owns_mem = 0;
+    b->base = NULL;
+    b->external = 1;
+    b->free_external = (own == ACE_BUF_OWN_FREE);
+    b->flags = flags & (ACE_BUF_F_READONLY | ACE_BUF_F_DEVICE);
+
+    *out = b;
+    return ACE_OK;
+}
+
+ace_error_t ace_buffer_wrap_caps(ace_device_t dev, unsigned int* caps) {
+    if (!dev || !caps) return ACE_ERROR_INVALID;
+    if (!dev->backend || !dev->backend->ops.mem_ext) {
+        *caps = 0;
+        return ACE_OK;
+    }
+    *caps = dev->backend->ops.mem_ext->wrap_caps;
+    return ACE_OK;
+}
+
 void ace_buffer_free(ace_buffer_t buf) {
     if (!buf) return;
+    if (buf->external) {
+        /* 外部内存：只回收后端视图对象；OWN_NONE 下 ptr 一个字节都不碰 */
+        if (buf->dev && buf->dev->backend && buf->dev->backend->ops.mem_ext &&
+            buf->dev->backend->ops.mem_ext->wrap_free) {
+            buf->dev->backend->ops.mem_ext->wrap_free(buf->dev->handle, buf->ptr,
+                                                      buf->free_external);
+        }
+        free(buf);
+        return;
+    }
     if (!buf->owns_mem) {
         /* 切片：只释放视图对象 */
         if (buf->dev && buf->dev->backend && buf->dev->backend->ops.mem_slice_free) {
@@ -78,6 +156,7 @@ void ace_buffer_free(ace_buffer_t buf) {
 
 ace_error_t ace_buffer_write(ace_buffer_t buf, const void* data, size_t size) {
     if (!buf || !buf->dev) return ACE_ERROR_INVALID;
+    if (buf->flags & ACE_BUF_F_READONLY) return ACE_ERROR_INVALID;
     if (!data && size > 0) return ACE_ERROR_INVALID;
     if (size > buf->size) return ACE_ERROR_INVALID;
     if (!buf->dev->backend || !buf->dev->backend->ops.mem_write) return ACE_ERROR_BACKEND;
@@ -94,6 +173,7 @@ ace_error_t ace_buffer_read(ace_buffer_t buf, void* data, size_t size) {
 
 ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size) {
     if (!dst || !src || !dst->dev || !src->dev) return ACE_ERROR_INVALID;
+    if (dst->flags & ACE_BUF_F_READONLY) return ACE_ERROR_INVALID;
     if (size > dst->size || size > src->size) return ACE_ERROR_INVALID;
     if (size == 0) return ACE_OK;
 

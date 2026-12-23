@@ -209,6 +209,14 @@ typedef struct ace_mem_ext_ops_s {
     /* 原生句柄触达 */
     ace_error_t (*device_native_handle)(void* dev, void** native);
     ace_error_t (*buffer_native_ptr)(void* buf_ptr, void** native);
+
+    /* 外部内存零拷贝导入（可选；NULL = 不支持，核心层返回 NOT_SUPPORTED）。
+     * wrap: 为调用方的已有内存建立后端自己的视图对象（buf->ptr 的含义按后端而定），
+     * 不复制、不接管映射。wrap_caps 是 ACE_CAPF_WRAP_* 的位或，是给调用方的承诺。
+     * wrap_free: 只回收视图对象；free_external=1 表示所有权转移（v1 只有 CPU）。 */
+    unsigned int wrap_caps;
+    ace_error_t (*wrap)(void* dev, void* external_ptr, size_t size, void** out_ptr);
+    void (*wrap_free)(void* dev, void* view_ptr, int free_external);
 } ace_mem_ext_ops_t;
 
 typedef struct ace_native_ops_s {

@@ -359,6 +359,14 @@ static inline void ace_dtype_align(ace_dtype_t dtype, size_t* align) {
     if (align) *align = a;
 }
 
+/* dtype 是否在已定义范围内。ace_dtype_pack_info 的 default 分支把未知值静默当成
+ * {4, 1}（FLOAT32、对齐 4），边界 API（ace_buffer_wrap）不能接受这种静默，所以先用
+ * 它挡一次。用范围检查而不是新增 ACE_DTYPE_COUNT：后者会让格式表多出一行，
+ * 属于格式表变动。 */
+static inline int ace_dtype_is_valid(ace_dtype_t dtype) {
+    return (int)dtype >= (int)ACE_DTYPE_FLOAT32 && (int)dtype <= (int)ACE_DTYPE_IQ4_XS;
+}
+
 /* 获取数据类型名称 */
 static inline const char* ace_dtype_name(ace_dtype_t dtype) {
     switch (dtype) {
@@ -886,6 +894,55 @@ ACE_API ace_error_t ace_buffer_read(ace_buffer_t buf, void* data, size_t size);
 
 /* 复制缓冲区内容；同一设备优先使用后端拷贝，跨设备自动经主机暂存 */
 ACE_API ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size);
+
+/* ----------------------------------------------------------------------------
+ * 零拷贝导入调用方已有的内存
+ *
+ * 用途：把已经在调用方手里的内存（mmap 出来的权重文件、hipHostMalloc 的锁页
+ * 内存、自己的分配器给的显存）交给后端直接用，不复制。
+ * -------------------------------------------------------------------------- */
+
+/* 底层内存归谁释放。**不加引用计数**：OWN_NONE 下调用方必须在 ace_finish（或
+ * 同一 stream 的 ace_stream_sync）之后、且在最后释放句柄之后再自己释放 ptr。 */
+typedef enum {
+    ACE_BUF_OWN_NONE = 0,  /* 调用方持有；ace_buffer_free 只回收句柄与后端视图对象 */
+    ACE_BUF_OWN_FREE = 1,  /* 所有权转移给 ace，由 ace 释放；v1 只接受 CPU host 内存，
+                            * 且 ptr 必须是 malloc/calloc/aligned_alloc 的分配起点 */
+} ace_buffer_own_t;
+
+/* 视图属性（ace_buffer_wrap 的 flags 位词） */
+#define ACE_BUF_F_READONLY 0x1u  /* 只读视图：不得作为写/拷贝目标（缺省可写） */
+#define ACE_BUF_F_DEVICE   0x2u  /* ptr 是内核可直接寻址的设备地址（否则是主机地址） */
+
+/* 包装前的能力查询：caps 是 ACE_CAPF_WRAP_* 的位或，0 表示不支持任何形式。
+ * ACE_OK 只表示"查询成立"，**不代表支持**。caps 是承诺：caps & X 成立时对应形式
+ * 的 ace_buffer_wrap 不会以能力理由返回 ACE_ERROR_NOT_SUPPORTED；不成立时一定会。
+ * 不带 dtype、与 dtype 无关（wrap 只做指针与映射，和格式无关）。 */
+#define ACE_CAPF_WRAP_HOST   0x8u   /* 接受主机地址（malloc 或页锁定主机内存） */
+#define ACE_CAPF_WRAP_DEVICE 0x10u  /* 接受设备地址 */
+#define ACE_CAPF_WRAP_FREE   0x20u  /* 接受 ACE_BUF_OWN_FREE */
+
+/* 把调用方已有的内存包装成 ace_buffer_t，不复制。
+ *
+ * dtype 只声明**基址对齐粒度**：align = ace_dtype_align(dtype)，用它校验 ptr；
+ * 不存进句柄，也不校验 size % 块字节（专家 blob 不是 144/176 的整数倍）。
+ * flags 是 ACE_BUF_F_* 的位或。切片继承 READONLY（不能把只读变可写）。
+ *
+ * 失败时的不变式：任何非 ACE_OK 返回都保证没有创建句柄、没有改动 ptr 指向的
+ * 内存、没有改变所有权、不写 *out，调用方可以原样改用别的路径。
+ * 检查顺序：参数 → 能力 → 对齐 → 分配。
+ * 错误码：参数非法 → ACE_ERROR_INVALID；该地址空间/所有权不被支持 →
+ *         ACE_ERROR_NOT_SUPPORTED（可回退）；ptr 未达 align → ACE_ERROR_INVALID
+ *         （不回退：加载期对齐后重试）；句柄或视图对象分配失败 → ACE_ERROR_MEM。
+ *
+ * 释放顺序（唯一承诺）：ace_finish → 先所有切片、再根句柄 → 仅 OWN_NONE 时
+ * 由调用方释放 ptr。 */
+ACE_API ace_error_t ace_buffer_wrap(ace_device_t dev, void* ptr, size_t size,
+                                    ace_dtype_t dtype, ace_buffer_own_t own,
+                                    unsigned int flags, ace_buffer_t* out);
+
+/* 查询上一条的 caps（先问，不靠错误码猜）。 */
+ACE_API ace_error_t ace_buffer_wrap_caps(ace_device_t dev, unsigned int* caps);
 
 /* ----------------------------------------------------------------------------
  * 内核管理

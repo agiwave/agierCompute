@@ -66,6 +66,11 @@ struct ace_buffer_ {
     /* 0 = ace_buffer_slice 产生的切片：句柄本身要 free，底层分配由 base 释放 */
     int owns_mem;
     struct ace_buffer_* base;   /* 切片指向的根分配（非切片为 NULL） */
+    /* 1 = ace_buffer_wrap 产生的外部内存句柄：底层内存不在 ace 手里，
+     * 释放走后端的 wrap_free，绝不 free/munmap 底层内存（除非 free_external） */
+    int external;
+    int free_external;          /* 1 = 所有权已转移给 ace（仅 CPU host 内存） */
+    unsigned int flags;         /* ACE_BUF_F_* 位词（只读/地址空间） */
 };
 
 struct backend_entry_s {
