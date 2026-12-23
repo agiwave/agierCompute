@@ -155,3 +155,31 @@ builtin_attention_sel_bf16(int M, int N, int H, int Hkv, int D, float scale,
         M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit,
         cells, ncells, sel_stride);
 }
+
+/* ---- 多 head 单 wave 版（v1.31.0），与 HIP 同一份模板 ---- */
+
+#define ACE_SEL_MH_ENTRY(NAME, TYPE, NH, NW)                                   \
+    extern "C" __global__ void __launch_bounds__(512)                         \
+    builtin_attention_sel_mh##NH##w##NW##_##NAME(int M, int N, int H, int Hkv, \
+                                                 int D, float scale,          \
+                                                 int causal, int winsz,       \
+                                                 const TYPE* Q,               \
+                                                 const signed char* Kq,       \
+                                                 const signed char* Vq,       \
+                                                 const float* Ksc,            \
+                                                 const float* Vsc,            \
+                                                 const int* cells,            \
+                                                 const int* ncells,           \
+                                                 int sel_stride,              \
+                                                 float* scratch, int nsplit) {\
+        ace_attention_gqa_mh_tile_body<TYPE, 2 * ACE_GQA_NC, 256, NH, NW, 1>(  \
+            M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc,        \
+            scratch, nsplit, cells, ncells, sel_stride);                       \
+    }
+
+ACE_SEL_MH_ENTRY(f32, float, 4, 2)
+ACE_SEL_MH_ENTRY(f16, __half, 4, 2)
+ACE_SEL_MH_ENTRY(bf16, ace_bf16_t, 4, 2)
+ACE_SEL_MH_ENTRY(f32, float, 4, 3)
+ACE_SEL_MH_ENTRY(f16, __half, 4, 3)
+ACE_SEL_MH_ENTRY(bf16, ace_bf16_t, 4, 3)

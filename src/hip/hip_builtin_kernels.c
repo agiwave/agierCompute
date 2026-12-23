@@ -880,6 +880,8 @@ typedef struct {
     hipFunction_t gqam256[3]; /* v1.25.0：同上，D<=256 宽 tile */
     hipFunction_t gqm2[3];    /* v1.28.0：prefill，每 block 2 个 m（1024 线程） */
     hipFunction_t sel[3];     /* v1.30.0：稀疏选择路径（Qwen4 QSA），一行一 block */
+    hipFunction_t selmh4w2[3]; /* v1.31.0：一个 wave 4 个 head，block 2 wave（gq=8） */
+    hipFunction_t selmh4w3[3]; /* v1.31.0：同上，3 wave（gq=12） */
     void* scratch;
     size_t scratch_bytes;
     /* prefill 的 GEMM 式路径 */
@@ -952,6 +954,12 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->sel[0], e->module, "builtin_attention_sel_f32");
     hipModuleGetFunction(&e->sel[1], e->module, "builtin_attention_sel_f16");
     hipModuleGetFunction(&e->sel[2], e->module, "builtin_attention_sel_bf16");
+    hipModuleGetFunction(&e->selmh4w2[0], e->module, "builtin_attention_sel_mh4w2_f32");
+    hipModuleGetFunction(&e->selmh4w2[1], e->module, "builtin_attention_sel_mh4w2_f16");
+    hipModuleGetFunction(&e->selmh4w2[2], e->module, "builtin_attention_sel_mh4w2_bf16");
+    hipModuleGetFunction(&e->selmh4w3[0], e->module, "builtin_attention_sel_mh4w3_f32");
+    hipModuleGetFunction(&e->selmh4w3[1], e->module, "builtin_attention_sel_mh4w3_f16");
+    hipModuleGetFunction(&e->selmh4w3[2], e->module, "builtin_attention_sel_mh4w3_bf16");
     hipModuleGetFunction(&e->cvtq, e->module, "builtin_attn_cvtq_f16");
     hipModuleGetFunction(&e->deqk, e->module, "builtin_attn_deqk_f16");
     hipModuleGetFunction(&e->deqv, e->module, "builtin_attn_deqv_f16");
@@ -1530,8 +1538,33 @@ ace_error_t hip_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
     int gq = H / Hkv;
     int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
     long bdim = (long)gq * (long)ws;
-    if (e && e->sel[slot] && gq >= 2 && (D % 16) == 0 &&
-        bdim >= 128 && bdim <= 1024) {
+    /* v1.31.0：优先「一个 wave 管 4 个 head + LDS tile 预取」的版本（NH=4、NW=gq/4
+     * 必须是编译期常量，因此只实例化 gq=8/12 两档）。ACE_ATTN_SEL_MH=0 回退逐
+     * head 版。 */
+    int nh = 0;
+    int wpb = 1;
+    hipFunction_t sfn = e ? e->sel[slot] : NULL;
+    if (e && slot >= 0 && (D % 16) == 0) {
+        const char* mhe = getenv("ACE_ATTN_SEL_MH");
+        int mh_on = !(mhe && mhe[0] == '0');
+        /* 形状选择（MI50 实测）：gq=12 的 prefill 快 14%，decode 快 10~18%；
+         * gq=8 的 prefill 反而慢 6%（block 内 wave 从 8 降到 2、并行度不够）。
+         * 所以 gq=8 只在 decode（M<16）时走多 head 版。 */
+        int prefer_mh = (gq >= 12) || (M < 16);
+        if (mh_on && prefer_mh && ws == 64 && gq == 8 && e->selmh4w2[slot]) {
+            sfn = e->selmh4w2[slot];
+            nh = 4;
+            wpb = 2;
+            bdim = (long)ws * 2;
+        } else if (mh_on && prefer_mh && ws == 64 && gq == 12 && e->selmh4w3[slot]) {
+            sfn = e->selmh4w3[slot];
+            nh = 4;
+            wpb = 3;
+            bdim = (long)ws * 3;
+        }
+    }
+    if (e && sfn && gq >= 2 && (D % 16) == 0 &&
+        bdim >= 32 && bdim <= 1024) {
         void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
         void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
         void* pVq = (hip_buffer_t*)args[10] ? ((hip_buffer_t*)args[10])->ptr : NULL;
@@ -1564,7 +1597,18 @@ ace_error_t hip_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
                     if (lo0 < 0) lo0 = 0;
                 }
                 if (kcausal && cur1 + 1 < hi1) hi1 = cur1 + 1;
-                nsplit = hip_attn_gqa_split((hi1 > lo0) ? (hi1 - lo0) : 0, Hkv, gq);
+                int vis = (hi1 > lo0) ? (hi1 - lo0) : 0;
+                if (nh) {
+                    /* 多 head 版每 block 只有 wpb 个 wave，按 480 wave 目标反推
+                     * 分片数，每片至少 32 个位置。 */
+                    int want = 480 / (Hkv * wpb);
+                    if (want < 1) want = 1;
+                    int cap = vis / 32;
+                    if (cap < 1) cap = 1;
+                    nsplit = (want < cap) ? want : cap;
+                } else {
+                    nsplit = hip_attn_gqa_split(vis, Hkv, gq);
+                }
             }
             if (nsplit < 1) nsplit = 1;
             if (nsplit > 64) nsplit = 64;
@@ -1586,7 +1630,7 @@ ace_error_t hip_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
                                    &pKs, &pVs, &pCells, &pNc, &fst,
                                    &pScr, &fns};
                 hipStream_t s = stream ? (hipStream_t)stream : 0;
-                hipError_t r = hipModuleLaunchKernel(e->sel[slot],
+                hipError_t r = hipModuleLaunchKernel(sfn,
                     (unsigned)Hkv, (unsigned)nsplit, (unsigned)M,
                     (unsigned)bdim, 1, 1, 0, s, fargs, NULL);
                 if (r == hipSuccess) {

@@ -604,7 +604,27 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.30.0 (最新)
+### v1.31.0 (最新)
+- ✅ **稀疏注意力：一个 wave 管 4 个 head（K/V 只读一次、只转换一次）**。
+  原实现是「一个 wave 一个 head」，gq 个 wave 共用 LDS 里的一份 KV tile——全局
+  流量省了，但每个 head 仍各付一遍 int8→float 转换。新增
+  `ace_attention_gqa_mh_tile_body`：保留 32-token tile 预取结构，把一个 wave
+  负责的 head 数从 1 提到 NH=4（blockDim = wave × NW，NW = gq/NH）。
+  实测（MI50，每层，FLOAT32/16 一致）：gq=12 的 prefill 32k 32.47 → 27.81 ms
+  （+17%）、decode 128k 0.162 → 0.146 ms（+11%）、gq=8 的 decode 128k
+  0.147 → 0.120 ms（+22%）；gq=8 的 prefill 32k 18.03 → 19.15 ms（-6%），
+  所以 gq=8 只在 decode（M<16）时走多 head 版。
+- ❌ **否定结论：先试的「多 head + 直接读全局」版本更慢**（prefill 32k
+  18.0 → 28.7 ms）。去掉 LDS tile 后每个 token 都要等一次 ~500 周期的全局
+  延迟；把入口的 `__launch_bounds__` 从 1024 放宽到 512（否则 96 个寄存器
+  被压到 64、溢出到 scratch）只把它从 86 ms 救回到 28.7 ms。
+- 📉 **结论修正**：这一轮说明「每个 head 重复 int8→float」**不是**主导项。
+  4 个 head 共享转换后 prefill 几乎没变，说明 per-head、per-token 的固定成本
+  在别处：6 步波内归约（12 条指令）+ 在线 softmax（~10 条），这两项按 head
+  各算、无法共享。下一步要动的是它们（一次算 4 个 token 的 score 再合并
+  max/exp、或缩小归约组到 8~16 lane）。
+
+### v1.30.0
 - ✅ **新增内置内核 `builtin_attention_sel`（Qwen4 QSA 的稀疏注意力消费端）**。
   长上下文（智能体场景一上来 30k 输入、窗口常到 256k）里 dense 注意力是绝对
   主导：MI50 上 M=512/N=32768 dense 每层 256.5 ms、decode N=131072 每层

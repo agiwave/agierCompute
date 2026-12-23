@@ -1458,6 +1458,11 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention_sel(dev, cfg, 17, 300, 8, 2, 256, 1, 0, 0);  /* prefill 形状、D=256 */
     if (rc != ACE_TEST_PASS) return rc;
+    /* gq=8：走「一个 wave 持 8 个 head」的多 head 复用版本（v1.31.0）。 */
+    rc = run_attention_sel(dev, cfg, 2, 64, 16, 2, 128, 1, 0, 0);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_attention_sel(dev, cfg, 17, 300, 16, 2, 256, 1, 0, 0);
+    if (rc != ACE_TEST_PASS) return rc;
 
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */
     rc = run_rope(dev, cfg, 0);

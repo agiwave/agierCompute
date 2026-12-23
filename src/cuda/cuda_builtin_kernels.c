@@ -661,6 +661,8 @@ typedef struct {
     CUfunction combine[3];
     CUfunction flash[3];      /* v1.11.0：融合式 prefill 路径（动态共享内存） */
     CUfunction sel[3];        /* v1.30.0：稀疏选择路径（Qwen4 QSA），一行一 block */
+    CUfunction selmh4w2[3];   /* v1.31.0：一个 warp 4 个 head，block 2 warp（gq=8） */
+    CUfunction selmh4w3[3];   /* v1.31.0：同上，3 warp（gq=12） */
     int flash_smem_ok;
     CUdeviceptr scratch;
     size_t scratch_bytes;
@@ -701,6 +703,12 @@ static cuda_static_attn_t* cuda_static_attn_entry(void* dev) {
     cuModuleGetFunction(&e->sel[0], e->module, "builtin_attention_sel_f32");
     cuModuleGetFunction(&e->sel[1], e->module, "builtin_attention_sel_f16");
     cuModuleGetFunction(&e->sel[2], e->module, "builtin_attention_sel_bf16");
+    cuModuleGetFunction(&e->selmh4w2[0], e->module, "builtin_attention_sel_mh4w2_f32");
+    cuModuleGetFunction(&e->selmh4w2[1], e->module, "builtin_attention_sel_mh4w2_f16");
+    cuModuleGetFunction(&e->selmh4w2[2], e->module, "builtin_attention_sel_mh4w2_bf16");
+    cuModuleGetFunction(&e->selmh4w3[0], e->module, "builtin_attention_sel_mh4w3_f32");
+    cuModuleGetFunction(&e->selmh4w3[1], e->module, "builtin_attention_sel_mh4w3_f16");
+    cuModuleGetFunction(&e->selmh4w3[2], e->module, "builtin_attention_sel_mh4w3_bf16");
     /* 放开动态共享内存上限（sm_86 默认 48 KB，这里要约 58 KB）。 */
     e->flash_smem_ok = 0;
     if (e->flash[0] || e->flash[1] || e->flash[2]) {
@@ -946,7 +954,29 @@ ace_error_t cuda_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
     cuda_static_attn_t* e = (slot >= 0) ? cuda_static_attn_entry(dev) : NULL;
     int gq = H / Hkv;
     long bdim = (long)gq * 32L;   /* CUDA warp 恒 32 */
-    if (e && e->sel[slot] && e->combine[slot] && gq >= 2 && (D % 16) == 0 &&
+    /* v1.31.0：优先「一个 warp 管 4 个 head + LDS tile 预取」的版本（与 HIP 同一
+     * 份模板）。NW = gq/4 必须是编译期常量，只实例化 gq=8/12 两档。 */
+    int nh = 0;
+    int wpb = 1;
+    CUfunction sfn = e ? e->sel[slot] : NULL;
+    if (e && slot >= 0 && (D % 16) == 0) {
+        const char* mhe = getenv("ACE_ATTN_SEL_MH");
+        int mh_on = !(mhe && mhe[0] == '0');
+        /* 与 HIP 同一套形状选择（依据 HIP 上的实测）。 */
+        int prefer_mh = (gq >= 12) || (M < 16);
+        if (mh_on && prefer_mh && gq == 8 && e->selmh4w2[slot]) {
+            sfn = e->selmh4w2[slot];
+            nh = 4;
+            wpb = 2;
+            bdim = 64L;
+        } else if (mh_on && prefer_mh && gq == 12 && e->selmh4w3[slot]) {
+            sfn = e->selmh4w3[slot];
+            nh = 4;
+            wpb = 3;
+            bdim = 96L;
+        }
+    }
+    if (e && sfn && e->combine[slot] && gq >= 2 && (D % 16) == 0 &&
         bdim >= 32 && bdim <= 1024) {
         CUdeviceptr pQ = ((cuda_buffer_t*)args[8]) ? ((cuda_buffer_t*)args[8])->ptr : 0;
         CUdeviceptr pKq = ((cuda_buffer_t*)args[9]) ? ((cuda_buffer_t*)args[9])->ptr : 0;
@@ -978,10 +1008,20 @@ ace_error_t cuda_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
                 }
                 if (kcausal && cur1 + 1 < hi1) hi1 = cur1 + 1;
                 int vis = (hi1 > lo0) ? (hi1 - lo0) : 0;
-                /* 每片至少 64 个可见位置，最多 32 片（与 gqa 路径同量级）。 */
-                int cap = vis / 64;
-                if (cap < 1) cap = 1;
-                nsplit = (cap < 20) ? cap : 20;
+                if (nh) {
+                    /* 多 head 版每 block 只有 wpb 个 warp，按 480 warp 目标反推
+                     * 分片数，每片至少 32 个位置。 */
+                    int want = 480 / (Hkv * wpb);
+                    if (want < 1) want = 1;
+                    int cap = vis / 32;
+                    if (cap < 1) cap = 1;
+                    nsplit = (want < cap) ? want : cap;
+                } else {
+                    /* 每片至少 64 个可见位置，最多 20 片（与 gqa 路径同量级）。 */
+                    int cap = vis / 64;
+                    if (cap < 1) cap = 1;
+                    nsplit = (cap < 20) ? cap : 20;
+                }
             }
             if (nsplit < 1) nsplit = 1;
             if (nsplit > 64) nsplit = 64;
@@ -1003,7 +1043,7 @@ ace_error_t cuda_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
                                    &kcausal, &kwinsz, &pQ, &pKq, &pVq,
                                    &pKs, &pVs, &pCells, &pNc, &fst,
                                    &pScr, &fns};
-                CUresult r = cuLaunchKernel(e->sel[slot],
+                CUresult r = cuLaunchKernel(sfn,
                     (unsigned)Hkv, (unsigned)nsplit, (unsigned)M,
                     (unsigned)bdim, 1, 1, 0, s, fargs, NULL);
                 if (r == CUDA_SUCCESS) {

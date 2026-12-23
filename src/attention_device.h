@@ -342,6 +342,13 @@ __device__ __forceinline__ void ace_attention_split_body(
 #define ACE_GQA_TK 32      /* 每个 tile 的 token 数 */
 #define ACE_GQA_PAD 160    /* LDS 尾部余量：D 不是 NC*ws 的整数倍时按 lane+j*ws
                             * 取数会越过行尾 */
+/* v1.31.0：编译期的 wave 宽度（NR 之类的常量表达式要用）。HIP 的 hsaco 只按
+ * wave64 架构编译，CUDA 恒 32；host 侧只在设备 wave 宽度与之一致时才走对应入口。 */
+#if defined(__HIP__) || defined(__HIPCC__)
+#  define ACE_ATT_WARP_N 64
+#else
+#  define ACE_ATT_WARP_N 32
+#endif
 
 /* 取一个 tile 的 K/V 到寄存器（每线程最多 NR 个 int4），顺带取该 token 的
  * K/V 量化缩放（只有 lid < TK 的线程参与）。寄存器里的值在下一轮 store 阶段
@@ -630,6 +637,345 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
     if (lane == 0) {
         scratch[sb + D] = mx;
         scratch[sb + D + 1] = den;
+    }
+}
+
+/* ============================================================================
+ * 多 head 单 wave 版（v1.31.0，Qwen4 QSA 稀疏路径的第二代）
+ *
+ * 上面那一代的 block 内是「一个 wave 一个 head」，gq 个 wave 共用 LDS 里的一份
+ * KV tile。LDS 省下了全局流量，但每个 head 仍各付一遍 int8→float 转换、一遍
+ * LDS 读、一遍 6 步波内归约。MI50 上按 SASS 统计，每个 (token, head) 约 50 条
+ * 指令，其中真正干活的 MAC 只有 4 条。
+ *
+ * 这一代改成「一个 wave 持本 KV 组全部 NH 个 head 的 q」（NH*(D/ws) 个寄存器），
+ * 于是同一个 token 的 K/V 只读一次、只转换一次，NH 个 head 共用：
+ *   - 不再需要 LDS 暂存（block 内只有一个 wave，没有跨 wave 复用）；
+ *     每个 lane 直接按 lane + j*ws 从全局读 K/V，指令本身是合并访问。
+ *   - 每 token 的取数与转换从 NH 份降到 1 份；score/归约/softmax 仍按 head 各算。
+ * 数值上与逐 head 版本一致（同一在线 softmax，只是归约顺序相同、分组不同）。
+ *
+ * 参数：NH = 本 wave 负责的 head 数（必须整除 gq），blockDim = ws * (gq/NH)。
+ * SEL=1 时位置来自 cells（与上面同一套口径）。
+ * ========================================================================== */
+template <typename T, int NC, int DCAP, int NH, int SEL>
+__device__ __forceinline__ void ace_attention_gqa_mh_body(
+    int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+    const T* Q, const signed char* Kq, const signed char* Vq,
+    const float* Ksc, const float* Vsc, float* scratch, int nsplit,
+    const int* sel_cells = 0, const int* sel_n = 0, int sel_stride = 0) {
+    const int ws = ACE_ATT_WARP_SIZE();
+    const int lid = (int)threadIdx.x;
+    const int wave = lid / ws;
+    const int lane = lid - wave * ws;
+
+    const int hk = (int)blockIdx.x;
+    const int split = (int)blockIdx.y;
+    const int m = (int)blockIdx.z;
+    if (m >= M) return;
+
+    const int gq = H / Hkv;
+    const int h0 = hk * gq + wave * NH;
+
+    /* 本行的可见集合：[lo, hi) 区间，或选择列表 [0, rvis)。 */
+    int lo = 0, hi = N;
+    {
+        int cur = N - M + m;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) {
+            int wl = cur - winsz + 1;
+            if (wl > lo) lo = wl;
+        }
+        if (lo < 0) lo = 0;
+        if (hi < lo) hi = lo;
+    }
+    const int* rlist = 0;
+    if (SEL) {
+        int cn = (sel_n && sel_cells) ? sel_n[m] : -1;
+        if (cn >= 0) {
+            if (cn > 0) rlist = sel_cells + (size_t)m * (size_t)sel_stride;
+            lo = 0;
+            hi = cn;
+        }
+    }
+
+    int len = hi - lo;
+    int chunk = (len > 0) ? ((len + nsplit - 1) / nsplit) : 0;
+    int slo = lo + split * chunk;
+    int shi = slo + chunk;
+    if (slo > hi) slo = hi;
+    if (shi > hi) shi = hi;
+    if (shi < slo) shi = slo;
+
+    float qv[NH][NC];
+    #pragma unroll
+    for (int i = 0; i < NH; i++) {
+        int qb = (m * H + (h0 + i)) * D;
+        #pragma unroll
+        for (int j = 0; j < NC; j++) {
+            int d = lane + j * ws;
+            qv[i][j] = (d < D) ? ace_to_f32(Q[qb + d]) : 0.0f;
+        }
+    }
+
+    float mx[NH], den[NH], acc[NH][NC];
+    #pragma unroll
+    for (int i = 0; i < NH; i++) {
+        mx[i] = -3.402823466e+38f;
+        den[i] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < NC; j++) acc[i][j] = 0.0f;
+    }
+
+    const float ks_scale = scale;
+    for (int vi = slo; vi < shi; vi++) {
+        int n = rlist ? rlist[vi] : vi;
+        size_t b = (size_t)n * Hkv + (size_t)hk;
+        const signed char* kp = Kq + b * (size_t)D;
+        const signed char* vp = Vq + b * (size_t)D;
+        float ks = Ksc[b] * ks_scale;
+        float vs = Vsc[b];
+
+        /* K 读一次、转换一次，NH 个 head 共用的部分在这里。 */
+        float kf[NC];
+        #pragma unroll
+        for (int j = 0; j < NC; j++) {
+            int d = lane + j * ws;
+            kf[j] = (d < D) ? (float)kp[d] : 0.0f;
+        }
+
+        float sc[NH];
+        #pragma unroll
+        for (int i = 0; i < NH; i++) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < NC; j++) s += qv[i][j] * kf[j];
+            sc[i] = s * ks;
+        }
+        /* NH 个 head 的波内归约：彼此独立，可以交错填满 shuffle 延迟。 */
+        for (int off = ws >> 1; off > 0; off >>= 1) {
+            #pragma unroll
+            for (int i = 0; i < NH; i++) sc[i] += ACE_ATT_SHFL_XOR(sc[i], off);
+        }
+
+        /* V 同样读一次、转换一次。 */
+        float vf[NC];
+        #pragma unroll
+        for (int j = 0; j < NC; j++) {
+            int d = lane + j * ws;
+            vf[j] = (d < D) ? (float)vp[d] : 0.0f;
+        }
+
+        #pragma unroll
+        for (int i = 0; i < NH; i++) {
+            float score = sc[i];
+            int up = (score > mx[i]);
+            float nm = up ? score : mx[i];
+            float alpha = up ? expf(mx[i] - nm) : 1.0f;
+            float p = up ? 1.0f : expf(score - nm);
+            den[i] = den[i] * alpha + p;
+            float pv = p * vs;
+            #pragma unroll
+            for (int j = 0; j < NC; j++) acc[i][j] = acc[i][j] * alpha + pv * vf[j];
+            mx[i] = nm;
+        }
+    }
+
+    /* 部分在线 softmax 状态：[split][m*H+h][D+2]，交由 combine 合并。 */
+    #pragma unroll
+    for (int i = 0; i < NH; i++) {
+        size_t sb = ((size_t)split * (size_t)(M * H) + (size_t)(m * H + (h0 + i))) *
+                    (size_t)(D + 2);
+        #pragma unroll
+        for (int j = 0; j < NC; j++) {
+            int d = lane + j * ws;
+            if (d < D) scratch[sb + d] = acc[i][j];
+        }
+        if (lane == 0) {
+            scratch[sb + D] = mx[i];
+            scratch[sb + D + 1] = den[i];
+        }
+    }
+}
+
+/* v1.31.0：多 head + LDS tile 预取版。
+ *
+ * 上面那个「直接读全局」的多 head 版实测更慢（MI50 prefill 32k：18.0 → 28.7 ms），
+ * 原因是逐 head 版把 32-token 的 K/V tile 先预取到 LDS 再算，全局延迟被重叠掉；
+ * 直接读全局时每个 token 都要等一次 ~500 周期。所以这里保留 tile 预取结构，
+ * 只把「一个 wave 一个 head」换成「一个 wave 管 NH 个 head」：
+ *   - 同一个 token 的 int8→float 转换与 LDS 读只做一次，NH 个 head 共用；
+ *   - blockDim = ws*NW（NW = gq/NH），tile 仍由整个 block 协作搬入。
+ * NW 必须是编译期常量，否则每线程要搬多少 int4（NR）算不出来。
+ * 数值与逐 head 版本一致（同一在线 softmax，只是归约顺序相同、分组不同）。 */
+template <typename T, int NC, int DCAP, int NH, int NW, int SEL>
+__device__ __forceinline__ void ace_attention_gqa_mh_tile_body(
+    int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+    const T* Q, const signed char* Kq, const signed char* Vq,
+    const float* Ksc, const float* Vsc, float* scratch, int nsplit,
+    const int* sel_cells = 0, const int* sel_n = 0, int sel_stride = 0) {
+    const int ws = ACE_ATT_WARP_SIZE();
+    const int lid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    const int wave = lid / ws;
+    const int lane = lid - wave * ws;
+
+    const int hk = (int)blockIdx.x;
+    const int split = (int)blockIdx.y;
+    const int m = (int)blockIdx.z;
+    if (m >= M) return;
+
+    const int gq = H / Hkv;
+    const int h0 = hk * gq + wave * NH;
+
+    int lo = 0, hi = N;
+    {
+        int cur = N - M + m;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) {
+            int wl = cur - winsz + 1;
+            if (wl > lo) lo = wl;
+        }
+        if (lo < 0) lo = 0;
+        if (hi < lo) hi = lo;
+    }
+    const int* rlist = 0;
+    if (SEL) {
+        int cn = (sel_n && sel_cells) ? sel_n[m] : -1;
+        if (cn >= 0) {
+            if (cn > 0) rlist = sel_cells + (size_t)m * (size_t)sel_stride;
+            lo = 0;
+            hi = cn;
+        }
+    }
+
+    int len = hi - lo;
+    int chunk = (len > 0) ? ((len + nsplit - 1) / nsplit) : 0;
+    int slo = lo + split * chunk;
+    int shi = slo + chunk;
+    if (slo > hi) slo = hi;
+    if (shi > hi) shi = hi;
+    if (shi < slo) shi = slo;
+
+    __shared__ __align__(16) signed char sh_k[ACE_GQA_TK * DCAP + ACE_GQA_PAD];
+    __shared__ __align__(16) signed char sh_v[ACE_GQA_TK * DCAP + ACE_GQA_PAD];
+    __shared__ float sh_ks[ACE_GQA_TK];
+    __shared__ float sh_vs[ACE_GQA_TK];
+
+    const int dv = D / 16;
+    const int nv = ACE_GQA_TK * dv;
+    constexpr int NR = (ACE_GQA_TK * DCAP / 16 + (ACE_ATT_WARP_N * NW) - 1) / (ACE_ATT_WARP_N * NW);
+
+    float qv[NH][NC];
+    #pragma unroll
+    for (int i = 0; i < NH; i++) {
+        int qb = (m * H + (h0 + i)) * D;
+        #pragma unroll
+        for (int j = 0; j < NC; j++) {
+            int d = lane + j * ws;
+            qv[i][j] = (d < D) ? ace_to_f32(Q[qb + d]) : 0.0f;
+        }
+    }
+
+    float mx[NH], den[NH], acc[NH][NC];
+    #pragma unroll
+    for (int i = 0; i < NH; i++) {
+        mx[i] = -3.402823466e+38f;
+        den[i] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < NC; j++) acc[i][j] = 0.0f;
+    }
+
+    int ntiles = (shi > slo) ? ((shi - slo + ACE_GQA_TK - 1) / ACE_GQA_TK) : 0;
+    int4 kreg[NR], vreg[NR];
+    float ksreg = 0.0f, vsreg = 0.0f;
+    if (ntiles > 0) {
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            kreg[r].x = 0; kreg[r].y = 0; kreg[r].z = 0; kreg[r].w = 0;
+            vreg[r] = kreg[r];
+        }
+        ace_gqa_fetch_tile<NR, ACE_GQA_TK, SEL>(kreg, vreg, &ksreg, &vsreg, nv, nthreads,
+                                               lid, dv, Kq, Vq, Ksc, Vsc, slo, shi,
+                                               hk, D, Hkv, rlist);
+    }
+
+    for (int ti = 0; ti < ntiles; ti++) {
+        int kt0 = slo + ti * ACE_GQA_TK;
+        int ntok = shi - kt0;
+        if (ntok > ACE_GQA_TK) ntok = ACE_GQA_TK;
+
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            int i = lid + r * nthreads;
+            if (i < nv) ((int4*)sh_k)[i] = kreg[r];
+            if (i < nv) ((int4*)sh_v)[i] = vreg[r];
+        }
+        if (lid < ACE_GQA_TK && lid < ntok) {
+            sh_ks[lid] = ksreg;
+            sh_vs[lid] = vsreg;
+        }
+        __syncthreads();
+
+        if (ti + 1 < ntiles) {
+            ace_gqa_fetch_tile<NR, ACE_GQA_TK, SEL>(kreg, vreg, &ksreg, &vsreg, nv, nthreads,
+                                                   lid, dv, Kq, Vq, Ksc, Vsc,
+                                                   kt0 + ACE_GQA_TK, shi, hk, D, Hkv,
+                                                   rlist);
+        }
+
+        for (int tt = 0; tt < ntok; tt++) {
+            float kf[NC], vf[NC];
+            #pragma unroll
+            for (int j = 0; j < NC; j++) {
+                int d = lane + j * ws;
+                kf[j] = (d < D) ? (float)sh_k[tt * D + d] : 0.0f;
+                vf[j] = (d < D) ? (float)sh_v[tt * D + d] : 0.0f;
+            }
+            float ks = sh_ks[tt] * scale;
+            float vs = sh_vs[tt];
+            float sc[NH];
+            #pragma unroll
+            for (int i = 0; i < NH; i++) {
+                float s = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < NC; j++) s += qv[i][j] * kf[j];
+                sc[i] = s * ks;
+            }
+            for (int off = ws >> 1; off > 0; off >>= 1) {
+                #pragma unroll
+                for (int i = 0; i < NH; i++) sc[i] += ACE_ATT_SHFL_XOR(sc[i], off);
+            }
+            #pragma unroll
+            for (int i = 0; i < NH; i++) {
+                float score = sc[i];
+                int up = (score > mx[i]);
+                float nm = up ? score : mx[i];
+                float alpha = up ? expf(mx[i] - nm) : 1.0f;
+                float p = up ? 1.0f : expf(score - nm);
+                den[i] = den[i] * alpha + p;
+                float pv = p * vs;
+                #pragma unroll
+                for (int j = 0; j < NC; j++) acc[i][j] = acc[i][j] * alpha + pv * vf[j];
+                mx[i] = nm;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < NH; i++) {
+        size_t sb = ((size_t)split * (size_t)(M * H) + (size_t)(m * H + (h0 + i))) *
+                    (size_t)(D + 2);
+        #pragma unroll
+        for (int j = 0; j < NC; j++) {
+            int d = lane + j * ws;
+            if (d < D) scratch[sb + d] = acc[i][j];
+        }
+        if (lane == 0) {
+            scratch[sb + D] = mx[i];
+            scratch[sb + D + 1] = den[i];
+        }
     }
 }
 
