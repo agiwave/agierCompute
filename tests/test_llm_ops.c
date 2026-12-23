@@ -923,6 +923,256 @@ static int run_moe_decode_ffn(ace_device_t dev, void* user_data) {
     return ACE_TEST_PASS;
 }
 
+/* ---------------------------------------------------------------------------
+ * v1.40.0：K-quant（Q4_K/Q5_K/Q6_K）专家 decode（ace_llm_moe_gu_kq/_down_kq）
+ *
+ * 参考实现是独立的：按 GGUF 块布局逐元素反量化（Q4_K/Q5_K 与 GGUF 完全一致，
+ * Q6_K 用 ace 的块首缩放布局，见 src/ace_gemv_dsl.h 的 _acegWeightQ6K），
+ * 不调用任何库内解码器，因此能守住「块头、6 位缩放、半字节分组」这些错一处
+ * 就整体偏移的接线问题。形状用 Qwen4 的真实值 H=2048、I=512。
+ * ------------------------------------------------------------------------- */
+
+static float host_f16_bits(unsigned int u) {
+    /* 测试里写入的 d/dmin 都是正规数，直接按 IEEE 半精度展开即可 */
+    int e = (int)((u >> 10) & 31u);
+    int m = (int)(u & 1023u);
+    float v = (float)m / 1024.0f;
+    if (e == 0) return ((u >> 15) & 1u) ? -v * (1.0f / 16384.0f) : v * (1.0f / 16384.0f);
+    v = (1.0f + v) * ldexpf(1.0f, e - 15);
+    return ((u >> 15) & 1u) ? -v : v;
+}
+
+/* 单个 256 元素的 K-quant 超块里第 kk (0..255) 个元素的权重 */
+static float host_kq_elem(int fmt, const unsigned char* b, int kk) {
+    const int j = kk >> 5;            /* 32 元素子块号 0..7 */
+    const int l = kk & 31;
+    if (fmt == ACE_DTYPE_Q4_K || fmt == ACE_DTYPE_Q5_K) {
+        const float d = host_f16_bits((unsigned)b[0] | ((unsigned)b[1] << 8));
+        const float dmin = host_f16_bits((unsigned)b[2] | ((unsigned)b[3] << 8));
+        const unsigned char* sc = b + 4;
+        int scv, mnv;
+        if (j < 4) {
+            scv = sc[j] & 63;
+            mnv = sc[j + 4] & 63;
+        } else {
+            scv = (sc[j + 4] & 15) | ((sc[j - 4] >> 6) << 4);
+            mnv = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+        }
+        const int g = kk >> 6;        /* 64 元素分组 0..3 */
+        int qv;
+        if (fmt == ACE_DTYPE_Q4_K) {
+            const unsigned char qb = b[16 + 32 * g + l];
+            qv = (j & 1) ? (qb >> 4) : (qb & 15);
+        } else {
+            const int lo = (j & 1) ? (b[48 + 32 * g + l] >> 4) : (b[48 + 32 * g + l] & 15);
+            const int bit = (b[16 + l] >> (2 * g + (j & 1))) & 1;
+            qv = lo | (bit << 4);
+        }
+        return d * (float)scv * (float)qv - dmin * (float)mnv;
+    }
+    /* Q6_K：d 在块首，ql@2、qh@130、scales@194 */
+    const float d = host_f16_bits((unsigned)b[0] | ((unsigned)b[1] << 8));
+    const int n = kk >> 7;
+    const int seg = (kk >> 5) & 3;
+    const int ql = b[2 + n * 64 + (seg & 1) * 32 + l];
+    const int lo = (seg >> 1) ? (ql >> 4) : (ql & 15);
+    const int hi = (b[130 + n * 32 + l] >> (seg * 2)) & 3;
+    const int qv = lo | (hi << 4);
+    const int sc = (int)(signed char)b[194 + n * 8 + seg * 2 + (l >> 4)];
+    return d * (float)sc * (float)(qv - 32);
+}
+
+static float host_kq_row(const unsigned char* row, int k, int fmt) {
+    const int blk = (fmt == ACE_DTYPE_Q4_K) ? 144 : (fmt == ACE_DTYPE_Q5_K) ? 176 : 210;
+    return host_kq_elem(fmt, row + (size_t)(k >> 8) * (size_t)blk, k & 255);
+}
+
+static int moe_decode_kq_one(ace_device_t dev, const dt_cfg_t* dt, int H, int I, int fmt) {
+    const size_t es = dt->elem_size;
+    const int E = 4, Ktop = 8;
+    const int blk = (fmt == ACE_DTYPE_Q4_K) ? 144 : (fmt == ACE_DTYPE_Q5_K) ? 176 : 210;
+    const size_t grb = (size_t)(H / 256) * (size_t)blk;   /* gate/up 一行的字节数 */
+    const size_t drb = (size_t)(I / 256) * (size_t)blk;   /* down 一行的字节数 */
+    int rc = ACE_TEST_PASS;
+    unsigned char* hx = (unsigned char*)malloc((size_t)H * es);
+    int* hidx = (int*)malloc((size_t)Ktop * sizeof(int));
+    float* hwt = (float*)malloc((size_t)Ktop * sizeof(float));
+    unsigned char* hgw = (unsigned char*)malloc((size_t)E * (size_t)I * grb);
+    unsigned char* huw = (unsigned char*)malloc((size_t)E * (size_t)I * grb);
+    unsigned char* hdw = (unsigned char*)malloc((size_t)E * (size_t)H * drb);
+    unsigned char* hact = (unsigned char*)malloc((size_t)Ktop * (size_t)I * es);
+    unsigned char* hout = (unsigned char*)malloc((size_t)H * es);
+    float* xrow = (float*)malloc((size_t)H * sizeof(float));
+    float* aref = (float*)malloc((size_t)Ktop * (size_t)I * sizeof(float));
+    float* dref = (float*)malloc((size_t)H * sizeof(float));
+    ace_buffer_t bx = NULL, bidx = NULL, bwt = NULL, bact = NULL, bout = NULL;
+    ace_buffer_t bgw = NULL, buw = NULL, bdw = NULL;
+    if (!hx || !hidx || !hwt || !hgw || !huw || !hdw || !hact || !hout || !xrow ||
+        !aref || !dref) {
+        printf("  kq fmt=%d: malloc failed\n", fmt);
+        rc = ACE_TEST_FAIL;
+        goto done;
+    }
+    for (int i = 0; i < H; i++) host_write(hx, (size_t)i, dt, rng_uniform(-1.0f, 1.0f));
+    for (int s = 0; s < Ktop; s++) {
+        hidx[s] = (s == 5) ? -1 : (s * 3 + 1) % E;
+        hwt[s] = 0.05f + 0.1f * (float)s;
+    }
+    {
+        unsigned char* ws[3] = {hgw, huw, hdw};
+        const size_t rows[3] = {(size_t)E * (size_t)I, (size_t)E * (size_t)I, (size_t)E * (size_t)H};
+        const size_t rb[3] = {grb, grb, drb};
+        for (int t = 0; t < 3; t++) {
+            const size_t nblk = rows[t] * (rb[t] / (size_t)blk);
+            unsigned char* p = ws[t];
+            for (size_t q = 0; q < nblk; q++, p += blk) {
+                for (int i = 0; i < blk; i++) p[i] = (unsigned char)(rng_next() & 0xFFu);
+                /* d = 2^-13、dmin = 2^-14（fp16 正规数；随机字节会让 d/dmin 变成
+                 * inf/nan，随机缩放又要把 act/out 压在 fp16 的表示范围内） */
+                p[0] = 0x00; p[1] = 0x0A;
+                if (fmt != ACE_DTYPE_Q6_K) { p[2] = 0x00; p[3] = 0x08; }
+            }
+        }
+    }
+
+    /* 主机参考 */
+    for (int i = 0; i < H; i++) xrow[i] = host_read(hx, (size_t)i, dt);
+    for (int s = 0; s < Ktop; s++) {
+        const int e = hidx[s];
+        if (e < 0) {
+            for (int i = 0; i < I; i++) aref[(size_t)s * I + i] = 0.0f;
+            continue;
+        }
+        const unsigned char* grow = hgw + (size_t)e * (size_t)I * grb;
+        const unsigned char* urow = huw + (size_t)e * (size_t)I * grb;
+        for (int r = 0; r < I; r++) {
+            const unsigned char* gr = grow + (size_t)r * grb;
+            const unsigned char* ur = urow + (size_t)r * grb;
+            float sg = 0.0f, su = 0.0f;
+            for (int k = 0; k < H; k++) {
+                const float xv = xrow[k];
+                sg += xv * host_kq_row(gr, k, fmt);
+                su += xv * host_kq_row(ur, k, fmt);
+            }
+            aref[(size_t)s * I + r] = (sg / (1.0f + expf(-sg))) * su;
+        }
+    }
+    for (int h = 0; h < H; h++) {
+        float acc = 0.0f;
+        for (int s = 0; s < Ktop; s++) {
+            const int e = hidx[s];
+            if (e < 0) continue;
+            const unsigned char* drow = hdw + ((size_t)e * (size_t)H + (size_t)h) * drb;
+            float d = 0.0f;
+            for (int k = 0; k < I; k++)
+                d += aref[(size_t)s * I + k] * host_kq_row(drow, k, fmt);
+            acc += hwt[s] * d;
+        }
+        dref[h] = acc;
+    }
+
+    if (ace_buffer_alloc(dev, (size_t)H * es, &bx) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)Ktop * sizeof(int), &bidx) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)Ktop * sizeof(float), &bwt) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)Ktop * (size_t)I * es, &bact) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)H * es, &bout) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * (size_t)I * grb, &bgw) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * (size_t)I * grb, &buw) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * (size_t)H * drb, &bdw) != ACE_OK) {
+        printf("  kq fmt=%d: buffer alloc failed\n", fmt);
+        rc = ACE_TEST_FAIL;
+        goto done;
+    }
+    ace_buffer_write(bx, hx, (size_t)H * es);
+    {
+        /* act 先清零：idx = -1 的 slot 两段都会跳过，不清零的话比到的是残留值 */
+        const size_t nz = (size_t)Ktop * (size_t)I * es;
+        unsigned char* z = (unsigned char*)calloc(1, nz);
+        if (z) { ace_buffer_write(bact, z, nz); free(z); }
+    }
+    ace_buffer_write(bidx, hidx, (size_t)Ktop * sizeof(int));
+    ace_buffer_write(bwt, hwt, (size_t)Ktop * sizeof(float));
+    ace_buffer_write(bgw, hgw, (size_t)E * (size_t)I * grb);
+    ace_buffer_write(buw, huw, (size_t)E * (size_t)I * grb);
+    ace_buffer_write(bdw, hdw, (size_t)E * (size_t)H * drb);
+
+    {
+        ace_error_t grc = ace_llm_moe_gu_kq(dev, dt->dtype, (ace_dtype_t)fmt, Ktop, H, I,
+                                            bx, bidx, bgw, buw, bact);
+        if (grc == ACE_ERROR_NOT_SUPPORTED || grc == ACE_ERROR_BACKEND) {
+            rc = ACE_TEST_SKIP;   /* 只有 CPU/HIP/CUDA 实现了这条路径 */
+            goto done;
+        }
+        if (grc != ACE_OK) {
+            printf("  gu_kq failed: %d\n", (int)grc);
+            rc = ACE_TEST_FAIL;
+            goto done;
+        }
+        ace_error_t drc = ace_llm_moe_down_kq(dev, dt->dtype, (ace_dtype_t)fmt, Ktop, H, I,
+                                              bact, bidx, bwt, bdw, bout);
+        if (drc != ACE_OK) {
+            printf("  down_kq failed: %d\n", (int)drc);
+            rc = ACE_TEST_FAIL;
+            goto done;
+        }
+    }
+    {
+        unsigned char* raw = (unsigned char*)malloc((size_t)H * es);
+        float smax_a = 0.0f, smax_o = 0.0f, emax_a = 0.0f, emax_o = 0.0f;
+        for (int s = 0; s < Ktop; s++) {
+            ace_buffer_t sl = NULL;
+            if (ace_buffer_slice(bact, (size_t)s * (size_t)I * es, (size_t)I * es, &sl) != ACE_OK)
+                continue;
+            ace_buffer_read(sl, raw, (size_t)I * es);
+            for (int i = 0; i < I; i++) {
+                const float got = host_read(raw, (size_t)i, dt);
+                const float ref = aref[(size_t)s * I + i];
+                const float ea = fabsf(got - ref);
+                if (fabsf(ref) > smax_a) smax_a = fabsf(ref);
+                if (ea > emax_a) emax_a = ea;
+            }
+        }
+        ace_buffer_read(bout, raw, (size_t)H * es);
+        for (int h = 0; h < H; h++) {
+            const float got = host_read(raw, (size_t)h, dt);
+            const float ref = dref[h];
+            const float eo = fabsf(got - ref);
+            if (fabsf(ref) > smax_o) smax_o = fabsf(ref);
+            if (eo > emax_o) emax_o = eo;
+        }
+        free(raw);
+        const float ra = (smax_a > 0.0f) ? emax_a / smax_a : emax_a;
+        const float ro = (smax_o > 0.0f) ? emax_o / smax_o : emax_o;
+        /* act / out 都按激活 dtype 存放：F16 的表示精度约 5e-4、BF16 约 4e-3，
+         * F32 只受求和顺序影响（实测 1e-7 量级）。 */
+        const float lim = (dt->dtype == ACE_DTYPE_FLOAT32) ? 2e-4f
+                        : (dt->dtype == ACE_DTYPE_FLOAT16) ? 4e-3f : 3e-2f;
+        if (ra > lim || ro > lim) {
+            printf("  fmt=%d dtype=%s: rel err act %.3e / out %.3e (limit %.1e)\n",
+                   fmt, dt->name, (double)ra, (double)ro, (double)lim);
+            rc = ACE_TEST_FAIL;
+        }
+    }
+
+done:
+    ace_buffer_free(bx); ace_buffer_free(bidx); ace_buffer_free(bwt);
+    ace_buffer_free(bact); ace_buffer_free(bout);
+    ace_buffer_free(bgw); ace_buffer_free(buw); ace_buffer_free(bdw);
+    free(hx); free(hidx); free(hwt); free(hgw); free(huw); free(hdw);
+    free(hact); free(hout); free(xrow); free(aref); free(dref);
+    return rc;
+}
+
+static int run_moe_decode_kq(ace_device_t dev, void* user_data) {
+    const dt_cfg_t* dt = &g_dts[(int)(intptr_t)user_data];
+    const int fmts[3] = {ACE_DTYPE_Q4_K, ACE_DTYPE_Q5_K, ACE_DTYPE_Q6_K};
+    for (int i = 0; i < 3; i++) {
+        const int rc = moe_decode_kq_one(dev, dt, 2048, 512, fmts[i]);
+        if (rc != ACE_TEST_PASS) return rc;
+    }
+    return ACE_TEST_PASS;
+}
+
 int main(void) {
     ace_test_case_t cases[24];
     static char names[24][80];
@@ -953,6 +1203,13 @@ int main(void) {
         snprintf(names[n], sizeof(names[n]), "moe decode ffn i8 down %s", g_dts[i].name);
         cases[n].name = names[n];
         cases[n].run = run_moe_decode_ffn_i8;
+        cases[n].user_data = (void*)(intptr_t)i;
+        n++;
+    }
+    for (int i = 0; i < 3; i++) {
+        snprintf(names[n], sizeof(names[n]), "moe decode kquant %s", g_dts[i].name);
+        cases[n].name = names[n];
+        cases[n].run = run_moe_decode_kq;
         cases[n].user_data = (void*)(intptr_t)i;
         n++;
     }

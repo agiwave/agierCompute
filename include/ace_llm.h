@@ -657,6 +657,76 @@ static inline ace_error_t ace_llm_ffn_dense_i8(ace_device_t dev, ace_dtype_t dty
                              (size_t)H, dargs, sizes, 9);
 }
 
+/* ============================================================================
+ * v1.40.0：K-quant（Q4_K/Q5_K/Q6_K）专家 FFN 的 T=1 快路径（decode）
+ *
+ * 与上面的 Q8_PACKED 版（ace_llm_moe_decode_i8）语义完全一致，只是权重换成
+ * GGUF 原始 K-quant 块：真实 Qwen4-35B-A3B 的 UD-Q4_K_M 里专家就是 Q4_K /
+ * Q5_K / Q6_K（每元素 0.56~0.82 字节，Q8_PACKED 是 1.156 字节），decode 纯
+ * 权重带宽题，这一条路径的字节数直接决定 tok/s。
+ *
+ * 权重布局：gate_w/up_w 是 [E, I, (H/256)*块字节]，down_w 是
+ * [E, H, (I/256)*块字节]，块字节 = 144/176/210（Q4_K/Q5_K/Q6_K）；没有缩放数组。
+ * 形状要求：fmt 为 Q4_K/Q5_K/Q6_K 之一，H 与 I 都是 256 的倍数，
+ * I/32 不超过设备的 wave（gfx906 wave64 时 I <= 2048）。
+ * 目前 CPU/HIP/CUDA 后端提供实现，其余后端返回 ACE_ERROR_NOT_SUPPORTED。
+ * ============================================================================ */
+#define _ace_get_ace_llm_moe_gu_kq() ace_builtin_kernel("ace_llm_moe_gu_kq")
+#define _ace_get_ace_llm_moe_down_kq() ace_builtin_kernel("ace_llm_moe_down_kq")
+
+static inline int ace_llm_is_kquant(ace_dtype_t fmt) {
+    return fmt == ACE_DTYPE_Q4_K || fmt == ACE_DTYPE_Q5_K || fmt == ACE_DTYPE_Q6_K;
+}
+
+/* gate/up + SwiGLU：act[s*I + r] = silu(gate) * up */
+static inline ace_error_t ace_llm_moe_gu_kq(ace_device_t dev, ace_dtype_t dtype,
+                                            ace_dtype_t fmt, int K_top, int H, int I,
+                                            ace_buffer_t x, ace_buffer_t idx,
+                                            ace_buffer_t gate_w, ace_buffer_t up_w,
+                                            ace_buffer_t act) {
+    if (!dev || !ace_llm_is_kquant(fmt) || K_top <= 0 || H <= 0 || I <= 0)
+        return ACE_ERROR_INVALID;
+    if ((H & 255) != 0 || (I & 255) != 0) return ACE_ERROR_INVALID;
+    int af = (int)fmt, ak = K_top, ah = H, ai = I;
+    void* args[] = {&af, &ak, &ah, &ai, x, idx, gate_w, up_w, act};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_ace_llm_moe_gu_kq(), dtype,
+                             (size_t)K_top * (size_t)I, args, sizes, 9);
+}
+
+/* down + combine：out[h] = sum_s wt[s] * dot(down 行(e=idx[s], h), act[s]) */
+static inline ace_error_t ace_llm_moe_down_kq(ace_device_t dev, ace_dtype_t dtype,
+                                              ace_dtype_t fmt, int K_top, int H, int I,
+                                              ace_buffer_t act, ace_buffer_t idx,
+                                              ace_buffer_t wt, ace_buffer_t down_w,
+                                              ace_buffer_t out) {
+    if (!dev || !ace_llm_is_kquant(fmt) || K_top <= 0 || H <= 0 || I <= 0)
+        return ACE_ERROR_INVALID;
+    if ((H & 255) != 0 || (I & 255) != 0) return ACE_ERROR_INVALID;
+    int af = (int)fmt, ak = K_top, ah = H, ai = I;
+    void* args[] = {&af, &ak, &ah, &ai, act, idx, wt, down_w, out};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_ace_llm_moe_down_kq(), dtype,
+                             (size_t)H, args, sizes, 9);
+}
+
+/* 一条链：topk_softmax -> gu(+SwiGLU) -> down(+combine)，三次启动。 */
+static inline ace_error_t ace_llm_moe_ffn_kq(ace_device_t dev, ace_dtype_t dtype,
+                                             ace_dtype_t fmt, int E, int K_top,
+                                             int H, int I,
+                                             ace_buffer_t x, ace_buffer_t logits,
+                                             ace_buffer_t idx, ace_buffer_t wt,
+                                             ace_buffer_t act,
+                                             ace_buffer_t gate_w, ace_buffer_t up_w,
+                                             ace_buffer_t down_w, ace_buffer_t out) {
+    if (!dev || E <= 0 || K_top <= 0 || K_top > E) return ACE_ERROR_INVALID;
+    ace_error_t rc = ace_builtin_topk_softmax(dev, 1, E, K_top, 1, logits, idx, wt);
+    if (rc != ACE_OK) return rc;
+    rc = ace_llm_moe_gu_kq(dev, dtype, fmt, K_top, H, I, x, idx, gate_w, up_w, act);
+    if (rc != ACE_OK) return rc;
+    return ace_llm_moe_down_kq(dev, dtype, fmt, K_top, H, I, act, idx, wt, down_w, out);
+}
+
 #endif /* __cplusplus */
 
 #endif /* ACE_LLM_H */

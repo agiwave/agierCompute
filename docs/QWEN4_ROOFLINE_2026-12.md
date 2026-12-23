@@ -784,8 +784,73 @@ DRAM 连续段切给 block），不是开关级调参；留作单独评估。
   超时（同样预存在）。未测：CUDA/OpenCL/Vulkan 的融合入口（这三个后端走
   两步等价实现，语义同原有路径）。
 
-## 6. 局限说明
+### 5c. 2026-12-23：与 Strata 的同机同工况基线 + 原生 K-quant 专家 decode（v1.40.0）
 
+同一天、同一台机器（MI50 32GB gfx906、Ultra 7 265K、45 GiB 内存）上两边各测一遍。
+Strata 用它的仓库脚本（`tools/start-chat.sh` + `tuning/best.json`，纯 gfx906、
+`--kv int8 --expert-cache auto`、MTP 草稿），测法用它的 `bench/decode_ab.py` 与
+`bench/prefill_ab.py`（9 次 decode 取中位、prefill 每个长度 3 次取中位）。
+
+| 工况 | 结果 |
+|---|---|
+| Strata decode（MTP 投机，接受率 33%，1.01 token/窗口） | **71.6 tok/s**（61.7~75.0），14.34 ms/窗口 |
+| Strata prefill（1K / 4K / 16K） | **1132 / 1458 / 1513 tok/s** |
+| ace decode，专家 Q8_PACKED（3.75 GB/token） | **105.2 tok/s**（9.51 ms/token） |
+| ace decode，专家 Q4_K 原生（2.96 GB/token） | **101.3 tok/s**（9.88 ms/token） |
+
+Strata 这个 71.6 是**今天**的读数，比它文档里的 115.9 tok/s 低不少（那组是
+Qwen3.8 + DFlash2 的窗口；本机只有 MTP，接受率 33%，tokens/window 1.01）。
+所以门槛按同日读数算：**decode 上 ace 已不低于 Strata（101~105 对 71.6）**；
+prefill 在 ace 侧还没有端到端口径的数字（见下面的开口项）。
+
+**v1.40.0 的原生 K-quant 专家 decode**（`ace_llm_moe_gu_kq` / `ace_llm_moe_down_kq`，
+权重是 GGUF 原始块，解码器复用 `AceQ4K/Q5K/Q6KFastDec`；真实 UD-Q4_K_M 的
+121 个专家张量里 Q4_K 48 / Q5_K 49 / Q6_K 8 / IQ4_XS 16）：
+
+- 正确性：`test_llm_ops` 新增「moe decode kquant」，用**独立的主机反量化参考**
+  （Q4_K/Q5_K 按 GGUF 布局逐元素、Q6_K 按本仓的块首缩放布局）对拍 H=2048、I=512、
+  F32/F16/BF16 × 三种格式，HIP 全过（F32 相对误差 ~1e-7、F16/BF16 只受存放精度限制）。
+- 几何调优（rocprofv3 逐内核读数；48 层，每次前向 96 个 gu + 96 个 down 调用）：
+
+  | 版本 | gu | down | 说明 |
+  |---|---|---|---|
+  | 首版（1 行/wavefront） | 36.30 us | 31.33 us | 48/64 VGPR，gu 480 块、down 128 块 |
+  | gu 4 行 / down 8 行共享激活 | 64.62 us | 58.21 us | **更慢**：136/140 VGPR，占用掉到 1/3，块数掉到 64/16 |
+  | down 激活搬 LDS + 4 行 | 36.61 us | 34.34 us | LDS 8 KB，块数仍只有 32 |
+  | **down 激活搬 LDS + 2 行（保留）** | 36.61 us | **26.53 us** | down 比首版快 15% |
+  | Q8_PACKED 参照（dn16/down） | 38.54 us | 21.04 us | 每 token 1.53 GB 专家权重 |
+
+  端到端（同一台机器、同日、`QWEN4_EXP_FMT` 切换）：
+
+  | 专家权重 | ms/token | tok/s | 每 token 权重 |
+  |---|---|---|---|
+  | Q8_PACKED | 9.365 | **106.78** | 3.75 GB |
+  | Q4_K 原生 | 9.473 | **105.56** | 2.96 GB |
+  | Q5_K 原生 | 9.772 | 102.34 | 3.13 GB |
+  | Q6_K 原生 | 10.290 | 97.18 | 3.31 GB |
+
+  也就是说：字节数降了 21%，耗时只差 1.2%——**带宽收益没有兑现**（Q8 是 400 GB/s，
+  Q4_K 是 312 GB/s）。两条否证记录：①「多行共享激活」在这个 GPU 上被寄存器占用反噬
+  （RQ=4/8 时 VGPR 136/140，wavefront 占用从 ~20 波掉到 7 波，块数也塌了）；
+  ②「激活搬 LDS」只对 down 有 15% 收益，gu 没有动（gu 的激活是 4 KB、权重 2.3 KB，
+  比 down 的 1 : 3.5 好得多）。
+- 根因（读数明确）：Q4_K 的 32 元素/lane 布局下，**每 16 B 量化字要配一次 16 B 的块头
+  读取**，且 low/high 半字节分组的两个 lane 读同一段字节（wave 级广播浪费一半通道），
+  于是同样的 L1 请求数只搬了一半的字节；Q8_PACKED 每 16 元素一次 uint4 + 一个 float
+  缩放，命中率天然好。这与 `§3.6c` 里 K 量化 GEMV 只有 168 GB/s 是同一件事。
+- 下一步（按预期收益）：把 Q4_K 在**加载时 repack 成「Q4_PACKED」**——半字节按 16
+  元素一组预先排好、每 32 元素一个 fp16 缩放，于是热循环可以复用现成的 Q8 路径
+  （uint4/uint2 加载 + int8 点积），不再有块头读取与广播浪费；磁盘上仍是 GGUF 原始
+  权重，字节数不变。IQ4_XS 解码器与 Q6_K repack 同批做。
+- 未实现的后端：CPU / OpenCL / Vulkan 目前没有这条路径（返回 NOT_SUPPORTED），
+  CUDA 只差入口与注册；Q6_K 的块布局是本仓的「缩放前置」变体，直接喂 GGUF 原始
+  Q6_K 张量前需要 repack，IQ4_XS 还没有解码器（16/121 个专家张量）。
+
+**开口项**：ace 侧还没有端到端的 prefill 基准（`bench_qwen4_decode` 只跑 1 token
+前向）。要给出与 1132/1458/1513 tok/s 可比的口径，需要一个把 M 行激活走
+`builtin_gemm`/`moe_gemm` 的 prefill 版本。
+
+## 6. 局限说明
 - §1~§3 的单核数字来自 `bench_strata`/`bench_moe_gemm`；**端到端已有实测**
   （v1.18.0 起 `tests/bench_qwen4_decode.c`：48 层 + LM head + 采样按真实数据流
   串起来，v1.24.0 为 9.50~9.59 ms/token = 104.3~105.3 tok/s、有效权重带宽

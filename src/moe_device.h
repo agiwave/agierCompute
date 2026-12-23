@@ -2229,4 +2229,177 @@ __device__ __forceinline__ void ace_moe_dec_down16_i8_body(
 }
 
 
+/* ============================================================================
+ * v1.40.0：K-quant（Q4_K/Q5_K/Q6_K）专家 decode（gu / down）
+ *
+ * 为什么需要：真实 Qwen4-35B-A3B 的 UD-Q4_K_M 权重里，专家张量是 GGUF 原始
+ * K-quant 块（每个 256 元素 144/176/210 字节），每元素 0.56~0.82 字节；而此前
+ * 专家 FFN 只有 Q8_PACKED 一条路（每元素 1.156 字节 + 每 32 元素一个 float
+ * 缩放），token 的专家权重流量是真实权重的 2 倍。decode 是纯权重带宽题，
+ * 这一项的差距直接等于端到端差距。
+ *
+ * 解码器复用 gemv_quant_device.h 的 AceQ4KFastDec / AceQ5KFastDec /
+ * AceQ6KFastDec：每 lane 一次处理 32 个元素（正好是一个 K-quant 子块），
+ * 块内布局（子块号、量化字偏移、半字节/位位置、6 位缩放位置）在 init 里按
+ * lane 算一次，热循环里只做点积 + 一次 W = A*q + C 的线性化。
+ *
+ * 几何：
+ *   gu  ：一个 wavefront 一次处理同一 (slot, r) 的 gate 行与 up 行，两行共享
+ *         同一份 32 元素激活（Σx 每轮只算一次）；要求 H % 256 == 0。
+ *   down：一个行用 I/32 个 lane（I=512 → 16 lane），于是一个 wavefront 同时
+ *         推进 ws / (I/32) 行；要求 I % 256 == 0 且 I/32 <= ws。
+ * 两者的行字节数 = (K/256)*BLK_BYTES，块首 16 字节是 d/dmin 与 6 位缩放，
+ * 同一子块的 8 个 lane 读同一份（L1 广播）。
+ * ============================================================================ */
+
+/* 每个 wavefront 一次推进多少行（激活只读一次）。K 量化权重每元素 0.56~0.82
+ * 字节，一份激活要摊到足够多的行上，否则激活读取的请求数会盖过权重。 */
+#ifndef ACE_MOE_KQ_GU_RQ
+#define ACE_MOE_KQ_GU_RQ 1
+#endif
+#ifndef ACE_MOE_KQ_DOWN_RQ
+#define ACE_MOE_KQ_DOWN_RQ 2
+#endif
+
+/* 32 个元素：4 次 8 元素对齐加载（F16/BF16 一次 uint4）。 */
+template <typename T, typename Dec>
+__device__ __forceinline__ float ace_moe_load32(const T* p, int k0, float* xv) {
+    AceXLoader<T>::load_aligned(p, k0, xv);
+    AceXLoader<T>::load_aligned(p, k0 + 8, xv + 8);
+    AceXLoader<T>::load_aligned(p, k0 + 16, xv + 16);
+    AceXLoader<T>::load_aligned(p, k0 + 24, xv + 24);
+    float sx = 0.0f;
+#pragma unroll
+    for (int i = 0; i < Dec::ELEMS; i++) sx += xv[i];
+    return sx;
+}
+
+template <typename T, typename Dec, int RQ>
+__device__ __forceinline__ void ace_moe_dec_gu_kq_body(
+    int Ktop, int H, int I, const T* x, const int* idx,
+    const unsigned char* gate_w, const unsigned char* up_w, T* act) {
+    const int ws = (int)warpSize;
+    const int lane = (int)threadIdx.x % ws;
+    const int wid = (int)threadIdx.x / ws;
+    const int nw = (int)blockDim.x / ws;
+    const int per = I / RQ;                      /* 一次迭代算 RQ 行 */
+    const int total = Ktop * per;
+    const int gstride = (int)gridDim.x * nw;
+    const int rowb = (H >> 8) * Dec::BLK_BYTES;
+    const int kstep = ws * Dec::ELEMS;
+
+    Dec dec;
+    dec.init(lane);
+
+    for (int it = (int)blockIdx.x * nw + wid; it < total; it += gstride) {
+        const int slot = it / per;
+        const int r = (it - slot * per) * RQ;
+        const int e = idx ? idx[slot] : 0;
+        if (e < 0) continue;
+        const size_t wrow = (size_t)e * I + r;
+        const unsigned char* g0 = gate_w + wrow * (size_t)rowb;
+        const unsigned char* u0 = up_w + wrow * (size_t)rowb;
+
+        float sg[RQ];
+        float su[RQ];
+#pragma unroll
+        for (int i = 0; i < RQ; i++) { sg[i] = 0.0f; su[i] = 0.0f; }
+
+        for (int k0 = lane * Dec::ELEMS; k0 < H; k0 += kstep) {
+            float xv[Dec::ELEMS];
+            const float sx = ace_moe_load32<T, Dec>(x, k0, xv);
+            const size_t boff = (size_t)(k0 >> 8) * Dec::BLK_BYTES;
+#pragma unroll
+            for (int i = 0; i < RQ; i++) {
+                const size_t roff = (size_t)i * (size_t)rowb + boff;
+                sg[i] += dec.row(g0 + roff, xv, sx);
+                su[i] += dec.row(u0 + roff, xv, sx);
+            }
+        }
+        for (int off = ws >> 1; off > 0; off >>= 1) {
+#pragma unroll
+            for (int i = 0; i < RQ; i++) {
+                sg[i] += ACE_SHDN(sg[i], off);
+                su[i] += ACE_SHDN(su[i], off);
+            }
+        }
+        if (lane == 0) {
+            const int base = slot * I + r;
+#pragma unroll
+            for (int i = 0; i < RQ; i++)
+                ace_store_f32(&act[base + i], sg[i] / (1.0f + expf(-sg[i])) * su[i]);
+        }
+    }
+}
+
+template <typename T, typename Dec, int RQ>
+__device__ __forceinline__ void ace_moe_dec_down_kq_body(
+    int Ktop, int H, int I, const T* act, const int* idx, const float* wt,
+    const unsigned char* down_w, T* out) {
+    /* 激活先按块搬进 LDS（Ktop × I × sizeof(T)，Qwen4 是 8 KB）：K 量化权重
+     * 每元素只有半个字节，若每个行都从全局重新读一遍激活，激活的请求数会盖过
+     * 权重本身（I=512 时每行 1 KB 激活、只有 288 B 权重）。搬一次、所有行共用。 */
+    extern __shared__ unsigned char ace_kq_lds[];
+    const int ws = (int)warpSize;
+    const int lane = (int)threadIdx.x % ws;
+    const int wid = (int)threadIdx.x / ws;
+    const int nw = (int)blockDim.x / ws;
+    const int lpr = I / Dec::ELEMS;          /* 每行 lane 数 */
+    const int grp = lane / lpr;              /* wavefront 内第几个行组 */
+    const int lr = lane % lpr;               /* 行内 lane 序号 */
+    const int gpr = ws / lpr;                /* 每个 wavefront 的行组数 */
+    const int rowb = (I >> 8) * Dec::BLK_BYTES;
+    const int kstep = lpr * Dec::ELEMS;
+    const int block_rows = nw * gpr * RQ;
+    const int hstep = (int)gridDim.x * block_rows;
+
+    {
+        const int per = (int)(sizeof(uint4) / sizeof(T));   /* 一次搬 16 字节 */
+        const int nelem = Ktop * I;
+        for (int i = (int)threadIdx.x * per; i < nelem; i += (int)blockDim.x * per)
+            *(uint4*)(ace_kq_lds + (size_t)i * sizeof(T)) = *(const uint4*)(act + i);
+    }
+    __syncthreads();
+
+    Dec dec;
+    dec.init(lr);
+
+    for (int h0 = (int)blockIdx.x * block_rows + wid * gpr * RQ; h0 < H; h0 += hstep) {
+        const int ha = h0 + grp * RQ;
+        if (ha >= H) continue;
+        float acc[RQ];
+#pragma unroll
+        for (int i = 0; i < RQ; i++) acc[i] = 0.0f;
+        for (int s = 0; s < Ktop; s++) {
+            const int e = idx ? idx[s] : 0;
+            if (e < 0) continue;
+            const size_t wrow = (size_t)e * H + ha;
+            const unsigned char* p0 = down_w + wrow * (size_t)rowb;
+            const T* av = (const T*)ace_kq_lds + s * I;
+            const float w = wt ? wt[s] : 1.0f;
+            float d[RQ];
+#pragma unroll
+            for (int i = 0; i < RQ; i++) d[i] = 0.0f;
+            for (int k0 = lr * Dec::ELEMS; k0 < I; k0 += kstep) {
+                float xv[Dec::ELEMS];
+                const float sx = ace_moe_load32<T, Dec>(av, k0, xv);
+                const size_t boff = (size_t)(k0 >> 8) * Dec::BLK_BYTES;
+#pragma unroll
+                for (int i = 0; i < RQ; i++)
+                    d[i] += dec.row(p0 + (size_t)i * (size_t)rowb + boff, xv, sx);
+            }
+#pragma unroll
+            for (int i = 0; i < RQ; i++) acc[i] += w * d[i];
+        }
+        for (int off = lpr >> 1; off > 0; off >>= 1) {
+#pragma unroll
+            for (int i = 0; i < RQ; i++) acc[i] += ACE_SHDN(acc[i], off);
+        }
+        if (lr == 0) {
+#pragma unroll
+            for (int i = 0; i < RQ; i++) ace_store_f32(&out[ha + i], acc[i]);
+        }
+    }
+}
+
 #endif /* ACE_MOE_DEVICE_H */

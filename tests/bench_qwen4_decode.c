@@ -114,6 +114,13 @@ typedef struct {
     /* 共享专家：gate/up 已在上面第 NEXP 个槽，down 单独一份；sh_act 是
      * mo_act 里第 KTOP 个槽的切片。 */
     ace_buffer_t sh_dw, sh_dsc, sh_act;
+    /* v1.40.0：专家权重换成 GGUF 原始 K-quant 块（QWEN4_EXP_FMT=q4k/q5k/q6k）。
+     * 真实 Qwen4-35B-A3B 的 UD-Q4_K_M 里专家就是 Q4_K/Q5_K/Q6_K，字节数是
+     * Q8_PACKED 的 0.49~0.71，decode 是纯权重带宽题，这一项直接决定 tok/s。 */
+    ace_dtype_t ex_fmt;          /* ACE_DTYPE_Q8_PACKED 或 Q4_K/Q5_K/Q6_K */
+    ace_buffer_t ex_gw_kq, ex_uw_kq, ex_dw_kq, sh_dw_kq;
+    size_t ex_kq_grow;           /* gate/up 一行字节数 */
+    size_t ex_kq_drow;           /* down 一行字节数 */
     /* head */
     ace_buffer_t h_w, h_s, h_logits, h_idx, h_wt;
     ace_buffer_t norm_w;
@@ -362,6 +369,65 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
                             &q->sh_act) == ACE_OK, "sh act slice");
     }
 
+    /* v1.40.0：专家权重改成 GGUF 原始 K-quant 块（QWEN4_EXP_FMT=q4k/q5k/q6k）。
+     * 只换专家权重，投影仍走 Q8_PACKED（与真实模型里其他张量的量级一致）。 */
+    q->ex_fmt = ACE_DTYPE_Q8_PACKED;
+    {
+        const char* f = getenv("QWEN4_EXP_FMT");
+        if (f && f[0]) {
+            if (strcmp(f, "q4k") == 0) q->ex_fmt = ACE_DTYPE_Q4_K;
+            else if (strcmp(f, "q5k") == 0) q->ex_fmt = ACE_DTYPE_Q5_K;
+            else if (strcmp(f, "q6k") == 0) q->ex_fmt = ACE_DTYPE_Q6_K;
+            else if (strcmp(f, "q8") != 0) {
+                printf("[QWEN4] 未知 QWEN4_EXP_FMT=%s（q4k/q5k/q6k/q8）\n", f);
+                return -1;
+            }
+        }
+    }
+    if (q->ex_fmt != ACE_DTYPE_Q8_PACKED) {
+        const ace_dtype_pack_t pk = ace_dtype_pack_info(q->ex_fmt);
+        const int nbH = NW / pk.elems, nbI = IFF / pk.elems;
+        q->ex_kq_grow = (size_t)nbH * pk.bytes;      /* gate/up 一行（K = 2048） */
+        q->ex_kq_drow = (size_t)nbI * pk.bytes;      /* down 一行（K = 512） */
+        const size_t gw1 = (size_t)IFF * q->ex_kq_grow;
+        const size_t dw1 = (size_t)NW * q->ex_kq_drow;
+        /* 权重随机填充（只对时间与字节数负责），但块首的 d/dmin 写成正规数：
+         * 随机字节会让超块缩放变成 inf/nan，整条链路的激活随之失真。 */
+        unsigned char* tmp = NULL;
+        const size_t gsz = (size_t)(NEXP + 1) * gw1;
+        const size_t dsz = (size_t)(NEXP + 1) * dw1;
+        tmp = (unsigned char*)malloc(gsz > dsz ? gsz : dsz);
+        CK(tmp != NULL, "kq tmp");
+        for (size_t b = 0; b < gsz; b += pk.bytes) {
+            for (int i = 0; i < (int)pk.bytes; i++) tmp[b + (size_t)i] = (unsigned char)(b + (size_t)i * 7u);
+            tmp[b] = 0x00; tmp[b + 1] = 0x0A;         /* d = 2^-13 */
+            if (q->ex_fmt != ACE_DTYPE_Q6_K) { tmp[b + 2] = 0x00; tmp[b + 3] = 0x08; }
+        }
+        CK(ace_buffer_alloc(dev, gsz, &q->ex_gw_kq) == ACE_OK, "ex gw kq");
+        CK(ace_buffer_alloc(dev, gsz, &q->ex_uw_kq) == ACE_OK, "ex uw kq");
+        CK(ace_buffer_write(q->ex_gw_kq, tmp, gsz) == ACE_OK, "ex gw kq w");
+        CK(ace_buffer_write(q->ex_uw_kq, tmp, gsz) == ACE_OK, "ex uw kq w");
+        for (size_t b = 0; b < dsz; b += pk.bytes) {
+            for (int i = 0; i < (int)pk.bytes; i++) tmp[b + (size_t)i] = (unsigned char)(b + (size_t)i * 11u);
+            tmp[b] = 0x00; tmp[b + 1] = 0x0A;
+            if (q->ex_fmt != ACE_DTYPE_Q6_K) { tmp[b + 2] = 0x00; tmp[b + 3] = 0x08; }
+        }
+        CK(ace_buffer_alloc(dev, dsz, &q->ex_dw_kq) == ACE_OK, "ex dw kq");
+        CK(ace_buffer_write(q->ex_dw_kq, tmp, dsz) == ACE_OK, "ex dw kq w");
+        /* 共享专家的 down 单独一份（第 NEXP 个槽） */
+        for (size_t b = 0; b < dw1; b += pk.bytes) {
+            for (int i = 0; i < (int)pk.bytes; i++) tmp[b + (size_t)i] = (unsigned char)(b + (size_t)i * 13u);
+            tmp[b] = 0x00; tmp[b + 1] = 0x0A;
+            if (q->ex_fmt != ACE_DTYPE_Q6_K) { tmp[b + 2] = 0x00; tmp[b + 3] = 0x08; }
+        }
+        CK(ace_buffer_alloc(dev, dw1, &q->sh_dw_kq) == ACE_OK, "sh dw kq");
+        CK(ace_buffer_write(q->sh_dw_kq, tmp, dw1) == ACE_OK, "sh dw kq w");
+        free(tmp);
+        /* 每 token 的专家字节数（真实口径：K-quant 原始块） */
+        q->expert_bytes = (size_t)(KTOP + 1) * gw1 * 2 + (size_t)KTOP * dw1 + dw1;
+        q->moe_bytes = q->expert_bytes;
+    }
+
     /* LM head 2048 -> VOCAB */
     CK(make_q8p(dev, VOCAB, NW, 81, &q->h_w, &q->h_s, &tb) == ACE_OK, "head");
     q->head_bytes = tb;
@@ -439,6 +505,7 @@ static int q4_layer(q4_t* q, int layer, int norm_ready) {
         ST(q, ST_MOE, ace_builtin_topk_softmax(dev, 1, NEXP, KTOP, 1, q->r_logits,
                                                q->r_idx, q->r_wt), "topk");
     }
+    if (q->ex_fmt == ACE_DTYPE_Q8_PACKED) {
     {
         int ak = KTOP + 1, ah = NW, ai = IFF;
         void* args[] = {&ak, &ah, &ai, q->xn, q->r_idx, q->ex_gw, q->ex_gsc,
@@ -458,6 +525,17 @@ static int q4_layer(q4_t* q, int layer, int norm_ready) {
     }
     ST(q, ST_SH, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->sh_act, q->sh_dw,
                                   q->sh_dsc, q->shared_out, NW, IFF), "sh down");
+    } else {
+        /* v1.40.0：专家权重是 GGUF 原始 K-quant 块（Q4_K/Q5_K/Q6_K） */
+        ST(q, ST_MOE, ace_llm_moe_gu_kq(dev, dt, q->ex_fmt, KTOP + 1, NW, IFF,
+                                        q->xn, q->r_idx, q->ex_gw_kq, q->ex_uw_kq,
+                                        q->mo_act), "moe gu kq x9");
+        ST(q, ST_MOE, ace_llm_moe_down_kq(dev, dt, q->ex_fmt, KTOP, NW, IFF,
+                                          q->mo_act, q->r_idx, q->r_wt, q->ex_dw_kq,
+                                          q->moe_out), "moe down kq");
+        ST(q, ST_SH, ace_builtin_gemv(dev, dt, q->ex_fmt, q->sh_act, q->sh_dw_kq,
+                                      NULL, q->shared_out, NW, IFF), "sh down kq");
+    }
     /* 三路残差 + 归一化融合：x = x2 + moe_out + shared_out（原先是两次残差），
      * xn = rmsnorm(x) 直接供下一层（或 LM head）使用。 */
     ST(q, ST_RESID, ace_llm_resid_rmsnorm(dev, dt, 1, NW, 1e-5f, q->x2, q->moe_out,

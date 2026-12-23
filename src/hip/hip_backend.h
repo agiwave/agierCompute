@@ -112,6 +112,15 @@ ace_error_t hip_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
                                         const ace_launch_config_t* cfg,
                                         void** args, int* sizes, int nargs,
                                         void* stream);
+/* v1.40.0：K-quant（Q4_K/Q5_K/Q6_K）专家 decode，权重为 GGUF 原始块 */
+ace_error_t hip_builtin_moe_gu_kq_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs,
+                                         void* stream);
+ace_error_t hip_builtin_moe_down_kq_launch(void* dev, ace_dtype_t dtype,
+                                           const ace_launch_config_t* cfg,
+                                           void** args, int* sizes, int nargs,
+                                           void* stream);
 /* int8 KV 量化：同名覆盖 ace_llm_kv_quantize（一块处理一个 (token,head)） */
 ace_error_t hip_builtin_kvq_launch(void* dev, ace_dtype_t dtype,
                                    const ace_launch_config_t* cfg,

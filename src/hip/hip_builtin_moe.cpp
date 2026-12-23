@@ -186,6 +186,32 @@ ACE_MOE_DEC_DN16_I8_ENTRIES(float, f32)
 ACE_MOE_DEC_DN16_I8_ENTRIES(__half, f16)
 ACE_MOE_DEC_DN16_I8_ENTRIES(ace_bf16_t, bf16)
 
+/* v1.40.0：K-quant（Q4_K/Q5_K/Q6_K）专家 decode。权重是 GGUF 原始块，
+ * 行字节数 = (K/256)*BLK_BYTES，没有单独的缩放数组（见 moe_device.h）。 */
+#define ACE_MOE_DEC_KQ_ENTRIES(DT, SFX, DEC) \
+extern "C" __global__ void __launch_bounds__(256) \
+ace_llm_moe_gu_kq_##SFX(int fmt, int Ktop, int H, int I, const DT* x, const int* idx, \
+                        const unsigned char* gw, const unsigned char* uw, DT* act) { \
+    (void)fmt; \
+    ace_moe_dec_gu_kq_body<DT, DEC, ACE_MOE_KQ_GU_RQ>(Ktop, H, I, x, idx, gw, uw, act); \
+} \
+extern "C" __global__ void __launch_bounds__(256) \
+ace_llm_moe_down_kq_##SFX(int fmt, int Ktop, int H, int I, const DT* act, const int* idx, \
+                          const float* wt, const unsigned char* dw, DT* out) { \
+    (void)fmt; \
+    ace_moe_dec_down_kq_body<DT, DEC, ACE_MOE_KQ_DOWN_RQ>(Ktop, H, I, act, idx, wt, dw, out); \
+}
+
+ACE_MOE_DEC_KQ_ENTRIES(float, q4k_f32, AceQ4KFastDec)
+ACE_MOE_DEC_KQ_ENTRIES(__half, q4k_f16, AceQ4KFastDec)
+ACE_MOE_DEC_KQ_ENTRIES(ace_bf16_t, q4k_bf16, AceQ4KFastDec)
+ACE_MOE_DEC_KQ_ENTRIES(float, q5k_f32, AceQ5KFastDec)
+ACE_MOE_DEC_KQ_ENTRIES(__half, q5k_f16, AceQ5KFastDec)
+ACE_MOE_DEC_KQ_ENTRIES(ace_bf16_t, q5k_bf16, AceQ5KFastDec)
+ACE_MOE_DEC_KQ_ENTRIES(float, q6k_f32, AceQ6KFastDec)
+ACE_MOE_DEC_KQ_ENTRIES(__half, q6k_f16, AceQ6KFastDec)
+ACE_MOE_DEC_KQ_ENTRIES(ace_bf16_t, q6k_bf16, AceQ6KFastDec)
+
 /* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
 extern "C" __global__ void __launch_bounds__(256)
 ace_llm_moe_down8_f16(int Ktop, int H, int I, const __half* act, const int* idx,

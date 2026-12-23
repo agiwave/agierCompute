@@ -360,6 +360,95 @@ ace_error_t hip_builtin_moe_down_launch(void* dev, ace_dtype_t dtype,
                               (size_t)H, (size_t)(256 / ws), ACE_MOE_DOWN_GRID_MULT);
 }
 
+/* v1.40.0：K-quant（Q4_K/Q5_K/Q6_K）专家 decode 两段。权重是 GGUF 原始块，
+ * 行字节数 = (K/256)*块字节数，没有单独的缩放数组（args 里也就没有 sc）。
+ * args 布局：
+ *   gu  ：fmt, Ktop, H, I, x, idx, gate_w, up_w, act
+ *   down：fmt, Ktop, H, I, act, idx, wt, down_w, out
+ * fmt 只认 ACE_DTYPE_Q4_K / Q5_K / Q6_K（其它返回值交给调用方处理），
+ * 形状要求 gu 的 H % 256 == 0、down 的 I % 256 == 0 且 I/32 <= wave。 */
+static int hip_moe_kq_fmt_index(int fmt) {
+    switch (fmt) {
+        case ACE_DTYPE_Q4_K: return 0;
+        case ACE_DTYPE_Q5_K: return 1;
+        case ACE_DTYPE_Q6_K: return 2;
+        default: return -1;
+    }
+}
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+/* 实现在文件末尾（静态 MoE 内核表之后）。 */
+static ace_error_t hip_try_static_moe_kq(void* dev, ace_dtype_t dtype, int is_down,
+                                         int fmt, unsigned blocks, void** args,
+                                         int* sizes, int nargs, void* stream,
+                                         unsigned shmem);
+#endif
+
+static ace_error_t hip_moe_kq_launch(void* dev, ace_dtype_t dtype, int is_down,
+                                     void** args, int* sizes, int nargs, void* stream) {
+    if (!dev || nargs != 9 || !args || !sizes) return ACE_ERROR_INVALID;
+    int fmt = *(const int*)args[0];
+    int Ktop = *(const int*)args[1];
+    int H = *(const int*)args[2];
+    int I = *(const int*)args[3];
+    if (Ktop <= 0 || H <= 0 || I <= 0) return ACE_ERROR_INVALID;
+    if (hip_moe_kq_fmt_index(fmt) < 0) return ACE_ERROR_INVALID;
+    if ((H & 255) != 0 || (I & 255) != 0) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    int nw = 256 / ws;
+    size_t rows, per_block;
+    unsigned shmem = 0;
+    if (is_down) {
+        int lpr = I / 32;                 /* 每行 lane 数（一个子块一个 lane） */
+        int gpr = (lpr > 0) ? ws / lpr : 0;
+        if (gpr < 1) return ACE_ERROR_INVALID;
+        rows = (size_t)H;
+        per_block = (size_t)(nw * gpr * 2);   /* 行组一次推进 2 行（与 moe_device.h 一致） */
+        /* 激活整块搬进 LDS：Ktop × I × sizeof(T)，Qwen4 是 8 KB（F16） */
+        {
+            const unsigned es = (dtype == ACE_DTYPE_FLOAT32) ? 4u : 2u;
+            shmem = (unsigned)((size_t)Ktop * (size_t)I * (size_t)es);
+            if (shmem > 48u * 1024u) return ACE_ERROR_INVALID;
+        }
+    } else {
+        rows = (size_t)(Ktop * I);            /* 一次迭代产出 1 个 act 值 */
+        per_block = (size_t)nw;
+    }
+    int ncu = (d->compute_units > 0) ? d->compute_units : 60;
+    size_t blocks = (rows + per_block - 1) / per_block;
+    int mult = is_down ? ACE_MOE_DOWN_GRID_MULT : ACE_MOE_GU_GRID_MULT;
+    if (blocks > (size_t)(mult * ncu)) blocks = (size_t)(mult * ncu);
+    if (blocks < 1) blocks = 1;
+#ifdef ACE_HIP_STATIC_BUILTIN
+    {
+        ace_error_t rc = hip_try_static_moe_kq(dev, dtype, is_down, fmt, (unsigned)blocks,
+                                               args, sizes, nargs, stream, shmem);
+        if (rc != ACE_ERROR_NOT_SUPPORTED) return rc;
+    }
+#endif
+    (void)dtype;
+    return ACE_ERROR_NOT_SUPPORTED;
+}
+
+ace_error_t hip_builtin_moe_gu_kq_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs,
+                                         void* stream) {
+    (void)cfg;
+    return hip_moe_kq_launch(dev, dtype, 0, args, sizes, nargs, stream);
+}
+
+ace_error_t hip_builtin_moe_down_kq_launch(void* dev, ace_dtype_t dtype,
+                                           const ace_launch_config_t* cfg,
+                                           void** args, int* sizes, int nargs,
+                                           void* stream) {
+    (void)cfg;
+    return hip_moe_kq_launch(dev, dtype, 1, args, sizes, nargs, stream);
+}
+
 /* int8 KV 量化（同名覆盖 DSL 版 ace_llm_kv_quantize）：一个线程块处理一个
  * (token, head)，256 线程分摊 D 个元素、wave 内 shuffle 求 amax。
  * args: N, H, D, K, V, Kq, Vq, Ksc, Vsc */
@@ -2274,6 +2363,8 @@ typedef struct {
     hipFunction_t moe_dec_dn16[3];   /* v1.20.1 16 元素/lane（I%16==0） */
     hipFunction_t moe_dec_dn16x2[3]; /* v1.37.0 16 元素/lane、每 lane 2 行（只有 f32） */
     hipFunction_t moe_dec_dn16_i8[3];/* v1.38.0 16 元素/lane、int8 激活 + dp4a */
+    hipFunction_t moe_dec_gu_kq[3][3];   /* v1.40.0 K-quant gu：[fmt][dtype] fmt 0/1/2 = Q4_K/Q5_K/Q6_K */
+    hipFunction_t moe_dec_down_kq[3][3]; /* v1.40.0 K-quant down：[fmt][dtype] */
     hipFunction_t topk_p1;           /* v1.21.0 大词表两段式 top-K 的第一段 */
     hipFunction_t topk_p2;           /* v1.21.0 归并段 */
     hipFunction_t topk_w;            /* v1.21.0 一个 wave 一个 token（小 E） */
@@ -2340,6 +2431,19 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_dec_dn16_i8[0], e->module, "ace_llm_moe_dn16_i8_f32");
     hipModuleGetFunction(&e->moe_dec_dn16_i8[1], e->module, "ace_llm_moe_dn16_i8_f16");
     hipModuleGetFunction(&e->moe_dec_dn16_i8[2], e->module, "ace_llm_moe_dn16_i8_bf16");
+    {
+        static const char* kq_fmt[3] = {"q4k", "q5k", "q6k"};
+        static const char* kq_dt[3] = {"f32", "f16", "bf16"};
+        char nm[64];
+        for (int f = 0; f < 3; f++) {
+            for (int s = 0; s < 3; s++) {
+                snprintf(nm, sizeof(nm), "ace_llm_moe_gu_kq_%s_%s", kq_fmt[f], kq_dt[s]);
+                hipModuleGetFunction(&e->moe_dec_gu_kq[f][s], e->module, nm);
+                snprintf(nm, sizeof(nm), "ace_llm_moe_down_kq_%s_%s", kq_fmt[f], kq_dt[s]);
+                hipModuleGetFunction(&e->moe_dec_down_kq[f][s], e->module, nm);
+            }
+        }
+    }
     e->dev = dev;
     g_hip_static_moe_count++;
     return e;
@@ -3140,6 +3244,23 @@ static ace_error_t hip_try_static_moe_dec(void* dev, ace_dtype_t dtype, int is_d
     if (!fn) return ACE_ERROR_NOT_SUPPORTED;
     return hip_static_launch_moe(fn, blocks, 1, 256, args, sizes, nargs, stream,
                                  is_down ? "moe_dec_down" : "moe_dec_gu", 0);
+}
+
+/* v1.40.0：K-quant 专家 decode 的静态 hsaco 路径（见 hip_moe_kq_launch）。 */
+static ace_error_t hip_try_static_moe_kq(void* dev, ace_dtype_t dtype, int is_down,
+                                         int fmt, unsigned blocks, void** args,
+                                         int* sizes, int nargs, void* stream,
+                                         unsigned shmem) {
+    hip_device_t* d = (hip_device_t*)dev;
+    int slot = hip_dtype_slot(dtype);
+    int f = hip_moe_kq_fmt_index(fmt);
+    if (slot < 0 || f < 0) return ACE_ERROR_NOT_SUPPORTED;
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (!me) return ACE_ERROR_NOT_SUPPORTED;
+    hipFunction_t fn = is_down ? me->moe_dec_down_kq[f][slot] : me->moe_dec_gu_kq[f][slot];
+    if (!fn) return ACE_ERROR_NOT_SUPPORTED;
+    return hip_static_launch_moe(fn, blocks, 1, 256, args, sizes, nargs, stream,
+                                 is_down ? "moe_dec_down_kq" : "moe_dec_gu_kq", shmem);
 }
 #endif /* ACE_HIP_STATIC_BUILTIN */
 
