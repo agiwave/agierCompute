@@ -38,9 +38,13 @@
  *                              GU 路径时默认 128，与内核的 tile 形态一致）
  *   QWEN4_PREFILL_GU=0         专家 gate/up 显式改走四段链路（A，已冻结，只作
  *                              差分归因；默认 1 = B 融合内核 builtin_moe_gu_sw）
- *   专家权重固定用模型的原样 Q4_K 原始块（144 B / 256 值、0.5625 B/值），没有
- *   "先展开成 int8 打包"的选项。形状要求 K % 256 == 0（gate/up 的 K=2048、down
- *   的 K=512 都满足），激活强制 int8。
+ *   QWEN4_PREFILL_WFMT=q4k|q5k|q6k|iq4xs|mixed
+ *                              专家权重的块格式（默认 q4k = 模型的原样 Q4_K 原始
+ *                              块，144 B/256 值、0.5625 B/值，输出不变）。mixed
+ *                              按真实模型专家张量的格式分布摊到 40 层 × 3 个张量
+ *                              上，见 wfmt_plan()。形状要求 K % 256 == 0（gate/up
+ *                              的 K=2048、down 的 K=512 都满足），激活强制 int8。
+ *   （旧开关 QWEN4_PREFILL_WQ8=1 仍在，等价于把专家权重换成 Q8_PACKED。）
  *   QWEN4_PREFILL_PROFILE=1    逐阶段打印（每次调用前后同步，仅供定位量级）
  *   QWEN4_PREFILL_ABLATE=1     逐阶段关掉后重跑整次前向，差值即该阶段代价
  *   QWEN4_PREFILL_SKIP=a,b     手动关掉指定阶段（actq/proj/gdn/attn/ropekv/...）
@@ -71,6 +75,7 @@
 #define NEXP 256       /* MoE 专家数 */
 #define KTOP 8         /* 每 token 激活专家数 */
 #define IFF 512        /* 专家中间维 */
+#define KQ_NFMT 4      /* C6：专家权重可选的块格式数（Q4_K/Q5_K/Q6_K/IQ4_XS） */
 #define VOCAB 248320   /* 词表 */
 #define NQSA_LAYER (NLAYER / QSA_EVERY)
 
@@ -97,6 +102,16 @@
  * 两者形状完全不同（GU: N=512 K=2048，DOWN: N=2048 K=512），逐段对照要分开看。 */
 enum { S_NORM, S_ACTQ, S_PROJ, S_GDN, S_ATTN, S_ROPEKV,
        S_ROUTER, S_MOEGU, S_MOED, S_SH, S_RESID, S_HEAD, S_N };
+static const char* wfmt_label(ace_dtype_t f) {
+    switch (f) {
+        case ACE_DTYPE_Q4_K: return "Q4_K 原始块（144 B/256 值，模型布局）";
+        case ACE_DTYPE_Q5_K: return "Q5_K 原始块（176 B/256 值）";
+        case ACE_DTYPE_Q6_K: return "Q6_K 原始块（210 B/256 值）";
+        case ACE_DTYPE_IQ4_XS: return "IQ4_XS 原始块（136 B/256 值）";
+        default: return "Q8_PACKED（共同布局对照，不代表模型）";
+    }
+}
+
 static const char* const S_NAME[S_N] = {"norm", "actq", "proj", "gdn", "attn", "ropekv",
                                         "router", "moe_gu", "moe_down", "sh", "resid+norm",
                                         "head"};
@@ -142,6 +157,11 @@ typedef struct {
     ace_buffer_t m_sq, m_ssc;           /* down 的 int8 分组激活 */
     ace_buffer_t m_sg, m_su, m_sa, m_sy;
     ace_buffer_t ex_gw, ex_gsc, ex_uw, ex_usc, ex_dw, ex_dsc;
+    /* C6：QWEN4_PREFILL_WFMT。wfmt 是"这一段用哪个格式"的默认值；mixed 时按层从
+     * seg_fmt 取，专家权重按格式分开放（mw[格式][段]，段 0=gate 1=up 2=down）。 */
+    int wfmt_mixed;
+    ace_dtype_t seg_fmt[NLAYER * 3];
+    ace_buffer_t mw[KQ_NFMT][3];
 
     /* 共享专家（单专家稠密 FFN，走 GEMM） */
     ace_buffer_t sh_wg, sh_sg, sh_wu, sh_su, sh_wd, sh_sd;
@@ -267,6 +287,29 @@ static unsigned short f2h_bits(float v) {   /* float -> fp16 位型（截断，�
     if (ee >= 31) return (unsigned short)(sign | 0x7C00u);
     return (unsigned short)(sign | ((unsigned int)ee << 10) | (m >> 13));
 }
+static ace_dtype_t kq_fmt_at(int i) {
+    return (i == 0) ? ACE_DTYPE_Q4_K : (i == 1) ? ACE_DTYPE_Q5_K
+         : (i == 2) ? ACE_DTYPE_Q6_K : ACE_DTYPE_IQ4_XS;
+}
+static int kq_fmt_idx(ace_dtype_t f) {
+    switch (f) {
+        case ACE_DTYPE_Q4_K: return 0;
+        case ACE_DTYPE_Q5_K: return 1;
+        case ACE_DTYPE_Q6_K: return 2;
+        case ACE_DTYPE_IQ4_XS: return 3;
+        default: return -1;
+    }
+}
+static size_t kq_fmt_blk(ace_dtype_t f) {
+    switch (f) {
+        case ACE_DTYPE_Q4_K: return 144;
+        case ACE_DTYPE_Q5_K: return 176;
+        case ACE_DTYPE_Q6_K: return 210;
+        case ACE_DTYPE_IQ4_XS: return 136;
+        default: return 0;
+    }
+}
+
 static ace_error_t make_q4k(ace_device_t dev, int N, int K, int seed,
                             ace_buffer_t* w, size_t* pbytes) {
     const int nb = K / Q4K_VALS;
@@ -301,6 +344,77 @@ static ace_error_t make_q4k(ace_device_t dev, int N, int K, int seed,
     return rc;
 }
 
+/* 合成专家权重：fmt 指定的块格式（Q4_K 走 make_q4k，其余三种按 GGUF 原样布局
+ * 填随机码，只求 d/缩放是正规数，避免 inf/nan）。字节数按块长算。 */
+static ace_error_t make_kq(ace_device_t dev, int N, int K, int seed, ace_dtype_t fmt,
+                           ace_buffer_t* w, size_t* pbytes) {
+    if (fmt == ACE_DTYPE_Q4_K) return make_q4k(dev, N, K, seed, w, pbytes);
+    const size_t blk = kq_fmt_blk(fmt);
+    const int nb = K / Q4K_VALS;
+    if (blk == 0 || nb * Q4K_VALS != K) return ACE_ERROR_INVALID;
+    const size_t bytes = (size_t)N * (size_t)nb * blk;
+    unsigned char* h = (unsigned char*)malloc(bytes);
+    if (!h) return ACE_ERROR_MEM;
+    const unsigned short d_bits = f2h_bits(0.005f), m_bits = f2h_bits(0.004f);
+    unsigned int r = 0x9e3779b9u ^ (unsigned int)seed;
+    for (size_t b = 0; b < bytes / blk; b++) {
+        unsigned char* p = h + b * blk;
+        if (fmt == ACE_DTYPE_IQ4_XS) {                  /* d@0、scales_h@2、scales_l@4、码@8 */
+            p[0] = (unsigned char)(d_bits & 0xFF);
+            p[1] = (unsigned char)(d_bits >> 8);
+            for (int i = 0; i < 6; i++) {
+                r = r * 1664525u + 1013904223u;
+                p[2 + i] = (unsigned char)((r >> 16) & 0xFFu);
+            }
+            for (int i = 0; i < 128; i++) {
+                r = r * 1664525u + 1013904223u;
+                p[8 + i] = (unsigned char)((r >> 16) & 0xFFu);
+            }
+            continue;
+        }
+        if (fmt == ACE_DTYPE_Q6_K) {                    /* ql@0、qh@128、缩放@192、d@208 */
+            for (int i = 0; i < 128; i++) {
+                r = r * 1664525u + 1013904223u;
+                p[i] = (unsigned char)((r >> 16) & 0xFFu);
+            }
+            for (int i = 0; i < 64; i++) {
+                r = r * 1664525u + 1013904223u;
+                p[128 + i] = (unsigned char)((r >> 16) & 0xFFu);
+            }
+            for (int i = 0; i < 16; i++) {
+                r = r * 1664525u + 1013904223u;
+                p[192 + i] = (unsigned char)(signed char)((int)((r >> 16) % 31u) - 15);
+            }
+            p[208] = (unsigned char)(d_bits & 0xFF);
+            p[209] = (unsigned char)(d_bits >> 8);
+            continue;
+        }
+        /* Q5_K：d/dmin@0、6 位 sc/mn 12 B@4、qh 32 B@16、qs 128 B@48 */
+        p[0] = (unsigned char)(d_bits & 0xFF);
+        p[1] = (unsigned char)(d_bits >> 8);
+        p[2] = (unsigned char)(m_bits & 0xFF);
+        p[3] = (unsigned char)(m_bits >> 8);
+        for (int i = 0; i < 12; i++) {
+            r = r * 1664525u + 1013904223u;
+            if (i < 8) p[4 + i] = (unsigned char)((r >> 16) & 63u);
+            else p[4 + i] = (unsigned char)(((r >> 16) & 15u) | (((r >> 20) & 15u) << 4));
+        }
+        for (int i = 0; i < 32; i++) {
+            r = r * 1664525u + 1013904223u;
+            p[16 + i] = (unsigned char)((r >> 16) & 0xFFu);
+        }
+        for (int i = 0; i < 128; i++) {
+            r = r * 1664525u + 1013904223u;
+            p[48 + i] = (unsigned char)(((r >> 16) & 15u) | (((r >> 20) & 15u) << 4));
+        }
+    }
+    ace_error_t rc = ace_buffer_alloc(dev, bytes, w);
+    if (rc == ACE_OK) rc = ace_buffer_write(*w, h, bytes);
+    free(h);
+    if (pbytes) *pbytes = bytes;
+    return rc;
+}
+
 /* 投影 / 共享专家 / router 的稠密权重：w[N, K] 类型 T（与 dtype 同类型）。
  *
  * 为什么不用 Q8_PACKED：prefill 是算力受限，而 HIP 的 Q8_PACKED 稠密 GEMM
@@ -325,11 +439,11 @@ static ace_error_t pf_gemm(pf_t* q, int M, int N, int K,
 }
 
 /* 分组 GEMM：同样的 afmt 选择（分组激活 xq/xsc 由调用方预量化）。 */
-static ace_error_t pf_moe_gemm(pf_t* q, int N, int K,
+static ace_error_t pf_moe_gemm(pf_t* q, ace_dtype_t wfmt, int N, int K,
                                ace_buffer_t x, ace_buffer_t xq, ace_buffer_t xsc,
                                ace_buffer_t w, ace_buffer_t sc, ace_buffer_t y) {
     ace_act_fmt_t af = q->int8_act ? ACE_ACT_FMT_INT8 : ACE_ACT_FMT_T;
-    return ace_builtin_moe_gemm(q->dev, q->dt, q->wfmt, af,
+    return ace_builtin_moe_gemm(q->dev, q->dt, wfmt, af,
                                 NEXP, N, K, q->TM, q->cap,
                                 q->m_te, q->m_tr, q->m_off, q->m_nt,
                                 q->int8_act ? xq : x,
@@ -340,6 +454,28 @@ static ace_error_t pf_moe_gemm(pf_t* q, int N, int K,
 /* ---------------------------------------------------------------- */
 /* 初始化                                                            */
 /* ---------------------------------------------------------------- */
+/* mixed 的排布：真实 UD-Q4_K_M 的专家张量格式分布是 48/49/8/16（Q4_K/Q5_K/
+ * Q6_K/IQ4_XS，共 121 个张量 = 40 层 × gate/up/down + 1）。本 bench 的 MoE 段
+ * 只有 120 个（第 121 个是共享专家，这里走 dense F16、不在这一段计时），所以按
+ * 最大余数法归一到 120：48/49/8/15（各计数与真实值差 ≤1）。
+ * 摊法（gate 与 up 必须同格式，融合内核一次吃两个）：
+ *   GU  层 0..15 → Q4_K（32 张量）、16..31 → Q5_K（32）、32..35 → Q6_K（8）、
+ *       36..39 → IQ4_XS（8）；
+ *   down 层 0..15 → Q4_K（16）、16..32 → Q5_K（17）、33..39 → IQ4_XS（7）。
+ * 合计：Q4_K 48、Q5_K 49、Q6_K 8、IQ4_XS 15 = 120。 */
+static void wfmt_plan(pf_t* q) {
+    for (int L = 0; L < NLAYER; L++) {
+        ace_dtype_t gu = (L < 16) ? ACE_DTYPE_Q4_K
+                       : (L < 32) ? ACE_DTYPE_Q5_K
+                       : (L < 36) ? ACE_DTYPE_Q6_K : ACE_DTYPE_IQ4_XS;
+        ace_dtype_t dn = (L < 16) ? ACE_DTYPE_Q4_K
+                       : (L < 33) ? ACE_DTYPE_Q5_K : ACE_DTYPE_IQ4_XS;
+        q->seg_fmt[L * 3 + 0] = gu;
+        q->seg_fmt[L * 3 + 1] = gu;
+        q->seg_fmt[L * 3 + 2] = dn;
+    }
+}
+
 static int pf_init(pf_t* q, ace_device_t dev, ace_dtype_t dt, int M) {
     memset(q, 0, sizeof(*q));
     q->dev = dev;
@@ -472,24 +608,57 @@ static int pf_init(pf_t* q, ace_device_t dev, ace_dtype_t dt, int M) {
             const char* e = getenv("QWEN4_PREFILL_WQ8");
             if (e && e[0] == '1') q->wfmt = ACE_DTYPE_Q8_PACKED;
         }
+        {
+            const char* e = getenv("QWEN4_PREFILL_WFMT");
+            if (e && e[0]) {
+                if (!strcmp(e, "q4k")) q->wfmt = ACE_DTYPE_Q4_K;
+                else if (!strcmp(e, "q5k")) q->wfmt = ACE_DTYPE_Q5_K;
+                else if (!strcmp(e, "q6k")) q->wfmt = ACE_DTYPE_Q6_K;
+                else if (!strcmp(e, "iq4xs")) q->wfmt = ACE_DTYPE_IQ4_XS;
+                else if (!strcmp(e, "mixed")) {
+                    q->wfmt_mixed = 1;
+                    q->wfmt = ACE_DTYPE_Q4_K;
+                } else {
+                    printf("[PREFILL] 未知 WFMT=%s（q4k|q5k|q6k|iq4xs|mixed）\n", e);
+                    return -1;
+                }
+            }
+        }
         if (!q->int8_act) {
             printf("[PREFILL] 专家段内核只吃 int8 激活，AFMT 改回 INT8\n");
             q->int8_act = 1;
         }
-        if (q->wfmt == ACE_DTYPE_Q4_K) {
-            CK(make_q4k(dev, NEXP * IFF, NW, 81, &q->ex_gw, &tb) == ACE_OK, "ex gate w4k");
-            q->ex_gsc = NULL;
-            CK(make_q4k(dev, NEXP * IFF, NW, 82, &q->ex_uw, &tb) == ACE_OK, "ex up w4k");
-            q->ex_usc = NULL;
-            CK(make_q4k(dev, NEXP * NW, IFF, 83, &q->ex_dw, &tb) == ACE_OK, "ex down w4k");
-            q->ex_dsc = NULL;
-        } else {
+        if (q->wfmt == ACE_DTYPE_Q8_PACKED) {
             CK(make_q8p(dev, NEXP * IFF, NW, 81, &q->ex_gw, &q->ex_gsc, &tb) == ACE_OK,
                "ex gate w8");
             CK(make_q8p(dev, NEXP * IFF, NW, 82, &q->ex_uw, &q->ex_usc, &tb) == ACE_OK,
                "ex up w8");
             CK(make_q8p(dev, NEXP * NW, IFF, 83, &q->ex_dw, &q->ex_dsc, &tb) == ACE_OK,
                "ex down w8");
+        } else if (q->wfmt_mixed) {
+            /* 每种用到的格式一套（gate/up/down 三段），按层切换。 */
+            wfmt_plan(q);
+            for (int f = 0; f < KQ_NFMT; f++) {
+                const ace_dtype_t fm = kq_fmt_at(f);
+                CK(make_kq(dev, NEXP * IFF, NW, 81 + f, fm, &q->mw[f][0], &tb) == ACE_OK,
+                   "ex gate mixed");
+                CK(make_kq(dev, NEXP * IFF, NW, 85 + f, fm, &q->mw[f][1], &tb) == ACE_OK,
+                   "ex up mixed");
+                CK(make_kq(dev, NEXP * NW, IFF, 89 + f, fm, &q->mw[f][2], &tb) == ACE_OK,
+                   "ex down mixed");
+            }
+            q->ex_gw = q->mw[kq_fmt_idx(q->seg_fmt[0])][0];
+            q->ex_uw = q->mw[kq_fmt_idx(q->seg_fmt[1])][1];
+            q->ex_dw = q->mw[kq_fmt_idx(q->seg_fmt[2])][2];
+            q->ex_gsc = q->ex_usc = q->ex_dsc = NULL;
+        } else {
+            CK(make_kq(dev, NEXP * IFF, NW, 81, q->wfmt, &q->ex_gw, &tb) == ACE_OK,
+               "ex gate kq");
+            CK(make_kq(dev, NEXP * IFF, NW, 82, q->wfmt, &q->ex_uw, &tb) == ACE_OK,
+               "ex up kq");
+            CK(make_kq(dev, NEXP * NW, IFF, 83, q->wfmt, &q->ex_dw, &tb) == ACE_OK,
+               "ex down kq");
+            q->ex_gsc = q->ex_usc = q->ex_dsc = NULL;
         }
 
         /* 共享专家（独立张量）：一次前向 M 行全算 */
@@ -561,6 +730,15 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
     const int M = q->M;
     const int is_qsa = ((layer % QSA_EVERY) == (QSA_EVERY - 1));
     const int TK = M * KTOP;
+    /* 专家权重的格式与缓冲区：mixed 时按层取（gate/up 由 wfmt_plan 保证同格式） */
+    const ace_dtype_t f_gu = q->wfmt_mixed ? q->seg_fmt[layer * 3 + 0] : q->wfmt;
+    const ace_dtype_t f_dn = q->wfmt_mixed ? q->seg_fmt[layer * 3 + 2] : q->wfmt;
+    ace_buffer_t gw = q->ex_gw, uw = q->ex_uw, dw = q->ex_dw;
+    if (q->wfmt_mixed) {
+        gw = q->mw[kq_fmt_idx(f_gu)][0];
+        uw = q->mw[kq_fmt_idx(f_gu)][1];
+        dw = q->mw[kq_fmt_idx(f_dn)][2];
+    }
 
     if (!norm_ready) {
         ST(q, S_NORM, ace_llm_rmsnorm(dev, dt, M, NW, 1e-5f, q->x, q->norm_w, q->xn),
@@ -648,10 +826,10 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
         ace_error_t rc = ACE_OK;
         const int prof = q->prof;
         if (prof) { ace_finish(dev); q->t0 = ace_bench_ms(); }
-        rc = ace_moe_gu_stage(dev, dt, q->wfmt, TK, NEXP, IFF, NW, q->TM, q->cap,
+        rc = ace_moe_gu_stage(dev, dt, f_gu, TK, NEXP, IFF, NW, q->TM, q->cap,
                               q->m_te, q->m_tr, q->m_off, q->m_nt,
                               q->m_sxq, q->m_sxsc,
-                              q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc,
+                              gw, q->ex_gsc, uw, q->ex_usc,
                               q->m_sq, q->m_ssc, &q->gu_fused_kind);
         if (prof && rc == ACE_OK) {
             ace_finish(dev);
@@ -665,10 +843,10 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
         }
     }
     if (!gu_done) {
-        ST(q, S_MOEGU, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
-                                   q->ex_gw, q->ex_gsc, q->m_sg), "moe gate");
-        ST(q, S_MOEGU, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
-                                   q->ex_uw, q->ex_usc, q->m_su), "moe up");
+        ST(q, S_MOEGU, pf_moe_gemm(q, f_gu, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
+                                   gw, q->ex_gsc, q->m_sg), "moe gate");
+        ST(q, S_MOEGU, pf_moe_gemm(q, f_gu, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
+                                   uw, q->ex_usc, q->m_su), "moe up");
         ST(q, S_MOEGU, ace_llm_swiglu(dev, dt, TK * IFF, q->m_sg, q->m_su, q->m_sa), "swiglu");
         if (q->int8_act) {
             ST(q, S_MOED, ace_llm_quantize_q8(dev, dt, TK, IFF, q->m_sa, q->m_sq, q->m_ssc),
@@ -677,15 +855,15 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
     }
     /* down 段：Q4_K 表项按 128 个 entry 一块（与 gate/up 同一 tile 形态），
      * 走库内分段入口让它在需要时按 128 行重建 tile 列表；其它格式走公开链路。 */
-    if (q->wfmt == ACE_DTYPE_Q4_K) {
-        ST(q, S_MOED, ace_moe_down_stage(dev, dt, q->wfmt, TK, NEXP, NW, IFF,
+    if (f_dn == ACE_DTYPE_Q4_K) {
+        ST(q, S_MOED, ace_moe_down_stage(dev, dt, f_dn, TK, NEXP, NW, IFF,
                                          q->TM, q->cap,
                                          q->m_te, q->m_tr, q->m_off, q->m_nt,
-                                         q->m_sq, q->m_ssc, q->ex_dw, NULL,
+                                         q->m_sq, q->m_ssc, dw, NULL,
                                          q->m_sy), "moe down kq");
     } else {
-        ST(q, S_MOED, pf_moe_gemm(q, NW, IFF, q->m_sa, q->m_sq, q->m_ssc,
-                                  q->ex_dw, q->ex_dsc, q->m_sy), "moe down");
+        ST(q, S_MOED, pf_moe_gemm(q, f_dn, NW, IFF, q->m_sa, q->m_sq, q->m_ssc,
+                                  dw, q->ex_dsc, q->m_sy), "moe down");
     }
     ST(q, S_MOED, ace_builtin_moe_combine(dev, dt, M, KTOP, NW, q->m_sy, q->m_slot,
                                           q->r_wt, q->moe), "moe combine");
@@ -810,18 +988,33 @@ int main(int argc, char** argv) {
                (double)q.weight_bytes / 1e9 / (ms / 1000.0));
         printf("  %-7s 投影权重 F16 稠密（gemm），MoE 专家 %s（afmt=%s），TM=%d"
                "（cap=%d tiles），每层专家权重 %.1f MB，专家 GU=%s\n",
-               dn, q.wfmt == ACE_DTYPE_Q4_K ? "Q4_K 原始块（144 B/256 值，模型布局）"
-                                            : "Q8_PACKED（共同布局对照，不代表模型）",
+               dn, q.wfmt_mixed ? "mixed（48/49/8/15，四种块格式按层混）"
+                                : wfmt_label(q.wfmt),
                q.int8_act ? "INT8" : "T", q.TM, q.cap,
                (double)q.moe_bytes / 1e6,
                q.gu_fused_kind ? "B 融合内核（builtin_moe_gu_sw/kq，128 行 tile）"
                                : (q.gu_fused ? "四段（B 不可用：后端/形状不满足）"
                                              : "四段（A，QWEN4_PREFILL_GU=0 冻结对照）"));
-        printf("  %-7s 【微基准 / kernel microbench】合成权重、合成路由。只回答\n"
-               "           某个 shape、某种块格式下这个内核多快；不得作为模型性能结论，\n"
-               "           不得与任何端到端（真实模型）数字同表比较。\n"
-               "           专家权重是模型的原样 Q4_K 块；投影/head 是 F16 稠密与 Q8_PACKED\n"
-               "           （库原生格式，不是该模型的量化张量类型）。\n", dn);
+        if (q.wfmt_mixed) {
+            printf("  %-7s mixed 的摊法（QWEN4_PREFILL_WFMT=mixed）：真实模型该档是\n"
+                   "           48/49/8/16 共 121 个专家张量；本段只有 120 个（第 121 个是\n"
+                   "           共享专家，走 dense F16），按最大余数法归一到 48/49/8/15。\n"
+                   "           gate/up：层 0..15 Q4_K、16..31 Q5_K、32..35 Q6_K、36..39 IQ4_XS；\n"
+                   "           down：层 0..15 Q4_K、16..32 Q5_K、33..39 IQ4_XS。\n", dn);
+        }
+        if (q.wfmt == ACE_DTYPE_Q4_K && !q.wfmt_mixed) {
+            printf("  %-7s 【微基准 / kernel microbench】合成权重、合成路由。只回答\n"
+                   "           某个 shape、某种块格式下这个内核多快；不得作为模型性能结论，\n"
+                   "           不得与任何端到端（真实模型）数字同表比较。\n"
+                   "           专家权重是模型的原样 Q4_K 块；投影/head 是 F16 稠密与 Q8_PACKED\n"
+                   "           （库原生格式，不是该模型的量化张量类型）。\n", dn);
+        } else {
+            printf("  %-7s 【微基准 / kernel microbench】合成权重、合成路由。只回答\n"
+                   "           某个 shape、某种块格式下这个内核多快；不得作为模型性能结论，\n"
+                   "           不得与任何端到端（真实模型）数字同表比较。\n"
+                   "           专家权重格式见上面的 MoE 专家字段；投影/head 仍是 F16 稠密与\n"
+                   "           Q8_PACKED（库原生格式，不是该模型的量化张量类型）。\n", dn);
+        }
         if (ablate) {
             printf("  -- 消融（关掉一类阶段后重跑整次前向，差值=该阶段实际代价）--\n");
             printf("     %-10s %10s %8s %12s\n", "阶段", "ms", "占比", "去掉后 tok/s");
