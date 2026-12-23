@@ -749,28 +749,33 @@ ACE_SEL_MH_ENTRY(f32, float, 4, 3)
 ACE_SEL_MH_ENTRY(f16, __half, 4, 3)
 ACE_SEL_MH_ENTRY(bf16, ace_bf16_t, 4, 3)
 
-/* ---- 分组版（v1.33.0）：wave 内每 LG=16 lane 一组，4 个 token 同时在飞。
- * 一个 block 有 NW=4 个 wave、各管一个 head，blockDim = ws*4 = 256；
- * grid = (ceil(H/4), nsplit, M)。NC 是每个 lane 持的维度数（D<=NC*LG）。 */
-#define ACE_SEL_GRP_ENTRY(NAME, TYPE, NC)                                      \
+/* ---- 分组版（v1.33.0）：wave 内每 LG 个 lane 一组，NG = ws/LG 个 token 同时在飞。
+ * 一个 block 有 NW=4 个 wave，blockDim = ws*4 = 256；每个 wave 管 NH 个 head，
+ * grid = (ceil(H/(NW*NH)), nsplit, M)。NC 是每个 lane、每个 head 持的维度数
+ * （D <= NC*LG）。grp: LG=16/NH=1（每组一个 token，D 大时 q/acc 寄存器多）；
+ * NH>1（一个 wave 同时算多个 head，让 K/V 转换在 head 间复用）也实例化测过
+ * （LG=32/NH=2）：prefill p32k16 18.2 ms、decode 0.115 ms，两档都不如现在
+ * 的选择，因此没保留入口；数字见 docs/QWEN4_ROOFLINE_2026-12.md §3.5f。 */
+#define ACE_SEL_GRP_ENTRY(TAG, NAME, TYPE, NC, LG, NH)                         \
     extern "C" __global__ void __launch_bounds__(256)                          \
-    builtin_attention_sel_grp##NC##_##NAME(int M, int N, int H, int Hkv,        \
-                                           int D, float scale, int causal,      \
-                                           int winsz, const TYPE* Q,            \
-                                           const signed char* Kq,               \
-                                           const signed char* Vq,               \
-                                           const float* Ksc, const float* Vsc,  \
-                                           const int* cells, const int* ncells, \
-                                           int sel_stride, float* scratch,      \
-                                           int nsplit) {                        \
-        ace_attention_gqa_grp_tile_body<TYPE, NC, 256, 16, 4, 1>(               \
-            M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc,         \
+    builtin_attention_sel_##TAG##NC##_##NAME(int M, int N, int H, int Hkv,       \
+                                             int D, float scale, int causal,    \
+                                             int winsz, const TYPE* Q,          \
+                                             const signed char* Kq,             \
+                                             const signed char* Vq,             \
+                                             const float* Ksc, const float* Vsc, \
+                                             const int* cells,                  \
+                                             const int* ncells, int sel_stride, \
+                                             float* scratch, int nsplit) {      \
+        ace_attention_gqa_grp_tile_body<TYPE, NC, 256, LG, 4, NH, 1>(            \
+            M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc,          \
             scratch, nsplit, cells, ncells, sel_stride);                        \
     }
 
-ACE_SEL_GRP_ENTRY(f32, float, 8)
-ACE_SEL_GRP_ENTRY(f16, __half, 8)
-ACE_SEL_GRP_ENTRY(bf16, ace_bf16_t, 8)
-ACE_SEL_GRP_ENTRY(f32, float, 16)
-ACE_SEL_GRP_ENTRY(f16, __half, 16)
-ACE_SEL_GRP_ENTRY(bf16, ace_bf16_t, 16)
+ACE_SEL_GRP_ENTRY(grp, f32, float, 8, 16, 1)
+ACE_SEL_GRP_ENTRY(grp, f16, __half, 8, 16, 1)
+ACE_SEL_GRP_ENTRY(grp, bf16, ace_bf16_t, 8, 16, 1)
+ACE_SEL_GRP_ENTRY(grp, f32, float, 16, 16, 1)
+ACE_SEL_GRP_ENTRY(grp, f16, __half, 16, 16, 1)
+ACE_SEL_GRP_ENTRY(grp, bf16, ace_bf16_t, 16, 16, 1)
+

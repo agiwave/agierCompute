@@ -1660,6 +1660,8 @@ ace_error_t hip_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
                 hipStream_t s = stream ? (hipStream_t)stream : 0;
                 /* 分组版（wpb=4）一个 block 覆盖 4 个 head，grid.x = ceil(H/4)；
                  * 逐 head 与 4-head/wave 版的 grid.x 是 Hkv（wave 由 gq 推出）。 */
+                /* 分组版一个 block 覆盖 wpb 个 head（grid.x = ceil(H/wpb)）；逐 head 与
+                 * 4-head/wave 版的 grid.x 是 Hkv，head 由 gq 和 wave 推出。 */
                 unsigned gx = (wpb == 4) ? (unsigned)((H + 3) / 4) : (unsigned)Hkv;
                 hipError_t r = hipModuleLaunchKernel(sfn,
                     gx, (unsigned)nsplit, (unsigned)M,

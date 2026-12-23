@@ -997,7 +997,7 @@ __device__ __forceinline__ void ace_attention_gqa_mh_tile_body(
  * 寄存器），所以 NH=1（一个 wave 一个 head）。数值等价于逐 head 版（同一个
  * 在线 softmax，只是求和的分组不同，浮点结合律差异在容差内）。
  */
-template <typename T, int NC, int DCAP, int LG, int NW, int SEL>
+template <typename T, int NC, int DCAP, int LG, int NW, int NH, int SEL>
 __device__ __forceinline__ void ace_attention_gqa_grp_tile_body(
     int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
     const T* Q, const signed char* Kq, const signed char* Vq,
@@ -1018,12 +1018,12 @@ __device__ __forceinline__ void ace_attention_gqa_grp_tile_body(
     if (m >= M) return;
 
     const int gq = H / Hkv;
-    /* 一个 block 覆盖 NW 个 head（不依赖 gq 是否为 NW 的倍数）；越界的 wave
+    /* 一个 block 覆盖 NW*NH 个 head（不依赖 gq 是否为它的倍数）；越界的 head
      * 读最后一个 head 但绝不写，保证块内所有 wave 都能走到 __syncthreads()。 */
-    int h = hk * NW + wave;
-    int hwrite = (h < H) ? 1 : 0;
-    if (!hwrite) h = H - 1;
-    const int kvh = h / gq;
+    int hb = hk * (NW * NH) + wave * NH;
+    int hwrite = (hb + NH <= H) ? 1 : 0;
+    if (!hwrite) hb = H - NH;
+    const int kvh = hb / gq;
 
     int lo = 0, hi = N;
     {
@@ -1058,28 +1058,35 @@ __device__ __forceinline__ void ace_attention_gqa_grp_tile_body(
     __shared__ __align__(16) signed char sh_v[ACE_GQA_TK * DCAP + ACE_GQA_PAD];
     __shared__ float sh_ks[ACE_GQA_TK];
     __shared__ float sh_vs[ACE_GQA_TK];
-    /* 跨组合并用：一次只搬一个组的状态，逐组并入组 0。缓冲区按 wave 分开
+    /* 跨组合并用：一次只搬一个组的状态，逐组并入组 0。缓冲区按 wave 分段
      * ——同一个 block 的每个 wave 是不同 head，共用一份会互相覆盖。 */
-    constexpr int NBL = LG * NC + 2;
+    constexpr int NBL = LG * NC * NH + 2 * NH;
     __shared__ float sh_mg[NW * NBL];
 
     const int dv = D / 16;
     const int nv = ACE_GQA_TK * dv;
     constexpr int NRT = (ACE_GQA_TK * DCAP / 16 + (ACE_ATT_WARP_N * NW) - 1) / (ACE_ATT_WARP_N * NW);
 
-    /* q：本 lane 只持组内偏移 ln + j*LG 这 NC 个维度 */
-    int qb = (m * H + h) * D;
-    float qv[NC];
+    /* q：本 lane 只持组内偏移 ln + j*LG 这 NC 个维度、NH 个 head */
+    float qv[NH][NC];
     #pragma unroll
-    for (int j = 0; j < NC; j++) {
-        int d = ln + j * LG;
-        qv[j] = (d < D) ? ace_to_f32(Q[qb + d]) : 0.0f;
+    for (int i = 0; i < NH; i++) {
+        int qb = (m * H + (hb + i)) * D;
+        #pragma unroll
+        for (int j = 0; j < NC; j++) {
+            int d = ln + j * LG;
+            qv[i][j] = (d < D) ? ace_to_f32(Q[qb + d]) : 0.0f;
+        }
     }
 
-    float mx = -3.402823466e+38f, den = 0.0f;
-    float acc[NC];
+    float mx[NH], den[NH], acc[NH][NC];
     #pragma unroll
-    for (int j = 0; j < NC; j++) acc[j] = 0.0f;
+    for (int i = 0; i < NH; i++) {
+        mx[i] = -3.402823466e+38f;
+        den[i] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < NC; j++) acc[i][j] = 0.0f;
+    }
 
     int ntiles = (shi > slo) ? ((shi - slo + ACE_GQA_TK - 1) / ACE_GQA_TK) : 0;
     int4 kreg[NRT], vreg[NRT];
@@ -1128,31 +1135,41 @@ __device__ __forceinline__ void ace_attention_gqa_grp_tile_body(
             int tt = it * NG + lg;
             int ok = (tt < ntok) ? 1 : 0;
             int tv = ok ? tt : 0;
-            float s = 0.0f;
+            float kf[NC];
             #pragma unroll
             for (int j = 0; j < NC; j++) {
                 int d = ln + j * LG;
-                float kf = (d < D) ? (float)sh_k[tv * D + d] : 0.0f;
-                s += qv[j] * kf;
+                kf[j] = (d < D) ? (float)sh_k[tv * D + d] : 0.0f;
             }
+            float sc[NH];
             #pragma unroll
-            for (int off = LG >> 1; off > 0; off >>= 1) s += ACE_ATT_SHFL_XOR(s, off);
-            float score = s * (sh_ks[tv] * scale);
+            for (int i = 0; i < NH; i++) {
+                float s = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < NC; j++) s += qv[i][j] * kf[j];
+                #pragma unroll
+                for (int off = LG >> 1; off > 0; off >>= 1) s += ACE_ATT_SHFL_XOR(s, off);
+                sc[i] = s * (sh_ks[tv] * scale);
+            }
             float vs = sh_vs[tv];
             if (ok) {
-                int up = (score > mx);
-                float nm = up ? score : mx;
-                float alpha = up ? expf(mx - nm) : 1.0f;
-                float p = up ? 1.0f : expf(score - nm);
-                den = den * alpha + p;
-                float pv = p * vs;
                 #pragma unroll
-                for (int j = 0; j < NC; j++) {
-                    int d = ln + j * LG;
-                    float vf = (d < D) ? (float)sh_v[tv * D + d] : 0.0f;
-                    acc[j] = acc[j] * alpha + pv * vf;
+                for (int i = 0; i < NH; i++) {
+                    float score = sc[i];
+                    int up = (score > mx[i]);
+                    float nm = up ? score : mx[i];
+                    float alpha = up ? expf(mx[i] - nm) : 1.0f;
+                    float p = up ? 1.0f : expf(score - nm);
+                    den[i] = den[i] * alpha + p;
+                    float pv = p * vs;
+                    #pragma unroll
+                    for (int j = 0; j < NC; j++) {
+                        int d = ln + j * LG;
+                        float vf = (d < D) ? (float)sh_v[tv * D + d] : 0.0f;
+                        acc[i][j] = acc[i][j] * alpha + pv * vf;
+                    }
+                    mx[i] = nm;
                 }
-                mx = nm;
             }
         }
         __syncthreads();
@@ -1163,44 +1180,53 @@ __device__ __forceinline__ void ace_attention_gqa_grp_tile_body(
     for (int g = 1; g < NG; g++) {
         if (lg == g) {
             #pragma unroll
-            for (int j = 0; j < NC; j++) mg[ln * NC + j] = acc[j];
-            if (ln == 0) {
-                mg[LG * NC] = mx;
-                mg[LG * NC + 1] = den;
+            for (int i = 0; i < NH; i++) {
+                #pragma unroll
+                for (int j = 0; j < NC; j++) mg[(i * LG + ln) * NC + j] = acc[i][j];
+                if (ln == 0) {
+                    mg[LG * NC * NH + 2 * i] = mx[i];
+                    mg[LG * NC * NH + 2 * i + 1] = den[i];
+                }
             }
         }
         __syncthreads();
         if (lg == 0) {
-            float om = mg[LG * NC];
-            float od = mg[LG * NC + 1];
-            float nm = (om > mx) ? om : mx;
-            /* 两组都没 token 时 mx = om = -inf，exp(-inf - (-inf)) 是 NaN；
-             * 用相等判断挡掉（此时 od = 0，den 不变）。 */
-            float beta = (mx == nm) ? 1.0f : expf(mx - nm);
-            float gamma = (om == nm) ? 1.0f : expf(om - nm);
-            den = den * beta + od * gamma;
             #pragma unroll
-            for (int j = 0; j < NC; j++) {
-                float oa = mg[ln * NC + j];
-                acc[j] = acc[j] * beta + oa * gamma;
+            for (int i = 0; i < NH; i++) {
+                float om = mg[LG * NC * NH + 2 * i];
+                float od = mg[LG * NC * NH + 2 * i + 1];
+                float nm = (om > mx[i]) ? om : mx[i];
+                /* 两组都没 token 时 mx = om = -inf，exp(-inf-(-inf)) 是 NaN；
+                 * 用相等判断挡掉（此时 od = 0，den 不变）。 */
+                float beta = (mx[i] == nm) ? 1.0f : expf(mx[i] - nm);
+                float gamma = (om == nm) ? 1.0f : expf(om - nm);
+                den[i] = den[i] * beta + od * gamma;
+                #pragma unroll
+                for (int j = 0; j < NC; j++) {
+                    float oa = mg[(i * LG + ln) * NC + j];
+                    acc[i][j] = acc[i][j] * beta + oa * gamma;
+                }
+                mx[i] = nm;
             }
-            mx = nm;
         }
         __syncthreads();
     }
 
     /* 只有组 0 的 lane 覆盖了全部 D 个维度（ln + j*LG，ln < LG、j < NC）。 */
     if (lg == 0 && hwrite) {
-        size_t sb = ((size_t)split * (size_t)(M * H) + (size_t)(m * H + h)) *
-                    (size_t)(D + 2);
         #pragma unroll
-        for (int j = 0; j < NC; j++) {
-            int d = ln + j * LG;
-            if (d < D) scratch[sb + d] = acc[j];
-        }
-        if (ln == 0) {
-            scratch[sb + D] = mx;
-            scratch[sb + D + 1] = den;
+        for (int i = 0; i < NH; i++) {
+            size_t sb = ((size_t)split * (size_t)(M * H) + (size_t)(m * H + (hb + i))) *
+                        (size_t)(D + 2);
+            #pragma unroll
+            for (int j = 0; j < NC; j++) {
+                int d = ln + j * LG;
+                if (d < D) scratch[sb + d] = acc[i][j];
+            }
+            if (ln == 0) {
+                scratch[sb + D] = mx[i];
+                scratch[sb + D + 1] = den[i];
+            }
         }
     }
 }

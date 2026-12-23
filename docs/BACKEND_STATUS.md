@@ -628,6 +628,13 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   （prefill 的行并行本来就够，且分组版没法在多 head 间复用 K/V 转换）。
   `ACE_ATTN_SEL_GRP=0` 关闭。只在 HIP 静态内核上接线；CUDA 的同一模板可复用
   但未接入、也没有实测数字。
+- ❌ **否定结论：把多 head 复用也塞进分组版没有收益**（模板加 NH 参数，
+  实例化 LG=32/NH=2：2 个 token 在飞 + 一个 lane 转换一次 K/V 给 2 个 head
+  用）。MI50：prefill p32k16 18.0 → 18.2 ms、decode 128k 0.106 → 0.115 ms，
+  两档都不如现有选择，所以没有保留入口。加上前面两轮，逐 head 18.0、
+  4 head/wave 19.2、分组 18.2、2 head×2 token 18.2 —— prefill 在 18~19 ms
+  附近不动，说明它既不是归约/softmax、也不是转换复用卡的（30 GB/s 的 unique
+  流量、948 GFLOPS，两头都远未饱和），下一轮要看反汇编与 stall 采样。
 - ⚠️ **踩到的坑：跨组状态缓冲不能按 lane 号共享**。第一版把 4 个 wave 的
   分组状态都按 `lane`（0..63）写进同一块 LDS，而同一个 block 的 4 个 wave
   是 4 个不同 head，写进去立刻互相覆盖——表现为「K 全 0 的均匀权重用例

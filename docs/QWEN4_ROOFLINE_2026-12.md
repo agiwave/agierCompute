@@ -323,9 +323,30 @@ indexer 本身已实现在 §3.5d，端到端要把那里的每层数字加上�
 8.2 + 18.0 = 26.2 ms，decode 128k 变成 0.58 + 0.11 = 0.69 ms（对 dense
 1.425 ms，2.1×）。
 
-还没试的方向（都没实现、没测量）：把两版的优点合起来——分组版里一个 wave
-同时持 2 个 head（NH=2、NC 减半），或者在分组版内让相邻组处理同一 token 的
-不同 head（那样 K/V 转换又能在组间复用）。
+#### 3.5f 把两版合起来：分组版里一个 wave 两个 head（v1.33.0，实测否定）
+
+§3.5e 的读数指向「prefill 需要多 head 复用 K/V 转换」，所以接着试了把两件事
+放进同一个内核：分组版的模板加了 NH 参数，实例化 LG=32 / NH=2（NG=2 个 token
+在飞、一个 wave 2 个 head、NC=D/32 个维度，q/acc 各 16 个寄存器），一个 lane
+转换一次 K/V 给 2 个 head 用。MI50 实测：
+
+| 形状 | 当前选择 | LG=32/NH=2 |
+|---|---|---|
+| p32k16（prefill，gq=8） | 18.0 ms（逐 head） | 18.2 ms |
+| d128k16（decode） | 0.106 ms（LG=16/NH=1） | 0.115 ms |
+
+两档都没有收益（prefill 基本持平、decode 更慢），所以没有保留入口
+（`ACE_ATTN_SEL_GRP` 现在只有「开/关」，模板里的 NH 参数留着备用；gq=12 需要
+NH=3 才能让一个 block 落在同一个 KV head 内，也没试）。
+
+这条也说明了同一件事的第三面：**prefill 的 18 ms 不是被归约、softmax 或
+转换复用卡住的**。三版（逐 head 18.0、4 head/wave 19.2、分组 18.2、2 head×2
+token 18.2）在 18~19 ms 附近几乎不动，说明瓶颈在别处——每层 537 MB 的 KV
+unique 流量对应 30 GB/s（远低于 685 GB/s）、948 GFLOPS 是 fp16 峰值的 3.6%，
+所以既不是带宽也不是 FLOPs，而是**指令吞吐与延迟暴露**：32-token tile 的
+LDS 往返、int8 解包的 ds_read_i8、以及 block 内 wave 之间的屏障。下一轮该测
+的是反汇编里的指令构成与 stall 原因（`rocprof` 的 `SQ_INSTS_*`、`TCC_*`），
+而不是继续换归约形状。
 
 #### 3.5d indexer（选择端：`builtin_qsa_block_score` + `builtin_qsa_block_topk`，v1.32.0）
 
