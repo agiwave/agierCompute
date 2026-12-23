@@ -361,6 +361,17 @@ set_tests_properties(GEMV_Q6K_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 add_test(NAME GEMV_Q8_0_Test COMMAND test_gemv_q8_0)
 set_tests_properties(GEMV_Q8_0_Test PROPERTIES LABELS "Core;GEMM" TIMEOUT 300)
 
+# 公开头文件与格式表快照（docs/WEIGHT_LAYOUT_SPEC.md §8）：任何对 include/ 的
+# 改动或 ace_dtype_t / ace_dtype_pack_t 的改动都必须显式 --update 并写进提交说明。
+find_program(ACE_PYTHON3 NAMES python3 python)
+if(ACE_PYTHON3)
+    add_test(NAME API_Snapshot_Check
+             COMMAND ${ACE_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/check_api_snapshot.py)
+    set_tests_properties(API_Snapshot_Check PROPERTIES LABELS "Core;API" TIMEOUT 60)
+else()
+    message(STATUS "python3 未找到：跳过 API_Snapshot_Check")
+endif()
+
 # =============================================================================
 # Custom targets
 # =============================================================================
