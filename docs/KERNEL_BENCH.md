@@ -1150,3 +1150,19 @@ MI50 32GB / gfx906，grid 1024 x 256，每项 3 次取最小：
 构建（不进 CMake，避免改动既有测试目标）：
 `hipcc -O3 --offload-arch=gfx906 tests/bench_read_pattern.hip -o /tmp/bench_read`
 运行：`MOE_GGUF=<GGUF 路径> /tmp/bench_read hip 4`
+
+#### 9.14.8 待办（本轮不实现）：gfx906 direct-to-LDS 取权重
+
+`buffer_load_dword ... lds`（或 `global_load_lds` 族的 gfx90a+ 形式在 gfx906 上的等价
+写法）能把"global→寄存器→LDS"压成"global→LDS"，省掉寄存器这一跳。Strata 与
+agierCompute 两边**都没有用**，属于可以超过对方的机会，但先要查清三件事再动：
+
+1. 对齐要求：gfx906 的 LDS 直写对来源地址与偏移的对齐约束（我们权重张量起点是
+   `ace_buffer_alloc` 的对齐，但**块内**偏移是 144/176/210/136 B 的倍数，未必 16 B）；
+2. 每指令字节数：一次能搬多少（dword / dwordx2 / x4），对 144 B 非 16 倍数的块长
+   是否需要拆成尾部标量；
+3. 与现有解码路径的冲突：`ace_kq_stage32` 现在在**寄存器里**解码（`wraw0/wraw1` 直接
+   参与 dp4a / 写 `sr` 缩放表），改直写 LDS 就等于把"解码前"的原始块放进 LDS，解码
+   要在 LDS 读之后做——这会改变 stage 的 LDS 布局与容量（53248 B 已顶到 1 block/CU）。
+
+结论：可行性与收益都未验证，**不要实现**；要做先按 1/2/3 出测量。
