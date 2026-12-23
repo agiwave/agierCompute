@@ -1783,8 +1783,7 @@ __device__ __forceinline__ void ace_gemv_q8_batch_rows(const T* x, const unsigne
     }
 }
 
-/* MPAD 由 host 侧按 M 选定（2/4/8），R 固定 4 行/wave */
-template <typename T, typename FMT, int MPAD>
+/* MPAD 由 host 侧按 M 选定（2/4/8），R 固定 4 行/wave */template <typename T, typename FMT, int MPAD>
 __device__ __forceinline__ void ace_gemv_batch_lds_fmt(const T* x, const unsigned int* wq,
                                                        T* y, int N, int K, int M, float* xs) {
     ace_gemv_quant_batch_lds_body<T, FMT, MPAD, ACE_GEMV_BATCH_ROWS>(x, wq, y, N, K, M, xs);
@@ -1855,7 +1854,12 @@ __device__ __forceinline__ void ace_gemv_batch_dispatch(const T* x, const unsign
                                                         T* y, int N, int K, int M, int fmt,
                                                         float* xs) {
     /* v1.12.0：M<=8 且 K%8==0 走 LDS 分块快路径（仅 K-quant：Q4_K/Q5_K/Q6_K，
-     * Q4_0/Q8_0 的 batch 用量极小，留在旧实现以压低寄存器压力）；其余回退。 */
+     * Q4_0/Q8_0 的 batch 用量极小，留在旧实现以压低寄存器压力）；其余回退。
+     * v1.27.0 试过给 Q8_0（fmt 13）也写一版 LDS 分块，实测退步，没有留下：
+     * 每 wave 一行权重、MPAD 列并行时，LDS 每列都要重读同一段激活，
+     * M=4/6 反而更慢（2048->512 的 4 列 28.9->20.5 GB/s、6 列 68.2->55.0）。
+     * Q8_0 的多列要赢，得换几何（每 lane 一行、激活用寄存器/shuffle 广播），
+     * 不是把 Q8_PACKED 的分块搬过来。 */
     if ((fmt == 11 || fmt == 14 || fmt == 15) && (K & 7) == 0 && M >= 1 && M <= 8) {
         if (M <= 2) {
             ace_gemv_batch_lds<T, 2>(x, wq, y, N, K, M, fmt, xs);
