@@ -25,6 +25,8 @@ set_source_files_properties(
     test_llm_kernels.c
     test_portability.c
     benchmark.c
+    bench_gemm.c
+    bench_gemv_quant.c
     PROPERTIES LANGUAGE CXX
 )
 
@@ -84,6 +86,23 @@ else()
     target_link_libraries(benchmark PRIVATE ace_core m)
 endif()
 
+# 9. 原内置内核移出后的性能测试用例（manual，非 CTest）
+#    bench_gemm        : tiled GEMM（FP32/FP16/BF16）、INT8 GEMM、MoE 分组 GEMM
+#    bench_gemv_quant  : 量化 GEMV（Q8_PACKED / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K）
+add_executable(bench_gemm bench_gemm.c)
+if(WIN32)
+    target_link_libraries(bench_gemm PRIVATE ace_core)
+else()
+    target_link_libraries(bench_gemm PRIVATE ace_core m)
+endif()
+
+add_executable(bench_gemv_quant bench_gemv_quant.c)
+if(WIN32)
+    target_link_libraries(bench_gemv_quant PRIVATE ace_core)
+else()
+    target_link_libraries(bench_gemv_quant PRIVATE ace_core m)
+endif()
+
 # =============================================================================
 # CTest
 # =============================================================================
@@ -127,6 +146,8 @@ add_custom_target(test-all
 
 add_custom_target(test-benchmark
     COMMAND benchmark
-    DEPENDS benchmark
+    COMMAND bench_gemm
+    COMMAND bench_gemv_quant
+    DEPENDS benchmark bench_gemm bench_gemv_quant
     COMMENT "Running benchmarks..."
 )

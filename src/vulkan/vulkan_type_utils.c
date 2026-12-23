@@ -331,6 +331,15 @@ static const char* VK_WAVE_PREFIX =
     "#define k_vsum4(p, i) ((p)[(i)*4] + (p)[(i)*4+1] + (p)[(i)*4+2] + (p)[(i)*4+3])\n"
     "#define k_vdot4(p, i, a, b, c, d) ((p)[(i)*4]*(a) + (p)[(i)*4+1]*(b) + (p)[(i)*4+2]*(c) + (p)[(i)*4+3]*(d))\n"
     "#define k_vfill4(p, i, v) do { int _vo=(i)*4; (p)[_vo]=(v); (p)[_vo+1]=(v); (p)[_vo+2]=(v); (p)[_vo+3]=(v); } while(false)\n"
+    /* 可移植 int8x4 点积累加（GLSL 标量展开） */
+    "int k_dot4_i8(int a, int b, int c) {\n"
+    "    int s = c;\n"
+    "    int x = a & 255; if (x >= 128) x -= 256; int y = b & 255; if (y >= 128) y -= 256; s += x * y;\n"
+    "    x = (a >> 8) & 255; if (x >= 128) x -= 256; y = (b >> 8) & 255; if (y >= 128) y -= 256; s += x * y;\n"
+    "    x = (a >> 16) & 255; if (x >= 128) x -= 256; y = (b >> 16) & 255; if (y >= 128) y -= 256; s += x * y;\n"
+    "    x = (a >> 24) & 255; if (x >= 128) x -= 256; y = (b >> 24) & 255; if (y >= 128) y -= 256; s += x * y;\n"
+    "    return s;\n"
+    "}\n"
     /* 块级语义化归约：使用端 ACE_SHARED(T, work, BSIZE) 提升为全局 shared，结果写入 work[0] */
     "#define k_reduce_sum(v, w) do { (w)[LID]=(v); ace_barrier(); " \
         "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n) (w)[LID]+=(w)[LID+_h]; ace_barrier(); _n=_h; } } while(false)\n"

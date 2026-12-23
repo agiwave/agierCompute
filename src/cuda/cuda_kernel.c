@@ -28,7 +28,8 @@ static int cuda_kernel_debug_enabled(void) {
 static ace_error_t compile_and_cache_kernel(cuda_device_t* d, ace_kernel_def_t* kernel_def,
                                              int kernel_id, int bucket, cuda_kernel_t** out_kernel) {
     ace_dtype_t dtype = (ace_dtype_t)kernel_def->dtype;
-    char* cuda_src = cuda_translate_code(d, kernel_def->name, kernel_def->src, dtype);
+    char* cuda_src = cuda_translate_code(d, kernel_def->name, kernel_def->src, dtype,
+                                         (const ace_compile_config_t*)kernel_def->config);
     
     /* 可选调试输出：ACE_DEBUG_KERNEL=1 时打印生成的 CUDA 代码 */
     if (cuda_kernel_debug_enabled()) {
@@ -54,15 +55,15 @@ static ace_error_t compile_and_cache_kernel(cuda_device_t* d, ace_kernel_def_t* 
     snprintf(include_opt, sizeof(include_opt), "--include-path=/usr/include");
 #endif
 
-    const char* opts[24];
+    const char* opts[32];
     int opt_count = 4;
     opts[0] = arch_opt;
     opts[1] = "-default-device";
     opts[2] = "--std=c++11";
     opts[3] = include_opt;
 
-    /* 每核编译配置：fast-math / 循环展开 / tile 特化宏 */
-    char unroll_opt[128], tile_opt[128];
+    /* 每核编译配置：fast-math / 循环展开 / tile 特化宏 / 寄存器上限 */
+    char unroll_opt[128], tile_opt[128], rreg_opt[64];
     if (kernel_def->config) {
         const ace_compile_config_t* cc = (const ace_compile_config_t*)kernel_def->config;
         if (cc->fast_math) opts[opt_count++] = "--use_fast_math";
@@ -73,6 +74,10 @@ static ace_error_t compile_and_cache_kernel(cuda_device_t* d, ace_kernel_def_t* 
         if (cc->tile_size > 0) {
             snprintf(tile_opt, sizeof(tile_opt), "-DACE_TILE=%d", cc->tile_size);
             opts[opt_count++] = tile_opt;
+        }
+        if (cc->max_regs > 0) {
+            snprintf(rreg_opt, sizeof(rreg_opt), "--maxrregcount=%d", cc->max_regs);
+            opts[opt_count++] = rreg_opt;
         }
     }
 

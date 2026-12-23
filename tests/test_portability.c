@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ace.h"
+#include "../src/ace_compile_config.h"
 #include "ace_test.h"
 
 /* ============================================================================
@@ -168,6 +169,35 @@ ACE_KERNEL(port_scan_odd,
         T v = (i < n) ? in[i] : K_ZERO;
         k_prefix_scan(v, work);
         out[BID * BSIZE + LID] = work[LID];
+    }
+)
+
+/* 大 block 归约/扫描（block=256，多 warp）：验证 shuffle 快速路径的跨 warp 汇总正确 */
+ACE_KERNEL(port_reduce_big,
+    void port_reduce_big(int n, T* in, T* out) {
+        ACE_SHARED(T, work, 256);
+        int i = GID;
+        T v = (i < n) ? in[i] : K_ZERO;
+        k_reduce_sum(v, work);
+        if (LID == 0) out[BID] = work[0];
+    }
+)
+ACE_KERNEL(port_scan_big,
+    void port_scan_big(int n, T* in, T* out) {
+        ACE_SHARED(T, work, 256);
+        int i = GID;
+        T v = (i < n) ? in[i] : K_ZERO;
+        k_prefix_scan(v, work);
+        out[BID * BSIZE + LID] = work[LID];
+    }
+)
+
+/* int8x4 点积累加探针：out[i] = k_dot4_i8(a[i], b[i], c)。
+ * a/b 各打包 4 个有符号 8 位整数（低字节在前），c 为初始累加值。 */
+ACE_KERNEL(port_dot4_i8,
+    void port_dot4_i8(int n, int* a, int* b, int c, int* out) {
+        int i = GID;
+        if (i < n) out[i] = k_dot4_i8(a[i], b[i], c);
     }
 )
 
@@ -519,6 +549,141 @@ static int run_vfill4(ace_device_t dev) {
     return ACE_TEST_PASS;
 }
 
+/* 大 block（256）归约：验证 shuffle 快速路径跨 warp 汇总正确。 */
+static int test_reduce_big(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int block = 256, nblocks = 2, n = block * nblocks;
+    float in[512], out[8] = {0};
+    for (int i = 0; i < n; i++) in[i] = (float)(i + 1);
+
+    ace_buffer_t bin = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bout};
+    int sizes[] = {sizeof(int), 0, 0};
+    ace_launch_config_t cfg = ace_launch_1d((size_t)n, (size_t)block);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_port_reduce_big(), ACE_DTYPE_FLOAT32,
+                                     &cfg, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
+
+    for (int b = 0; b < nblocks; b++) {
+        int lo = b * block + 1, hi = lo + block - 1;
+        float expect = (float)((lo + hi) * block / 2);
+        ACE_TEST_CHECK_MSG(fabsf(out[b] - expect) <= 1e-2f,
+                           "reduce_big[%d] got=%g expected=%g", b, out[b], expect);
+    }
+    ace_buffer_free(bin);
+    ace_buffer_free(bout);
+    return ACE_TEST_PASS;
+}
+
+/* 大 block（256）前缀扫描：逐 block 校验 inclusive scan 结果 */
+static int test_scan_big(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int block = 256, nblocks = 2, n = block * nblocks;
+    float in[512], out[512] = {0};
+    for (int i = 0; i < n; i++) in[i] = (float)((i % 7) + 1);
+
+    ace_buffer_t bin = NULL, bout = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bout) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bout};
+    int sizes[] = {sizeof(int), 0, 0};
+    ace_launch_config_t cfg = ace_launch_1d((size_t)n, (size_t)block);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_port_scan_big(), ACE_DTYPE_FLOAT32,
+                                     &cfg, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
+
+    for (int b = 0; b < nblocks; b++) {
+        float acc = 0.f;
+        for (int j = 0; j < block; j++) {
+            acc += in[b * block + j];
+            float got = out[b * block + j];
+            ACE_TEST_CHECK_MSG(fabsf(got - acc) <= 1e-2f,
+                               "scan_big[%d][%d] got=%g expected=%g", b, j, got, acc);
+        }
+    }
+    ace_buffer_free(bin);
+    ace_buffer_free(bout);
+    return ACE_TEST_PASS;
+}
+
+/* 打包 4 个有符号 8 位整数（低字节在前） */
+static int pack4_i8(int b0, int b1, int b2, int b3) {
+    unsigned u = (unsigned)(b0 & 255)
+               | ((unsigned)(b1 & 255) << 8)
+               | ((unsigned)(b2 & 255) << 16)
+               | ((unsigned)(b3 & 255) << 24);
+    return (int)u;
+}
+
+static int dot4_ref(int a, int b, int c) {
+    int s = c;
+    for (int k = 0; k < 4; k++) {
+        int x = (a >> (8 * k)) & 255; if (x >= 128) x -= 256;
+        int y = (b >> (8 * k)) & 255; if (y >= 128) y -= 256;
+        s += x * y;
+    }
+    return s;
+}
+
+/* int8x4 点积累加：验证 k_dot4_i8 在五端语义一致（含负字节与累加初值） */
+static int test_dot4_i8(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int n = 6;
+    int a[6] = {
+        pack4_i8(1, -2, 3, -4),
+        pack4_i8(-128, 127, 0, -1),
+        pack4_i8(10, 20, 30, 40),
+        pack4_i8(-1, -1, -1, -1),
+        pack4_i8(127, 127, 127, 127),
+        pack4_i8(-128, -128, -128, -128),
+    };
+    int b[6] = {
+        pack4_i8(5, 6, -7, 8),
+        pack4_i8(-128, 127, 1, -1),
+        pack4_i8(-3, 4, -5, 6),
+        pack4_i8(1, 2, 3, 4),
+        pack4_i8(127, 127, 127, 127),
+        pack4_i8(-128, -128, -128, -128),
+    };
+    const int c = 7;
+    int out[6] = {0};
+
+    ace_buffer_t ba = NULL, bb = NULL, bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(a), &ba) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(b), &bb) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(ba, a, sizeof(a)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bb, b, sizeof(b)) == ACE_OK);
+
+    int arg_n = n, arg_c = c;
+    void* args[] = {&arg_n, ba, bb, &arg_c, bo};
+    int sizes[] = {sizeof(int), 0, 0, sizeof(int), 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_dot4_i8(), ACE_DTYPE_INT32,
+                                     (size_t)n, args, sizes, 5) == ACE_OK);
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, sizeof(out)) == ACE_OK);
+
+    for (int i = 0; i < n; i++) {
+        int expect = dot4_ref(a[i], b[i], c);
+        ACE_TEST_CHECK_MSG(out[i] == expect,
+                           "dot4_i8[%d] got=%d expected=%d", i, out[i], expect);
+    }
+    ace_buffer_free(ba);
+    ace_buffer_free(bb);
+    ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
 /* ============================================================================
  * 编译配置 API 测试（全局，不依赖设备）
  * ============================================================================ */
@@ -528,20 +693,23 @@ static int check_config_api(ace_device_t dev, void* ud) {
     ace_kernel_t k = _ace_get_port_wave_size();
     ACE_TEST_CHECK(k != NULL);
 
-    ace_compile_config_t c1 = {16, 2, 1, 0xAu};
+    ace_compile_config_t c1 = {16, 2, 1, 0xAu, 256, 64, 3};
     ACE_TEST_CHECK(ace_kernel_set_config(k, &c1) == ACE_OK);
 
     ace_compile_config_t got;
     ACE_TEST_CHECK(ace_kernel_get_config(k, &got) == ACE_OK);
     ACE_TEST_CHECK(got.tile_size == 16 && got.unroll == 2 &&
-                   got.fast_math == 1 && got.flags == 0xAu);
+                   got.fast_math == 1 && got.flags == 0xAu &&
+                   got.max_threads == 256 && got.max_regs == 64 && got.opt_level == 3);
 
     /* 恢复默认 */
     ACE_TEST_CHECK(ace_kernel_set_config(k, NULL) == ACE_OK);
     ACE_TEST_CHECK(ace_kernel_get_config(k, &got) == ACE_OK);
     ace_compile_config_t def = ace_compile_default();
     ACE_TEST_CHECK(got.tile_size == def.tile_size && got.unroll == def.unroll &&
-                   got.fast_math == def.fast_math && got.flags == def.flags);
+                   got.fast_math == def.fast_math && got.flags == def.flags &&
+                   got.max_threads == def.max_threads && got.max_regs == def.max_regs &&
+                   got.opt_level == def.opt_level);
     return ACE_TEST_PASS;
 }
 
@@ -555,13 +723,15 @@ static int test_config_variants(ace_device_t dev, void* ud) {
     ace_kernel_t k = _ace_get_port_wave_size();
     ACE_TEST_CHECK(k != NULL);
 
-    /* 三种配置分别运行，每种都应产出合法 wave_size（>=1） */
-    ace_compile_config_t configs[3] = {
-        {0, 0, 0, 0},       /* 默认 */
-        {16, 4, 1, 0},      /* tile+unroll+fast_math */
-        {64, 0, 0, 0x10u},  /* 不同 tile + 扩展 flags */
+    /* 五种配置分别运行，每种都应产出合法 wave_size（>=1） */
+    ace_compile_config_t configs[5] = {
+        {0, 0, 0, 0, 0, 0, 0},          /* 默认 */
+        {16, 4, 1, 0, 0, 0, 0},         /* tile+unroll+fast_math */
+        {64, 0, 0, 0x10u, 0, 0, 0},     /* 不同 tile + 扩展 flags */
+        {0, 0, 0, 0, 256, 0, 0},        /* __launch_bounds__(256) */
+        {0, 0, 0, 0, 0, 64, 3},         /* maxrregcount=64 + HIP -O3 */
     };
-    for (int ci = 0; ci < 3; ci++) {
+    for (int ci = 0; ci < 5; ci++) {
         ACE_TEST_CHECK(ace_kernel_set_config(k, &configs[ci]) == ACE_OK);
         ACE_TEST_CHECK(run_wave_size(dev) == ACE_TEST_PASS);
     }
@@ -589,8 +759,11 @@ static ace_test_case_t cases[] = {
     {"reduce_max",         test_reduce_max,         NULL},
     {"reduce_min",         test_reduce_min,         NULL},
     {"reduce_odd",         test_reduce_odd,         NULL},
+    {"reduce_big",         test_reduce_big,         NULL},
     {"scan",               test_scan,               NULL},
     {"scan_odd",           test_scan_odd,           NULL},
+    {"scan_big",           test_scan_big,           NULL},
+    {"dot4_i8",            test_dot4_i8,            NULL},
     {"vsum4",              test_vsum4,              NULL},
     {"vfill4",             test_vfill4,             NULL},
     {"config_variants",    test_config_variants,    NULL},

@@ -58,7 +58,8 @@ static inline const char* cuda_get_type_name(const cuda_device_t* dev, ace_dtype
     return cuda_dtype_info(&dev->dtype_table, dtype)->name;
 }
 
-char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char* src, ace_dtype_t dtype);
+char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char* src, ace_dtype_t dtype,
+                          const ace_compile_config_t* config);
 
 /* ============================================================================
  * Device management (cuda_device.c)

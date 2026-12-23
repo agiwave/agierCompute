@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include "ace.h"
+#include "ace_compile_config.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -102,6 +103,9 @@ static inline int ace_kernel_cache_key(const ace_kernel_def_t* def) {
         key ^= (unsigned)c->tile_size * 0x9e3779b1u;
         key ^= (unsigned)c->unroll * 0x85ebca6bu;
         key ^= (unsigned)c->fast_math * 0xc2b2ae35u;
+        key ^= (unsigned)c->max_threads * 0x27d4eb2fu;
+        key ^= (unsigned)c->max_regs * 0x165667b1u;
+        key ^= (unsigned)c->opt_level * 0x9e3779b9u;
         key ^= c->flags;
     }
     /* 保证正值（后端用 int 键，负 id 的 native kernel 不走 JIT 缓存） */

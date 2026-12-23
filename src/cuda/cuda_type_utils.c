@@ -13,6 +13,23 @@
 #include "cuda_kernel_ops_table.h"
 
 /* 原子操作前缀：T 为内核 dtype 别名，ATOMIC 为对应的原子内建函数 */
+/* 可移植 int8x4 点积累加原语 k_dot4_i8(a, b, c)：
+ * a/b 各打包 4 个有符号 8 位整数（低字节在前），返回 c + sum(a_i * b_i)。
+ * sm_61+ 走硬件 __dp4a；旧架构退化为标量展开（同一份内核源码五端可移植）。 */
+static const char* CUDA_DOT4_DP4A =
+    "#define k_dot4_i8(a, b, c) __dp4a((a), (b), (c))\n";
+
+static const char* CUDA_DOT4_SCALAR =
+    "__device__ inline int _acegDot4i8(int a, int b, int c) {\n"
+    "    int s = c;\n"
+    "    s += (int)(signed char)(a & 255) * (int)(signed char)(b & 255);\n"
+    "    s += (int)(signed char)((a >> 8) & 255) * (int)(signed char)((b >> 8) & 255);\n"
+    "    s += (int)(signed char)((a >> 16) & 255) * (int)(signed char)((b >> 16) & 255);\n"
+    "    s += (int)(signed char)((a >> 24) & 255) * (int)(signed char)((b >> 24) & 255);\n"
+    "    return s;\n"
+    "}\n"
+    "#define k_dot4_i8(a, b, c) _acegDot4i8((a), (b), (c))\n";
+
 static const char* CUDA_ATOMIC_PREFIX =
     "#define atomic_add(ptr, val) atomicAdd((ptr), (val))\n"
     "#define atomic_max(ptr, val) atomicMax((ptr), (val))\n"
@@ -47,19 +64,72 @@ static const char* CUDA_WAVE_PREFIX =
     "#define k_vdot4(p, i, a, b, c, d) ((p)[(i)*4]*(a) + (p)[(i)*4+1]*(b) + (p)[(i)*4+2]*(c) + (p)[(i)*4+3]*(d))\n"
     "#define k_vfill4(p, i, v) do { int _vo=(i)*4; (p)[_vo]=(v); (p)[_vo+1]=(v); (p)[_vo+2]=(v); (p)[_vo+3]=(v); } while(0)\n"
     /* 块级语义化归约：使用端 ACE_SHARED(T, work, BSIZE) 提供工作区，结果写入 work[0] */
-    "#define k_reduce_sum(v, w) do { (w)[LID]=(v); __syncthreads(); " \
-        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n) (w)[LID]+=(w)[LID+_h]; __syncthreads(); _n=_h; } } while(0)\n"
-    "#define k_reduce_max(v, w) do { (w)[LID]=(v); __syncthreads(); " \
-        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID]<(w)[LID+_h]) (w)[LID]=(w)[LID+_h]; __syncthreads(); _n=_h; } } while(0)\n"
-    "#define k_reduce_min(v, w) do { (w)[LID]=(v); __syncthreads(); " \
-        "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID+_h]<(w)[LID]) (w)[LID]=(w)[LID+_h]; __syncthreads(); _n=_h; } } while(0)\n"
-    /* 块级语义化前缀扫描（inclusive）：结束后 (w)[LID]=v[0]+...+v[LID]，对任意 block size 正确 */
-    "#define k_prefix_scan(v, w) do { (w)[LID]=(v); __syncthreads(); " \
-        "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:(T)0; __syncthreads(); " \
-        "if (LID>=_o) (w)[LID]=(w)[LID]+_t; __syncthreads(); } } while(0)\n";
+    "#define k_reduce_sum(v, w) do { auto _acegr = (v); int _acegws = k_wave_size(); " \
+    "if (_acegws >= 32 && (BSIZE % _acegws) == 0) { " \
+    "if (_acegws >= 64) { auto _acegn = _acegr; _acegn = k_shuffle_down(_acegr, 32); _acegr = _acegr + _acegn; } " \
+    "{ auto _acegn = _acegr; _acegn = k_shuffle_down(_acegr, 16); _acegr = _acegr + _acegn; } " \
+    "{ auto _acegn = _acegr; _acegn = k_shuffle_down(_acegr, 8); _acegr = _acegr + _acegn; } " \
+    "{ auto _acegn = _acegr; _acegn = k_shuffle_down(_acegr, 4); _acegr = _acegr + _acegn; } " \
+    "{ auto _acegn = _acegr; _acegn = k_shuffle_down(_acegr, 2); _acegr = _acegr + _acegn; } " \
+    "{ auto _acegn = _acegr; _acegn = k_shuffle_down(_acegr, 1); _acegr = _acegr + _acegn; } " \
+    "if ((LID % _acegws) == 0) (w)[LID / _acegws] = _acegr; BARRIER(); " \
+    "if (LID == 0) { int _acegnw = BSIZE / _acegws; auto _acegt = (w)[0]; " \
+    "for (int _acegi = 1; _acegi < _acegnw; _acegi++) _acegt = _acegt + (w)[_acegi]; (w)[0] = _acegt; } " \
+    "BARRIER(); " \
+    "} else { (w)[LID] = _acegr; BARRIER(); " \
+    "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n) (w)[LID]+=(w)[LID+_h]; BARRIER(); _n=_h; } } } while(0)\n" \
+    "#define k_reduce_max(v, w) do { auto _acegr = (v); int _acegws = k_wave_size(); " \
+    "if (_acegws >= 32 && (BSIZE % _acegws) == 0) { " \
+    "if (_acegws >= 64) { auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 32); if (_acegt > _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 16); if (_acegt > _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 8); if (_acegt > _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 4); if (_acegt > _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 2); if (_acegt > _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 1); if (_acegt > _acegr) _acegr = _acegt; } " \
+    "if ((LID % _acegws) == 0) (w)[LID / _acegws] = _acegr; BARRIER(); " \
+    "if (LID == 0) { int _acegnw = BSIZE / _acegws; auto _acegt = (w)[0]; " \
+    "for (int _acegi = 1; _acegi < _acegnw; _acegi++) { if ((w)[_acegi] > _acegt) _acegt = (w)[_acegi]; } (w)[0] = _acegt; } " \
+    "BARRIER(); " \
+    "} else { (w)[LID] = _acegr; BARRIER(); " \
+    "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID]<(w)[LID+_h]) (w)[LID]=(w)[LID+_h]; BARRIER(); _n=_h; } } } while(0)\n" \
+    "#define k_reduce_min(v, w) do { auto _acegr = (v); int _acegws = k_wave_size(); " \
+    "if (_acegws >= 32 && (BSIZE % _acegws) == 0) { " \
+    "if (_acegws >= 64) { auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 32); if (_acegt < _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 16); if (_acegt < _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 8); if (_acegt < _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 4); if (_acegt < _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 2); if (_acegt < _acegr) _acegr = _acegt; } " \
+    "{ auto _acegt = _acegr; _acegt = k_shuffle_down(_acegr, 1); if (_acegt < _acegr) _acegr = _acegt; } " \
+    "if ((LID % _acegws) == 0) (w)[LID / _acegws] = _acegr; BARRIER(); " \
+    "if (LID == 0) { int _acegnw = BSIZE / _acegws; auto _acegt = (w)[0]; " \
+    "for (int _acegi = 1; _acegi < _acegnw; _acegi++) { if ((w)[_acegi] < _acegt) _acegt = (w)[_acegi]; } (w)[0] = _acegt; } " \
+    "BARRIER(); " \
+    "} else { (w)[LID] = _acegr; BARRIER(); " \
+    "for (int _n=BSIZE; _n>1; ) { int _h=(_n+1)>>1; if (LID<_h && LID+_h<_n && (w)[LID+_h]<(w)[LID]) (w)[LID]=(w)[LID+_h]; BARRIER(); _n=_h; } } } while(0)\n" \
+    "#define k_prefix_scan(v, w) do { auto _acegv = (v); int _acegws = k_wave_size(); " \
+    "if (_acegws >= 32 && (BSIZE % _acegws) == 0 && (BSIZE / _acegws) <= _acegws) { " \
+    "int _aceglane = LID % _acegws; int _acegwid = LID / _acegws; int _acegnw = BSIZE / _acegws; " \
+    "auto _acegt = _acegv; " \
+    "for (int _acegd = 1; _acegd < _acegws; _acegd <<= 1) { auto _acegn = _acegt; _acegn = k_shuffle_up(_acegt, _acegd); if (_aceglane >= _acegd) _acegt = _acegt + _acegn; } " \
+    "if (_aceglane == _acegws - 1) (w)[_acegwid] = _acegt; BARRIER(); " \
+    "if (_acegwid == 0) { auto _acegw = (w)[LID]; if (LID >= _acegnw) _acegw = _acegw - _acegw; " \
+    "for (int _acegd = 1; _acegd < _acegnw; _acegd <<= 1) { auto _acegn = _acegw; _acegn = k_shuffle_up(_acegw, _acegd); if (LID >= _acegd) _acegw = _acegw + _acegn; } " \
+    "if (LID < _acegnw) (w)[LID] = _acegw; } BARRIER(); " \
+    "auto _acegb = _acegt; _acegb = _acegb - _acegb; if (_acegwid > 0) _acegb = (w)[_acegwid - 1]; BARRIER(); " \
+    "if (_acegwid > 0) _acegt = _acegt + _acegb; (w)[LID] = _acegt; BARRIER(); " \
+    "} else { (w)[LID]=(v); BARRIER(); " \
+    "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:(T)0; BARRIER(); " \
+    "if (LID>=_o) (w)[LID]=(w)[LID]+_t; BARRIER(); } } } while(0)\n";
 
-char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
+char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char* src, ace_dtype_t dtype,
+                          const ace_compile_config_t* config) {
     const dtype_info_t* type = cuda_dtype_info(&dev->dtype_table, dtype);
+
+    int has_dp4a = (dev->compute_major > 6) || (dev->compute_major == 6 && dev->compute_minor >= 1);
+    const char* dot_dsl = has_dp4a ? CUDA_DOT4_DP4A : CUDA_DOT4_SCALAR;
+    char lb_attr[64] = "";
+    if (config && config->max_threads > 0)
+        snprintf(lb_attr, sizeof(lb_attr), " __launch_bounds__(%d)", config->max_threads);
     
     const char* body_start = strchr(src, '{');
     const char* body_end = strrchr(src, '}');
@@ -74,7 +144,8 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
 
     /* 构建基础代码框架 */
     size_t total_len = strlen(name) + body_len + 8192 +
-                       strlen(type->headers) + strlen(type->k_zero);
+                       strlen(type->headers) + strlen(type->k_zero) +
+                       strlen(dot_dsl) + strlen(lb_attr) + 64;
     char* out = (char*)malloc(total_len);
 
     char conv_macros[512];
@@ -125,8 +196,8 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s"
-        "extern \"C\" __global__ void %s%s\n",
+        "%s%s%s"
+        "extern \"C\" __global__ void%s %s%s\n",
         type->headers,
         type->k_zero,
         type->k_one,
@@ -135,6 +206,8 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         conv_macros,
         CUDA_ATOMIC_PREFIX,
         CUDA_WAVE_PREFIX,
+        dot_dsl,
+        lb_attr,
         name, strchr(src, '(')
     );
 
@@ -159,6 +232,9 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
     }
 
     /* 扫描并注入内核操作 */
+    /* 同名操作只注入一次（仿真 dtype 用函数定义，重复会冲突） */
+    const char* injected_ops[16];
+    int injected_count = 0;
     const char* s = src;
     while (*s) {
         if (islower(*s) && s[1] && islower(s[1]) && s[2] && islower(s[2])) {
@@ -172,7 +248,14 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
                     func_name[len] = '\0';
                     if (func_name[0] == 'k' && func_name[1] && func_name[2]) {
                         const kernel_op_t* op = cuda_find_kernel_op(func_name);
-                        if (op && op->inject) {
+                        int already_injected = 0;
+                        if (op) {
+                            for (int _inj_i = 0; _inj_i < injected_count; _inj_i++) {
+                                if (strcmp(injected_ops[_inj_i], op->name) == 0) { already_injected = 1; break; }
+                            }
+                        }
+                        if (op && op->inject && !already_injected) {
+                            if (injected_count < (int)(sizeof(injected_ops)/sizeof(injected_ops[0]))) injected_ops[injected_count++] = op->name;
                             char* insert_pos = strstr(out, "extern \"C\"");
                             if (!insert_pos) insert_pos = out + strlen(out);
                             

@@ -109,21 +109,22 @@ void engine_load_backend(const char* path) {
 
 #ifdef _WIN32
 void engine_scan_dir(const char* dir) {
-    char pattern[MAX_PATH];
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
-
-    snprintf(pattern, sizeof(pattern), "%s\\ace_be_*.dll", dir);
-    h = FindFirstFileA(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-
-    do {
-        char path[MAX_PATH];
-        snprintf(path, sizeof(path), "%s\\%s", dir, fd.cFileName);
-        engine_load_backend(path);
-    } while (FindNextFileA(h, &fd));
-
-    FindClose(h);
+    /* MinGW 构建的 DLL 带 lib 前缀，MSVC 不带；两种命名都要扫描 */
+    const char* patterns[2] = { "%s\\ace_be_*.dll", "%s\\libace_be_*.dll" };
+    for (int p = 0; p < 2; p++) {
+        char pattern[MAX_PATH];
+        WIN32_FIND_DATAA fd;
+        HANDLE h;
+        snprintf(pattern, sizeof(pattern), patterns[p], dir);
+        h = FindFirstFileA(pattern, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            char path[MAX_PATH];
+            snprintf(path, sizeof(path), "%s\\%s", dir, fd.cFileName);
+            engine_load_backend(path);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
 }
 #else
 void engine_scan_dir(const char* dir) {

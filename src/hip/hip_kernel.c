@@ -19,7 +19,8 @@
 static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* kernel_def,
                                              int kernel_id, int bucket, hip_kernel_t** out_kernel) {
     ace_dtype_t dtype = (ace_dtype_t)kernel_def->dtype;
-    char* hip_src = hip_translate_code(d, kernel_def->name, kernel_def->src, dtype);
+    char* hip_src = hip_translate_code(d, kernel_def->name, kernel_def->src, dtype,
+                                       (const ace_compile_config_t*)kernel_def->config);
     if (!hip_src) return ACE_ERROR_MEM;
 
     hiprtcProgram prog;
@@ -44,9 +45,11 @@ static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* k
 
     const char* opts[16];
     int opt_count = 0;
+    const ace_compile_config_t* hcc = (const ace_compile_config_t*)kernel_def->config;
     opts[opt_count++] = arch_opt;
     opts[opt_count++] = "--std=c++17";
-    opts[opt_count++] = "-O2";
+    /* 优化级别：默认 -O2；opt_level=3 时启用 -O3 */
+    opts[opt_count++] = (hcc && hcc->opt_level >= 3) ? "-O3" : "-O2";
     opts[opt_count++] = include_opt;
     opts[opt_count++] = "-D__HIP_PLATFORM_AMD__=1";
 

@@ -2,6 +2,14 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.2.2）
+
+- 移除内置 DSL 内核（GEMM/GEMV 系列不再注入编译单元），框架回归“原语 + 用户内核”定位
+- 扩展公开原语：块级 `k_reduce_sum/max/min` 与 `k_prefix_scan` 增加 warp shuffle 快速路径；新增 `k_dot4_i8`（CUDA `__dp4a` / HIP `sdot4` / 其余标量）
+- 原内置内核逐个移出为性能测试用例：`tests/bench_gemm.c`（tiled GEMM、INT8 GEMM、MoE 分组 GEMM）、`tests/bench_gemv_quant.c`（Q8_PACKED / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K），全部是普通 `ACE_KERNEL` 源码
+- 内部编译配置扩展：`max_threads`（`__launch_bounds__`）、`max_regs`（`--maxrregcount`）、`opt_level`（HIP `-O3`），纳入缓存键；暂不对外暴露
+- 修复：BF16 模拟类型注入重复定义（`kmul`/`ksub`）、异步路径 `kernel_def.config` 未初始化、Windows 扫描 `libace_be_*.dll`、OpenCL subgroup 默认回退
+
 ## 已完成（v1.2.1）
 
 - `ACE_SHARED(type, name, count)` 与 `BARRIER()`：CUDA/HIP/OpenCL/CPU 块内共享内存和屏障；CPU 自动切换块级 OpenMP 调度
@@ -24,8 +32,8 @@
    - 在测试中实现 tiled GEMM（FP32/FP16/BF16/INT8 累加），验证多级分块和边界处理。
    - 为 QKV 投影、SwiGLU、MoE expert 矩阵乘提供可复用内核写法。
 2. **warp/子组与向量化**
-   - 增加可移植的 warp/subgroup shuffle、atomic、向量访存（float4/half2 等）封装。
-   - 增加每核编译选项和特化变体（tile 大小、unroll、fast-math），缓存键包含编译配置。
+   - 已提供可移植 warp/subgroup shuffle、atomic、块级归约/扫描与 `k_dot4_i8` 原语；向量访存（float4/half2 等）封装仍待补齐。
+   - 每核编译配置（`max_threads` / `max_regs` / `opt_level`）已接入后端与缓存键，待稳定后再对外暴露。
    - 为 CUDA/HIP Tensor Core/rocWMMA 以及 OpenCL 向量类型预留后端扩展入口。
 3. **CPU 块级调度性能**
    - 避免每个 block 重建 OpenMP 线程组；支持持久线程池、线程数与 block 大小匹配策略。

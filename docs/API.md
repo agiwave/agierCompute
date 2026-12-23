@@ -395,6 +395,25 @@ ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT16, N,
 
 ---
 
+## 内核原语（k_*，五端统一）
+
+`ACE_KERNEL` 源码内可直接调用以下原语，无需关心后端差异：
+
+| 类别 | 原语 | 说明 |
+|------|------|------|
+| 数学 | `kexp` `ksqrt` `krsqrt` `ktanh` `klog` `kpow` `kabs` `kmax` `kmin` | 浮点数学函数 |
+| 转换 | `k_to_float(x)` `k_from_float(x)` | `T` 与 `float` 互转 |
+| 共享内存/同步 | `ACE_SHARED(type, name, count)` `BARRIER()` | 块内共享内存与屏障（CPU 自动切块级调度） |
+| Warp/子组 | `k_wave_size()` `k_wave_active_mask()` `k_shuffle(v, lane)` `k_shuffle_up/down(v, d)` `k_shuffle_xor(v, m)` `k_ballot(pred)` | 无子组能力的后端退化为单 lane 语义 |
+| 原子 | `atomic_add/max/min/cas/xchg/inc/dec/or/and/xor` | 支持 int / long long / float / double |
+| 块级归约 | `k_reduce_sum(v, work)` `k_reduce_max` `k_reduce_min` | 需 `ACE_SHARED(float, work, BSIZE)`；CUDA/HIP/OpenCL 走 shuffle 快速路径，结果写入 `work[0]` |
+| 块级扫描 | `k_prefix_scan(v, work)` | inclusive scan，结果写入 `work[LID]`；支持任意 block size |
+| 4×int8 点积 | `k_dot4_i8(a, b, c)` | 低字节在前 4 个 signed char 点积累加 `c`；CUDA `__dp4a`（sm_61+）、HIP `sdot4`（部分架构）、其余标量展开 |
+
+> 编译配置（`max_threads` / `max_regs` / `opt_level` 等 JIT 旋钮）目前为内部能力，不通过 `ace.h` 暴露。
+
+---
+
 ## 错误码
 
 ```c

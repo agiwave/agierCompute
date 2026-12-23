@@ -26,6 +26,22 @@
 | **INT16** | 2B | ✅ | ✅ | ✅ | ✅ | ✅ | 16 位整数 |
 | **BOOL** | 1B | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ✅ | 布尔值 - 有限支持 |
 
+## 可移植原语支持
+
+| 原语 | CUDA | HIP | OpenCL | Vulkan | CPU |
+|------|------|-----|--------|--------|-----|
+| `k_wave_size` / `k_shuffle*` / `k_ballot` | warp 原生 | wavefront 原生 | 有 subgroups 时原生，默认回退单 lane | 单 lane | 单 lane |
+| `k_reduce_sum/max/min`、`k_prefix_scan` | shuffle 快速路径（`wave>=32` 且整除） | 同 CUDA | 原生子组快速路径；回退树形 | 树形 | 树形 |
+| `k_dot4_i8(a,b,c)` | `__dp4a`（sm_61+），更早架构标量 | 选中 gfx 架构 `sdot4`，其余标量 | 标量展开 | GLSL 标量展开 | 标量展开 |
+| 内部编译配置 `max_threads` | `__launch_bounds__` | `__launch_bounds__` | 忽略 | 忽略 | 忽略 |
+| 内部编译配置 `max_regs` | NVRTC `--maxrregcount` | 忽略 | 忽略 | 忽略 | 忽略 |
+| 内部编译配置 `opt_level` | NVRTC 无 `-O` 旋钮 | `-O3`（默认 `-O2`） | 忽略 | 忽略 | 忽略 |
+
+> 原内置 GEMM/GEMV 内核已移出框架，作为性能测试用例存在：
+> `tests/bench_gemm.c`（tiled GEMM / INT8 GEMM / MoE 分组 GEMM）与
+> `tests/bench_gemv_quant.c`（Q8_PACKED / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K）。
+> 运行：`bench_gemm CUDA`、`bench_gemv_quant CUDA`（可传 `CPU`/`OPENCL`/`HIP` 过滤设备）。
+
 ## 后端架构
 
 ### 表驱动设计
