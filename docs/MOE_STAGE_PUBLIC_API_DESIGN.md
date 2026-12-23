@@ -17,6 +17,10 @@ v2 相对 v1 改了三处（按评审）：
 3. `_i8` 保留，但"它指激活元素类型、不是权重格式"与"新增一种权重格式永远不新增
    名字"这两条**写进契约正文**（§2.5），不只在评审表里。
 
+v3（按评审）再改一处：**中间激活缓冲可省**。`act_q`/`act_sc` 传 `NULL` 时用库自己
+按设备缓存的 H（按需扩容，失败 `MEM`），传非 `NULL` 时用调用方的；两种情形数值
+逐字节相同（§2.6）。
+
 ---
 
 ## 0. 三处减法（都请评审确认）
@@ -71,10 +75,11 @@ v2 相对 v1 改了三处（按评审）：
 | 语义层路由 | `T`（token 数）、`K_top`、`E`、`idx`、`wt` | `idx[int32 T×K_top]` 每 token 每 slot 的专家 id（token 主序：`idx[t*K_top+s]`）；`wt[float T×K_top]` 路由权重 | 调用方自己的路由输出，原样摊平 |
 | 维度 | `H`（K）、`I`（N） | 元素个数 | 模型 |
 | 权重 | `gate_w`、`up_w`、`down_w`（+ 可选 `*_sc`）、三个 `*_stride` | 基址 = 第一个专家那段；`*_stride` = 每专家跨过的**字节**数，`0` = 紧凑 | 加载器拼好的专家 blob，用 `ace_buffer_wrap` 包住 |
-| 数据 | GU：`x`（`dtype`，`[T×H]`，行步长 = H）；DOWN：`act_q/act_sc`、`out`（`dtype`，`[T×H]`） | GU 输出 `act_q[int8 T×K_top×I]`、`act_sc[float T×K_top×I/32]` | 调用方分配；`act_q/act_sc` 由 GU 产出、只能整体交给 DOWN |
+| 数据 | GU：`x`（`dtype`，`[T×H]`，行步长 = H）；DOWN：`act_q/act_sc`、`out`（`dtype`，`[T×H]`） | GU 输出 `act_q[int8 T×K_top×I]`、`act_sc[float T×K_top×I/32]` | **可传 NULL**：由库按设备缓存的 H 顶上（§2.6）；非 NULL 时用调用方的。`act_q/act_sc` 由 GU 产出、只能整体交给 DOWN |
 
 **被内部吸收的东西**（调用方不表达、也不知道）：专家分组、tile 分配与容量、
-gather（按专家重排）、激活的 int8 量化、以及 `act_q` 的行顺序。
+gather（按专家重排）、激活的 int8 量化、`act_q` 的行顺序，以及**中间 H 的内存**
+（`act_q/act_sc` 可以传 NULL）。
 
 三条保证"不被迫选择算法"：
 
@@ -96,7 +101,8 @@ gather（按专家重排）、激活的 int8 量化、以及 `act_q` 的行顺�
  *   内部：分组 → gather(T×H → T*K_top×H) → int8 量化 → 两次分组 GEMM
  *         → SwiGLU → H 量化；融合可用时这段在一条内核里完成，输出与两段法一致。
  *   x[t*H + k] 是第 t 个 token 的第 k 个输入特征；act_q 的行顺序由库内部决定，
- *   调用方不得解释，只能整体传给 ace_llm_moe_down_i8。 */
+ *   调用方不得解释，只能整体传给 ace_llm_moe_down_i8。
+ *   act_q / act_sc 可同时传 NULL：库用自己按设备缓存的 H（§2.6）。 */
 ace_error_t ace_llm_moe_gu_sw_i8(ace_device_t dev, ace_dtype_t dtype,
                                  ace_dtype_t fmt, int E, int T, int K_top,
                                  int H, int I,
@@ -109,7 +115,8 @@ ace_error_t ace_llm_moe_gu_sw_i8(ace_device_t dev, ace_dtype_t dtype,
                                  ace_buffer_t act_q, ace_buffer_t act_sc);
 
 /* down + combine：
- *   out[t*H + h] = sum_s wt[t*K_top+s] * dot(down 行(e=idx[t*K_top+s], h), act 行) */
+ *   out[t*H + h] = sum_s wt[t*K_top+s] * dot(down 行(e=idx[t*K_top+s], h), act 行)
+ *   act_q / act_sc 传 NULL 时读库内部缓存（即紧接的 GU(NULL) 的结果，§2.6）。 */
 ace_error_t ace_llm_moe_down_i8(ace_device_t dev, ace_dtype_t dtype,
                                 ace_dtype_t fmt, int E, int T, int K_top,
                                 int H, int I,
@@ -175,6 +182,34 @@ ace_error_t ace_llm_moe_down_i8(ace_device_t dev, ace_dtype_t dtype,
 - 已注册的 `kq` 系列（`ace_llm_moe_gu_kq`/`_down_kq`）是历史遗留的单列项，
   本设计不新增同类，也不在此改名（改名是另一个提交）。
 
+### 2.6 中间激活缓冲：可以不给
+
+v2 把 `act_q/act_sc` 写成必填，等于又把"准备多大中间缓冲"推回调用方——而这件事
+库内部本来就有（§0.2 的按设备 H 缓存，`moe_dec_h_get`，[engine_moe.c:121-133](file:///home/bing/agierCompute/src/core/engine_moe.c#L121-L133)）。
+v3 改成**可省**：
+
+| 情形 | 行为 |
+|---|---|
+| `act_q`、`act_sc` 都非 NULL | 用调用方的缓冲；库不分配，**不会**因为缓冲返回 `MEM` |
+| `act_q`、`act_sc` 都 NULL | 库用自己按设备缓存的 H；不够就扩容；扩容失败返回 `ACE_ERROR_MEM` |
+| 一个 NULL 一个非 NULL | `INVALID`（不成对，无法确定用哪一份） |
+
+语义三条，缺一不可：
+
+1. **数值完全相同**：NULL 与非 NULL 两条路的输出**逐字节相同**。中间缓冲只决定
+   数据放在哪，不参与任何算术或精度选择（H 都是 int8 + 每 32 值一个 float 缩放）。
+2. **NULL 链是"紧接"的**：`DOWN(NULL)` 读的是该设备上**紧接的前一次** `GU(NULL)`
+   的结果。中间若插入了同设备上的另一次 stage 调用，那份缓存内容即失效（单槽、
+   按设备、按需扩容）。这不是隐藏状态泄漏——调用方本来就拿不到这个缓冲，也就
+   不应该在两次调用之间依赖它。
+3. **`MEM` 的处理方式是缩小请求或自己给缓冲**：减小 `T`，或改用非 NULL 的
+   `act_q/act_sc`，或先释放自己的其它缓冲。这是资源问题，不是能力问题，所以不用
+   `NOT_SUPPORTED`（那会让调用方白回退一次）。
+
+为什么不做成"返回一个句柄"：那会把中间缓冲变成对外生命周期对象（谁释放、跨线程
+谁拥有），正好是 `PROCESS_REVIEW_2026-12` §2 两次返工要避免的那类外溢。单槽缓存 +
+"紧接"规则是零新增对象的最小解。
+
 ---
 
 ## 3. 切片与步长：只用一个标量
@@ -197,8 +232,9 @@ ace_error_t ace_llm_moe_down_i8(ace_device_t dev, ace_dtype_t dtype,
 | 情形 | 返回码 |
 |---|---|
 | 必需参数为 NULL、`E/T/K_top/H/I ≤ 0`、`K_top > E`、缓冲区越界、`x` 行步长不是 H（非连续） | `INVALID` |
+| `act_q` 与 `act_sc` 一个 NULL 一个非 NULL（§2.6） | `INVALID` |
 | 权重基址不满足 `ace_dtype_align(fmt)`（既有实现同判：[hip_builtin_kernels.c:3326-3327](file:///home/bing/agierCompute/src/hip/hip_builtin_kernels.c#L3326-L3327)） | `INVALID` |
-| 内部缓冲（gather 缓冲、tile 表、H 缓冲）分配失败 | `ACE_ERROR_MEM` |
+| 内部缓冲（gather 缓冲、tile 表、H 缓冲）分配失败；只在调用方把 `act_q/act_sc` 传 NULL 时可能发生 | `ACE_ERROR_MEM` |
 | 格式的"形状类"认出来（每 256 值一块）但本后端没实现 | `NOT_SUPPORTED` |
 | 数据面不满足：原始块只做 int8 激活、`K%256≠0`、`N%128≠0` | `NOT_SUPPORTED` |
 
@@ -283,7 +319,7 @@ ace_error_t ace_llm_moe_down_i8(ace_device_t dev, ace_dtype_t dtype,
 | `src/core/engine_moe.c`（内部） | :113-160 | 把"单块 H 缓存"扩成"阶段工作区缓存"（H + gather + tile 表）；对外不可见 |
 | `src/hip/hip_builtin_moe.cpp`、`src/cuda/`、`src/cpu/` | 各 +~10 行 | 把"该 fmt 有没有 `gu_sw`"收成**内部**判定，供 stage 选路（不改计算体） |
 | `tests/check_api_snapshot.py --update` | 1 行 | 只允许 `header ace_llm.h` 变 |
-| `tests/test_llm_ops.c` | +~110 行 | 正例：同权重、同 `idx/wt`，分别走"两段（route/gather/quantize/两次 gemm/自写 swiglu/quantize）"与新入口，对 `act_q/act_sc` **逐字节**比较；DOWN 同法对 `out` 比较。失败路径：几何 `NOT_SUPPORTED`、对齐 `INVALID`、`K_top>E` 的 `INVALID` |
+| `tests/test_llm_ops.c` | +~110 行 | 正例：同权重、同 `idx/wt`，分别走"两段（route/gather/quantize/两次 gemm/自写 swiglu/quantize）"与新入口，对 `act_q/act_sc` **逐字节**比较；DOWN 同法对 `out` 比较。失败路径：几何 `NOT_SUPPORTED`、对齐 `INVALID`、`K_top>E` 的 `INVALID`、`act_q/act_sc` 一 NULL 一非 NULL 的 `INVALID`；再一条：**NULL 与非 NULL 两条路逐字节相同** |
 | `docs/API.md`、`docs/LLM_GUIDE.md`、`docs/BACKEND_CONTRACT.md` §4、`docs/WEIGHT_LAYOUT_SPEC.md` §8 | 各 +3~15 行 | 用法、命名判定记录、变更记录 |
 
 **不动**：任何内核的计算体、`registry` 白名单、`ace_dtype_t`、格式表。
@@ -315,3 +351,5 @@ ace_error_t ace_llm_moe_down_i8(ace_device_t dev, ace_dtype_t dtype,
    `dtype` 类型，加 int8 gather 会动 `registry`。
 3. §2.4：F32 有融合变体、H 是 int8 + float 缩放，所以**不留 F32 容差**，一律逐字节。
 4. §2.5：`_i8` 指激活/H 元素类型；"新增一种权重格式永远不新增名字"写进契约正文。
+5. §2.6：中间激活缓冲可传 NULL（库缓存 + "紧接"规则 + `MEM` 处理方式），
+   两条路逐字节相同；不做"返回缓冲句柄"。
