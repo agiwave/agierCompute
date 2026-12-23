@@ -948,6 +948,165 @@ __device__ __forceinline__ void ace_gemv_q8_0_body(const T* x, const unsigned in
     }
 }
 
+/* ---- Q8_0 的 small-M batch：LDS 激活分块 + lane 协作读权重（v1.36.0） ------
+ *
+ * 旧路径（ace_gemv_quant_batch_body<AceFmtQ80>）每 wave 只做 2 行权重，其余
+ * 每一列都要把整行激活重读一遍：M=6、K=2048 时每读 68 字节权重就要读 192 字节
+ * 激活（11 倍），MI50 上 2048->8192 的 6 列是 261 us（engine/docs/ACE_INTEGRATION.md），
+ * 比 Strata 的 native_mmvq 慢 3.6 倍。两份原因叠在一起：
+ *
+ *   1) 激活重复读：每个行组（2 行）把 M 行激活各读一遍，K=2048、M=6、N=8192 时
+ *      激活流量 201 MB，是权重 17.8 MB 的 11 倍，全部打 L2。
+ *   2) Q8_0 的通用解码：AceFmtQ80::load8 用 ace_ldw_unaligned 逐字节拼 32 位字
+ *      （每 8 元素 6 次以上带分支的字节读），而 GGUF 块的首地址虽然是 2 字节
+ *      对齐，AMD 允许非对齐 32 位读——单列快路径 ace_q8_0_dot16 就是这么读的。
+ *      v1.27.0 把 Q8_PACKED 的 LDS 分块搬过来仍慢，原因就是只换了 (1)、
+ *      没换 (2)。
+ *
+ * 这一版两件一起做，几何沿用 ace_gemv_quant_batch_lds_body（lane 在 K 上协作、
+ * 权重读合并成整行连续读，激活按 SLAB 切片搬进 LDS）：
+ *   - 每个 wave 出 R 行，MPAD 列累加器常驻寄存器；
+ *   - block 内协作把 M 行激活的当前切片转成 fp32 写进 LDS，切片内的重复读全部
+ *     落在 LDS（gfx906 约 13 TB/s），激活的全局流量降到「每个 block 一遍」；
+ *   - 每 8 元素块：R 行各 2 次 32 位载荷读 + 1 次块头读，解码后 M 列共享；
+ *   - 结束时每个 (行, 列) 一次 wave 内归约。
+ * 逐元素语义与 AceFmtQ80 一致（d * int8），只有求和顺序不同。K%32==0 才走这里，
+ * 其余形状由调用点回退通用 batch 路径。 */
+/* LDS 激活切片长度（元素）；一个 wave 在该切片内每 lane 处理
+ * ACE_GEMV_BATCH_SLAB / (8 * ws) 个 8 元素块 */
+#define ACE_GEMV_BATCH_SLAB 512
+/* 通用 batch LDS 路径每个 wave 负责的输出行数（host 的 grid 公式需与此一致：
+ * rows_per_block = (block/ws) * ACE_GEMV_BATCH_ROWS） */
+#define ACE_GEMV_BATCH_ROWS 2
+/* 每个 wave 负责的行数：R 越大激活越省，但 wv[R][8] 与 acc[R][MPAD] 一起吃
+ * 寄存器（R=4、MPAD=6 时约 65 个），R 与 host 的 grid 公式无关（行组在设备端
+ * grid-stride），所以这里只影响性能。 */
+#define ACE_GEMV_Q80_ROWS 4
+
+template <typename T, int MPAD, int R>
+__device__ __forceinline__ void ace_gemv_q8_0_batch_lds_body(
+    const T* x, const unsigned int* wq, T* y, int N, int K, int M, float* xs) {
+    const int SLAB = ACE_GEMV_BATCH_SLAB;
+    const int ws = (int)warpSize;
+    const int lid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    const int lane = lid % ws;
+    const int wid = lid / ws;
+    const int nwarps = nthreads / ws;
+    const int rows_per_block = nwarps * R;
+    const int ntiles = (N + rows_per_block - 1) / rows_per_block;
+    const int nb = K >> 5;                        /* 调用点保证 K%32==0 */
+    const size_t rowus = (size_t)nb * 17u;        /* 每行 ushort 数（34 字节/块） */
+    const unsigned short* wus = (const unsigned short*)wq;
+    for (int tile = (int)blockIdx.x; tile < ntiles; tile += (int)gridDim.x) {
+        /* 行号在整个 block 内按下标算出：块屏障要求所有 warp 走同样的路径，
+         * 超出 N 的 warp 收敛到最后一行冗余计算，只是不写回。 */
+        const int rbase = (tile * rows_per_block + wid * R < N)
+                              ? (tile * rows_per_block + wid * R)
+                              : (N - 1);
+        const unsigned short* wr[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const int rr = (rbase + r < N) ? (rbase + r) : rbase;
+            wr[r] = wus + (size_t)rr * rowus;
+        }
+        float acc[R][MPAD];
+#pragma unroll
+        for (int r = 0; r < R; r++)
+#pragma unroll
+            for (int m = 0; m < MPAD; m++) acc[r][m] = 0.0f;
+        for (int kb = 0; kb < K; kb += SLAB) {
+            const int ns = (K - kb < SLAB) ? (K - kb) : SLAB;
+            __syncthreads();
+            /* MPAD 行激活的当前切片 → LDS（fp32，8 元素一次向量读写） */
+            const int nvec = (MPAD * ns) >> 3;
+            for (int i = lid; i < nvec; i += nthreads) {
+                const int mr = (i << 3) / ns;
+                const int k = (i << 3) - mr * ns;
+                float xv[8];
+                AceXLoader<T>::load(x + (size_t)((mr < M) ? mr : (M - 1)) * K + kb + k, 0, xv);
+                float4* dst = (float4*)(xs + mr * SLAB + k);
+                dst[0] = make_float4(xv[0], xv[1], xv[2], xv[3]);
+                dst[1] = make_float4(xv[4], xv[5], xv[6], xv[7]);
+            }
+            __syncthreads();
+            for (int c = lane; (c << 3) < ns; c += ws) {
+                const int k0 = kb + (c << 3);          /* 全局 K 下标（8 的倍数） */
+                const int b = k0 >> 5;                 /* Q8_0 块号 */
+                const int j = (k0 >> 3) & 3;           /* 块内第几个 8 元素 */
+                float wv[R][8];
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    const float d = ace_f16bits_to_f32(wr[r][b * 17]);
+                    const unsigned short* pl = wr[r] + b * 17 + 1 + (j << 2);
+                    const unsigned int a0 = ace_ld_u32_b2(pl);
+                    const unsigned int a1 = ace_ld_u32_b2(pl + 2);
+                    wv[r][0] = d * (float)(((int)(a0 << 24)) >> 24);
+                    wv[r][1] = d * (float)(((int)(a0 << 16)) >> 24);
+                    wv[r][2] = d * (float)(((int)(a0 << 8)) >> 24);
+                    wv[r][3] = d * (float)((int)a0 >> 24);
+                    wv[r][4] = d * (float)(((int)(a1 << 24)) >> 24);
+                    wv[r][5] = d * (float)(((int)(a1 << 16)) >> 24);
+                    wv[r][6] = d * (float)(((int)(a1 << 8)) >> 24);
+                    wv[r][7] = d * (float)((int)a1 >> 24);
+                }
+                const float4* px = (const float4*)(xs + (c << 3));
+#pragma unroll
+                for (int m = 0; m < MPAD; m++) {
+                    const float4 xa = px[0];
+                    const float4 xb = px[1];
+#pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        float s = xa.x * wv[r][0];
+                        s += xa.y * wv[r][1];
+                        s += xa.z * wv[r][2];
+                        s += xa.w * wv[r][3];
+                        s += xb.x * wv[r][4];
+                        s += xb.y * wv[r][5];
+                        s += xb.z * wv[r][6];
+                        s += xb.w * wv[r][7];
+                        acc[r][m] += s;
+                    }
+                    px += SLAB / 4;   /* 下一列激活：尾地址算术 */
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (rbase + r < N) {
+#pragma unroll
+                for (int m = 0; m < MPAD; m++) {
+                    if (m < M) {
+                        float v = acc[r][m];
+                        for (int off = ws >> 1; off > 0; off >>= 1) v += ACE_SHDN(v, off);
+                        if (lane == 0) ace_store_f32(&y[(size_t)m * N + rbase + r], v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* batch 入口：按 M 选编译期列数（MPAD 只影响累加器个数，多出来的列被跳过）。
+ * 形状不满足快路径时回退 v1.12.0 的通用 batch 路径，语义不变。 */
+template <typename T>
+__device__ __forceinline__ void ace_gemv_q8_0_batch_lds_entry(
+    const T* x, const unsigned int* wq, T* y, int N, int K, int M, float* xs) {
+    const int R = ACE_GEMV_Q80_ROWS;
+    if ((K & 31) != 0 || M < 1 || M > 8) {
+        ace_gemv_quant_batch_body<T, AceFmtQ80>(x, wq, y, N, K, M);
+        return;
+    }
+    if (M <= 2)
+        ace_gemv_q8_0_batch_lds_body<T, 2, R>(x, wq, y, N, K, M, xs);
+    else if (M <= 4)
+        ace_gemv_q8_0_batch_lds_body<T, 4, R>(x, wq, y, N, K, M, xs);
+    else if (M <= 6)
+        ace_gemv_q8_0_batch_lds_body<T, 6, R>(x, wq, y, N, K, M, xs);
+    else
+        ace_gemv_q8_0_batch_lds_body<T, 8, R>(x, wq, y, N, K, M, xs);
+}
+
 /* ---- v1.14.0/v1.15.0：K 量化（Q4_K / Q5_K / Q6_K）单列快路径 ----
  *
  * 旧路径（ace_gemv_quant_body<AceFmt*>）每 8 个元素都要重算 super-block 基址、
@@ -1364,12 +1523,6 @@ __device__ __forceinline__ void ace_gemv_q8_body(const T* x, const unsigned int*
  *
  * xs 由 kernel 入口静态分配、按参数下传：fmt 分发里若各分支自行声明 __shared__
  * 数组，LDS 会按实例数累加（3 MPAD × 5 fmt × 16KB），可能越过 64KB 上限。 */
-/* 每个 wave 负责的输出行数（host 的 grid 公式需与此一致：rows_per_block =
- * (block/ws) * ACE_GEMV_BATCH_ROWS） */
-#define ACE_GEMV_BATCH_ROWS 2
-/* LDS 激活切片长度（元素）；一个 wave 在该切片内每 lane 处理
- * ACE_GEMV_BATCH_SLAB / (8 * ws) 个 8 元素块 */
-#define ACE_GEMV_BATCH_SLAB 512
 /* Q8 small-M 的分块：v1.26.0 单独一档，用 32KB LDS 换一半的屏障次数 */
 #define ACE_GEMV_Q8_SLAB 1024
 

@@ -566,6 +566,7 @@ typedef struct {
     hipFunction_t batch[3];
     hipFunction_t bq8[3];      /* v1.25.0：Q8_PACKED 的 small-M batch（带缩放） */
     hipFunction_t bq8s[3];    /* v1.26.0：同上，SLAB=1024（小 N 用） */
+    hipFunction_t bq80[3];    /* v1.36.0：Q8_0 的 small-M batch（LDS 激活分块） */
     hipFunction_t kfmt[3][3];  /* [1..2][dtype]：Q5_K / Q6_K 单列专用入口 */
 } hip_static_gemv_t;
 
@@ -581,7 +582,8 @@ static int hip_dtype_slot(ace_dtype_t dtype) {
 }
 
 /* group：0 = 主入口（含 Q4_K/Q8 系列），1 = Q5_K 专用入口，2 = Q6_K 专用入口，
- * 3 = Q8_PACKED small-M batch（v1.25.0） */
+ * 3 = Q8_PACKED small-M batch（v1.25.0），4 = 同上 SLAB=1024（v1.26.0），
+ * 5 = Q8_0 small-M batch（v1.36.0） */
 static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
                                           ace_dtype_t dtype, int batch, int group) {
     int slot = hip_dtype_slot(dtype);
@@ -611,6 +613,9 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
         hipModuleGetFunction(&e->bq8s[0], e->module, "builtin_gemv_batch_q8s_f32");
         hipModuleGetFunction(&e->bq8s[1], e->module, "builtin_gemv_batch_q8s_f16");
         hipModuleGetFunction(&e->bq8s[2], e->module, "builtin_gemv_batch_q8s_bf16");
+        hipModuleGetFunction(&e->bq80[0], e->module, "builtin_gemv_batch_q80_f32");
+        hipModuleGetFunction(&e->bq80[1], e->module, "builtin_gemv_batch_q80_f16");
+        hipModuleGetFunction(&e->bq80[2], e->module, "builtin_gemv_batch_q80_bf16");
         hipModuleGetFunction(&e->kfmt[0][0], e->module, "builtin_gemv_q5k_f32");
         hipModuleGetFunction(&e->kfmt[0][1], e->module, "builtin_gemv_q5k_f16");
         hipModuleGetFunction(&e->kfmt[0][2], e->module, "builtin_gemv_q5k_bf16");
@@ -620,6 +625,7 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
         e->dev = dev;
         g_hip_static_gemv_count++;
     }
+    if (group == 5) return e->bq80[slot];
     if (group == 4) return e->bq8s[slot];
     if (group == 3) return e->bq8[slot];
     if (batch) return e->batch[slot];
@@ -818,6 +824,59 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
             0
         };
         return hip_builtin_submit(dev, &qdef, &qc, args, sizes, nargs, stream);
+    }
+
+    /* v1.36.0：Q8_0 的 small-M batch 走「LDS 激活分块 + lane 协作读权重」几何
+     * （见 gemv_quant_device.h 的 ace_gemv_q8_0_batch_lds_body）。条件：K%32==0、
+     * M<=8 且行数够；其余形状仍走下面的通用 batch 路径，语义不变。 */
+    if (fmt == (int)ACE_DTYPE_Q8_0) {
+#ifdef ACE_HIP_STATIC_BUILTIN
+        /* block = 256（4 wave，每个 block 出 16 行）：MI50 上 2048->8192 的 6 列
+         * 实测 256 线程 118.4 us，128 线程 132.7、64 线程 223.2（行数少的
+         * N=512 也是 256 最好：23.3 对 25.6/24.4），所以不再按 N 自适应。
+         * 上限 256 与入口的 __launch_bounds__(256) 一致。 */
+        int th = 256, on = 1;
+        {
+            const char* e = getenv("ACE_BQ80");
+            if (e) on = atoi(e);
+            e = getenv("ACE_BQ80_T");
+            if (e) th = atoi(e);
+        }
+        th = (th / ws) * ws;
+        if (th < ws) th = ws;
+        if (th > 256) th = 256;
+        if (on && (K & 31) == 0 && M >= 1 && M <= 8 && N >= 64) {
+            /* 每个 wave 出 ACE_GEMV_Q80_ROWS(4) 行，block = th 线程（默认 4 wave） */
+            int rpb = (th / ws) * 4;
+            if (rpb < 1) rpb = 1;
+            hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 1, 5);
+            if (fn) {
+                void* kargs[16];
+                void* ptrs[16];
+                int n = 0;
+                for (int i = 0; i < nargs && i < 7; i++) {   /* 新入口没有 fmt */
+                    if (sizes[i] <= 0) {
+                        hip_buffer_t* buf = (hip_buffer_t*)args[i];
+                        ptrs[n] = buf ? buf->ptr : NULL;
+                        kargs[n] = &ptrs[n];
+                    } else {
+                        kargs[n] = args[i];
+                    }
+                    n++;
+                }
+                int nblk = (N + rpb - 1) / rpb;
+                if (nblk > 4 * cu) nblk = 4 * cu;   /* 16KB LDS/block，每 CU 最多 4 块 */
+                if (nblk < 1) nblk = 1;
+                hipError_t hr = hipModuleLaunchKernel(fn, (unsigned)nblk, 1, 1,
+                                                      (unsigned)th, 1, 1, 0,
+                                                      stream ? (hipStream_t)stream : 0,
+                                                      kargs, NULL);
+                if (hr != hipSuccess) return ACE_ERROR_LAUNCH;
+                if (stream) return ACE_OK;
+                return hipDeviceSynchronize() == hipSuccess ? ACE_OK : ACE_ERROR_LAUNCH;
+            }
+        }
+#endif
     }
 
     void* a7[8];

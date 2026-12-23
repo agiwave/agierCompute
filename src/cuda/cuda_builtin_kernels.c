@@ -417,6 +417,7 @@ typedef struct {
     CUfunction batch[3];
     CUfunction bq8[3];      /* v1.25.0：Q8_PACKED 的 small-M batch（带缩放） */
     CUfunction bq8s[3];    /* v1.26.0：同上，SLAB=1024（小 N 用） */
+    CUfunction bq80[3];    /* v1.36.0：Q8_0 的 small-M batch（LDS 激活分块） */
     CUfunction kfmt[3][3];  /* [1..2][dtype]：Q5_K / Q6_K 单列专用入口 */
 } cuda_static_gemv_t;
 
@@ -458,6 +459,9 @@ static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch,
         cuModuleGetFunction(&e->bq8s[0], e->module, "builtin_gemv_batch_q8s_f32");
         cuModuleGetFunction(&e->bq8s[1], e->module, "builtin_gemv_batch_q8s_f16");
         cuModuleGetFunction(&e->bq8s[2], e->module, "builtin_gemv_batch_q8s_bf16");
+        cuModuleGetFunction(&e->bq80[0], e->module, "builtin_gemv_batch_q80_f32");
+        cuModuleGetFunction(&e->bq80[1], e->module, "builtin_gemv_batch_q80_f16");
+        cuModuleGetFunction(&e->bq80[2], e->module, "builtin_gemv_batch_q80_bf16");
         cuModuleGetFunction(&e->kfmt[0][0], e->module, "builtin_gemv_q5k_f32");
         cuModuleGetFunction(&e->kfmt[0][1], e->module, "builtin_gemv_q5k_f16");
         cuModuleGetFunction(&e->kfmt[0][2], e->module, "builtin_gemv_q5k_bf16");
@@ -467,6 +471,7 @@ static CUfunction cuda_static_gemv_func(void* dev, ace_dtype_t dtype, int batch,
         e->dev = dev;
         g_cuda_static_gemv_count++;
     }
+    if (group == 5) return e->bq80[slot];
     if (group == 4) return e->bq8s[slot];
     if (group == 3) return e->bq8[slot];
     if (batch) return e->batch[slot];
@@ -605,6 +610,54 @@ ace_error_t cuda_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
             0
         };
         return cuda_builtin_submit(dev, &qdef, &qc, args, sizes, nargs, stream);
+    }
+
+    /* v1.36.0：Q8_0 的 small-M batch 走「LDS 激活分块 + lane 协作读权重」几何
+     * （见 gemv_quant_device.h 的 ace_gemv_q8_0_batch_lds_body）。条件与 HIP 侧
+     * 一致：K%32==0、M<=8、行数够。CUDA 未实测，几何按 HIP 的结论搬过来。 */
+    if (fmt == (int)ACE_DTYPE_Q8_0) {
+#ifdef ACE_CUDA_STATIC_BUILTIN
+        /* block = 256（与 HIP 侧一致；HIP 上按 N 自适应更差，见 hip 侧注释） */
+        int th = 256, on = 1;
+        {
+            const char* e = getenv("ACE_BQ80");
+            if (e) on = atoi(e);
+            e = getenv("ACE_BQ80_T");
+            if (e) th = atoi(e);
+        }
+        if (on && (K & 31) == 0 && M >= 1 && M <= 8 && N >= 64) {
+            if (th < 32) th = 32;
+            if (th > 256) th = 256;
+            th = (th / 32) * 32;
+            CUfunction fn = cuda_static_gemv_func(dev, dtype, 1, 5);
+            if (fn) {
+                void* kargs[16];
+                CUdeviceptr ptrs[16];
+                int n = 0;
+                for (int i = 0; i < nargs && i < 7; i++) {   /* 新入口没有 fmt */
+                    if (sizes[i] <= 0) {
+                        cuda_buffer_t* buf = (cuda_buffer_t*)args[i];
+                        ptrs[n] = buf ? buf->ptr : 0;
+                        kargs[n] = &ptrs[n];
+                    } else {
+                        kargs[n] = args[i];
+                    }
+                    n++;
+                }
+                int ns = (d->sm_count > 0) ? d->sm_count : 60;
+                int rpb = (th / 32) * 4;   /* 与 ACE_GEMV_Q80_ROWS 一致 */
+                int nblk = (N + rpb - 1) / rpb;
+                if (nblk > 4 * ns) nblk = 4 * ns;
+                if (nblk < 1) nblk = 1;
+                CUresult r = cuLaunchKernel(fn, (unsigned)nblk, 1, 1, (unsigned)th, 1, 1, 0,
+                                            stream ? (CUstream)stream : CU_STREAM_LEGACY,
+                                            kargs, NULL);
+                if (r != CUDA_SUCCESS) return ACE_ERROR_LAUNCH;
+                if (stream) return ACE_OK;
+                return cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK : ACE_ERROR_LAUNCH;
+            }
+        }
+#endif
     }
 
     void* a7[8];

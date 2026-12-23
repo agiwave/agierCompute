@@ -117,6 +117,79 @@ static int run_shape(ace_device_t dev, const gemv_cfg_t* cfg, int N, int K) {
     return ACE_TEST_PASS;
 }
 
+/* small-M batch（一次算 M 列，激活 [M][K]、输出 [M][N]）。
+ * K%32==0 的形状走 v1.36.0 的「lane 独占一行」快路径；K%32!=0 的形状由
+ * host 判据回退通用 batch 路径，两条都要对。 */
+static int run_batch(ace_device_t dev, const gemv_cfg_t* cfg, int N, int K, int M) {
+    const int nb = (K + 31) >> 5;
+    const size_t xbytes = (size_t)K * cfg->elem_size;
+    const size_t wbytes = (size_t)N * nb * 34;
+    const size_t ybytes = (size_t)N * cfg->elem_size;
+
+    unsigned char* hx = (unsigned char*)calloc((size_t)M, xbytes);
+    unsigned char* hy = (unsigned char*)calloc((size_t)M, ybytes);
+    unsigned char* hw = (unsigned char*)calloc(1, wbytes);
+    if (!hx || !hy || !hw) { free(hx); free(hy); free(hw); return ACE_TEST_FAIL; }
+
+    for (int m = 0; m < M; m++)
+        for (int k = 0; k < K; k++)
+            host_write(hx, m * K + k, cfg, (float)(((k * 5 + m * 3) % 11) - 5) * 0.125f);
+
+    for (int n = 0; n < N; n++) {
+        for (int b = 0; b < nb; b++) {
+            unsigned char* blk = hw + (size_t)(n * nb + b) * 34;
+            uint16_t d = float_to_float16(0.00390625f + (float)((n + b * 3) % 4) * 0.0009765625f);
+            blk[0] = (unsigned char)(d & 0xFF);
+            blk[1] = (unsigned char)(d >> 8);
+            for (int i = 0; i < 32; i++) {
+                int q = ((n * 13 + b * 7 + i * 5) % 255) - 127;
+                blk[2 + i] = (unsigned char)(signed char)q;
+            }
+        }
+    }
+
+    ace_buffer_t bx = NULL, bw = NULL, by = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)M * xbytes, &bx) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, wbytes, &bw) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)M * ybytes, &by) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bx, hx, (size_t)M * xbytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bw, hw, wbytes) == ACE_OK);
+
+    ace_error_t kr = ace_builtin_gemv_batch(dev, cfg->dtype, ACE_DTYPE_Q8_0,
+                                            bx, bw, nullptr, by, N, K, M);
+    if (kr != ACE_OK) {
+        ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
+        free(hx); free(hy); free(hw);
+        return ACE_TEST_FAIL;
+    }
+    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(by, hy, (size_t)M * ybytes) == ACE_OK);
+
+    for (int m = 0; m < M; m++) {
+        for (int n = 0; n < N; n++) {
+            double expected = 0.0;
+            for (int k = 0; k < K; k++) {
+                float xv = host_read(hx + (size_t)m * xbytes, k, cfg);
+                expected += (double)xv * (double)host_decode_q8_0(hw, n, nb, k);
+            }
+            float actual = host_read(hy + (size_t)m * ybytes, n, cfg);
+            if (!(fabsf(actual - (float)expected) <= cfg->tolerance)) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "%s GEMV_Q8_0 batch N=%d K=%d M=%d at col %d row %d: "
+                               "got %g expected %g",
+                               cfg->name, N, K, M, m, n, actual, expected);
+                ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
+                free(hx); free(hy); free(hw);
+                return ACE_TEST_FAIL;
+            }
+        }
+    }
+
+    ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(by);
+    free(hx); free(hy); free(hw);
+    return ACE_TEST_PASS;
+}
+
 static int run_gemv_q8_0(ace_device_t dev, void* user_data) {
     const gemv_cfg_t* cfg = (const gemv_cfg_t*)user_data;
     int rc = run_shape(dev, cfg, 37, 70);
@@ -126,6 +199,17 @@ static int run_gemv_q8_0(ace_device_t dev, void* user_data) {
     rc = run_shape(dev, cfg, 9, 33);
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_shape(dev, cfg, 16, 256);
+    if (rc != ACE_TEST_PASS) return rc;
+    /* batch：整块（K%32==0，快路径）与非整块（回退）各一组，M 覆盖 1/3/6/8 */
+    rc = run_batch(dev, cfg, 64, 128, 6);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_batch(dev, cfg, 37, 128, 3);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_batch(dev, cfg, 70, 70, 4);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_batch(dev, cfg, 1, 32, 8);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_batch(dev, cfg, 33, 256, 1);
     return rc;
 }
 

@@ -123,6 +123,32 @@ builtin_gemv_batch_q8_bf16(const ace_bf16_t* x, const unsigned int* w, const flo
     ace_gemv_batch_q8_dispatch<ace_bf16_t>(x, w, sc, y, N, K, M, xs);
 }
 
+/* v1.36.0：Q8_0 的 small-M batch 入口（lane 独占一行，见 gemv_quant_device.h）。
+ * 单独一个入口，避免这条几何的寄存器需求叠加到主 batch 入口上。 */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_batch_q80_f32(const float* x, const unsigned int* w, const float* sc, float* y,
+                           int N, int K, int M) {
+    (void)sc;
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_q8_0_batch_lds_entry<float>(x, w, y, N, K, M, xs);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_batch_q80_f16(const __half* x, const unsigned int* w, const float* sc, __half* y,
+                           int N, int K, int M) {
+    (void)sc;
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_q8_0_batch_lds_entry<__half>(x, w, y, N, K, M, xs);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+builtin_gemv_batch_q80_bf16(const ace_bf16_t* x, const unsigned int* w, const float* sc,
+                            ace_bf16_t* y, int N, int K, int M) {
+    (void)sc;
+    __shared__ __align__(16) float xs[8 * ACE_GEMV_BATCH_SLAB];
+    ace_gemv_q8_0_batch_lds_entry<ace_bf16_t>(x, w, y, N, K, M, xs);
+}
+
 /* v1.26.0：SLAB=1024 的变体（小 N 用：屏障次数减半）。 */
 extern "C" __global__ void __launch_bounds__(256)
 builtin_gemv_batch_q8s_f32(const float* x, const unsigned int* w, const float* sc, float* y,
