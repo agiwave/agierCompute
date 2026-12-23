@@ -632,10 +632,10 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   | prefill M=512 N=32768 | 8192 | 0.761 ms | 0.699 ms |
   | prefill M=512 N=8192 | 2048 | 0.303 ms | 0.146 ms |
   | decode M=1 N=32768 | 8192 | 0.180 ms | 0.038 ms |
-  | decode M=1 N=131072 | 32768 | 0.451 ms | 0.176 ms |
+  | decode M=1 N=131072 | 32768 | 0.451 ms | 0.064 ms |
 
-  decode 128k 的 indexer 合计从 0.578 → 0.303 ms，一层长上下文 attention
-  （indexer + 稀疏）从 0.73 → 0.41 ms（H=16）。prefill 变化小，因为它本来就
+  decode 128k 的 indexer 合计从 0.578 → 0.191 ms，一层长上下文 attention
+  （indexer + 稀疏）从 0.73 → 0.30 ms（H=16）。prefill 变化小，因为它本来就
   是 512 行并行、串行段互相重叠，只有 p8k 因为 nblk 小、串行占比高而降了 2×。
 - ✅ **键缓存（每线程的块键读进寄存器）**：`ace_qsa_block_topk_body<NT, PER>`。
   decode 只有一行时，4 级直方图 + 计数 + 边界块 + 输出共 6 遍都要回全局，而
@@ -649,6 +649,28 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
   **128k（每线程 32 个键）用不了**：1024 线程下 `__launch_bounds__(1024)` 只给
   64 个 VGPR，实测溢出 272 B scratch，缓存版 0.127 vs 通用版 0.133 ms，白做，
   所以不接。
+- ✅ **decode 长上下文（块数 >16384）改成每行多 workgroup**：128k 的键放不进
+  寄存器（见下一条），一行一个 workgroup 只能做到 0.176 ms。这条路径把一行的块
+  切成 nchunk 段（每段至少 1024 块，最多 32 段），一次调用里串 6 次提交：
+  `hist(level 0..3) × 4 → count → emit`，grid = (nchunk, M)，block = 1024。
+  - 每级 hist 先把上一级的分片直方图（`part[chunk][256]`，普通写不用原子）合并、
+    选出本级桶前缀（每个 workgroup 冗余做，结果一致，省掉一次「归约内核」），
+    再统计本段；跨内核状态只有「前缀 + 已计数的更大键数」，双缓冲
+    `state[2][2]` 避免同一次提交里读到自己写的值。
+  - count 合并最后一级分片得到完整 32 位阈值，写本段的 key>thr / ==thr 个数与
+    「低于阈值的最大键 + 其最小下标」；emit 按段前缀算写位。
+  - 实测（MI50 gfx906，bench 的 d128k）：topk 0.176 → **0.064 ms**，indexer
+    合计 0.303 → 0.191 ms。逐段耗时（host 侧事件计时，含启动）：hist 9~13 µs
+    各段、count 17 µs、emit 26 µs。
+  - 踩到的四个坑，都写进代码注释了：(a) scratch 必须按行分离（`M>1` 时各行会
+    互相覆盖分片直方图）；(b) level 0 也要把「前缀=0、已计数=0」写回，否则下一
+    级读到上一次调用留下的脏值（表现为阈值退化、`ncells` 变成随机数）；(c) count
+    里的 gt/eq 是每线程自己的计数，必须做块内求和；(d) emit 最初让每个线程扫
+    整段，是 O(段长²)（32768 块时 243 µs），改成「段内再按线程切连续区间 +
+    块内前缀」后降到 26 µs；(e) 边界块造成的位移是全局的：整段都在边界块之后
+    时 `shift_base = rem`，不能只看「本段内的 bnd」。
+  - CUDA 侧没有接这条路径（本机没有 NVIDIA 卡，不愿提交未实测的多内核启动
+    代码），CUDA 仍是 256/1024 线程的单 workgroup 版，正确性未变。
 - ❌ **否定结论（第二次）：LDS 直方图分片仍然无收益**。这次按桶交错存放
   （`hist[bucket*NSH + 片号]`，让同一个桶的不同片落在相邻 bank 上，避免整段
   256 项分隔时同 bank），8 片下 bench 的全 0 分数（最坏分布，32768 个键撞

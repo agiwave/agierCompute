@@ -1717,6 +1717,9 @@ typedef struct {
     void* dev;
     hipModule_t module;
     hipFunction_t score, topk, topk_wide, topk_c8, topk_c16;
+    hipFunction_t pw_hist, pw_count, pw_emit;   /* 每行多 workgroup（decode 长上下文） */
+    void* scratch;                              /* 分片直方图 + 状态 + 计数 */
+    size_t scratch_bytes;
 } hip_static_qsa_t;
 
 #define MAX_HIP_STATIC_QSA_DEVS 16
@@ -1740,6 +1743,9 @@ static hip_static_qsa_t* hip_static_qsa_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->topk_wide, e->module, "builtin_qsa_block_topk_wide");
     hipModuleGetFunction(&e->topk_c8, e->module, "builtin_qsa_block_topk_c8");
     hipModuleGetFunction(&e->topk_c16, e->module, "builtin_qsa_block_topk_c16");
+    hipModuleGetFunction(&e->pw_hist, e->module, "builtin_qsa_topk_pw_hist");
+    hipModuleGetFunction(&e->pw_count, e->module, "builtin_qsa_topk_pw_count");
+    hipModuleGetFunction(&e->pw_emit, e->module, "builtin_qsa_topk_pw_emit");
     if (!e->score || !e->topk) {
         printf("[HIP] static builtin QSA function lookup failed\n");
         return NULL;
@@ -1849,6 +1855,76 @@ ace_error_t hip_builtin_qsa_block_topk_launch(void* dev, ace_dtype_t dtype,
         void* pC = (hip_buffer_t*)args[7] ? ((hip_buffer_t*)args[7])->ptr : NULL;
         void* pNc = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
         if (pS && pC) {
+            hipStream_t s = stream ? (hipStream_t)stream : 0;
+
+            /* decode 长上下文（一行放不进寄存器）：一行切成 nchunk 段，串
+             * hist×4 → count → emit 共 6 次提交，把 6 遍全局读取摊到多个
+             * workgroup 上。段数按每段至少 1024 块取，最多 32 段。 */
+            if (M <= 16 && nblk > 16384 && e->pw_hist && e->pw_count && e->pw_emit) {
+                int nchunk = nblk / 1024;
+                if (nchunk > 32) nchunk = 32;
+                if (nchunk < 2) nchunk = 2;
+                const size_t per_row = (size_t)2 * (size_t)nchunk * 256 + 4 +
+                                       (size_t)4 * (size_t)nchunk;
+                const size_t ints = per_row * (size_t)M;
+                const size_t bytes = ints * sizeof(int);
+                if (e->scratch_bytes < bytes) {
+                    if (e->scratch) hipFree(e->scratch);
+                    e->scratch = NULL;
+                    e->scratch_bytes = 0;
+                    if (hipMalloc(&e->scratch, bytes) != hipSuccess) e->scratch = NULL;
+                    else e->scratch_bytes = bytes;
+                }
+                if (e->scratch) {
+                    int* base = (int*)e->scratch;
+                    int* part[2] = {base, base + (size_t)M * nchunk * 256};
+                    int* st[2] = {base + (size_t)2 * M * nchunk * 256,
+                                  base + (size_t)2 * M * nchunk * 256 + 2 * M};
+                    int* cnt = base + (size_t)2 * M * nchunk * 256 + 4 * M;
+                    int fM = M, fN = N, fB = block, fK = top_k, fNb = nblk;
+                    int fSt = sstride, fSel = sel_stride, fNc = nchunk;
+                    hipError_t r = hipSuccess;
+                    int fLv = 0;
+                    for (fLv = 0; fLv < 4 && r == hipSuccess; fLv++) {
+                        int* pc = part[fLv & 1];
+                        int* pp = part[(fLv + 1) & 1];
+                        int* sp = st[fLv & 1];
+                        int* sn = st[(fLv + 1) & 1];
+                        void* fargs[14] = {&fM, &fN, &fB, &fK, &fNb, &fSt, &fSel,
+                                           &pS, &pc, &pp, &fNc, &fLv, &sp, &sn};
+                        r = hipModuleLaunchKernel(e->pw_hist,
+                            (unsigned)nchunk, (unsigned)M, 1, 1024u, 1, 1, 0, s,
+                            fargs, NULL);
+                    }
+                    if (r == hipSuccess) {
+                        int* pp = part[3 & 1];
+                        int* sp = st[0];
+                        int* sn = st[1];
+                        void* fargs[13] = {&fM, &fN, &fB, &fK, &fNb, &fSt, &fSel,
+                                           &pS, &pp, &fNc, &sp, &sn, &cnt};
+                        r = hipModuleLaunchKernel(e->pw_count,
+                            (unsigned)nchunk, (unsigned)M, 1, 1024u, 1, 1, 0, s,
+                            fargs, NULL);
+                    }
+                    if (r == hipSuccess) {
+                        int* sp = st[1];
+                        void* fargs[13] = {&fM, &fN, &fB, &fK, &fNb, &fSt, &fSel,
+                                           &pS, &cnt, &fNc, &sp, &pC, &pNc};
+                        r = hipModuleLaunchKernel(e->pw_emit,
+                            (unsigned)nchunk, (unsigned)M, 1, 1024u, 1, 1, 0, s,
+                            fargs, NULL);
+                    }
+                    if (r != hipSuccess) {
+                        printf("[HIP] static builtin qsa topk pw launch failed: %s\n",
+                               hipGetErrorString(r));
+                        return ACE_ERROR_LAUNCH;
+                    }
+                    return stream ? ACE_OK
+                                  : (hipDeviceSynchronize() == hipSuccess ? ACE_OK
+                                                                          : ACE_ERROR_LAUNCH);
+                }
+            }
+
             /* decode：整行只有一个 workgroup，用 1024 线程版；nbid 能整体放进
              * 每线程寄存器（nbid <= 1024*8 / 1024*16）时用键缓存版，4 级直方图 +
              * 计数 + 输出都不再回全局。prefill 一行一个 workgroup 已填满 GPU，
@@ -1865,7 +1941,6 @@ ace_error_t hip_builtin_qsa_block_topk_launch(void* dev, ace_dtype_t dtype,
             int fSt = sstride, fSel = sel_stride;
             void* fargs[10] = {&fM, &fN, &fB, &fK, &fNb, &fSt,
                                &pS, &pC, &pNc, &fSel};
-            hipStream_t s = stream ? (hipStream_t)stream : 0;
             hipError_t r = hipModuleLaunchKernel(fn,
                 (unsigned)M, 1, 1, bdim, 1, 1, 0, s, fargs, NULL);
             if (r != hipSuccess) {

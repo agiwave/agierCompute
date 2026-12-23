@@ -1641,6 +1641,12 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_qsa_index(dev, 1, 4100, 4, 2048, 1, 32, 2);
     if (rc != ACE_TEST_PASS) return rc;
+    /* decode 长上下文：块数超过 16384 走「每行多 workgroup」的 6 段提交
+     * （hist×4 → count → emit），两行 n_kv 差 1，覆盖边界块与尾块。 */
+    rc = run_qsa_index(dev, 2, 65540, 4, 2048, 4, 128, 0);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 2, 65540, 4, 2048, 4, 128, 2);
+    if (rc != ACE_TEST_PASS) return rc;
 
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */
     rc = run_rope(dev, cfg, 0);

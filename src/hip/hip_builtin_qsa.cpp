@@ -52,3 +52,31 @@ builtin_qsa_block_topk_c16(int M, int N, int block, int top_k, int nblk, int sst
     ace_qsa_block_topk_body<1024, 16>(M, N, block, top_k, nblk, sstride,
                                       S, cells, ncells, sel_stride);
 }
+
+/* 每行多 workgroup 版（decode 128k）：一次调用里串 hist×4 → count → emit，
+ * grid = (nchunk, M)，由 launcher 依次提交。 */
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_qsa_topk_pw_hist(int M, int N, int block, int top_k, int nblk, int sstride,
+                         int sel_stride, const float* S, int* partCur,
+                         const int* partPrev, int nchunk, int level,
+                         int* statePrev, int* stateNext) {
+    ace_qsa_pw_hist_body<1024>(M, N, block, top_k, nblk, sstride, sel_stride,
+                               S, partCur, partPrev, nchunk, level,
+                               statePrev, stateNext);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_qsa_topk_pw_count(int M, int N, int block, int top_k, int nblk, int sstride,
+                          int sel_stride, const float* S, const int* partPrev,
+                          int nchunk, int* statePrev, int* stateNext, int* cnt) {
+    ace_qsa_pw_count_body<1024>(M, N, block, top_k, nblk, sstride, sel_stride,
+                                S, partPrev, nchunk, statePrev, stateNext, cnt);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_qsa_topk_pw_emit(int M, int N, int block, int top_k, int nblk, int sstride,
+                         int sel_stride, const float* S, const int* cnt, int nchunk,
+                         const int* statePrev, int* cells, int* ncells) {
+    ace_qsa_pw_emit_body<1024>(M, N, block, top_k, nblk, sstride, sel_stride,
+                               S, cnt, nchunk, statePrev, cells, ncells);
+}
