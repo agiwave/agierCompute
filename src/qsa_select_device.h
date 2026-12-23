@@ -159,7 +159,8 @@ __device__ __forceinline__ int ace_qsa_block_scan(
 /* 256 桶直方图里选「排名第 need 大（0 起）」的桶：返回最大的 v 使
  * Σ_{u≥v} hist[u] ≥ need，以及 gt = Σ_{u>v} hist[u]。
  * 只有 wave 0 干活：每个 lane 持 per = 256/ws 个桶，wave 内做前缀和 + 6 步
- * 归约，不需要块级屏障（调用方在前后各加一次）。 */
+ * 归约，不需要块级屏障（调用方在前后各加一次）。
+ */
 __device__ __forceinline__ void ace_qsa_pick_bucket(
     const int* hist, int need, volatile int* s_pv, volatile int* s_pgt) {
     const int ws = ACE_QSA_WS();
@@ -264,9 +265,12 @@ __device__ __forceinline__ unsigned int ace_qsa_block_minu(
  * 一个 workgroup，访存并行度全靠 threads × 每线程未完成请求数，所以用 1024
  * 线程；prefill 一行一个 workgroup 已能填满 GPU，用 256 线程保持占用率。
  *
+ * PER > 0 时每线程把 ceil(nbid/NT) 个键缓存在寄存器里（见函数内注释），
+ * 调用方必须保证 nbid <= NT*PER；PER == 0 为每遍回全局读取的通用版。
+ *
  * 参数与 builtin_qsa_block_topk 的 ABI 一致；n_kv 由 N 与行号推出
  * （n_kv = N - M + 1 + row，与 builtin_attention_sel 的 cur+1 同口径）。 */
-template <int NT>
+template <int NT, int PER = 0>
 __device__ __forceinline__ void ace_qsa_block_topk_body(
     int M, int N, int block, int top_k, int nblk, int sstride,
     const float* __restrict__ S, int* __restrict__ cells,
@@ -317,6 +321,29 @@ __device__ __forceinline__ void ace_qsa_block_topk_body(
     if (tid == 0) { s_bnd = -1; s_pv = 0; s_pgt = 0; }
     __syncthreads();
 
+    /* 每线程负责一段连续的块区间 [c0, c1)：缓存版固定 PER 个，非缓存版按
+     * ceil(nbid / nt) 切。
+     *
+     * PER > 0：把这段的键一次读进寄存器（PER 个 unsigned），后面 4 级直方图 +
+     * 计数 + 边界块 + 输出都从寄存器走。decode 只有一个 workgroup，单
+     * workgroup 的全局有效带宽实测约 4.5 GB/s，所以「读几遍」直接决定耗时；
+     * 缓存后只读一遍。要求 nbid <= NT*PER（launcher 选 PER 时保证）。 */
+    const int per = (PER > 0) ? PER : (nbid + nt - 1) / nt;
+    const int c0 = (tid * per < nbid) ? tid * per : nbid;
+    const int c1 = (c0 + per < nbid) ? c0 + per : nbid;
+    const int nru = (PER > 0) ? PER : (c1 - c0);   /* 循环上界：缓存版固定 PER */
+
+    unsigned int kk[PER > 0 ? PER : 1];
+    if (PER > 0) {
+        #pragma unroll
+        for (int u = 0; u < PER; u++) {
+            const int i = c0 + u;
+            kk[u] = (i < c1) ? ace_qsa_order_key(srow[i]) : 0u;
+        }
+    }
+    /* 第 u 个块（c0 + u）的键：缓存版取自寄存器，非缓存版回全局。 */
+    #define ACE_QSA_KEY(u) ((PER > 0) ? kk[u] : ace_qsa_order_key(srow[c0 + (u)]))
+
     /* 一次发起 U 个 block 的取数：decode 只有一个 workgroup 时全靠这些
      * 未完成请求掩盖全局访存延迟（U=4、256 线程时实测 0.451 ms，见
      * docs/QWEN4_ROOFLINE_2026-12.md §3.5d）。 */
@@ -330,18 +357,29 @@ __device__ __forceinline__ void ace_qsa_block_topk_body(
         const int bsh = 24 - 8 * level;
         const unsigned int prefix = thr;
         const unsigned int pm = (level > 0) ? (prefix >> sh) : 0u;
-        for (int b = tid; b < nbid; b += nt * U) {
-            unsigned int k[U];
+        if (PER > 0) {
             #pragma unroll
-            for (int u = 0; u < U; u++) {
-                const int bb = b + u * nt;
-                k[u] = (bb < nbid) ? ace_qsa_order_key(srow[bb]) : 0u;
+            for (int u = 0; u < PER; u++) {
+                if (c0 + u >= c1) break;
+                const unsigned int key = kk[u];
+                if (level == 0 || (key >> sh) == pm) {
+                    atomicAdd(&s_hist[(key >> bsh) & 255u], 1);
+                }
             }
-            #pragma unroll
-            for (int u = 0; u < U; u++) {
-                const int bb = b + u * nt;
-                const bool ok = (bb < nbid) && (level == 0 || (k[u] >> sh) == pm);
-                if (ok) atomicAdd(&s_hist[(k[u] >> bsh) & 255u], 1);
+        } else {
+            for (int b = tid; b < nbid; b += nt * U) {
+                unsigned int k[U];
+                #pragma unroll
+                for (int u = 0; u < U; u++) {
+                    const int bb = b + u * nt;
+                    k[u] = (bb < nbid) ? ace_qsa_order_key(srow[bb]) : 0u;
+                }
+                #pragma unroll
+                for (int u = 0; u < U; u++) {
+                    const int bb = b + u * nt;
+                    const bool ok = (bb < nbid) && (level == 0 || (k[u] >> sh) == pm);
+                    if (ok) atomicAdd(&s_hist[(k[u] >> bsh) & 255u], 1);
+                }
             }
         }
         __syncthreads();
@@ -351,18 +389,19 @@ __device__ __forceinline__ void ace_qsa_block_topk_body(
         above += s_pgt;
     }
 
-    /* 每线程一块区间：先统计 key > thr / key == thr 的个数并做前缀和，
+    /* 每线程在自己那段区间里先统计 key > thr / key == thr 的个数并做前缀和，
      * 再按下标升序输出。输出位置 = 已保留的块数 × block，与块下标无关，
      * 因此升序扫描时两个计数器就够。（同分块的次序由前缀和 + 区间内计数
      * 决定，与设备上原子的到达顺序无关，跨后端一致。） */
-    const int per = (nbid + nt - 1) / nt;
-    int c0 = tid * per;
-    int c1 = c0 + per;
-    if (c0 > nbid) c0 = nbid;
-    if (c1 > nbid) c1 = nbid;
-
     int gtc = 0, eqc = 0;
-    {
+    if (PER > 0) {
+        #pragma unroll
+        for (int u = 0; u < PER; u++) {
+            if (c0 + u >= c1) break;
+            gtc += (kk[u] > thr) ? 1 : 0;
+            eqc += (kk[u] == thr) ? 1 : 0;
+        }
+    } else {
         int b = c0;
         for (; b + U - 1 < c1; b += U) {   /* U 路展开：U 份未完成访存并行 */
             unsigned int k[U];
@@ -395,22 +434,25 @@ __device__ __forceinline__ void ace_qsa_block_topk_body(
     if (rem > 0) {
         if (eq_keep < eq_all) {
             int local_eq = 0;
-            for (int b = c0; b < c1; b++) {
-                if (ace_qsa_order_key(srow[b]) != thr) continue;
-                if (eq_before + local_eq == eq_keep) { s_bnd = b; break; }
+            for (int u = 0; u < nru; u++) {
+                if (c0 + u >= c1) break;
+                if (ACE_QSA_KEY(u) != thr) continue;
+                if (eq_before + local_eq == eq_keep) { s_bnd = c0 + u; break; }
                 local_eq++;
             }
         } else {
             unsigned int best = 0u;
-            for (int b = c0; b < c1; b++) {
-                const unsigned int key = ace_qsa_order_key(srow[b]);
+            for (int u = 0; u < nru; u++) {
+                if (c0 + u >= c1) break;
+                const unsigned int key = ACE_QSA_KEY(u);
                 if (key < thr && key > best) best = key;
             }
             const unsigned int bkey = ace_qsa_block_maxu<NT>(best, s_red);
             unsigned int cand = (unsigned int)nbid;
-            for (int b = c0; b < c1; b++) {
-                const unsigned int key = ace_qsa_order_key(srow[b]);
-                if (key == bkey && key < thr) { cand = (unsigned int)b; break; }
+            for (int u = 0; u < nru; u++) {
+                if (c0 + u >= c1) break;
+                const unsigned int key = ACE_QSA_KEY(u);
+                if (key == bkey && key < thr) { cand = (unsigned int)(c0 + u); break; }
             }
             const unsigned int fb = ace_qsa_block_minu<NT>(cand, s_red);
             if (tid == 0) s_bnd = (fb < (unsigned int)nbid) ? (int)fb : -1;
@@ -420,8 +462,10 @@ __device__ __forceinline__ void ace_qsa_block_topk_body(
     int gloc = 0, eloc = 0;
     __syncthreads();
     const int bnd = s_bnd;
-    for (int b = c0; b < c1; b++) {
-        const unsigned int key = ace_qsa_order_key(srow[b]);
+    for (int u = 0; u < nru; u++) {
+        if (c0 + u >= c1) break;
+        const int b = c0 + u;
+        const unsigned int key = ACE_QSA_KEY(u);
         /* 边界块只占 rem 个 cell，它之后的块整体后移 rem 个位置 */
         const int shift = (rem > 0 && bnd >= 0 && b > bnd) ? rem : 0;
         if (key > thr) {
@@ -462,6 +506,7 @@ __device__ __forceinline__ void ace_qsa_block_topk_body(
         const int base = nbid * block;
         for (int i = 0; i < tail; i++) grow[pos + i] = base + i;
     }
+    #undef ACE_QSA_KEY
 }
 
 #endif /* ACE_QSA_SELECT_DEVICE_H */

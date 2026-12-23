@@ -35,3 +35,20 @@ builtin_qsa_block_topk_wide(int M, int N, int block, int top_k, int nblk, int ss
     ace_qsa_block_topk_body<1024>(M, N, block, top_k, nblk, sstride,
                                   S, cells, ncells, sel_stride);
 }
+
+/* 键缓存版：每线程把 nbid/1024 个键（8 或 16 个）读进寄存器，后面 4 级直方图 +
+ * 计数 + 输出都不再回全局。launcher 保证 nbid <= 1024*PER（128k 上下文需要 32
+ * 个/线程，1024 线程下 64 个 VGPR 不够，会溢出到 scratch，所以不用缓存版）。 */
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_qsa_block_topk_c8(int M, int N, int block, int top_k, int nblk, int sstride,
+                          const float* S, int* cells, int* ncells, int sel_stride) {
+    ace_qsa_block_topk_body<1024, 8>(M, N, block, top_k, nblk, sstride,
+                                     S, cells, ncells, sel_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_qsa_block_topk_c16(int M, int N, int block, int top_k, int nblk, int sstride,
+                           const float* S, int* cells, int* ncells, int sel_stride) {
+    ace_qsa_block_topk_body<1024, 16>(M, N, block, top_k, nblk, sstride,
+                                      S, cells, ncells, sel_stride);
+}

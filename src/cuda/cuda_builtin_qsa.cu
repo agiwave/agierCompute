@@ -31,3 +31,18 @@ builtin_qsa_block_topk_wide(int M, int N, int block, int top_k, int nblk, int ss
     ace_qsa_block_topk_body<1024>(M, N, block, top_k, nblk, sstride,
                                   S, cells, ncells, sel_stride);
 }
+
+/* 键缓存版（每线程 8 / 16 个键常驻寄存器），launcher 保证 nbid <= 1024*PER。 */
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_qsa_block_topk_c8(int M, int N, int block, int top_k, int nblk, int sstride,
+                          const float* S, int* cells, int* ncells, int sel_stride) {
+    ace_qsa_block_topk_body<1024, 8>(M, N, block, top_k, nblk, sstride,
+                                     S, cells, ncells, sel_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_qsa_block_topk_c16(int M, int N, int block, int top_k, int nblk, int sstride,
+                           const float* S, int* cells, int* ncells, int sel_stride) {
+    ace_qsa_block_topk_body<1024, 16>(M, N, block, top_k, nblk, sstride,
+                                      S, cells, ncells, sel_stride);
+}

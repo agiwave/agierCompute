@@ -1090,7 +1090,7 @@ ace_error_t cuda_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
 typedef struct {
     void* dev;
     CUmodule module;
-    CUfunction score, topk, topk_wide;
+    CUfunction score, topk, topk_wide, topk_c8, topk_c16;
 } cuda_static_qsa_t;
 
 #define MAX_CUDA_STATIC_QSA_DEVS 16
@@ -1111,7 +1111,9 @@ static cuda_static_qsa_t* cuda_static_qsa_entry(void* dev) {
     cuModuleGetFunction(&e->score, e->module, "builtin_qsa_block_score");
     cuModuleGetFunction(&e->topk, e->module, "builtin_qsa_block_topk");
     cuModuleGetFunction(&e->topk_wide, e->module, "builtin_qsa_block_topk_wide");
-    if (!e->score || !e->topk || !e->topk_wide) {
+    cuModuleGetFunction(&e->topk_c8, e->module, "builtin_qsa_block_topk_c8");
+    cuModuleGetFunction(&e->topk_c16, e->module, "builtin_qsa_block_topk_c16");
+    if (!e->score || !e->topk) {
         printf("[CUDA] static builtin QSA function lookup failed\n");
         return NULL;
     }
@@ -1217,16 +1219,24 @@ ace_error_t cuda_builtin_qsa_block_topk_launch(void* dev, ace_dtype_t dtype,
         CUdeviceptr pC = ((cuda_buffer_t*)args[7]) ? ((cuda_buffer_t*)args[7])->ptr : 0;
         CUdeviceptr pNc = ((cuda_buffer_t*)args[8]) ? ((cuda_buffer_t*)args[8])->ptr : 0;
         if (pS && pC) {
-            /* decode：整行只有一个 workgroup，用 1024 线程版；prefill 一行一个
-             * workgroup 已填满 GPU，256 线程版占用率更高（与 HIP 同一规则）。 */
-            const int wide = (M <= 16) && e->topk_wide;
+            /* decode：整行只有一个 workgroup，用 1024 线程版；nbid 能整体放进
+             * 每线程寄存器时用键缓存版。prefill 用 256 线程版保持占用率
+             * （与 HIP 同一规则）。 */
+            CUfunction fn = e->topk;
+            unsigned bdim = 256u;
+            if (M <= 16) {
+                bdim = 1024u;
+                fn = e->topk_wide ? e->topk_wide : e->topk;
+                if (e->topk_c8 && nblk <= 8192) fn = e->topk_c8;
+                else if (e->topk_c16 && nblk <= 16384) fn = e->topk_c16;
+            }
             int fM = M, fN = N, fB = block, fK = top_k, fNb = nblk;
             int fSt = sstride, fSel = sel_stride;
             void* fargs[10] = {&fM, &fN, &fB, &fK, &fNb, &fSt,
                                &pS, &pC, &pNc, &fSel};
             CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
-            CUresult r = cuLaunchKernel(wide ? e->topk_wide : e->topk,
-                (unsigned)M, 1, 1, wide ? 1024u : 256u, 1, 1, 0, s, fargs, NULL);
+            CUresult r = cuLaunchKernel(fn,
+                (unsigned)M, 1, 1, bdim, 1, 1, 0, s, fargs, NULL);
             if (r != CUDA_SUCCESS) {
                 printf("[CUDA] builtin qsa topk launch failed: %d\n", (int)r);
                 return ACE_ERROR_LAUNCH;
