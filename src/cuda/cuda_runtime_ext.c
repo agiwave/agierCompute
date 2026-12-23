@@ -356,6 +356,11 @@ static const ace_mem_ext_ops_t g_cuda_mem_ext_ops = {
     .prefetch = cuda_prefetch,
     .device_native_handle = cuda_device_native_handle,
     .buffer_native_ptr = cuda_buffer_native_ptr,
+    /* 只有内核可直接寻址的地址（cuMemAlloc / 映射的锁页内存 / 注册过的内存）；
+     * 不隐式注册，也不接受 OWN_FREE（设备内存的释放失败无法上报）。 */
+    .wrap_caps = ACE_CAPF_WRAP_DEVICE,
+    .wrap = cuda_mem_wrap,
+    .wrap_free = cuda_mem_wrap_free,
 };
 
 /* ============================================================================

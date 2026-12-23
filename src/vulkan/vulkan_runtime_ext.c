@@ -569,6 +569,9 @@ static const ace_mem_ext_ops_t g_vk_mem_ext_ops = {
     .prefetch             = vk_prefetch,
     .device_native_handle = vk_device_native_handle,
     .buffer_native_ptr    = vk_buffer_native_ptr,
+    /* 外部内存零拷贝导入不支持：VK_EXT_external_memory_host 未启用，导入路径
+     * 目前是 NOT_SUPPORTED（见 vk_import_mem_handle），所以 wrap/wrap_free 留
+     * NULL、caps = 0，ace_buffer_wrap 返回 ACE_ERROR_NOT_SUPPORTED（可回退）。 */
 };
 
 /* ============================================================================

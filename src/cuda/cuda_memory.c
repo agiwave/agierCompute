@@ -84,6 +84,26 @@ void cuda_mem_slice_free(void* dev, void* ptr) {
     free(ptr);
 }
 
+/* 零拷贝导入：为调用方已有的设备地址造一个 cuda_buffer_t 视图（不分配设备
+ * 内存、不接管映射）。调用方要保证该地址属于 wrap 时的同一个 context。 */
+ace_error_t cuda_mem_wrap(void* dev, void* external_ptr, size_t size, void** out_ptr) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !external_ptr || !out_ptr) return ACE_ERROR_DEVICE;
+    cuda_buffer_t* v = (cuda_buffer_t*)calloc(1, sizeof(*v));
+    if (!v) return ACE_ERROR_MEM;
+    v->ptr = (CUdeviceptr)(uintptr_t)external_ptr;
+    v->size = size;
+    *out_ptr = v;
+    return ACE_OK;
+}
+
+/* 只回收视图对象；OWN_FREE 不会被允许到这一端（wrap_caps 里没有 WRAP_FREE）。 */
+void cuda_mem_wrap_free(void* dev, void* ptr, int free_external) {
+    (void)dev;
+    if (free_external) return;   /* 不该发生：CUDA 不接受所有权转移 */
+    free(ptr);
+}
+
 ace_error_t cuda_finish(void* dev) {
     cuda_device_t* d = (cuda_device_t*)dev;
     if (!d) return ACE_ERROR_DEVICE;

@@ -171,6 +171,31 @@ static void cpu_mem_slice_free(void* dev, void* ptr) {
     (void)dev; (void)ptr;   /* 切片地址不是分配起点，不能 free */
 }
 
+/* 外部内存零拷贝导入：CPU 的 buf->ptr 就是裸地址，所以视图就是调用方的指针
+ * 本身，不分配任何东西（对齐由核心层按 dtype 先判过）。 */
+static ace_error_t cpu_mem_wrap(void* dev, void* external_ptr, size_t size,
+                                void** out_ptr) {
+    (void)dev; (void)size;
+    if (!external_ptr || !out_ptr) return ACE_ERROR_INVALID;
+    *out_ptr = external_ptr;
+    return ACE_OK;
+}
+
+/* 只回收视图（CPU 没有视图对象）；free_external=1 表示调用方把所有权交出来了，
+ * 此时由 ace 释放，ptr 必须是分配起点。 */
+static void cpu_mem_wrap_free(void* dev, void* view_ptr, int free_external) {
+    (void)dev;
+    if (free_external) free(view_ptr);
+}
+
+/* 能力：主机地址（malloc 或 hipHostMalloc 之类锁页内存）+ 可以交出所有权；
+ * 设备地址在 CPU 上没有意义，F_DEVICE 返回 NOT_SUPPORTED。 */
+static const ace_mem_ext_ops_t cpu_mem_ext_ops = {
+    .wrap_caps = ACE_CAPF_WRAP_HOST | ACE_CAPF_WRAP_FREE,
+    .wrap = cpu_mem_wrap,
+    .wrap_free = cpu_mem_wrap_free,
+};
+
 static ace_error_t cpu_finish(void* dev) {
     (void)dev;
     /* CPU 执行是同步的 */
@@ -260,6 +285,7 @@ static ace_backend_ops_t cpu_ops = {
     .kernel_launch = cpu_kernel_launch,
     .streams = &cpu_stream_ops,
     .events = &cpu_event_ops,
+    .mem_ext = &cpu_mem_ext_ops,
 };
 
 /* 内置内核注册入口（cpu_builtin_kernels.c） */

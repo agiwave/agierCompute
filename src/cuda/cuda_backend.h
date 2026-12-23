@@ -84,6 +84,8 @@ ace_error_t cuda_mem_copy(void* dev, void* dst, const void* src,
 ace_error_t cuda_mem_slice(void* dev, void* base_ptr, size_t offset, size_t size,
                            void** out_ptr);
 void cuda_mem_slice_free(void* dev, void* ptr);
+ace_error_t cuda_mem_wrap(void* dev, void* external_ptr, size_t size, void** out_ptr);
+void cuda_mem_wrap_free(void* dev, void* ptr, int free_external);
 ace_error_t cuda_finish(void* dev);
 
 /* ============================================================================

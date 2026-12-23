@@ -90,6 +90,28 @@ void hip_mem_slice_free(void* dev, void* ptr) {
     free(ptr);
 }
 
+/* 零拷贝导入：核心层要求 buf->ptr 是后端对象，所以为调用方的地址造一个
+ * hip_buffer_t 视图（不分配设备内存、不接管映射、不隐式页锁定）。
+ * hipHostMalloc 的映射地址也走这里，按 ACE_BUF_F_DEVICE 传入。 */
+ace_error_t hip_mem_wrap(void* dev, void* external_ptr, size_t size, void** out_ptr) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !external_ptr || !out_ptr) return ACE_ERROR_DEVICE;
+    hip_buffer_t* v = (hip_buffer_t*)calloc(1, sizeof(*v));
+    if (!v) return ACE_ERROR_MEM;
+    v->ptr = external_ptr;
+    v->size = size;
+    *out_ptr = v;
+    return ACE_OK;
+}
+
+/* 只回收视图对象；OWN_FREE 不会被允许到这一端（wrap_caps 里没有 WRAP_FREE），
+ * 所以 free_external 恒为 0。 */
+void hip_mem_wrap_free(void* dev, void* ptr, int free_external) {
+    (void)dev;
+    if (free_external) return;   /* 不该发生：HIP 不接受所有权转移 */
+    free(ptr);
+}
+
 ace_error_t hip_finish(void* dev) {
     hip_device_t* d = (hip_device_t*)dev;
     if (!d) return ACE_ERROR_DEVICE;

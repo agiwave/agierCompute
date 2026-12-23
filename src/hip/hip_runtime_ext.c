@@ -310,6 +310,11 @@ static const ace_mem_ext_ops_t g_hip_mem_ext_ops = {
     .prefetch = hip_prefetch,
     .device_native_handle = hip_device_native_handle,
     .buffer_native_ptr = hip_buffer_native_ptr,
+    /* 只有内核可直接寻址的地址（hipMalloc / hipHostMalloc 映射 / 注册过的内存）；
+     * 不隐式页锁定，也不接受 OWN_FREE（设备内存的释放失败无法上报）。 */
+    .wrap_caps = ACE_CAPF_WRAP_DEVICE,
+    .wrap = hip_mem_wrap,
+    .wrap_free = hip_mem_wrap_free,
 };
 
 /* ============================================================================

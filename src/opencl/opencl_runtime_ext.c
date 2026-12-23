@@ -379,6 +379,9 @@ static const ace_mem_ext_ops_t g_ocl_mem_ext_ops = {
     .prefetch             = ocl_prefetch,
     .device_native_handle = ocl_device_native_handle,
     .buffer_native_ptr    = ocl_buffer_native_ptr,
+    /* 外部内存零拷贝导入不支持：cl_mem 是不透明对象，没有"给一段地址"的做法
+     * （SVM 只出现在 alloc_managed 路径），所以 wrap/wrap_free 留 NULL、caps = 0，
+     * ace_buffer_wrap 返回 ACE_ERROR_NOT_SUPPORTED（可回退）。 */
 };
 
 /* ============================================================================
