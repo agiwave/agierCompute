@@ -136,16 +136,23 @@ __device__ __forceinline__ void ace_qsa_block_score_body(
  * 拿到的是 4 个 head 各自完整的点积，先 relu 再按 h 升序相加。每个 head 的
  * 32 维分 4 条链再合并，所以与参考实现的差别只在最后几位的结合顺序上
  * （测试用整数数据，逐位相同）。组内 lane 0 写一个 float。
- * grid = (块分片, ceil(M / (NT/4)))。 */
+ * grid = (块分片, ceil(M / QG))，NT/4 组按「QG 条 query × BG 个块」铺开
+ * （QG×BG = NT/4），每组的块步长就是 BG。 */
 template <int NT>
 __device__ __forceinline__ void ace_qsa_block_score_tile_body(
     int M, int nblk, const float* __restrict__ Q, const float* __restrict__ K,
-    float* __restrict__ S, int sstride) {
+    float* __restrict__ S, int sstride, int QG, int BG) {
     const int Hq = 4, D = 128, LA = 4, NC = 32;
     const int tid = (int)(threadIdx.x);
     const int c = tid & (LA - 1);          /* 本 lane 负责的 32 维 */
-    const int gi = tid >> 2;               /* 组号 = 本 workgroup 里的 query 号 */
-    const int m = (int)(blockIdx.y) * (NT / LA) + gi;
+    const int gi = tid >> 2;               /* 组号 0..NT/4-1 */
+    /* 组按 (query, 块) 铺开：QG 条 query × BG 个块 = NT/4 组。prefill 用
+     * QG=32/BG=1（一组一条 query、一个块，全部组读同一块、读被合并），
+     * decode（M 很小）用 QG=1/BG=32（一组一个块，同一 wave 里 32 个块在飞，
+     * 这时 K 本来就没有跨 query 的复用）。 */
+    const int ql = gi % QG;
+    const int bl = gi / QG;
+    const int m = (int)(blockIdx.y) * QG + ql;
     if (m >= M) return;                    /* 下面没有块内屏障，可以提前退出 */
 
     float q[Hq][NC];
@@ -172,7 +179,7 @@ __device__ __forceinline__ void ace_qsa_block_score_tile_body(
     if (b0 > nblk) b0 = nblk;
     float* srow = S + (size_t)m * (size_t)sstride;
 
-    for (int b = b0; b < b1; b++) {
+    for (int b = b0 + bl; b < b1; b += BG) {
         const float4* kv4 = (const float4*)(K + (size_t)b * (size_t)D + c * NC);
         float4 vv[NC / 4];
         #pragma unroll

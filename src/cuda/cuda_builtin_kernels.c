@@ -1154,20 +1154,28 @@ ace_error_t cuda_builtin_qsa_block_score_launch(void* dev, ace_dtype_t dtype,
 #ifdef ACE_CUDA_STATIC_BUILTIN
     cuda_static_qsa_t* e = cuda_static_qsa_entry(dev);
     if (e && e->score) {
-        /* 与 HIP 同一规则：Hq=4、D=128 且 M>=32 走分块版（一个 workgroup 同时
-         * 挂 32 条 query，K[b] 一次读下来给 4 个 head 共用）。 */
+        /* 与 HIP 同一规则：Hq=4、D=128 走分块版（4 个 lane 一组持一条 query，
+         * 每 lane 4 个 head × 32 维，K[b] 一次读下来给 4 个 head 共用）。
+         * 32 组按「QG 条 query × BG 个块」铺：M≥32 取 QG=32/BG=1，
+         * decode 取 QG=1/BG=32（同一 wave 里 32 个块在飞）。 */
         CUdeviceptr pQ = ((cuda_buffer_t*)args[4]) ? ((cuda_buffer_t*)args[4])->ptr : 0;
         CUdeviceptr pK = ((cuda_buffer_t*)args[5]) ? ((cuda_buffer_t*)args[5])->ptr : 0;
         CUdeviceptr pS = ((cuda_buffer_t*)args[6]) ? ((cuda_buffer_t*)args[6])->ptr : 0;
-        if (e->score_tile && Hq == 4 && D == 128 && M >= 32 && pQ && pK && pS) {
-            int ny = (M + 31) / 32;
-            int nc = (480 + ny - 1) / ny;
+        if (e->score_tile && Hq == 4 && D == 128 && pQ && pK && pS) {
+            int qg = 1;
+            while (qg * 2 <= M && qg * 2 <= 32) qg *= 2;
+            int bg = 32 / qg;
+            int ny = (M + qg - 1) / qg;
+            int tgt = (qg >= 32) ? 480 : 240;
+            int nc = (tgt + ny - 1) / ny;
             if (nc < 1) nc = 1;
-            int mx = nblk / 8;
+            int mx = nblk / (2 * bg);
             if (mx < 1) mx = 1;
             if (nc > mx) nc = mx;
             int fM = M, fN = nblk, fHq = Hq, fD = D, fSt = sstride;
-            void* fargs[8] = {&fM, &fN, &fHq, &fD, &pQ, &pK, &pS, &fSt};
+            int fQG = qg, fBG = bg;
+            void* fargs[10] = {&fM, &fN, &fHq, &fD, &pQ, &pK, &pS, &fSt,
+                               &fQG, &fBG};
             CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
             CUresult r = cuLaunchKernel(e->score_tile,
                 (unsigned)nc, (unsigned)ny, 1,

@@ -627,13 +627,22 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
   | 形状 | 块数 | v1.34.0 | v1.35.0 |
   |---|---|---|---|
-  | prefill M=512 N=32768 | 8192 | 7.445 ms（577 GFLOPS） | 1.428 ms（3008 GFLOPS） |
-  | prefill M=512 N=8192 | 2048 | 1.889 ms | 0.403 ms |
-  | decode M=1 N=32768（走原版） | 8192 | 0.040 ms | 0.041 ms |
-  | decode M=1 N=131072（走原版） | 32768 | 0.127 ms | 0.127 ms |
+  | prefill M=512 N=32768 | 8192 | 7.445 ms（577 GFLOPS） | 1.424 ms（3015 GFLOPS） |
+  | prefill M=512 N=8192 | 2048 | 1.889 ms | 0.404 ms |
+  | decode M=1 N=32768 | 8192 | 0.040 ms | 0.018 ms |
+  | decode M=1 N=131072 | 32768 | 0.127 ms | 0.038 ms |
 
   indexer 合计（score+topk）：prefill 32k 8.14 → 2.13 ms、prefill 8k 2.03 →
-  0.55 ms；一层长上下文 attention（indexer + 稀疏，H=16）26.1 → 20.1 ms。
+  0.55 ms、decode 32k 0.078 → 0.056 ms、decode 128k 0.191 → 0.101 ms；一层
+  32k prefill（indexer + 稀疏，H=16）26.1 → 20.1 ms、128k decode 0.30 →
+  0.21 ms。
+- ✅ **同一个内核把 decode（M<32）也接进来**：32 个 lane 组按「QG 条 query ×
+  BG 个块」铺开（QG×BG = 32）。prefill 取 QG=32/BG=1（一组一条 query、所有组
+  读同一块，读被合并）；decode 取 QG=1/BG=32（一组一个块、同一 wave 里 32 个
+  块在飞，K 只读一遍，而原版是 4 个 head 组各读一遍）。目标 workgroup 数按
+  CU 数取：prefill 每个 CU 8 个，decode 每个 CU 一个（decode 没有跨 query 的
+  K 复用，每个 workgroup 都要重读那条 query 的 2 KB Q，480 → 60 实测 0.050 →
+  0.038 ms）。
 - 同一轮试过但没接的两条（都已回退）：
   - **归约组缩到 4 lanes、每 lane 2 个 head**：归约 12 → 5 次，但每 lane 只有
     64 次乘加、K 的读翻倍（1 float 供 2 次乘加），prefill 32k 实测 2.72 ms。

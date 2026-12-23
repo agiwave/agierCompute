@@ -1787,14 +1787,26 @@ ace_error_t hip_builtin_qsa_block_score_launch(void* dev, ace_dtype_t dtype,
 #ifdef ACE_HIP_STATIC_BUILTIN
     hip_static_qsa_t* e = hip_static_qsa_entry(dev, d);
     if (e && e->score) {
-        /* Hq=4、D=128 且 M 够大时走分块版：一条 query 占一个 8-lane 组，
-         * 一个 workgroup 同时挂 32 条 query，K[b] 一次读下来给 4 个 head 共用
-         * （见 src/qsa_select_device.h）。M<32 时组填不满，留给原版。 */
-        if (e->score_tile && Hq == 4 && D == 128 && M >= 32) {
-            int ny = (M + 31) / 32;            /* 一个 workgroup 32 条 query */
-            int nc = (480 + ny - 1) / ny;      /* 目标约 480 个 workgroup */
+        /* Hq=4、D=128 时走分块版：4 个 lane 一组持一条 query（每个 lane 4 个
+         * head × 32 维），K[b] 一次读下来给 4 个 head 共用（见
+         * src/qsa_select_device.h）。一个 workgroup 的 32 组按「QG 条 query ×
+         * BG 个块」铺：prefill（M≥32）取 QG=32/BG=1，一组一条 query、所有组
+         * 读同一块；decode（M<32）取 QG=1/BG=32，一组一个块、同一 wave 里
+         * 32 个块在飞（这时 K 本来就没有跨 query 的复用）。 */
+        if (e->score_tile && Hq == 4 && D == 128) {
+            int qg = 1;
+            while (qg * 2 <= M && qg * 2 <= 32) qg *= 2;   /* 2 的幂，<= min(M,32) */
+            int bg = 32 / qg;
+            int ny = (M + qg - 1) / qg;
+            /* 目标 workgroup 数（MI50 上扫出来的）：prefill 每个 CU 8 个；
+             * decode 每个 CU 一个就够——decode 没有跨 query 的 K 复用，每条
+             * query 的那 2 KB Q 每个 workgroup 都要重读一遍，workgroup 越多这笔
+             * 固定开销越大（240 → 60 实测 0.042 → 0.038 ms，480 是 0.050）。 */
+            int cu = (d->compute_units > 0) ? d->compute_units : 60;
+            int tgt = (qg >= 32) ? (8 * cu) : cu;
+            int nc = (tgt + ny - 1) / ny;
             if (nc < 1) nc = 1;
-            int mx = nblk / 8;
+            int mx = nblk / (2 * bg);          /* 每个 workgroup 至少两轮块 */
             if (mx < 1) mx = 1;
             if (nc > mx) nc = mx;
             void* pQ = (hip_buffer_t*)args[4] ? ((hip_buffer_t*)args[4])->ptr : NULL;
@@ -1802,7 +1814,9 @@ ace_error_t hip_builtin_qsa_block_score_launch(void* dev, ace_dtype_t dtype,
             void* pS = (hip_buffer_t*)args[6] ? ((hip_buffer_t*)args[6])->ptr : NULL;
             if (pQ && pK && pS) {
                 int fM = M, fN = nblk, fHq = Hq, fD = D, fSt = sstride;
-                void* fargs[8] = {&fM, &fN, &fHq, &fD, &pQ, &pK, &pS, &fSt};
+                int fQG = qg, fBG = bg;
+                void* fargs[10] = {&fM, &fN, &fHq, &fD, &pQ, &pK, &pS, &fSt,
+                                   &fQG, &fBG};
                 hipStream_t s = stream ? (hipStream_t)stream : 0;
                 hipError_t r = hipModuleLaunchKernel(e->score_tile,
                     (unsigned)nc, (unsigned)ny, 1,

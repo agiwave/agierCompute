@@ -1648,6 +1648,12 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_qsa_index(dev, 33, 260, 4, 64, 4, 128, 2);   /* 末组只有 1 条 query */
     if (rc != ACE_TEST_PASS) return rc;
+    /* decode 也走分块打分版（QG=1/BG=32，一组一个块在飞）：M=1 与 M=2 两条，
+     * 覆盖「块数比组数多」「组数比块数多」两个方向。 */
+    rc = run_qsa_index(dev, 1, 1234, 4, 300, 4, 128, 0);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 2, 260, 4, 64, 4, 128, 0);
+    if (rc != ACE_TEST_PASS) return rc;
     /* decode 长上下文：块数超过 16384 走「每行多 workgroup」的 6 段提交
      * （hist×4 → count → emit），两行 n_kv 差 1，覆盖边界块与尾块。 */
     rc = run_qsa_index(dev, 2, 65540, 4, 2048, 4, 128, 0);
