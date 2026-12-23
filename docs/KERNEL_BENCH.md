@@ -1166,3 +1166,64 @@ agierCompute 两边**都没有用**，属于可以超过对方的机会，但先
    要在 LDS 读之后做——这会改变 stage 的 LDS 布局与容量（53248 B 已顶到 1 block/CU）。
 
 结论：可行性与收益都未验证，**不要实现**；要做先按 1/2/3 出测量。
+
+### 9.15 wave 几何 8×wave32 → 4×wave64：慢 18.4%，已回退（2026-12-24，MI50）
+
+**问题**：与 Strata 的 `i8b_kernel` 唯一还剩的结构差异是 wave 划分——它在 gfx906 上
+是 4 个 wave64，我们（`ace_moe_gemm_gu_body` / `ace_moe_gemm_dn_body`）是 8 个
+wave32。**判据**：`MOE_DUMP_OUT` 逐字节相同 + 0 spill，prefill M=1044 不慢于
+598.2 ms。**回退**：`git checkout -- src/moe_device.h`。
+
+改动是单变量：线程数仍是 256、LDS 布局与 stage 宽度（64 个 K 值）一律不动，只改
+三处：`lane = tid & 63` / `wave = tid >> 6`、寄存器 tile 从「4 个权重行 × 16 个激活行」
+变成「2 个权重行 × 32 个激活行」（`acc[32][2]`、`row = lane + 64*i`、`ebase = 32*wave`）、
+SwiGLU epilogue 随之把 `half` 折算进 lane（`i=0` gate、`i=1` up，`hsc` 由
+`(lane & 31) == 0` 的两个 lane 分别写 `nb*2` 与 `nb*2+1`）。
+
+正确性：改前改后 `MOE_DUMP_OUT` 逐字节相同（4276224 B，md5 `e66474e4…`），指纹
+`54b027c97b52480a` 相同；rocprof 的 `Scratch_Size` 两者都是 0。
+
+| M=1044，40 层 MoE 段 | 8×wave32（回退后） | 4×wave64 | 变化 |
+| --- | --- | --- | --- |
+| prefill 墙钟（中位 n=3） | **598.2 ms** | 708.5 ms | +18.4% |
+| prefill 物理权重吞吐 | 33.7 GB/s | 28.4 GB/s | −15.7% |
+| decode 每位置（68 位置） | 12.940 ms 平均 / 12.966 中位 | 13.497 / 13.536 | +4.1% |
+| decode 吞吐 | 48.7 GB/s | 46.5 GB/s | −4.5% |
+| gu 内核每 launch（rocprof） | 9.386 ms | 11.097 ms | +18.2% |
+| down 内核每 launch | 4.808 ms | 5.846 ms | +21.6% |
+| VGPR / SGPR / scratch | 192 / 80 / 0 | 180 / 112 / 0 | — |
+| `TCC_EA_RDREQ` 每 launch（gu） | 3 666 084 | 3 669 946 | +0.1% |
+| `TCC_EA_RDREQ` 每 launch（down） | 2 143 884 | 2 144 691 | +0.04% |
+| `VALUBusy`（gu / down） | 15.8% / 15.8% | 13.4% / 13.2% | −15% |
+| `MemUnitBusy`（gu / down） | 6.5% / 9.6% | 5.77% / 9.41% | 略降 |
+| 每 block 的 32-lane 软件组 / 硬件 wavefront | 8 / 4 | 4 / 4 | 硬件不变 |
+| 每 CU 的 block 数（LDS 53248 B 两边相同） | 1 | 1 | 不变 |
+| 每线程每 `blk` 的 LDS 读（按代码数） | 40 个 uint4 | 68 个 uint4 | +70% |
+
+**原因（逐条排除，两条并存）**：
+
+- 不是取数合并变差：`TCC_EA_RDREQ`（L2→EA 的读请求，即真正打到显存的读）每 launch
+  只差 0.1%，因为全局取数的 lane 映射没动（行由 `wr = tid>>1` 定、子块由
+  `wp = tid&1` 定，与 wave 怎么切无关）。
+- 不是 LDS bank 冲突：每行步长仍是 `ACE_GU_LD = 20` dword，冲突度数（每 8 行同一
+  bank 组）不变；`MemUnitBusy` 反而略降。
+- 不是带宽上限：两条管道都没饱和（`VALUBusy` 13~16%、`MemUnitBusy` 6~10%），纯读
+  天花板的同一读模式一行是 351.5 GB/s（§9.14.7）。
+- **不是"在飞 wave 数变少"**：block 固定 256 线程，gfx906 的 wavefront 是 64 lane，
+  所以两版都是 4 个硬件 wavefront；LDS 53248 B 让每 CU 只放 1 个 block，两版也一样。
+  改的只是"32 lane 一个软件组"怎么切，硬件并发没有变。
+- **是每线程的独立链与 LDS 复读**：寄存器 tile 从 4 权重行 × 16 激活行 变成 2 × 32 后，
+  每线程独立的 dp4a 累加链从 8 条（4 行 × 2 段）降到 4 条（2 行 × 2 段）；同时激活行
+  一次只被 2 行权重共享（原来是 4 行），每个 `blk` 每线程的 LDS 读从 40 个 uint4
+  涨到 68 个（+70%，按代码数出来的静态计数，未用 LDS 计数器验证）。指令数与 DRAM
+  流量都没变而 `VALUBusy` 掉 15%，就是同样的活等得更久。
+- 同向放大：每个 stage 一次 `__syncthreads()`，慢的那个软件组决定全块；链数减少后，
+  块内用别的链填等待的能力也一并下降。
+
+**结论**：这一项与 Strata 的差异不是优势，`wave32` 保留。命令与 §9.13 相同
+（`ACE_BACKEND_DIR=$PWD/build/lib tests/run_l0.sh build/bin/bench_moe_gguf HIP prefill 1044`，
+计数器用 `rocprofv3 --pmc TCC_EA_RDREQ VALUBusy MemUnitBusy --kernel-trace`）。
+
+**这一轮的教训（写进下一轮的设计）**：所谓"单变量"只做到了 lane 划分这一层——寄存器
+tile 从 4×16 变 2×32 必然同时改掉 LDS 复读放大与每线程链数，两者无法在同一个改动里
+分开。要单独给"屏障"和"每 CU 并发"定量，得用只读代理（§9.16）。
