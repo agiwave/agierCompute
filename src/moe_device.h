@@ -34,6 +34,12 @@
  * ace_store_f32 / ace_bf16_t），与内置 GEMV/注意力保持同一套类型约定。 */
 #include "gemv_quant_device.h"
 
+/* 格式参数就是 ace_dtype_t 本身，不再有第二套 FMT 编号（一个 dtype 只有一份
+ * 描述，见 docs/WEIGHT_LAYOUT_SPEC.md §2.1 与 BACKEND_CONTRACT.md §4）。
+ * ace.h 在 `hipcc --genco` 下可编译：这里只用它的枚举与常量，不调用任何
+ * host 内联函数。 */
+#include "../include/ace.h"
+
 __device__ __forceinline__ void ace_topk_softmax_body(
     int T, int E, int K, int normalize,
     const float* logits, int* idx, float* weights) {
@@ -1349,8 +1355,8 @@ __device__ __forceinline__ void ace_moe_gemm_q8_a8_body(
  * 其中 Σ a 是激活子块码和（激活侧在搬进 LDS 时用 dp4a 求一次，乘上 d_x 存下），
  * 与 Strata 的 s_as 完全一致。 一条 32 值子块只要 8 条 `(w >> pp) & 0x0F0F0F0F`
  * 就有 8 个 dword 的 int8 码，所以格式切换不改内层循环的算术形态。 */
-#define ACE_Q4K_BLK_BYTES 144
-#define ACE_Q4K_BLK_VALS 256
+#define ACE_Q4K_BLK_BYTES 144   /* dn 体暂时仍只吃 Q4_K；块字节数由 host 按表下发前留作常量 */
+#define ACE_KQ_BLK_VALS 256     /* 形状类约束：原始块格式都是 256 个值一个块 */
 
 /* 一个 32 值子块的片上形态：8 个 dword 的码（每字节一个 0..15 的码）+ 三个标量。
  * blk = 144 字节块的起点（16 字节对齐）；ib = 块内子块号 0..7。 */
@@ -1397,7 +1403,7 @@ __device__ __forceinline__ void ace_q4k_stage32(
     (4 * ((2 * ACE_GU_BM * ACE_GU_LD) + (2 * (2 * ACE_GU_BM * 4)) + \
           (2 * ACE_GU_BM * ACE_GU_LD) + (2 * 2 * ACE_GU_BM) + (2 * 2 * ACE_GU_BM)))
 
-template <typename T, int FMT = 0>
+template <typename T, ace_dtype_t FMT = ACE_DTYPE_Q8_PACKED>
 __device__ __forceinline__ void ace_moe_gemm_gu_body(
     int E, int N, int K, int TM, int cap,
     const int* tile_expert, const int* tile_row0, const int* offsets,
@@ -1405,13 +1411,13 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
     const signed char* xq, const float* xsc,
     const unsigned int* gw, const float* gsc,
     const unsigned int* uw, const float* usc,
-    signed char* hq, float* hsc) {
+    signed char* hq, float* hsc, int wblk_bytes) {
     (void)E; (void)cap;
     extern __shared__ __align__(16) unsigned int ace_gu_lds[];
     /* LDS 分块：权重码 | 权重侧标量（Q8 = 每 32 值一个 float；Q4_K = 16 B 一条记录）|
      * 激活码 | 激活缩放 | 激活码和（只有 Q4_K 用） */
     const int o_r = 2 * ACE_GU_BM * ACE_GU_LD;
-    const int n_r = (FMT == 0) ? (2 * 2 * ACE_GU_BM) : (2 * (2 * ACE_GU_BM * 4));
+    const int n_r = (FMT == ACE_DTYPE_Q8_PACKED) ? (2 * 2 * ACE_GU_BM) : (2 * (2 * ACE_GU_BM * 4));
     const int o_a = o_r + n_r;
     const int o_ad = o_a + 2 * ACE_GU_BM * ACE_GU_LD;
     const int o_as = o_ad + 2 * 2 * ACE_GU_BM;
@@ -1443,7 +1449,8 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
 
     const int kw = (K + 3) >> 2;
     const int scw = (K + 31) >> 5;
-    const int rowb = (K / ACE_Q4K_BLK_VALS) * ACE_Q4K_BLK_BYTES;   /* Q4_K 的行宽 */
+    const int rowb = (FMT == ACE_DTYPE_Q8_PACKED)
+        ? 0 : (K / ACE_KQ_BLK_VALS) * wblk_bytes;   /* 原始块的行宽 */
 
     /* 权重：线程 (wr = tid>>1, wp = tid&1) 负责 tile 内第 wr 行权重、stage 的第 wp
      * 个 32 元素子块。wr < 64 是 gate 特征 nb*64+wr，wr >= 64 是 up 的同一特征。 */
@@ -1475,7 +1482,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
 
     /* ---- stage 搬入（global -> 寄存器） ---- */
     auto load_stage = [&](int st) {
-        if constexpr (FMT == 0) {
+        if constexpr (FMT == ACE_DTYPE_Q8_PACKED) {
             const int wo = st * (ACE_GU_KS >> 2) + wp * 8;
             const uint4* p = (const uint4*)(wrow + wo);
             wraw0 = p[0];
@@ -1486,7 +1493,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
              * （ib = 2*(st&3) + wp），两块共用同一份 32 字节码载荷。 */
             const int k0 = st * ACE_GU_KS;
             const int ib = ((k0 & 255) >> 5) + wp;
-            ace_q4k_stage32(wrow4 + (size_t)(k0 / ACE_Q4K_BLK_VALS) * ACE_Q4K_BLK_BYTES,
+            ace_q4k_stage32(wrow4 + (size_t)(k0 / ACE_KQ_BLK_VALS) * (size_t)wblk_bytes,
                             ib, wraw0, wraw1, wsc_i, wbase, wmin);
         }
         if (ast) {
@@ -1496,7 +1503,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
             araw0 = q[0];
             araw1 = q[1];
             asc = asrow[st * 2 + ba];
-            if constexpr (FMT == 1) {
+            if constexpr (FMT == ACE_DTYPE_Q4_K) {
                 /* 激活子块的码和（Σ a）：Q4_K 的 min 项要与它相乘，见文件头的
                  * 「Σ w x = d·sc·Σ q a + (−dmin·m)·Σ a」。 */
                 int s = ace_dp4a_i8((int)araw0.x, 0x01010101, 0);
@@ -1517,7 +1524,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
         uint4* d = (uint4*)(sw + b * (ACE_GU_BM * ACE_GU_LD) + wr * ACE_GU_LD + wp * 8);
         d[0] = wraw0;
         d[1] = wraw1;
-        if constexpr (FMT == 0) {
+        if constexpr (FMT == ACE_DTYPE_Q8_PACKED) {
             sws[b * (2 * ACE_GU_BM) + wp * ACE_GU_BM + wr] = wsc;
         } else {
             *(uint4*)(sr + b * (2 * ACE_GU_BM * 4) + (wp * ACE_GU_BM + wr) * 4) =
@@ -1529,7 +1536,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
             q[0] = araw0;
             q[1] = araw1;
             sas[b * (2 * ACE_GU_BM) + ba * ACE_GU_BM + ea] = asc;
-            if constexpr (FMT == 1)
+            if constexpr (FMT == ACE_DTYPE_Q4_K)
                 ssum[b * (2 * ACE_GU_BM) + ba * ACE_GU_BM + ea] = asc * asum;
         }
     };
@@ -1551,7 +1558,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
         const int b = st & 1;
         if (st + 1 < ns) load_stage(st + 1);
         const unsigned int* const W = sw + b * (ACE_GU_BM * ACE_GU_LD);
-        const unsigned int* const R = sr + b * (FMT == 0 ? (2 * ACE_GU_BM) : (2 * ACE_GU_BM * 4));
+        const unsigned int* const R = sr + b * (FMT == ACE_DTYPE_Q8_PACKED ? (2 * ACE_GU_BM) : (2 * ACE_GU_BM * 4));
         const unsigned int* const Ab = sa + b * (ACE_GU_BM * ACE_GU_LD);
         const float* const Da = sas + b * (2 * ACE_GU_BM);
         const float* const Sa = ssum + b * (2 * ACE_GU_BM);
@@ -1566,7 +1573,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
                 const unsigned int* const p = W + row * ACE_GU_LD + blk * 8;
                 wv[i][0] = *(const uint4*)p;
                 wv[i][1] = *(const uint4*)(p + 4);
-                if constexpr (FMT == 0) rc[i] = ((const float*)R)[blk * ACE_GU_BM + row];
+                if constexpr (FMT == ACE_DTYPE_Q8_PACKED) rc[i] = ((const float*)R)[blk * ACE_GU_BM + row];
                 else rc4[i] = *(const uint4*)(R + (blk * ACE_GU_BM + row) * 4);
             }
             #pragma unroll
@@ -1575,7 +1582,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
                 if (ej < nv) {          /* 同一 32 lane 组内一致，无 lane 分歧 */
                     const float ax = Da[blk * ACE_GU_BM + ej];
                     float as = 0.0f;
-                    if constexpr (FMT == 1) as = Sa[blk * ACE_GU_BM + ej];
+                    if constexpr (FMT == ACE_DTYPE_Q4_K) as = Sa[blk * ACE_GU_BM + ej];
                     const unsigned int* const q = Ab + ej * ACE_GU_LD + blk * 8;
                     const uint4 a0 = *(const uint4*)q;
                     const uint4 a1 = *(const uint4*)(q + 4);
@@ -1590,7 +1597,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
                         s1 = ace_dp4a_i8((int)wv[i][1].y, (int)a1.y, s1);
                         s1 = ace_dp4a_i8((int)wv[i][1].z, (int)a1.z, s1);
                         s1 = ace_dp4a_i8((int)wv[i][1].w, (int)a1.w, s1);
-                        if constexpr (FMT == 0) {
+                        if constexpr (FMT == ACE_DTYPE_Q8_PACKED) {
                             acc[j][i] = fmaf((float)(s0 + s1), rc[i] * ax, acc[j][i]);
                         } else {
                             /* Q4_K：整数缩放 sc 走 mul24（两个因子都不超过 24 位），
@@ -1696,7 +1703,7 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
 
     const int kw = (K + 3) >> 2;
     const int scw = (K + 31) >> 5;
-    const int rowb = (K / ACE_Q4K_BLK_VALS) * ACE_Q4K_BLK_BYTES;
+    const int rowb = (K / ACE_KQ_BLK_VALS) * ACE_Q4K_BLK_BYTES;
 
     /* 权重：线程 (wr = tid>>1, wp = tid&1) —— 128 行 x stage 的两个 32 值子块 */
     const int wr = tid >> 1, wp = tid & 1;
@@ -1730,7 +1737,7 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
         } else {
             const int k0 = st * ACE_GU_KS;
             const int ib = ((k0 & 255) >> 5) + wp;
-            ace_q4k_stage32(wrow4 + (size_t)(k0 / ACE_Q4K_BLK_VALS) * ACE_Q4K_BLK_BYTES,
+            ace_q4k_stage32(wrow4 + (size_t)(k0 / ACE_KQ_BLK_VALS) * ACE_Q4K_BLK_BYTES,
                             ib, wraw0, wraw1, wsc_i, wbase, wmin);
         }
         if (ast) {

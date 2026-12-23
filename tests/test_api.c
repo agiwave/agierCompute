@@ -171,6 +171,7 @@ static int test_builtin_kernel_names(ace_device_t dev, void* user_data) {
     (void)user_data;
 
     const char* forbidden[] = {
+        "builtin_moe_gu_kq",      /* v1.46.0 已并入 builtin_moe_gu_sw */
         "builtin_moe_gu_kq5",
         "builtin_moe_gu_kq6",
         "builtin_moe_gu_kqi",

@@ -213,7 +213,17 @@ ACE_MOE_DEC_KQ_ENTRIES(__half, q6k_f16, AceQ6KFastDec)
 ACE_MOE_DEC_KQ_ENTRIES(ace_bf16_t, q6k_bf16, AceQ6KFastDec)
 
 /* v1.41.0：融合 gate/up + SwiGLU + H 量化的分组 GEMM（形态借鉴 Strata-gfx906
- * 的 i8b_kernel，见 moe_device.h 的注释）。256 线程、动态 LDS 45056 B。 */
+ * 的 i8b_kernel，见 moe_device.h 的注释）。256 线程、动态 LDS 53248 B。
+ *
+ * v1.46.0：注册名只有一个（builtin_moe_gu_sw），数据格式是参数（fmt + 块字节数
+ * wblk_bytes）。同一注册名下按"聚合策略"分两个符号，彼此是同一份
+ * ace_moe_gemm_gu_body 的编译期特化：
+ *   builtin_moe_gu_sw_<dt>     —— 打包 int8：缩放是块外的 float（每 32 值一个）
+ *   builtin_moe_gu_sw_aff_<dt> —— 块内仿射聚合：每个 32 值子块带 scale/min 记录
+ * 分成两个符号的唯一原因是性能：把两份 tile 循环编进同一个 kernel 会让 L0 的
+ * 三次中位退化 2.0%（Q8_PACKED）与 2.3%（Q4_K），超过 1% 的门槛；策略名不进
+ * 数据格式词（docs/BACKEND_CONTRACT.md §4），新增块格式只会在 aff 符号里加一个
+ * 解码分支，不新增名字。 */
 #define ACE_MOE_GU_SW_ENTRIES(DT, SFX) \
 extern "C" __global__ void __launch_bounds__(256, 1) \
 builtin_moe_gu_sw_##SFX(int E, int N, int K, int TM, int cap, \
@@ -222,32 +232,34 @@ builtin_moe_gu_sw_##SFX(int E, int N, int K, int TM, int cap, \
                         const signed char* xq, const float* xsc, \
                         const unsigned int* gw, const float* gsc, \
                         const unsigned int* uw, const float* usc, \
-                        signed char* hq, float* hsc) { \
-    ace_moe_gemm_gu_body<DT>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
-                             num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc); \
+                        signed char* hq, float* hsc, int fmt, int wblk_bytes) { \
+    (void)fmt; (void)wblk_bytes; \
+    ace_moe_gemm_gu_body<DT, ACE_DTYPE_Q8_PACKED>(E, N, K, TM, cap, tile_expert, \
+        tile_row0, offsets, num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc, 0); \
+} \
+extern "C" __global__ void __launch_bounds__(256, 1) \
+builtin_moe_gu_sw_aff_##SFX(int E, int N, int K, int TM, int cap, \
+                            const int* tile_expert, const int* tile_row0, \
+                            const int* offsets, const int* num_tiles, \
+                            const signed char* xq, const float* xsc, \
+                            const unsigned int* gw, const float* gsc, \
+                            const unsigned int* uw, const float* usc, \
+                            signed char* hq, float* hsc, int fmt, int wblk_bytes) { \
+    (void)fmt; \
+    ace_moe_gemm_gu_body<DT, ACE_DTYPE_Q4_K>(E, N, K, TM, cap, tile_expert, \
+        tile_row0, offsets, num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc, wblk_bytes); \
 }
 
 ACE_MOE_GU_SW_ENTRIES(float, f32)
 ACE_MOE_GU_SW_ENTRIES(__half, f16)
 ACE_MOE_GU_SW_ENTRIES(ace_bf16_t, bf16)
 
-/* v1.43.0：Q4_K 原始块的 prefill 专家段（权重保持 checkpoint 原样：每 256 值一个
+/* v1.43.0：原始块的 prefill 专家段（权重保持 checkpoint 原样：每 256 值一个
  * 144 字节块，不再展开成 int8 + 独立缩放）。形态与 Strata-gfx906 的
- * `i8b_kernel<12,true>`（gate/up）与 `i8b_kernel<12,false>`（down）一致：
- * gu 的 128 行 tile、down 的 128 行 x 128 entry tile，都是 K 按 64 值一个 stage
- * 双缓冲、激活在 LDS 里被整个 tile 共享。见 src/moe_device.h 的注释。 */
-#define ACE_MOE_GU_KQ_ENTRIES(DT, SFX) \
-extern "C" __global__ void __launch_bounds__(256, 1) \
-builtin_moe_gu_kq_##SFX(int E, int N, int K, int TM, int cap, \
-                        const int* tile_expert, const int* tile_row0, \
-                        const int* offsets, const int* num_tiles, \
-                        const signed char* xq, const float* xsc, \
-                        const unsigned int* gw, const float* gsc, \
-                        const unsigned int* uw, const float* usc, \
-                        signed char* hq, float* hsc) { \
-    ace_moe_gemm_gu_body<DT, 1>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
-                                num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc); \
-} \
+ * `i8b_kernel<12,false>`（down）一致：128 行 x 128 entry tile、K 按 64 值一个
+ * stage 双缓冲、激活在 LDS 里被整个 tile 共享。gate/up 已并入 builtin_moe_gu_sw
+ * （同一符号、格式是参数），这里只剩 down 段；本提交仍只吃 Q4_K。 */
+#define ACE_MOE_GEMM_KQ_ENTRIES(DT, SFX) \
 extern "C" __global__ void __launch_bounds__(256) \
 builtin_moe_gemm_kq_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afmt, \
                           const int* tile_expert, const int* tile_row0, \
@@ -260,9 +272,9 @@ builtin_moe_gemm_kq_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afm
                                 num_tiles, sorted_xq, sorted_xsc, w, sc, sorted_y); \
 }
 
-ACE_MOE_GU_KQ_ENTRIES(float, f32)
-ACE_MOE_GU_KQ_ENTRIES(__half, f16)
-ACE_MOE_GU_KQ_ENTRIES(ace_bf16_t, bf16)
+ACE_MOE_GEMM_KQ_ENTRIES(float, f32)
+ACE_MOE_GEMM_KQ_ENTRIES(__half, f16)
+ACE_MOE_GEMM_KQ_ENTRIES(ace_bf16_t, bf16)
 
 /* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
 extern "C" __global__ void __launch_bounds__(256)

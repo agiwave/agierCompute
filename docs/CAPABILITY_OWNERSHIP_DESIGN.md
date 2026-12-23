@@ -162,12 +162,14 @@ INVALID 一律不回退，作为 bug 报出。
 ### 3.1 定稿接口
 
 ```c
-/* 该 dtype 的块基址最小对齐（字节）。0 表示无要求（不应出现）。
+/* 该 dtype 的块基址最小对齐（字节）。由块字节数派生，不另存一份数据。
  * 只是查询，不改任何既有符号的签名。 */
-ACE_API ace_error_t ace_dtype_align(ace_dtype_t dtype, size_t* align);
+static inline void ace_dtype_align(ace_dtype_t dtype, size_t* align);
 ```
 
-- 返回 `ACE_ERROR_INVALID`：`align` 为空或 dtype 未知。
+- 实现（v1.46.0，`include/ace.h`）：取 `ace_dtype_pack_info(dtype).bytes`，返回
+  "不超过 16 的最大 2 的幂因子"；`align` 为空时什么都不写。头文件内联，没有
+  新增 ABI 符号，也不进 `ACE_API`。
 - 现有 `ace_dtype_pack_info()` 与 `ace_dtype_pack_t` 原样不动。
 
 ### 3.2 新增一种量化格式的操作路径（规范）
@@ -183,14 +185,18 @@ ACE_API ace_error_t ace_dtype_align(ace_dtype_t dtype, size_t* align);
 
 ### 3.3 逐格式对齐表（实测，写死不得"整族统一"）
 
+全部由块字节数派生（`ace_dtype_align`），逐格式核对过（`tests/test_api.c` 的
+`dtype_metadata` 用例逐条断言）：
+
 | 格式 | 块字节 | 块值数 | align | 依据 |
 |---|---|---|---|---|
 | Q4_K | 144 | 256 | 16 | prefill 与 decode 都用 `uint4` 取载荷 |
 | Q5_K | 176 | 256 | 16 | 同上（decode 侧） |
-| Q6_K | 210 | 256 | **4** | **210 不是 16 的倍数**，第 2 个块基址 ≡ 2 (mod 16)，16 字节读会越界；内核只能 dword 取 |
-| Q4_0 | 18 | 32 | 2 | 块头是 fp16 |
-| Q8_0 | 34 | 32 | 4 | dword |
-| Q8_PACKED | 36 | 32 | 16 | 码用 `uint4` 读；旁路 float 缩放是独立张量 |
+| Q6_K | 210 | 256 | **2** | 210 = 2×3×5×7，只含一个因子 2：第 2 个块基址 ≡ 2 (mod 16)，16 字节读会越界；只能按 16 位拼字读 |
+| IQ4_XS | 136 | 256 | **8** | 136 = 8×17；块内码在 `8 + 16·ib` ≡ 8 (mod 16)，按 32 位读，不能 16 字节整取 |
+| Q4_0 | 18 | 32 | 2 | 18 = 2×9，块头是 fp16 |
+| Q8_0 | 34 | 32 | **2** | 34 = 2×17，只有 2 字节对齐 |
+| Q8_PACKED | 36 | 32 | **4** | 36 = 4×9；码按 dword 读，旁路 float 缩放是独立张量 |
 | F16/BF16 | 2 | 1 | 2 | 按类型 |
 | F32/INT32 | 4 | 1 | 4 | 按类型 |
 | F64/INT64 | 8 | 1 | 8 | 按类型 |
@@ -207,7 +213,10 @@ ACE_API ace_error_t ace_dtype_align(ace_dtype_t dtype, size_t* align);
 | Q5_K | `ace.h`（176/256） | `gemv_quant_device.h:1233`（`BLK_BYTES = 176`） | — |
 | Q6_K | `ace.h`（210/256） | `gemv_quant_device.h:1266`（`BLK_BYTES = 210`） | — |
 
-处理方式（下一轮做，不在本次）：`moe_device.h` 的宏与 `Ace*FastDec::BLK_BYTES`
+处理进度（v1.46.0）：prefill 的 gate/up 体已不再引用 `ACE_Q4K_BLK_BYTES`——
+块字节数由 host 从 `ace_dtype_pack_info()` 读出后作为 `wblk_bytes` 参数下发，
+设备端没有第二张表；`ACE_Q4K_BLK_VALS` 改名 `ACE_KQ_BLK_VALS`（形状类约束）。
+仍待收：down 体与 `Ace*FastDec::BLK_BYTES`。下一轮`moe_device.h` 的宏与 `Ace*FastDec::BLK_BYTES`
 改为从 `ace_dtype_pack_info()` / `ace_dtype_align()` 派生，做到一处定义；
 在收掉之前，任何一处改动都必须在同一提交里同步另两处。
 

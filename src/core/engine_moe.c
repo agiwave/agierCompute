@@ -50,7 +50,8 @@ static void moe_gu_cap_set(ace_device_t dev, int ok) {
 
 /* 融合内核的一次发射（args 顺序是内核 ABI，见 src/moe_device.h）。 */
 static ace_error_t moe_gu_fused_invoke(const char* kname, ace_device_t dev,
-                                       ace_dtype_t dtype,
+                                       ace_dtype_t dtype, ace_dtype_t fmt,
+                                       int wblk_bytes,
                                        int E, int N, int K, int TM, int cap,
                                        ace_buffer_t tile_expert, ace_buffer_t tile_row0,
                                        ace_buffer_t offsets, ace_buffer_t num_tiles,
@@ -59,13 +60,14 @@ static ace_error_t moe_gu_fused_invoke(const char* kname, ace_device_t dev,
                                        ace_buffer_t uw, ace_buffer_t usc,
                                        ace_buffer_t hq, ace_buffer_t hsc) {
     int aE = E, aN = N, aK = K, aTM = TM, aCap = cap;
+    int aFmt = (int)fmt, aWblk = wblk_bytes;
     void* args[] = {&aE, &aN, &aK, &aTM, &aCap,
                     tile_expert, tile_row0, offsets, num_tiles,
-                    xq, xsc, gw, gsc, uw, usc, hq, hsc};
+                    xq, xsc, gw, gsc, uw, usc, hq, hsc, &aFmt, &aWblk};
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sizeof(int), sizeof(int)};
     return ace_kernel_invoke(dev, ace_builtin_kernel(kname), dtype,
-                             (size_t)cap, args, sizes, 17);
+                             (size_t)cap, args, sizes, 19);
 }
 
 static int moe_gu_err_is_missing(ace_error_t rc) {
@@ -73,13 +75,14 @@ static int moe_gu_err_is_missing(ace_error_t rc) {
            rc == ACE_ERROR_NOT_FOUND;
 }
 
-/* 专家 gate/up 段只有一条实现：移植自 Strata i8b_kernel 的 128 行双缓冲融合内核
- * （builtin_moe_gu_sw / Q4_K 表项走 builtin_moe_gu_kq）。ace 自研的 64 行单缓冲
- * 占用变体（v1.42，builtin_moe_gu_sw2）已删除，四段链路只作为融合内核不可用时的
- * 回退，两者都不再有任何默认可达的开关（内部基准要跑四段时自己逐段发射）。 */
+/* 专家 gate/up 段只有一条实现、一个注册名：移植自 Strata i8b_kernel 的 128 行
+ * 双缓冲融合内核 builtin_moe_gu_sw。Q8_PACKED 与 GGUF 原始块都是它的参数
+ * （fmt + 块字节数），名字里不出现数据格式（docs/BACKEND_CONTRACT.md §4）。
+ * ace 自研的 64 行单缓冲变体（v1.42）与非融合的四段链路只作为融合内核不可用时
+ * 的回退，两者都没有默认可达的开关（内部基准要跑四段时自己逐段发射）。 */
 #define ACE_MOE_GU_TM 128   /* 融合内核一个 block 覆盖的激活行数（I8B_BM） */
 
-/* Q4_K 表项的 tile 行数固定 128（Strata i8b_kernel 的 entry 边长）。tile 列表的
+/* 原始块表项的 tile 行数固定 128（Strata i8b_kernel 的 entry 边长）。tile 列表的
  * 容量由调用方给（cap 是列表的元素数），行粒度变粗只会让 tile 数变少，所以重建
  * 不需要额外缓冲：直接把列表按 128 行重排到调用方的三个 buffer 里。 */
 static ace_error_t moe_relist_tiles(ace_device_t dev, int E, int tm,
@@ -103,10 +106,15 @@ ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
         return ACE_ERROR_INVALID;
     if (used_fused) *used_fused = 0;
 
-    const int q4k = (fmt == ACE_DTYPE_Q4_K);
-    /* 融合路径要求 K、N 都是 64 的整数倍（tile 与 stage 的形状）；Q4_K 的块是
+    /* 数据格式只经唯一表判定：块值数 256 的格式走原始块数据面（块字节数还要
+     * 下发给内核），其余走打包 int8 数据面。没有格式清单，也没有第二张表。 */
+    const ace_dtype_pack_t wp = ace_dtype_pack_info(fmt);
+    const int packed = (fmt == ACE_DTYPE_Q8_PACKED);
+    const int kq = (!packed && wp.elems == 256);
+    const int wblk = kq ? (int)wp.bytes : 0;
+    /* 融合路径要求 K、N 都是 64 的整数倍（tile 与 stage 的形状）；原始块的块是
      * 256 个值一个，所以要求更严。 */
-    const int kunit = q4k ? 256 : 64;
+    const int kunit = kq ? (int)wp.elems : 64;
     if (((K % kunit) == 0) && ((N & 63) == 0) && moe_gu_cap_get(dev) != 0) {
         /* tile 行数由这里自己定：融合内核是"一个 block 覆盖 tile 的全部激活行"，
          * 行数小于 128 就会有多半 lane 组空转，所以调用方的 TM 只当容量提示——
@@ -115,7 +123,7 @@ ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
         ace_buffer_t te = tile_expert, tr = tile_row0, nt = num_tiles;
         ace_buffer_t bte2 = NULL, btr2 = NULL, bnt2 = NULL;
         if (TM < tm_f) {
-            if (q4k) {
+            if (kq) {
                 /* 行粒度变粗只会让 tile 数变少，调用方的容量一定够。 */
                 ace_error_t rr = moe_relist_tiles(dev, E, tm_f, offsets, num_tiles,
                                                   tile_expert, tile_row0);
@@ -133,8 +141,8 @@ ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
                 }
             }
         }
-        const char* kname = q4k ? "builtin_moe_gu_kq" : "builtin_moe_gu_sw";
-        ace_error_t rc = moe_gu_fused_invoke(kname, dev, dtype, E, N, K, TM, cap,
+        ace_error_t rc = moe_gu_fused_invoke("builtin_moe_gu_sw", dev, dtype, fmt,
+                                             wblk, E, N, K, TM, cap,
                                              te, tr, offsets, nt,
                                              xq, xsc, gw, gsc, uw, usc, hq, hsc);
         ace_buffer_free(bte2);

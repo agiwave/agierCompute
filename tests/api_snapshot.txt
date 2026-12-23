@@ -89,7 +89,6 @@ registry HIP builtin_gemv_topk
 registry HIP builtin_moe_combine
 registry HIP builtin_moe_gather
 registry HIP builtin_moe_gemm
-registry HIP builtin_moe_gu_kq
 registry HIP builtin_moe_gu_sw
 registry HIP builtin_moe_route
 registry HIP builtin_moe_tile_alloc
@@ -141,7 +140,6 @@ registry core builtin_gemv_topk
 registry core builtin_moe_combine
 registry core builtin_moe_gather
 registry core builtin_moe_gemm
-registry core builtin_moe_gu_kq
 registry core builtin_moe_gu_sw
 registry core builtin_moe_route
 registry core builtin_moe_tile_alloc
