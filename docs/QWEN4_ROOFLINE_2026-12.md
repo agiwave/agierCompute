@@ -1540,8 +1540,9 @@ sc: N × (K/32) float32    // 每 32 值一个 float 缩放，独立张量
    （含 `min`）→ 按 32 值求对称缩放再量化。`min` 项在新布局里没有位置，除非额外
    加一份 per-32 float（+0.125 B/值 → 1.25 B/值，比 4 位还大一倍多）。所以
    **repack 成 Q8_PACKED 在字节数上是负收益**，只在"复用现成 int8 内核"时有意义。
-   一次性开销：全部专家 256 个 × 1.9 MB（Q4_K gate/up + Q5_K down）读 486 MB、
-   写 806 MB，按 600 GB/s 约 2.2 s，可完全放在权重加载期，不影响每 token 路径。
+   一次性开销：全部专家 256 个 × 1.90 MB（Q4_K gate/up + Q5_K down）读 486 MB、
+   写 856 MB（`Q8_PACKED` 的 3.34 MB/专家），按 600 GB/s 约 2.2 s，可完全放在
+   权重加载期，不影响每 token 路径。
 3. **B 路径当前吃的是 ace 自己的缓冲，跑的是 Strata 的算法。** `builtin_moe_gu_sw*`
    的 ABI 是 `gw/gsc/uw/usc`（Q8_PACKED int8 + 独立 float32 缩放），tile 几何、融合
    边界（gate/up + SwiGLU + H 量化）、stage 切分（KS=64）来自 `i8b_kernel`，但
