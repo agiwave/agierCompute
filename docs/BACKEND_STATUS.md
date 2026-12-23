@@ -264,6 +264,10 @@ F32 各一份，权重 int8 + 每 32 元素一个 float 缩放，Ktop=8 与 9 �
 
 - **decode 投影**：大中形状已接近 Strata 同形状（2048→8192 ~438 vs ~453 GB/s，
   2048→4096 ~345 vs ~351 GB/s，4096→2048 ~293 vs ~293 GB/s）
+- **MoE 专家 FFN（T=1、一层、top-8、H=2048/I=512，第五次 A/B）**：ace 两个内核入一条流
+  61.9 us / 458 GB/s，Strata 同精度 70.4 us / 380 GB/s（ace 快 1.14 倍；加上 Strata 的
+  输入激活量化是 1.31 倍）。**但 Strata 真实量化（Q4_K/Q5_K）62.4 us**，字节少 43%——
+  ace 缺 Q4_K/Q5_K 专家内核，这是这条线现在最大的缺口。
 - **batch**：Q8_PACKED batch ABI 缺 `sc`，五端返回 INVALID；Q4_K batch（M=7）
   2048→8192 71.7 GB/s、4096→2048 63.6 GB/s（v1.12.0/v1.13.0 前为 48.1 / 33.5）
 - **attention**：D=256 已可运行（bench_strata M=1 N=4096 0.305 ms / 220 GFLOPS）。
@@ -694,6 +698,14 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 ## 更新日志
 
 ### v1.37.0 (最新)
+- ✅ **MoE 专家 FFN 的 A/B（第五次，T=1、一层、top-8、H=2048/I=512，MI50 gfx906）**：
+  `ace_llm_moe_gu` + `ace_llm_moe_down` 入同一条流 61.9 us（28.31 MB，458 GB/s），
+  Strata 的 `native_expert_grouped` + `native_moe_combine` 同精度（int8）是 70.4 us
+  （26.74 MB，380 GB/s）——**ace 快 1.14 倍，算上 Strata 还要做的输入 q8_1 量化
+  （10.7 us）是 1.31 倍**。默认路径（每次调用同步）69.3 us，差的 7.4 us 全是同步。
+  但 Strata 在真实量化（Q4_K/Q5_K，字节少 43%）上 62.4 us，ace 没有这两个格式的
+  专家内核，所以集成到 Qwen4 的 UD-Q4_K_M 目前不划算（int8 专家权重多 74% 字节）。
+  完整表在 `Strata-gfx906/engine/docs/ACE_INTEGRATION.md`。
 - ✅ **T=1 专家 FFN 的 down 段换「每 lane 2 行」几何：F32 激活 36.1 → 25.7 us
   （261 → 368 GB/s，1.41×）**。新内核 `ace_moe_dec_down16x2_body`
   （`src/moe_device.h`）：半个 wavefront（32 lane）承担 2 行，激活读一次被
