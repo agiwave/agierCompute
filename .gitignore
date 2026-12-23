@@ -21,6 +21,7 @@ tmp/
 # IDE files
 .idea/
 .vscode/
+.trae/
 *.swp
 *.swo
 *~
