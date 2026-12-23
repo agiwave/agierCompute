@@ -381,6 +381,12 @@ static int moe_alloc(moe_t* q, ace_device_t dev, int M) {
     }
     const int TK = M * KTOP;
     q->cap = NEXP + (TK + q->TM - 1) / q->TM + 4;
+    /* MOE_CAP 覆盖 tile 列表容量（只给 A/B 用）：grid.x 随 cap 走，所以这个旋钮能
+     * 单独放大/缩小"死 block"的数量，而权重、路由、tile 内容都不变。 */
+    {
+        const char* cv = getenv("MOE_CAP");
+        if (cv && atoi(cv) > 0) q->cap = atoi(cv);
+    }
 
     /* 激活：有限值，避免 NaN 把 int8 量化打成全 0 */
     {
