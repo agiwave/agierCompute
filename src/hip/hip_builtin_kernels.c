@@ -3259,12 +3259,16 @@ ace_error_t hip_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
  * v1.47.0：加 Q5_K（176 B）：Q4_K 的块首 16 字节与 6 位缩放打包原样，多一个
  * 32 字节的 qh 位面，解码原语见 moe_device.h 的 ace_q5k_stage32。
  * v1.48.0：加 IQ4_XS（136 B）：16 项非线性码本 + 每 32 值一个 6 位整数缩放，
- * 对齐只保证 8（136 = 8×17），解码原语见 ace_iq4xs_stage32。 */
+ * 对齐只保证 8（136 = 8×17），解码原语见 ace_iq4xs_stage32。
+ * v1.48.2：加 Q6_K（210 B）：ql/qh 两级 6 位码 + 每 16 值一个 int8 缩放（一个
+ * 32 值子块两个），对齐只保证 2（210 = 2 mod 4），载荷按 32 位非对齐读，解码
+ * 原语见 ace_q6k_stage32。 */
 static int hip_moe_aff_blk_bytes(int fmt) {
     switch ((ace_dtype_t)fmt) {
         case ACE_DTYPE_Q4_K: return 144;
         case ACE_DTYPE_Q5_K: return 176;
         case ACE_DTYPE_IQ4_XS: return 136;
+        case ACE_DTYPE_Q6_K: return 210;
         default: return 0;
     }
 }

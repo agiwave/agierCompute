@@ -1311,10 +1311,11 @@ typedef struct {
 } kq_case_t;
 
 static const int g_kq_counts[4] = {100, 60, 60, 40};
-static const kq_case_t g_kq_cases[3] = {
+static const kq_case_t g_kq_cases[4] = {
     {"Q4_K", ACE_DTYPE_Q4_K, 144, 4, 128, 512, 128, 8, g_kq_counts},
     {"Q5_K", ACE_DTYPE_Q5_K, 176, 4, 128, 512, 128, 8, g_kq_counts},
     {"IQ4_XS", ACE_DTYPE_IQ4_XS, 136, 4, 128, 512, 128, 8, g_kq_counts},
+    {"Q6_K", ACE_DTYPE_Q6_K, 210, 4, 128, 512, 128, 8, g_kq_counts},
 };
 
 static float h_half_to_float(unsigned short h) {   /* fp16 -> fp32（含次正规） */
@@ -1340,6 +1341,22 @@ static void h_make_kq_block(ace_dtype_t fmt, unsigned char* p, unsigned int* r) 
             *r = *r * 1664525u + 1013904223u;
             p[8 + i] = (unsigned char)((*r >> 16) & 0xFFu);
         }
+        return;
+    }
+    if (fmt == ACE_DTYPE_Q6_K) {
+        for (int i = 0; i < 128; i++) {                      /* ql */
+            *r = *r * 1664525u + 1013904223u;
+            p[i] = (unsigned char)((*r >> 16) & 0xFFu);
+        }
+        for (int i = 0; i < 64; i++) {                       /* qh：每元素 2 位 */
+            *r = *r * 1664525u + 1013904223u;
+            p[128 + i] = (unsigned char)((*r >> 16) & 0xFFu);
+        }
+        for (int i = 0; i < 16; i++) {                       /* int8 缩放，-15..15 */
+            *r = *r * 1664525u + 1013904223u;
+            p[192 + i] = (unsigned char)(signed char)((int)((*r >> 16) % 31u) - 15);
+        }
+        p[208] = 0x1f; p[209] = 0x1d;                        /* d ≈ 0.005（块尾） */
         return;
     }
     p[0] = 0x1f; p[1] = 0x1d; p[2] = 0x83; p[3] = 0x1c;
@@ -1375,6 +1392,24 @@ static const int h_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                 1, 13, 25, 38, 53, 69, 89, 113};
 
 static void h_kq_dequant(ace_dtype_t fmt, const unsigned char* blk, float* out) {
+    if (fmt == ACE_DTYPE_Q6_K) {
+        /* ql@0、qh@128、int8 缩放 ×16 @192、d 在块尾 @208；子块 ib 的 n = ib>>2、
+         * seg = ib&3，缩放每 16 值一个（两个在 192 + n*8 + seg*2） */
+        const float d = h_half_to_float((unsigned short)(blk[208] | (blk[209] << 8)));
+        for (int ib = 0; ib < 8; ib++) {
+            const int n = ib >> 2, seg = ib & 3;
+            const int si = 192 + n * 8 + seg * 2;
+            for (int l = 0; l < 32; l++) {
+                const int qlb = blk[n * 64 + (seg & 1) * 32 + l];
+                const int lo = (seg >= 2) ? (qlb >> 4) : (qlb & 15);
+                const int hi = (blk[128 + n * 32 + l] >> (seg * 2)) & 3;
+                const int q = lo | (hi << 4);
+                const int sc = (int)(signed char)blk[si + (l >> 4)];
+                out[ib * 32 + l] = d * (float)sc * (float)(q - 32);
+            }
+        }
+        return;
+    }
     if (fmt == ACE_DTYPE_IQ4_XS) {
         const float d = h_half_to_float((unsigned short)(blk[0] | (blk[1] << 8)));
         const unsigned int sh = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8);
@@ -1417,7 +1452,8 @@ static void h_kq_dequant(ace_dtype_t fmt, const unsigned char* blk, float* out) 
 /* 本文件目前有 CPU 参考的块格式。护栏用例按这张表判定"后端接受了就必须对得上"：
  * 新增一种格式并让后端接受它，就必须在这里加参考，否则用例失败。 */
 static int h_kq_has_ref(ace_dtype_t fmt) {
-    return fmt == ACE_DTYPE_Q4_K || fmt == ACE_DTYPE_Q5_K || fmt == ACE_DTYPE_IQ4_XS;
+    return fmt == ACE_DTYPE_Q4_K || fmt == ACE_DTYPE_Q5_K ||
+           fmt == ACE_DTYPE_IQ4_XS || fmt == ACE_DTYPE_Q6_K;
 }
 
 static void h_fill_kq_weights(ace_dtype_t fmt, int blk, unsigned char* w, size_t nblk) {

@@ -1354,6 +1354,9 @@ __device__ __forceinline__ void ace_moe_gemm_q8_a8_body(
  *   w  = d·sc·q − dmin·m
  *
  * 也就是「int8 码 + 每个 32 值三样标量（sc 整数、d 浮点、−dmin·m 浮点）」。
+ * v1.48.2：记录里的第二个整数缩放槽启用（原本是 sc 的副本）：Q6_K 的 32 值子块
+ * 有两个 int8 缩放（每 16 值一个），两半各用自己的；其余格式两个槽写同一个值，
+ * 算术上与原式 (s0 + s1)·sc 逐位相同。
  * 进 LDS 之后与 Q8_PACKED 走同一个 dp4a 内层循环：
  *   Σ w x = d·sc·Σ q a + (−dmin·m)·Σ a，x = d_x·a
  * 其中 Σ a 是激活子块码和（激活侧在搬进 LDS 时用 dp4a 求一次，乘上 d_x 存下），
@@ -1534,17 +1537,88 @@ __device__ __forceinline__ void ace_iq4xs_stage32(
     mn = 0.0f;
 }
 
+/* Q6_K 的同一个子块（210 字节块，GGUF 原样）。块内布局：
+ *   0..127   ql：每字节两个 4 位低位码
+ *   128..191 qh：每元素 2 位高位码，2 位的位置按子块分段 seg（(seg*2) 位起）
+ *   192..207 int8 缩放 ×16：每 16 个值一个（子块 ib 的两个在 n*8 + seg*2 + 0/1）
+ *   208..209 d（fp16，块尾）
+ * 块内 8 个 32 值子块：n = ib>>2（块的前后 128 个值）、seg = ib&3；
+ *   ql 字节在 n*64 + (seg&1)*32 + l，seg >= 2 取高半字节；
+ *   qh 字节在 128 + n*32 + l。
+ * 码 q = 低 4 位 | 高位 << 4（0..63），权重 w = d·sc·(q − 32)：没有 min 项，而
+ * 「−32」落到码上（码存 q−32 的 int8，值域 −32..31，dp4a 按有符号乘），因此
+ * 记录形态与 Q4_K/Q5_K/IQ4_XS 完全一致。一个 32 值子块有两个 int8 缩放（每 16
+ * 值一个），记录里正好有两个缩放槽（sc / sc2）。
+ * 210 = 2 mod 4，块只有 2 字节对齐保证，所以载荷按 32 位非对齐读。 */
+#define ACE_Q6K_BLK_BYTES 210
+
+__device__ __forceinline__ unsigned int ace_kq_ld_u32(const unsigned char* p) {
+#if defined(__HIP__) || defined(__HIPCC__)
+    unsigned int v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+#else
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+#endif
+}
+
+/* 高位 2 位码（0..3）→ 码的高半字节：码 = hi*16 + lo − 32，所以高半字节是
+ * (hi − 2) & 15 = 0xE / 0xF / 0x0 / 0x1，打成一个 4 字节表，用一条 v_perm_b32
+ * 按字节取（选择子字节的低 3 位是字节号，0..3 取第二个操作数）。 */
+#define ACE_Q6K_TOP_TBL 0x1000F0E0u   /* hi=0 → 0xE0，1 → 0xF0，2 → 0x00，3 → 0x10 */
+
+/* 一个 32 位拼接：4 个 ql 字节的指定半字节 + 4 个 2 位高位码 → 4 个 int8 码。
+ * QL/QH = 4 字节的 ql / qh 起点，NIB = 取哪半字节（0 或 4），SH = 高位码的位号。 */
+#define ACE_Q6K_DW(QL, QH, NIB, SH, DST) do { \
+    const unsigned int l = ace_kq_ld_u32(QL); \
+    const unsigned int h = ace_kq_ld_u32(QH); \
+    const unsigned int top = \
+        ACE_PERM_B32(0u, ACE_Q6K_TOP_TBL, (h >> (SH)) & 0x03030303u); \
+    DST = top | ((l >> (NIB)) & 0x0F0F0F0Fu); \
+} while (0)
+
+__device__ __forceinline__ void ace_q6k_stage32(
+    const unsigned char* blk, int ib, uint4& c0, uint4& c1,
+    int& sc, int& sc2, float& base, float& mn) {
+    const int n = ib >> 2, seg = ib & 3;
+    const unsigned char* const ql = blk + 32 * (2 * n + (seg & 1));
+    const unsigned char* const qh = blk + 128 + 32 * n;
+    const int nib = (seg >= 2) ? 4 : 0;           /* ql 里取高半字节还是低半字节 */
+    const int sh = 2 * seg;                       /* qh 的 2 位位置 */
+    ACE_Q6K_DW(ql + 0,  qh + 0,  nib, sh, c0.x);
+    ACE_Q6K_DW(ql + 4,  qh + 4,  nib, sh, c0.y);
+    ACE_Q6K_DW(ql + 8,  qh + 8,  nib, sh, c0.z);
+    ACE_Q6K_DW(ql + 12, qh + 12, nib, sh, c0.w);
+    ACE_Q6K_DW(ql + 16, qh + 16, nib, sh, c1.x);
+    ACE_Q6K_DW(ql + 20, qh + 20, nib, sh, c1.y);
+    ACE_Q6K_DW(ql + 24, qh + 24, nib, sh, c1.z);
+    ACE_Q6K_DW(ql + 28, qh + 28, nib, sh, c1.w);
+    const int si = 192 + n * 8 + seg * 2;
+    sc = (int)(signed char)blk[si];
+    sc2 = (int)(signed char)blk[si + 1];
+    base = ace_f16bits_to_f32(
+        (unsigned short)((unsigned int)blk[208] | ((unsigned int)blk[209] << 8)));
+    mn = 0.0f;
+}
+
 /* stage 粒度的格式分派：解码原语的签名与产出形态相同，tile 循环只在这里
- * 产生一次分支（每 64 个 K 值一次，整块线程同向，无 lane 分歧）。 */
+ * 产生一次分支（每 64 个 K 值一次，整块线程同向，无 lane 分歧）。
+ * sc / sc2 = 这 32 个值两个 16 值半区的整数缩放（除 Q6_K 外两半相同）。 */
 __device__ __forceinline__ void ace_kq_stage32(
     int kfmt, const unsigned char* blk, int ib, uint4& c0, uint4& c1,
-    int& sc, float& base, float& mn) {
+    int& sc, int& sc2, float& base, float& mn) {
+    if (kfmt == (int)ACE_DTYPE_Q6_K) {
+        ace_q6k_stage32(blk, ib, c0, c1, sc, sc2, base, mn);
+        return;
+    }
     if (kfmt == (int)ACE_DTYPE_Q5_K)
         ace_q5k_stage32(blk, ib, c0, c1, sc, base, mn);
     else if (kfmt == (int)ACE_DTYPE_IQ4_XS)
         ace_iq4xs_stage32(blk, ib, c0, c1, sc, base, mn);
     else
         ace_q4k_stage32(blk, ib, c0, c1, sc, base, mn);
+    sc2 = sc;
 }
 
 /* Q4_K 表项下 v1（128 行 tile）的 LDS：sw 2*128*20、权重记录 2*(2*128*4)、
@@ -1628,7 +1702,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
     uint4 wraw0, wraw1;
     uint4 araw0, araw1;
     float wsc = 1.0f, asc = 1.0f, asum = 0.0f;
-    int wsc_i = 0;
+    int wsc_i = 0, wsc_i2 = 0;
     float wbase = 0.0f, wmin = 0.0f;
 
     /* ---- stage 搬入（global -> 寄存器） ---- */
@@ -1646,7 +1720,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
             const int k0 = st * ACE_GU_KS;
             const int ib = ((k0 & 255) >> 5) + wp;
             ace_kq_stage32(kfmt, wrow4 + (size_t)(k0 / ACE_KQ_BLK_VALS) * (size_t)wblk_bytes,
-                           ib, wraw0, wraw1, wsc_i, wbase, wmin);
+                           ib, wraw0, wraw1, wsc_i, wsc_i2, wbase, wmin);
         }
         if (ast) {
             /* 激活是 int8 行主序：偏移按字节算（st*64 个值 + ba 的 32 个值） */
@@ -1680,7 +1754,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
             sws[b * (2 * ACE_GU_BM) + wp * ACE_GU_BM + wr] = wsc;
         } else {
             *(uint4*)(sr + b * (2 * ACE_GU_BM * 4) + (wp * ACE_GU_BM + wr) * 4) =
-                make_uint4((unsigned int)wsc_i, (unsigned int)wsc_i,
+                make_uint4((unsigned int)wsc_i, (unsigned int)wsc_i2,
                            __float_as_uint(wbase), __float_as_uint(wmin));
         }
         if (ast) {
@@ -1752,9 +1826,12 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
                         if constexpr (FMT == ACE_DTYPE_Q8_PACKED) {
                             acc[j][i] = fmaf((float)(s0 + s1), rc[i] * ax, acc[j][i]);
                         } else {
-                            /* Q4_K：整数缩放 sc 走 mul24（两个因子都不超过 24 位），
-                             * 再一次 float fma 乘 d·d_x，再一次 fma 加 min 项。 */
-                            const int t = __mul24(s0 + s1, (int)rc4[i].x);
+                            /* 整数缩放走 mul24（两个因子都不超过 24 位）：两个 16 值
+                             * 半区各用自己的缩放（除 Q6_K 外两个槽相同，与 (s0+s1)·sc
+                             * 逐位相同）。再一次 float fma 乘 d·d_x、再一次 fma 加 min
+                             * 项（Q6_K 的 min 是 0）。 */
+                            const int t = __mul24(s0, (int)rc4[i].x) +
+                                            __mul24(s1, (int)rc4[i].y);
                             acc[j][i] = fmaf((float)t, __uint_as_float(rc4[i].z) * ax, acc[j][i]);
                             acc[j][i] = fmaf(__uint_as_float(rc4[i].w), as, acc[j][i]);
                         }
@@ -1860,6 +1937,7 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
      * 没有 wblk_bytes；host 在路由前用唯一表核对过，见 ACE_Q4K_BLK_BYTES）。 */
     const int wblk = (kfmt == (int)ACE_DTYPE_Q5_K) ? ACE_Q5K_BLK_BYTES
                    : (kfmt == (int)ACE_DTYPE_IQ4_XS) ? ACE_IQ4XS_BLK_BYTES
+                   : (kfmt == (int)ACE_DTYPE_Q6_K) ? ACE_Q6K_BLK_BYTES
                    : ACE_Q4K_BLK_BYTES;
     const int rowb = (FMT == 0) ? 0 : (K / ACE_KQ_BLK_VALS) * wblk;
 
@@ -1882,7 +1960,7 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
     uint4 wraw0, wraw1;
     uint4 araw0, araw1;
     float wsc = 1.0f, asc = 1.0f, asum = 0.0f;
-    int wsc_i = 0;
+    int wsc_i = 0, wsc_i2 = 0;
     float wbase = 0.0f, wmin = 0.0f;
 
     auto load_stage = [&](int st) {
@@ -1896,7 +1974,7 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
             const int k0 = st * ACE_GU_KS;
             const int ib = ((k0 & 255) >> 5) + wp;
             ace_kq_stage32(kfmt, wrow4 + (size_t)(k0 / ACE_KQ_BLK_VALS) * (size_t)wblk,
-                           ib, wraw0, wraw1, wsc_i, wbase, wmin);
+                           ib, wraw0, wraw1, wsc_i, wsc_i2, wbase, wmin);
         }
         if (ast) {
             const int ao = st * ACE_GU_KS + ba * 32;
@@ -1926,7 +2004,7 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
             sws[b * (2 * ACE_GU_BM) + wp * ACE_GU_BM + wr] = wsc;
         } else {
             *(uint4*)(sr + b * (2 * ACE_GU_BM * 4) + (wp * ACE_GU_BM + wr) * 4) =
-                make_uint4((unsigned int)wsc_i, (unsigned int)wsc_i,
+                make_uint4((unsigned int)wsc_i, (unsigned int)wsc_i2,
                            __float_as_uint(wbase), __float_as_uint(wmin));
         }
         if (ast) {
@@ -1997,7 +2075,8 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
                         if constexpr (FMT == 0) {
                             acc[j][i] = fmaf((float)(s0 + s1), rc[i] * ax, acc[j][i]);
                         } else {
-                            const int t = __mul24(s0 + s1, (int)rc4[i].x);
+                            const int t = __mul24(s0, (int)rc4[i].x) +
+                                            __mul24(s1, (int)rc4[i].y);
                             acc[j][i] = fmaf((float)t, __uint_as_float(rc4[i].z) * ax, acc[j][i]);
                             acc[j][i] = fmaf(__uint_as_float(rc4[i].w), as, acc[j][i]);
                         }
