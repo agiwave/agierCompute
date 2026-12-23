@@ -669,11 +669,25 @@ static int pf_init(pf_t* q, ace_device_t dev, ace_dtype_t dt, int M) {
         CK(make_fill_f16(dev, (size_t)M * IFF, 88, &q->sh_up) == ACE_OK, "sh up");
         CK(make_fill_f16(dev, (size_t)M * IFF, 89, &q->sh_act) == ACE_OK, "sh act");
 
-        /* 一层 MoE 真正读到的权重字节：每个 slot 读一行的 gate/up/down，共享专家
-         * 整份读一次。Q8_PACKED 1.125 B/值，Q4_K 原始块 0.5625 B/值。 */
+        /* 一层 MoE 读到的**物理**权重字节。M 足够大时 256 个专家全被读到，内核按
+         * 128 行的 tile 整块读，所以这里按三个张量的整份大小算，而不是"每个 slot
+         * 一行的逻辑行字节"（后者只有 27.5 MB/层，比物理读取小 16 倍，会把有效
+         * 带宽印成假值）。共享专家是 F16 稠密、整份读一次。 */
         {
-            const double bpe = 0.5625;   /* Q4_K 原始块 */
-            q->moe_bytes = (size_t)((double)TK * (double)(2 * NW + IFF) * bpe)
+            double bpe = 0.5625;              /* Q4_K 原始块 */
+            if (q->wfmt_mixed) {              /* 按 wfmt_plan 的 48/49/8/15 加权 */
+                const double wsum = 48 * 0.5625 + 49 * 0.6875 + 8 * 0.8203125 + 15 * 0.53125;
+                bpe = wsum / 120.0;
+            } else if (q->wfmt == ACE_DTYPE_Q5_K) {
+                bpe = 0.6875;
+            } else if (q->wfmt == ACE_DTYPE_Q6_K) {
+                bpe = 0.8203125;
+            } else if (q->wfmt == ACE_DTYPE_IQ4_XS) {
+                bpe = 0.53125;
+            } else if (q->wfmt == ACE_DTYPE_Q8_PACKED) {
+                bpe = 1.125;
+            }
+            q->moe_bytes = (size_t)((double)(2 * NEXP * IFF * NW + NEXP * NW * IFF) * bpe)
                          + (size_t)((double)(2 * IFF * NW + NW * IFF) * 2.0);
         }
     }
