@@ -282,6 +282,7 @@ typedef enum {
     ACE_DTYPE_Q8_0      = 13, /* GGUF Q8_0 块（34 字节 / 32 元素：fp16 d + int8） */
     ACE_DTYPE_Q5_K      = 14, /* GGUF Q5_K 原始块（176 字节 / 256 元素） */
     ACE_DTYPE_Q6_K      = 15, /* GGUF Q6_K 原始块（210 字节 / 256 元素） */
+    ACE_DTYPE_IQ4_XS    = 16, /* GGUF IQ4_XS 原始块（136 字节 / 256 元素：fp16 d + 6 位缩放 + 16 项码本的下标） */
 } ace_dtype_t;
 
 /* GEMM 激活格式（builtin_gemm / builtin_moe_gemm 的 afmt 参数）。
@@ -322,6 +323,9 @@ static inline ace_dtype_pack_t ace_dtype_pack_info(ace_dtype_t dtype) {
         case ACE_DTYPE_Q5_K:       return (ace_dtype_pack_t){176, 256};
         /* GGUF Q6_K：d(2) + ql(128) + qh(64) + scales(16) = 210 字节 / 256 元素 */
         case ACE_DTYPE_Q6_K:       return (ace_dtype_pack_t){210, 256};
+        /* GGUF IQ4_XS：d(2) + scales_h(2) + scales_l(4) + qs(128) = 136 字节 / 256 元素
+         * （码是 16 项非线性码本的下标，与线性格点无关） */
+        case ACE_DTYPE_IQ4_XS:     return (ace_dtype_pack_t){136, 256};
         default:                   return (ace_dtype_pack_t){4, 1};
     }
 }
@@ -373,6 +377,7 @@ static inline const char* ace_dtype_name(ace_dtype_t dtype) {
         case ACE_DTYPE_Q8_0:       return "q8_0";
         case ACE_DTYPE_Q5_K:       return "q5_k";
         case ACE_DTYPE_Q6_K:       return "q6_k";
+        case ACE_DTYPE_IQ4_XS:     return "iq4_xs";
         default:                   return "float32";
     }
 }

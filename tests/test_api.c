@@ -150,6 +150,7 @@ static int test_dtype_metadata(ace_device_t dev, void* user_data) {
             {ACE_DTYPE_Q8_0, 2},
             {ACE_DTYPE_Q5_K, 16},
             {ACE_DTYPE_Q6_K, 2},
+            {ACE_DTYPE_IQ4_XS, 8},
         };
         for (size_t i = 0; i < sizeof(aligns) / sizeof(aligns[0]); i++) {
             size_t a = 0;
@@ -158,6 +159,10 @@ static int test_dtype_metadata(ace_device_t dev, void* user_data) {
                                "wrong align for dtype %d: got %zu expect %zu",
                                (int)aligns[i].dtype, a, aligns[i].align);
         }
+        /* v1.48.0：公开表新增的 IQ4_XS 一行（136 字节 / 256 元素） */
+        const ace_dtype_pack_t iq4xs = ace_dtype_pack_info(ACE_DTYPE_IQ4_XS);
+        ACE_TEST_CHECK_MSG(iq4xs.bytes == 136 && iq4xs.elems == 256,
+                           "iq4_xs pack: got %d/%d expect 136/256", iq4xs.bytes, iq4xs.elems);
     }
     return ACE_TEST_PASS;
 }

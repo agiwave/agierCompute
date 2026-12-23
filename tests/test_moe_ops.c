@@ -1311,9 +1311,10 @@ typedef struct {
 } kq_case_t;
 
 static const int g_kq_counts[4] = {100, 60, 60, 40};
-static const kq_case_t g_kq_cases[2] = {
+static const kq_case_t g_kq_cases[3] = {
     {"Q4_K", ACE_DTYPE_Q4_K, 144, 4, 128, 512, 128, 8, g_kq_counts},
     {"Q5_K", ACE_DTYPE_Q5_K, 176, 4, 128, 512, 128, 8, g_kq_counts},
+    {"IQ4_XS", ACE_DTYPE_IQ4_XS, 136, 4, 128, 512, 128, 8, g_kq_counts},
 };
 
 static float h_half_to_float(unsigned short h) {   /* fp16 -> fp32（含次正规） */
@@ -1326,8 +1327,21 @@ static float h_half_to_float(unsigned short h) {   /* fp16 -> fp32（含次正�
 }
 
 /* 造一个原始块：d/dmin 固定（0.005 / 0.004 附近），6 位 sc/mn 与码由 LCG 填。
- * Q5_K 的 qh（16..47）填满 8 个高位面，qs 在 48..175；Q4_K 的 qs 在 16..143。 */
+ * Q5_K 的 qh（16..47）填满 8 个高位面，qs 在 48..175；Q4_K 的 qs 在 16..143；
+ * IQ4_XS 是 d(2) + scales_h(2) + scales_l(4) + 8 个 16 字节的码。 */
 static void h_make_kq_block(ace_dtype_t fmt, unsigned char* p, unsigned int* r) {
+    if (fmt == ACE_DTYPE_IQ4_XS) {
+        p[0] = 0x1f; p[1] = 0x1d;                            /* d ≈ 0.005 */
+        for (int i = 0; i < 6; i++) {                        /* scales_h、scales_l */
+            *r = *r * 1664525u + 1013904223u;
+            p[2 + i] = (unsigned char)((*r >> 16) & 0xFFu);
+        }
+        for (int i = 0; i < 128; i++) {                      /* 4 位码本下标 */
+            *r = *r * 1664525u + 1013904223u;
+            p[8 + i] = (unsigned char)((*r >> 16) & 0xFFu);
+        }
+        return;
+    }
     p[0] = 0x1f; p[1] = 0x1d; p[2] = 0x83; p[3] = 0x1c;
     for (int i = 0; i < 12; i++) {
         *r = *r * 1664525u + 1013904223u;
@@ -1353,8 +1367,30 @@ static void h_make_kq_block(ace_dtype_t fmt, unsigned char* p, unsigned int* r) 
 
 /* 一个原始块（256 值）反量化到 out[256]。Q5_K：qs 在 48..175，另加 qh 的一位
  * 高位——子块 ib 的位号 p1 = 2*(ib>>1) + (ib&1)，字节号就是元素在子块内的下标；
- * d/dmin 与 6 位 sc/mn 的打包与 Q4_K 完全相同。 */
+ * d/dmin 与 6 位 sc/mn 的打包与 Q4_K 完全相同。
+ * IQ4_XS：码是 16 项非线性码本 kvalues_iq4nl 的下标（不是线性格点），缩放是 6 位
+ * 无符号整数（scales_l 的 4 位 + scales_h 的 2 位），没有 min 项；子块 ib 的 16 个
+ * 字节在 8 + 16*ib，字节 j 的低 4 位是元素 j、高 4 位是元素 j + 16。 */
+static const int h_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                1, 13, 25, 38, 53, 69, 89, 113};
+
 static void h_kq_dequant(ace_dtype_t fmt, const unsigned char* blk, float* out) {
+    if (fmt == ACE_DTYPE_IQ4_XS) {
+        const float d = h_half_to_float((unsigned short)(blk[0] | (blk[1] << 8)));
+        const unsigned int sh = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8);
+        const unsigned int sl = (unsigned int)blk[4] | ((unsigned int)blk[5] << 8) |
+                                ((unsigned int)blk[6] << 16) | ((unsigned int)blk[7] << 24);
+        for (int ib = 0; ib < 8; ib++) {
+            const int sc = (int)((sl >> (4 * (ib & 1) + 8 * (ib >> 1))) & 15u) |
+                           ((int)((sh >> (2 * ib)) & 3u) << 4);
+            for (int j = 0; j < 16; j++) {
+                const unsigned char byte = blk[8 + 16 * ib + j];
+                out[ib * 32 + j] = d * (float)sc * (float)h_iq4nl[byte & 15];
+                out[ib * 32 + j + 16] = d * (float)sc * (float)h_iq4nl[byte >> 4];
+            }
+        }
+        return;
+    }
     const float d = h_half_to_float((unsigned short)(blk[0] | (blk[1] << 8)));
     const float dmin = h_half_to_float((unsigned short)(blk[2] | (blk[3] << 8)));
     const int q5 = (fmt == ACE_DTYPE_Q5_K);
@@ -1381,7 +1417,7 @@ static void h_kq_dequant(ace_dtype_t fmt, const unsigned char* blk, float* out) 
 /* 本文件目前有 CPU 参考的块格式。护栏用例按这张表判定"后端接受了就必须对得上"：
  * 新增一种格式并让后端接受它，就必须在这里加参考，否则用例失败。 */
 static int h_kq_has_ref(ace_dtype_t fmt) {
-    return fmt == ACE_DTYPE_Q4_K || fmt == ACE_DTYPE_Q5_K;
+    return fmt == ACE_DTYPE_Q4_K || fmt == ACE_DTYPE_Q5_K || fmt == ACE_DTYPE_IQ4_XS;
 }
 
 static void h_fill_kq_weights(ace_dtype_t fmt, int blk, unsigned char* w, size_t nblk) {

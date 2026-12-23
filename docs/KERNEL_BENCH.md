@@ -734,8 +734,63 @@ epilogue 一份，只在 stage 粒度（每 64 个 K 值一次）按运行期参
    做了变异核对：把 stage 分派强制回 Q4_K 解码，L1 对拍、护栏、镜像三条同时失败。
 
 **没做的**：Q6_K（210 B / 256 值，2 字节对齐，`ql/qh` 要按 16 位拼字读）仍未实现，
-`hip_moe_aff_covered` 不含它，路由返回 NOT_SUPPORTED；IQ4_XS 同理。Q5_K 的
-decode（`builtin_moe_*_kq`）走的是既有的 `AceQ5KFastDec` 实例化，本次未动。
+`hip_moe_aff_covered` 不含它，路由返回 NOT_SUPPORTED。Q5_K 的 decode
+（`builtin_moe_*_kq`）走的是既有的 `AceQ5KFastDec` 实例化，本次未动。
+
+### 9.9 同一条 stage 分派再吃一种格式：IQ4_XS（2026-12-23，v1.48.0）
+
+**做了什么**：IQ4_XS（136 B / 256 值）接进 §9.8 的同一个 stage 分派点
+（`ace_kq_stage32`），tile 循环、LDS 布局、epilogue 与 Q4_K/Q5_K 完全共用；注册名
+一个没加（仍是 148 项），公开头只多一行枚举与一行格式表。
+
+| 字节 | 内容 |
+| --- | --- |
+| 0..1 | `d` fp16（超块缩放） |
+| 2..3 | `scales_h`：8 个子块各 2 位（6 位缩放的高位） |
+| 4..7 | `scales_l`：8 个子块各 4 位（低位），子块 `ib` 在字节 `ib/2` 的第 `4*(ib&1)` 位 |
+| 8..135 | `qs`：每 32 值子块 16 字节，字节 `j` 的低 4 位是元素 `j`、高 4 位是元素 `j+16` |
+
+与 K-quant 的两点不同，都落在同一个解码原语里：
+
+- **码不是线性格点**：4 位码是 16 项码本 `kvalues_iq4nl` 的下标，要先查表得到 int8
+  码（-127..113），再走同一套 dp4a。查表用一条 `v_perm_b32`（clang 内建
+  `__builtin_amdgcn_perm`）做 8 字节查表，16 项分两半再按"下标 ≥ 8"逐字节混合，
+  每个 dword（8 个值）6 条 perm + 6 条 ALU。HIP 的 `__byte_perm` 是 CUDA 兼容版、
+  选择子按 4 位一组（实测与原生指令结果不同），这里没用它；非 HIP 编译器走逐字节
+  的等价实现（CUDA 后端没有原始块表项，这条分支只为编译期存在）。
+- **没有最小值项**：`mn = 0`，内层对这 32 值的 min 项 fma 精确加 0，所以记录格式
+  （`sc, sc, d, −dmin·m`）不用改。对齐由块字节数派生为 8（136 = 8×17，块内码在
+  `8+16*ib`），载荷一律按 32 位读，不能 16 字节整取。
+
+**判据与结果**（同 §9.8 的机器与形状；每次进程三次取中位）：
+
+| 项目 | 结果 | 判据 |
+| --- | --- | --- |
+| down（Q4_K）单段三次中位 | 7.704 / 7.623 / 7.625 ms → **7.623**（§9.8 后是 7.635，−0.2%） | ≤2% ✅ |
+| Q4_K 输出指纹 | down 小形状 `9fdbe367162c9506`、gate/up `10d8826533233e50`、down 大形状 `0f2053016bde2409`：与 §9.8 逐位相同 | 逐字节不变 ✅ |
+| Q5_K 输出指纹 | `66ac49d8671779b0` / `61c1737a3d09e00d` / `a3e32d760ef72a1c`：与 §9.8 逐位相同 | 逐字节不变 ✅ |
+| IQ4_XS 同形状 down | 7.551 / 7.620 / 7.433 ms → **7.551**（权重 71.3 MB，68.7 GFLOP → 9.0 TFLOPS） | 跑通并记录 ✅ |
+| `builtin_moe_gemm_t128_f16` / `gu_sw_aff_f16` 资源 | 182 → **184 VGPR**，两者 VGPRs Spill = 0、ScratchSize = 0 | 0 B spill ✅ |
+| 注册名 | 148 项零变化（`check_api_snapshot.py` 的 registry 段一行未动） | 零变化 ✅ |
+| L1 对拍 | `moe_gemm IQ4_XS 原始块 vs CPU 反量化参考` 逐元素通过（容差 `2e-2 + 2e-3·|ref|`），并与重打包成 Q8_PACKED 的结果不逐位相等 | 对齐参考 ✅ |
+
+公开接口变更（`include/ace.h`）：`ACE_DTYPE_IQ4_XS = 16` + 格式表一行 `{136, 256}`。
+快照 diff 只有三行：`header ace.h <hash>`、`enum ACE_DTYPE_IQ4_XS = 16`、
+`pack ACE_DTYPE_IQ4_XS = {136, 256}`；没有新增与 `ace_dtype_t` 并列的类型，既有
+签名一个没动。`tests/test_api.c` 的 dtype 元数据断言补了 `IQ4_XS → 对齐 8` 与
+`{136, 256}` 两条。
+
+**正确性**（`tests/test_moe_ops.c`）：Q4_K/Q5_K/IQ4_XS 三条 L1 对拍走同一份 CPU
+参考（`h_kq_dequant` 的三种分支），块格式护栏按每种格式自己的块字节数造权重与参考。
+变异核对：把 stage 分派强制回 Q4_K 解码，L1 对拍与护栏两条同时失败（`333 passed,
+2 failed`），还原后回到 `335 passed, 0 failed`。gate/up 一侧没有单独的 IQ4_XS 参考，
+它证明的是"同一个解码原语 + 运行期 `kfmt` 正确传到原语"：原语由 down 的 L1 对拍
+证，分派由 §9.8 的镜像用例（Q5_K 与 Q4_K 逐位等价）证。
+
+**没做的**：Q6_K（210 B / 256 值，2 字节对齐，`ql/qh` 要按 16 位拼字读）仍未实现；
+IQ4_XS 的 decode 路径（`builtin_moe_*_kq`）也没接，它只走 prefill 的 t128 与
+gate/up 融合段。
+
 
 
 

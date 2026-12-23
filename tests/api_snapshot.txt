@@ -1,4 +1,4 @@
-header ace.h 0d36bb35c032ccdd7b9a48be6d0fd0d6497cdce749371e3a63872bebcde0bcbd
+header ace.h cddc58bc7d1cdace01d8aaebcaa51537c423bee931e4e3cdc8ffc8d31a469765
 header ace_llm.h f859b3f600d6cec121841f3e4dc53191d0d12a75f5d1d82f1503049dff7c872b
 header ace_runtime.h 64052597457e34c5a12adac0cf8f08f2b6ee5a6cd0cd31953bf43a72804bbf1a
 enum ACE_DTYPE_FLOAT32 = 0
@@ -17,6 +17,7 @@ enum ACE_DTYPE_Q4_0 = 12
 enum ACE_DTYPE_Q8_0 = 13
 enum ACE_DTYPE_Q5_K = 14
 enum ACE_DTYPE_Q6_K = 15
+enum ACE_DTYPE_IQ4_XS = 16
 pack ACE_DTYPE_FLOAT32 = {4, 1}
 pack ACE_DTYPE_FLOAT64 = {8, 1}
 pack ACE_DTYPE_INT32 = {4, 1}
@@ -33,6 +34,7 @@ pack ACE_DTYPE_Q4_0 = {18, 32}
 pack ACE_DTYPE_Q8_0 = {34, 32}
 pack ACE_DTYPE_Q5_K = {176, 256}
 pack ACE_DTYPE_Q6_K = {210, 256}
+pack ACE_DTYPE_IQ4_XS = {136, 256}
 registry CPU builtin_attention
 registry CPU builtin_attention_sel
 registry CPU builtin_gdn_scan

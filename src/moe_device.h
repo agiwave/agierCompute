@@ -1458,13 +1458,91 @@ __device__ __forceinline__ void ace_q5k_stage32(
     mn = -ace_f16bits_to_f32((unsigned short)(h0 >> 16)) * mn;
 }
 
-/* stage 粒度的格式分派：两个解码原语的签名与产出形态相同，tile 循环只在这里
+/* IQ4_XS 的同一个子块（136 字节块）。GGUF 布局：
+ *   0..1   d(fp16)     超块缩放
+ *   2..3   scales_h    8 个子块各 2 位（高位）
+ *   4..7   scales_l    8 个子块各 4 位（低位），子块 ib 的低 4 位在字节 ib/2 的
+ *                      第 4*(ib&1) 位
+ *   8..135 qs          每 32 值子块 16 字节：字节 j 的低 4 位 = 元素 j，
+ *                      高 4 位 = 元素 j + 16
+ * 码不是线性格点，而是 16 项非线性码本 kvalues_iq4nl 的**下标**，所以这里先查表
+ * 得到 int8 码（值域 -127..113）；缩放是 6 位无符号整数 + fp16 d，没有 min 项
+ * （mn = 0，内层对这 32 值的 min 项 fma 精确加 0）。产出的形态与 Q4_K/Q5_K 相同，
+ * 内层 dp4a 循环与 epilogue 不用改。
+ * 块字节数 136 = 8×17，块内码在 8 + 16*ib（≡ 8 mod 16），所以载荷一律按 32 位读，
+ * 不能 16 字节整取（host 的 ace_dtype_align 对 IQ4_XS 给出 8，路由按它拒绝未对齐）。 */
+#define ACE_IQ4XS_BLK_BYTES 136
+
+/* kvalues_iq4nl（GGUF 的 IQ4_NL 码本）按 4 个小端 dword 放。 */
+#define ACE_IQ4NL_T0 0xBFAD9881u   /* -127, -104, -83, -65 */
+#define ACE_IQ4NL_T1 0xF6EADDCFu   /* -49, -35, -22, -10 */
+#define ACE_IQ4NL_T2 0x26190D01u   /*   1,  13,  25,  38 */
+#define ACE_IQ4NL_T3 0x71594535u   /*  53,  69,  89, 113 */
+
+/* 8 字节查表：选择子每字节的低 3 位是字节号，0..3 取第二个操作数、4..7 取第一个。
+ * HIP 上用一条 v_perm_b32（clang 内建）。注意位 3 及以上在本机 gfx906 上会让结果
+ * 变成 0x00/0xFF（实测），所以调用方的下标都先 & 7。HIP 的 __byte_perm 是 CUDA
+ * 兼容版、选择子按 4 位一组，语义不同，别混用。
+ * 非 HIP 编译器（CUDA 的 cuda_builtin_moe.cu 也包含本文件）走逐字节的等价实现：
+ * CUDA 后端没有原始块格式的表项，这条分支只为编译期存在。 */
+#if defined(__HIPCC__) || defined(__HIP__)
+#define ACE_PERM_B32(a, b, sel) __builtin_amdgcn_perm((a), (b), (sel))
+#else
+__device__ __forceinline__ unsigned int ace_perm_b32_portable(
+    unsigned int a, unsigned int b, unsigned int sel) {
+    const unsigned long long t = ((unsigned long long)a << 32) | b;
+    unsigned int out = 0;
+    for (int k = 0; k < 4; k++) {
+        const int idx = (int)((sel >> (8 * k)) & 7u);
+        out |= (unsigned int)((t >> (8 * idx)) & 0xFFu) << (8 * k);
+    }
+    return out;
+}
+#define ACE_PERM_B32(a, b, sel) ace_perm_b32_portable((a), (b), (sel))
+#endif
+
+/* 一个 dword 的 4 个下标（每字节一个 0..7 的字节号）→ 4 个 int8 码。
+ * 16 项表分两半各一次查表，再按"下标 >= 8"逐字节混合；掩码同样由一次查表
+ * 从全 0/全 1 里取。 */
+__device__ __forceinline__ unsigned int ace_iq4nl4(
+    unsigned int idx, unsigned int hi_half) {
+    const unsigned int l = ACE_PERM_B32(ACE_IQ4NL_T1, ACE_IQ4NL_T0, idx);
+    const unsigned int h = ACE_PERM_B32(ACE_IQ4NL_T3, ACE_IQ4NL_T2, idx);
+    const unsigned int m = ACE_PERM_B32(0xFFFFFFFFu, 0u, hi_half);
+    return l ^ ((l ^ h) & m);
+}
+
+__device__ __forceinline__ void ace_iq4xs_stage32(
+    const unsigned char* blk, int ib, uint4& c0, uint4& c1,
+    int& sc, float& base, float& mn) {
+    const unsigned int* const q = (const unsigned int*)(blk + 8 + 16 * ib);
+    const unsigned int v0 = q[0], v1 = q[1], v2 = q[2], v3 = q[3];
+    /* 低 4 位 → 元素 0..15（c0），高 4 位 → 元素 16..31（c1） */
+    c0.x = ace_iq4nl4(v0 & 0x07070707u, (v0 & 0x08080808u) >> 1);
+    c0.y = ace_iq4nl4(v1 & 0x07070707u, (v1 & 0x08080808u) >> 1);
+    c0.z = ace_iq4nl4(v2 & 0x07070707u, (v2 & 0x08080808u) >> 1);
+    c0.w = ace_iq4nl4(v3 & 0x07070707u, (v3 & 0x08080808u) >> 1);
+    c1.x = ace_iq4nl4((v0 >> 4) & 0x07070707u, (v0 & 0x80808080u) >> 5);
+    c1.y = ace_iq4nl4((v1 >> 4) & 0x07070707u, (v1 & 0x80808080u) >> 5);
+    c1.z = ace_iq4nl4((v2 >> 4) & 0x07070707u, (v2 & 0x80808080u) >> 5);
+    c1.w = ace_iq4nl4((v3 >> 4) & 0x07070707u, (v3 & 0x80808080u) >> 5);
+    const unsigned int hdr = *(const unsigned int*)blk;         /* d | scales_h << 16 */
+    const unsigned int sl = *(const unsigned int*)(blk + 4);   /* scales_l */
+    sc = (int)((sl >> (4 * (ib & 1) + 8 * (ib >> 1))) & 15u) |
+         (int)(((hdr >> (16 + 2 * ib)) & 3u) << 4);
+    base = ace_f16bits_to_f32((unsigned short)(hdr & 0xFFFFu));
+    mn = 0.0f;
+}
+
+/* stage 粒度的格式分派：解码原语的签名与产出形态相同，tile 循环只在这里
  * 产生一次分支（每 64 个 K 值一次，整块线程同向，无 lane 分歧）。 */
 __device__ __forceinline__ void ace_kq_stage32(
     int kfmt, const unsigned char* blk, int ib, uint4& c0, uint4& c1,
     int& sc, float& base, float& mn) {
     if (kfmt == (int)ACE_DTYPE_Q5_K)
         ace_q5k_stage32(blk, ib, c0, c1, sc, base, mn);
+    else if (kfmt == (int)ACE_DTYPE_IQ4_XS)
+        ace_iq4xs_stage32(blk, ib, c0, c1, sc, base, mn);
     else
         ace_q4k_stage32(blk, ib, c0, c1, sc, base, mn);
 }
@@ -1780,7 +1858,9 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
     const int scw = (K + 31) >> 5;
     /* 原始块的行宽 = (K/256) * 块字节数。块字节数按格式取常量（这里的 ABI 里
      * 没有 wblk_bytes；host 在路由前用唯一表核对过，见 ACE_Q4K_BLK_BYTES）。 */
-    const int wblk = (kfmt == (int)ACE_DTYPE_Q5_K) ? ACE_Q5K_BLK_BYTES : ACE_Q4K_BLK_BYTES;
+    const int wblk = (kfmt == (int)ACE_DTYPE_Q5_K) ? ACE_Q5K_BLK_BYTES
+                   : (kfmt == (int)ACE_DTYPE_IQ4_XS) ? ACE_IQ4XS_BLK_BYTES
+                   : ACE_Q4K_BLK_BYTES;
     const int rowb = (FMT == 0) ? 0 : (K / ACE_KQ_BLK_VALS) * wblk;
 
     /* 权重：线程 (wr = tid>>1, wp = tid&1) —— 128 行 x stage 的两个 32 值子块 */
