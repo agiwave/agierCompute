@@ -2447,6 +2447,7 @@ typedef struct {
     hipFunction_t moe_dec_gu_kq[3][3];   /* v1.40.0 K-quant gu：[fmt][dtype] fmt 0/1/2 = Q4_K/Q5_K/Q6_K */
     hipFunction_t moe_dec_down_kq[3][3]; /* v1.40.0 K-quant down：[fmt][dtype] */
     hipFunction_t moe_gu_sw[3];      /* v1.41.0 prefill 的 gate/up + SwiGLU + H 量化 */
+    hipFunction_t moe_gu_sw2[3];     /* v1.42.0 低占用变体（64 行 tile、单缓冲） */
     hipFunction_t topk_p1;           /* v1.21.0 大词表两段式 top-K 的第一段 */
     hipFunction_t topk_p2;           /* v1.21.0 归并段 */
     hipFunction_t topk_w;            /* v1.21.0 一个 wave 一个 token（小 E） */
@@ -2516,6 +2517,9 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_gu_sw[0], e->module, "builtin_moe_gu_sw_f32");
     hipModuleGetFunction(&e->moe_gu_sw[1], e->module, "builtin_moe_gu_sw_f16");
     hipModuleGetFunction(&e->moe_gu_sw[2], e->module, "builtin_moe_gu_sw_bf16");
+    hipModuleGetFunction(&e->moe_gu_sw2[0], e->module, "builtin_moe_gu_sw2_f32");
+    hipModuleGetFunction(&e->moe_gu_sw2[1], e->module, "builtin_moe_gu_sw2_f16");
+    hipModuleGetFunction(&e->moe_gu_sw2[2], e->module, "builtin_moe_gu_sw2_bf16");
     {
         static const char* kq_fmt[3] = {"q4k", "q5k", "q6k"};
         static const char* kq_dt[3] = {"f32", "f16", "bf16"};
@@ -3340,6 +3344,40 @@ ace_error_t hip_builtin_moe_gu_sw_launch(void* dev, ace_dtype_t dtype,
         return hip_static_launch_moe(me->moe_gu_sw[slot], (unsigned)cap,
                                      (unsigned)(N / 64), 256, args, sizes, nargs,
                                      stream, "moe_gu_sw", 45056u);
+    }
+#endif
+    return ACE_ERROR_NOT_SUPPORTED;
+}
+
+/* v1.42.0：低占用变体（64 行 tile、单缓冲、LDS 16896 B），语义与
+ * builtin_moe_gu_sw 完全一致，只有 tile 与占用不同，用于 A/B 并发收益。 */
+ace_error_t hip_builtin_moe_gu_sw2_launch(void* dev, ace_dtype_t dtype,
+                                          const ace_launch_config_t* cfg,
+                                          void** args, int* sizes, int nargs,
+                                          void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 17 || !args || !sizes) return ACE_ERROR_INVALID;
+    int E = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int K = *(const int*)args[2];
+    int TM = *(const int*)args[3];
+    int cap = *(const int*)args[4];
+    if (E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0) return ACE_ERROR_INVALID;
+    if ((K & 63) != 0 || (N & 63) != 0) return ACE_ERROR_NOT_SUPPORTED;
+    if (TM > 64) return ACE_ERROR_NOT_SUPPORTED;   /* 一个 block 的激活行上限 */
+    int slot = hip_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_INVALID;
+    for (int i = 5; i < 17; i++) {
+        if (!args[i]) return ACE_ERROR_INVALID;
+    }
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (me && me->moe_gu_sw2[slot]) {
+        return hip_static_launch_moe(me->moe_gu_sw2[slot], (unsigned)cap,
+                                     (unsigned)(N / 64), 256, args, sizes, nargs,
+                                     stream, "moe_gu_sw2", 16896u);
     }
 #endif
     return ACE_ERROR_NOT_SUPPORTED;

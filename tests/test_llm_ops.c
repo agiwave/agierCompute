@@ -381,7 +381,7 @@ static int run_basic_ops(ace_device_t dev, void* user_data) {
      * 形状按内核要求取 K % 64 == 0、N % 64 == 0；两个专家行数不整除 tile（40/24），
      * 覆盖 tile 尾部按 offsets[e+1] 截断的情况。 */
     {
-        const int E = 2, TK = 64, K = 192, N = 128, TM = 128, cap = 8;
+        const int E = 2, TK = 64, K = 192, N = 128, TM = 64, cap = 8;
         int scw = (K + 31) / 32, kw = (K + 3) / 4, nq = N / 32;
         unsigned char* hx = (unsigned char*)calloc((size_t)TK * K, 1);
         float* hxsc = (float*)calloc((size_t)TK * scw, sizeof(float));

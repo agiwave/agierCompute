@@ -1510,6 +1510,176 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
 }
 
 /* ============================================================================
+ * 融合 gate/up 的低占用变体（v1.42.0，为"提高并发"而做的形状）
+ *
+ * 为什么需要：上面那个 128 行 tile 的版本（下称 v1）在 MI50 上实测比四段链路
+ * 慢 7%（4K prompt：1526 对 1428 ms），ISA 核对显示指令配比与 Strata 的 i8b
+ * 等价、权重流量也从 16 次重读降到 1 次，真正的差别是**占用**：LDS 44 KB 使得
+ * 每个 CU 只能放 1 个 block（256 线程 = 4 个 wave，每 SIMD 只有 1 个 wave），
+ * 8 条 dp4a 链遮不住 sdot4 的延迟。
+ *
+ * 本变体只改占用，不改算术顺序（结果与 v1 逐位一致）：
+ *   - 每个 32 lane 组持 8 个激活行（不是 16 个）→ 寄存器 tile 4x8，累积器从
+ *     64 个 float 降到 32 个，VGPR 从 151 降到 ~110，每 CU 可放 2 个 block；
+ *   - 一次只驻留一个 stage（不再双缓冲）→ LDS 从 45056 B 降到 16896 B
+ *     （sw 128x20 + sa 64x20 + 两组缩放各一份），每 CU 可放 3 个 block；
+ *   - 代价：tile 覆盖的激活行从 128 降到 64（每个专家 4K 下要 2 个 tile），
+ *     每个 stage 多一次 __syncthreads（另一个常驻 block 正好填这个空）。
+ * 形状要求同 v1，另外 TM <= 64（一个 block 的激活行上限）。
+ * LDS 字节数： (128*20 + 64*20 + 2*128 + 2*64) * 4 = 16896
+ * ============================================================================ */
+#define ACE_GU2_LDS_BYTES 16896
+#define ACE_GU2_ROWS 64     /* 一个 block 覆盖的激活行上限 */
+
+template <typename T>
+__device__ __forceinline__ void ace_moe_gemm_gu2_body(
+    int E, int N, int K, int TM, int cap,
+    const int* tile_expert, const int* tile_row0, const int* offsets,
+    const int* num_tiles,
+    const signed char* xq, const float* xsc,
+    const unsigned int* gw, const float* gsc,
+    const unsigned int* uw, const float* usc,
+    signed char* hq, float* hsc) {
+    (void)E; (void)cap;
+    extern __shared__ __align__(16) unsigned int ace_gu2_lds[];
+    unsigned int* const sw = ace_gu2_lds;                          /* 128*20 */
+    float* const sws = (float*)(sw + ACE_GU_BM * ACE_GU_LD);       /* 2*128 */
+    unsigned int* const sa = (unsigned int*)(sws + 2 * ACE_GU_BM); /* 64*20 */
+    float* const sas = (float*)(sa + ACE_GU2_ROWS * ACE_GU_LD);    /* 2*64 */
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;                 /* 8 组，每组 8 个激活行 */
+    const int tile = (int)blockIdx.x;
+    const int nb = (int)blockIdx.y;
+    const int nt = num_tiles[0];
+
+    int valid = (tile < nt) ? 1 : 0;
+    int e = 0, row0 = 0, row_end = 0;
+    if (valid) {
+        e = tile_expert[tile];
+        row0 = tile_row0[tile];
+        row_end = row0 + TM;
+        int lim = offsets[e + 1];
+        if (row_end > lim) row_end = lim;
+        if (row0 >= row_end) valid = 0;
+    }
+    const int nv = valid ? (row_end - row0) : 0;
+
+    const int kw = (K + 3) >> 2;
+    const int scw = (K + 31) >> 5;
+
+    /* 权重：线程 (wr = tid>>1, wp = tid&1) —— 128 行 x 2 个 32 元素子块 */
+    const int wr = tid >> 1, wp = tid & 1;
+    const int nfeat = nb * 64 + (wr & 63);
+    const size_t roww = (size_t)e * (size_t)N + (size_t)nfeat;
+    const unsigned int* const wrow = (wr < 64 ? gw : uw) + roww * (size_t)kw;
+    const float* const srow = (wr < 64 ? gsc : usc) + roww * (size_t)scw;
+
+    /* 激活：线程 (ea = u & 63, ba = u >> 6)，u = tid>>1 —— 64 行 x 2 个子块 */
+    const int u = tid >> 1;
+    const int ea = u & 63, ba = u >> 6;
+    const int ast = (ea < nv) ? 1 : 0;
+    const int ea_v = ast ? ea : 0;
+    const signed char* const arow = xq + (size_t)(row0 + ea_v) * (size_t)K;
+    const float* const asrow = xsc + (size_t)(row0 + ea_v) * (size_t)scw;
+
+    const int ns = K / ACE_GU_KS;
+    const int ebase = 8 * wave;
+    float acc[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; j++)
+        #pragma unroll
+        for (int i = 0; i < 4; i++) acc[j][i] = 0.0f;
+
+    for (int st = 0; st < ns; st++) {
+        /* ---- 本 stage 搬入：权重 64 个值、激活 int8 行 ---- */
+        {
+            const int wo = st * (ACE_GU_KS >> 2) + wp * 8;
+            const uint4* p = (const uint4*)(wrow + wo);
+            uint4 w0 = p[0], w1 = p[1];
+            const float ws = srow[st * 2 + wp];
+            uint4* d = (uint4*)(sw + wr * ACE_GU_LD + wp * 8);
+            d[0] = w0; d[1] = w1;
+            sws[wp * ACE_GU_BM + wr] = ws;
+            if (ast) {
+                const int ao = st * ACE_GU_KS + ba * 32;
+                const uint4* q = (const uint4*)(arow + ao);
+                uint4 a0 = q[0], a1 = q[1];
+                const float as = asrow[st * 2 + ba];
+                uint4* r = (uint4*)(sa + ea * ACE_GU_LD + ba * 8);
+                r[0] = a0; r[1] = a1;
+                sas[ba * ACE_GU2_ROWS + ea] = as;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int blk = 0; blk < 2; blk++) {
+            uint4 wv[4][2];
+            float rc[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int row = lane + 32 * i;
+                const unsigned int* const p = sw + row * ACE_GU_LD + blk * 8;
+                wv[i][0] = *(const uint4*)p;
+                wv[i][1] = *(const uint4*)(p + 4);
+                rc[i] = sws[blk * ACE_GU_BM + row];
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int ej = ebase + j;
+                if (ej < nv) {
+                    const float ax = sas[blk * ACE_GU2_ROWS + ej];
+                    const unsigned int* const q = sa + ej * ACE_GU_LD + blk * 8;
+                    const uint4 a0 = *(const uint4*)q;
+                    const uint4 a1 = *(const uint4*)(q + 4);
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        int s0 = ace_dp4a_i8((int)wv[i][0].x, (int)a0.x, 0);
+                        s0 = ace_dp4a_i8((int)wv[i][0].y, (int)a0.y, s0);
+                        s0 = ace_dp4a_i8((int)wv[i][0].z, (int)a0.z, s0);
+                        s0 = ace_dp4a_i8((int)wv[i][0].w, (int)a0.w, s0);
+                        int s1 = ace_dp4a_i8((int)wv[i][1].x, (int)a1.x, 0);
+                        s1 = ace_dp4a_i8((int)wv[i][1].y, (int)a1.y, s1);
+                        s1 = ace_dp4a_i8((int)wv[i][1].z, (int)a1.z, s1);
+                        s1 = ace_dp4a_i8((int)wv[i][1].w, (int)a1.w, s1);
+                        acc[j][i] = fmaf((float)(s0 + s1), rc[i] * ax, acc[j][i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();   /* 下一 stage 覆盖 LDS 前等本 stage 读完 */
+    }
+
+    /* epilogue：SwiGLU + H 的 32 元素块 int8 量化（同 v1） */
+    const int nq = N >> 5;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int ej = ebase + j;
+        if (ej < nv) {
+            const size_t gr = (size_t)(row0 + ej);
+            #pragma unroll 1
+            for (int half = 0; half < 2; half++) {
+                const float g = acc[j][half];
+                const float uu = acc[j][2 + half];
+                const float h = (g / (1.0f + expf(-g))) * uu;
+                float amax = fabsf(h);
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float o = ACE_SHDX(amax, off);
+                    if (o > amax) amax = o;
+                }
+                const float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                const float inv = 1.0f / scale;
+                hq[gr * (size_t)N + (size_t)(nb * 64 + half * 32 + lane)] =
+                    (signed char)ace_q8_from_scaled(h, inv);
+                if (lane == 0) hsc[gr * (size_t)nq + (size_t)(nb * 2 + half)] = scale;
+            }
+        }
+    }
+}
+
+/* ============================================================================
  * MoE decode 快路径（v1.10.0）
  *
  * 背景：v1.9.x 几何是"每线程一列 n、串行走完整条 K"，一个 tile 只有 1~2 行

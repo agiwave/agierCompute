@@ -227,6 +227,23 @@ builtin_moe_gu_sw_##SFX(int E, int N, int K, int TM, int cap, \
                              num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc); \
 }
 
+#define ACE_MOE_GU_SW2_ENTRIES(DT, SFX) \
+extern "C" __global__ void __launch_bounds__(256) \
+builtin_moe_gu_sw2_##SFX(int E, int N, int K, int TM, int cap, \
+                         const int* tile_expert, const int* tile_row0, \
+                         const int* offsets, const int* num_tiles, \
+                         const signed char* xq, const float* xsc, \
+                         const unsigned int* gw, const float* gsc, \
+                         const unsigned int* uw, const float* usc, \
+                         signed char* hq, float* hsc) { \
+    ace_moe_gemm_gu2_body<DT>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
+                              num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc); \
+}
+
+ACE_MOE_GU_SW2_ENTRIES(float, f32)
+ACE_MOE_GU_SW2_ENTRIES(__half, f16)
+ACE_MOE_GU_SW2_ENTRIES(ace_bf16_t, bf16)
+
 ACE_MOE_GU_SW_ENTRIES(float, f32)
 ACE_MOE_GU_SW_ENTRIES(__half, f16)
 ACE_MOE_GU_SW_ENTRIES(ace_bf16_t, bf16)
