@@ -132,6 +132,56 @@ static int test_dtype_metadata(ace_device_t dev, void* user_data) {
     ACE_TEST_CHECK_MSG(ace_dtype_packed_count(ACE_DTYPE_Q4_K) == 256, "Q4_K packed count");
     ACE_TEST_CHECK_MSG(ace_dtype_packed_size(ACE_DTYPE_Q8_PACKED) == 36, "Q8 packed size");
     ACE_TEST_CHECK_MSG(ace_dtype_packed_count(ACE_DTYPE_Q8_PACKED) == 32, "Q8 packed count");
+
+    /* 块基址对齐由块字节数派生（不另立一份数据）：内核取数宽度不得超过它。
+     * 期望值来自 docs/WEIGHT_LAYOUT_SPEC.md §2.1 的"块步长只保证 N 字节"。 */
+    {
+        struct {
+            ace_dtype_t dtype;
+            size_t align;
+        } aligns[] = {
+            {ACE_DTYPE_FLOAT32, 4},
+            {ACE_DTYPE_FLOAT64, 8},
+            {ACE_DTYPE_FLOAT16, 2},
+            {ACE_DTYPE_INT8, 1},
+            {ACE_DTYPE_Q8_PACKED, 4},
+            {ACE_DTYPE_Q4_K, 16},
+            {ACE_DTYPE_Q4_0, 2},
+            {ACE_DTYPE_Q8_0, 2},
+            {ACE_DTYPE_Q5_K, 16},
+            {ACE_DTYPE_Q6_K, 2},
+        };
+        for (size_t i = 0; i < sizeof(aligns) / sizeof(aligns[0]); i++) {
+            size_t a = 0;
+            ace_dtype_align(aligns[i].dtype, &a);
+            ACE_TEST_CHECK_MSG(a == aligns[i].align,
+                               "wrong align for dtype %d: got %zu expect %zu",
+                               (int)aligns[i].dtype, a, aligns[i].align);
+        }
+    }
+    return ACE_TEST_PASS;
+}
+
+/* 内置内核名的注册集合：名字只能表达形状或策略，不得表达数据格式
+ * （docs/BACKEND_CONTRACT.md §4）。这里钉住被否决过的"按格式分名"，
+ * 任何回归都会在这里失败；正向的"集合不变"由
+ * tests/check_api_snapshot.py 的 registry 段守护。 */
+static int test_builtin_kernel_names(ace_device_t dev, void* user_data) {
+    (void)dev;
+    (void)user_data;
+
+    const char* forbidden[] = {
+        "builtin_moe_gu_kq5",
+        "builtin_moe_gu_kq6",
+        "builtin_moe_gu_kqi",
+        "builtin_moe_gu_kq_q4_k",
+        "builtin_moe_gu_q4_k",
+        "builtin_moe_gemm_q4_k",
+    };
+    for (size_t i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); i++) {
+        ACE_TEST_CHECK_MSG(ace_builtin_kernel(forbidden[i]) == NULL,
+                           "format-named builtin kernel must not exist: %s", forbidden[i]);
+    }
     return ACE_TEST_PASS;
 }
 
@@ -264,6 +314,7 @@ int main(void) {
     ace_test_case_t cases[] = {
         {"device_enumeration", test_device_enumeration, NULL},
         {"dtype_metadata", test_dtype_metadata, NULL},
+        {"builtin_kernel_names", test_builtin_kernel_names, NULL},
         {"dtype_conversions", test_dtype_conversions, NULL},
         {"error_strings", test_error_strings, NULL},
         {"kernel_registration", test_kernel_registration, NULL},

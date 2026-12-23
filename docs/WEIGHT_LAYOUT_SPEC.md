@@ -153,6 +153,10 @@ gu_row = 行宽(gu_type, n_embd),  d_row = 行宽(d_type, n_ff)
 对外只暴露结果。当前实现中这条判定的入口是 `src/core/engine_moe.c` 的
 `ace_moe_gu_stage`（声明在 `src/core/engine_moe_internal.h`）。
 
+内置内核的注册名同样受这一节约束：名字只能表达形状或策略，不得表达数据格式
+（新增/改名之前逐条对照 [BACKEND_CONTRACT.md](BACKEND_CONTRACT.md) §4 的四条
+评审项；`tests/check_api_snapshot.py` 的 `registry` 段会拦住集合变化）。
+
 ## 7. 加载器是唯一入口
 
 - 权重只能通过加载器进入显存，且**只做一次**：把文件里的块按 §3.2 拼成专家 blob

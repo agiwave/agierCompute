@@ -9,7 +9,11 @@
   1. include/ 下每个头文件的内容摘要（SHA-256，CRLF 归一化后）；
   2. 格式表摘要：include/ace.h 里 ace_dtype_t 的枚举名与值，以及
      ace_dtype_pack_t 的 {块字节, 块值数} —— 这两者决定磁盘与显存里的权重布局，
-     属于对外契约。
+     属于对外契约；
+  3. 内置内核的注册名集合：每个后端的 ace_builtin_register 注册名，以及
+     src/core/engine_builtin.c 的白名单 —— 名字只能表达形状或策略，不得表达
+     数据格式（docs/BACKEND_CONTRACT.md §4）。补一个格式必须让这一段零变化；
+     收敛/改名允许变小，且必须在提交说明里写清。
 
 用法：
     python3 tests/check_api_snapshot.py            # 检查（不一致则退出码 1）
@@ -24,6 +28,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INC = os.path.join(ROOT, "include")
+SRC = os.path.join(ROOT, "src")
 SNAP = os.path.join(ROOT, "tests", "api_snapshot.txt")
 
 
@@ -56,8 +61,32 @@ def format_lines() -> list:
     return out
 
 
+def registry_lines() -> list:
+    """内置内核注册名集合：后端注册表 + 核心白名单。
+
+    名字的评审标准见 docs/BACKEND_CONTRACT.md §4（形状或策略可以用，数据格式
+    不可以用）。这段快照让"新增一个注册名"变成一次有意的、留痕的动作。
+    """
+    out = []
+    for root, dirs, files in os.walk(SRC):
+        dirs.sort()
+        for name in sorted(files):
+            if not name.endswith((".c", ".cpp", ".cu", ".h")):
+                continue
+            path = os.path.join(root, name)
+            for m in re.finditer(r'ace_builtin_register\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"',
+                                 read_norm(path)):
+                out.append(f"registry {m.group(1)} {m.group(2)}")
+    core = read_norm(os.path.join(SRC, "core", "engine_builtin.c"))
+    m = re.search(r"g_builtin_kernel_names\[\]\s*=\s*\{(.*?)\};", core, re.S)
+    if m:
+        for name in re.findall(r'"([^"]+)"', m.group(1)):
+            out.append(f"registry core {name}")
+    return sorted(out)
+
+
 def snapshot() -> list:
-    return header_lines() + format_lines()
+    return header_lines() + format_lines() + registry_lines()
 
 
 def main(argv) -> int:

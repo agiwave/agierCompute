@@ -341,6 +341,19 @@ static inline size_t ace_dtype_size(ace_dtype_t dtype) {
     return ace_dtype_packed_size(dtype);
 }
 
+/* 打包块基址的最小对齐（字节）：块字节数里"不超过 16 的最大 2 的幂因子"。
+ * 由上面的块字节数派生，不另立一份数据：Q4_K/Q5_K 144/176 → 16、Q6_K 210 → 2、
+ * IQ4_XS 136 → 8、Q8_PACKED 36 → 4、Q4_0/Q8_0 18/34 → 2、标量 = 元素字节数。
+ * 语义是"内核取数宽度不得超过它"：对齐 2 的格式（Q6_K）只能按 16 位拼字读，
+ * 不许 16 字节整取；对齐 8 的格式（IQ4_XS）可以 32 位读，也不许 16 字节整取。
+ * 行内偏移由块字节数累加得到，所以"行基址对齐"与块对齐是同一个数。 */
+static inline void ace_dtype_align(ace_dtype_t dtype, size_t* align) {
+    const size_t bytes = ace_dtype_pack_info(dtype).bytes;
+    size_t a = 1;
+    while (a < 16 && (bytes & (2 * a - 1)) == 0) a <<= 1;
+    if (align) *align = a;
+}
+
 /* 获取数据类型名称 */
 static inline const char* ace_dtype_name(ace_dtype_t dtype) {
     switch (dtype) {
