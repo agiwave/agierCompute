@@ -12,7 +12,7 @@
  * token 的 logits）。
  *
  * 与 decode 基准一致的部分（同一套几何、同一个合成权重约定）：
- *   n_embd=2048、48 层（36 GDN + 12 QSA）、GDN S=128/h_k=16/h_v=32、
+ *   n_embd=2048、40 层（30 GDN + 10 QSA）、GDN S=128/h_k=16/h_v=32、
  *   QSA H=16/Hkv=2/D=256 int8 KV、MoE E=256/top8/n_ff=512 + 一个共享专家、
  *   词表 248320。权重是合成数据：本文件只对时间、字节数与 FLOPs 负责，
  *   不对模型质量负责。
@@ -52,7 +52,8 @@
 
 /* ---- 模型几何（与 bench_qwen4_decode.c / bench_qwen4_mtp.c 一致） ---- */
 #define NW 2048        /* n_embd */
-#define NLAYER 48      /* 层数 */
+#define NLAYER 40      /* 层数：真实 GGUF 的 qwen4exp.block_count=41，最后 1 层是
+                        * MTP/nextn 草稿层（推理时单独跑），trunk 为 40 层 */
 #define QSA_EVERY 4    /* 每 4 层一个 QSA，其余 GDN */
 #define HK 16          /* GDN k heads */
 #define HV 32          /* GDN v heads */
@@ -85,10 +86,13 @@
     } while (0)
 
 /* 阶段编号（消融与逐阶段打印共用） */
+/* moe 拆成 GU（路由/重排/激活量化/gate/up/swiglu）与 DOWN（down/combine）两段：
+ * 两者形状完全不同（GU: N=512 K=2048，DOWN: N=2048 K=512），逐段对照要分开看。 */
 enum { S_NORM, S_ACTQ, S_PROJ, S_GDN, S_ATTN, S_ROPEKV,
-       S_ROUTER, S_MOE, S_SH, S_RESID, S_HEAD, S_N };
+       S_ROUTER, S_MOEGU, S_MOED, S_SH, S_RESID, S_HEAD, S_N };
 static const char* const S_NAME[S_N] = {"norm", "actq", "proj", "gdn", "attn", "ropekv",
-                                        "router", "moe", "sh", "resid+norm", "head"};
+                                        "router", "moe_gu", "moe_down", "sh", "resid+norm",
+                                        "head"};
 static int g_skip[S_N];
 
 typedef struct {
@@ -414,7 +418,7 @@ static int pf_init(pf_t* q, ace_device_t dev, ace_dtype_t dt, int M) {
         q->weight_bytes = tb;
     }
 
-    /* 一次前向读到的权重：36 个 GDN 层 + 12 个 QSA 层 + 48 个 router + 48 层
+    /* 一次前向读到的权重：(40-10) 个 GDN 层 + 10 个 QSA 层 + 每层一份 router 与
      * MoE（prefill 时 M 足够大，256 个专家全被读到，所以按全部专家计）*/
     q->weight_bytes += (size_t)(NLAYER - NQSA_LAYER) * q->gdn_bytes +
                        (size_t)NQSA_LAYER * q->qsa_bytes +
@@ -501,29 +505,29 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
 
     /* 路由专家的分组 GEMM 链路：route -> tile_alloc -> gather -> gu -> swiglu
      * -> down -> combine（每层各一次发射，与真实引擎同一条链） */
-    ST(q, S_MOE, ace_builtin_moe_route(dev, M, KTOP, NEXP, q->r_idx, q->m_off, q->m_slot),
+    ST(q, S_MOEGU, ace_builtin_moe_route(dev, M, KTOP, NEXP, q->r_idx, q->m_off, q->m_slot),
        "moe route");
-    ST(q, S_MOE, ace_builtin_moe_tile_alloc(dev, NEXP, q->TM, q->m_off, q->m_te, q->m_tr,
-                                            q->m_nt), "tile alloc");
-    ST(q, S_MOE, ace_builtin_moe_gather(dev, dt, M, KTOP, NW, q->xn, q->m_slot, q->r_wt,
-                                        q->m_sx, q->m_sw), "moe gather");
+    ST(q, S_MOEGU, ace_builtin_moe_tile_alloc(dev, NEXP, q->TM, q->m_off, q->m_te, q->m_tr,
+                                              q->m_nt), "tile alloc");
+    ST(q, S_MOEGU, ace_builtin_moe_gather(dev, dt, M, KTOP, NW, q->xn, q->m_slot, q->r_wt,
+                                          q->m_sx, q->m_sw), "moe gather");
     if (q->int8_act) {
-        ST(q, S_MOE, ace_llm_quantize_q8(dev, dt, TK, NW, q->m_sx, q->m_sxq, q->m_sxsc),
+        ST(q, S_MOEGU, ace_llm_quantize_q8(dev, dt, TK, NW, q->m_sx, q->m_sxq, q->m_sxsc),
            "actq sorted x");
     }
-    ST(q, S_MOE, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
-                             q->ex_gw, q->ex_gsc, q->m_sg), "moe gate");
-    ST(q, S_MOE, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
-                             q->ex_uw, q->ex_usc, q->m_su), "moe up");
-    ST(q, S_MOE, ace_llm_swiglu(dev, dt, TK * IFF, q->m_sg, q->m_su, q->m_sa), "swiglu");
+    ST(q, S_MOEGU, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
+                               q->ex_gw, q->ex_gsc, q->m_sg), "moe gate");
+    ST(q, S_MOEGU, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
+                               q->ex_uw, q->ex_usc, q->m_su), "moe up");
+    ST(q, S_MOEGU, ace_llm_swiglu(dev, dt, TK * IFF, q->m_sg, q->m_su, q->m_sa), "swiglu");
     if (q->int8_act) {
-        ST(q, S_MOE, ace_llm_quantize_q8(dev, dt, TK, IFF, q->m_sa, q->m_sq, q->m_ssc),
+        ST(q, S_MOED, ace_llm_quantize_q8(dev, dt, TK, IFF, q->m_sa, q->m_sq, q->m_ssc),
            "actq sorted act");
     }
-    ST(q, S_MOE, pf_moe_gemm(q, NW, IFF, q->m_sa, q->m_sq, q->m_ssc,
-                             q->ex_dw, q->ex_dsc, q->m_sy), "moe down");
-    ST(q, S_MOE, ace_builtin_moe_combine(dev, dt, M, KTOP, NW, q->m_sy, q->m_slot,
-                                         q->r_wt, q->moe), "moe combine");
+    ST(q, S_MOED, pf_moe_gemm(q, NW, IFF, q->m_sa, q->m_sq, q->m_ssc,
+                              q->ex_dw, q->ex_dsc, q->m_sy), "moe down");
+    ST(q, S_MOED, ace_builtin_moe_combine(dev, dt, M, KTOP, NW, q->m_sy, q->m_slot,
+                                          q->r_wt, q->moe), "moe combine");
 
     /* 共享专家（单专家稠密 FFN）：M 行一次 GEMM，SwiGLU 走元素级内核 */
     ST(q, S_SH, pf_gemm(q, M, IFF, NW, q->xn, q->sh_wg, q->sh_gate), "sh gate");

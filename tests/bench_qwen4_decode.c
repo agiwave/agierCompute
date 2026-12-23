@@ -5,10 +5,10 @@
  * 目的：此前只有单算子基准（bench_gemv / bench_moe_gemm / bench_attention /
  * bench_gdn_step），没有"整层 + 整模型"的实测数字。本文件把一层 decode 需要的
  * 全部算子按真实数据流串起来（上一步的输出是下一步的输入，中间只有真实存在的
- * 归一化/残差），跑 48 层 + LM head，给出 ms/token 与 tok/s。
+ * 归一化/残差），跑 40 层 + LM head，给出 ms/token 与 tok/s。
  *
  * 模型几何（与 docs/QWEN4_ROOFLINE_2026-12.md §0、bench_strata.c 记录的一致）：
- *   n_embd = 2048，48 层，其中 12 层 QSA（每 4 层一个）＋ 36 层 GDN（3:1 混合）
+ *   n_embd = 2048，40 层，其中 10 层 QSA（每 4 层一个）＋ 30 层 GDN（3:1 混合）
  *   GDN：S=128、h_k=16、h_v=32、pair_mode=0（Qwen4 grouped）
  *   QSA：H=16、Hkv=2、D=256、int8 KV、ctx=4096、causal
  *   MoE：E=256 专家、K_top=8、n_ff=512；另有共享专家（用 E=1/K_top=1 的同一条
@@ -56,7 +56,8 @@
 
 /* ---- 模型几何 ---- */
 #define NW 2048        /* n_embd */
-#define NLAYER 48      /* 层数 */
+#define NLAYER 40      /* 层数：真实 GGUF 的 qwen4exp.block_count=41，最后 1 层是
+                        * MTP/nextn 草稿层（推理时单独跑），trunk 为 40 层 */
 #define QSA_EVERY 4    /* 每 4 层一个 QSA，其余 GDN */
 #define HK 16          /* GDN k heads */
 #define HV 32          /* GDN v heads */
@@ -237,7 +238,7 @@ static ace_error_t make_q8p(ace_device_t dev, int N, int K, int seed,
 }
 
 /* ---------------------------------------------------------------- */
-/* 初始化：分配全部缓冲区（一层 + head 的权重，48 层复用）             */
+/* 初始化：分配全部缓冲区（一层 + head 的权重，NLAYER 层复用）            */
 /* ---------------------------------------------------------------- */
 static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
     memset(q, 0, sizeof(*q));
@@ -613,8 +614,8 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        printf("\n[QWEN4] %s %s：48 层（%d GDN + %d QSA）× MoE(%d 专家 top%d, n_ff=%d)\n",
-               dn, props.name, NLAYER - NQSA_LAYER, NQSA_LAYER, NEXP, KTOP, IFF);
+        printf("\n[QWEN4] %s %s：%d 层（%d GDN + %d QSA）× MoE(%d 专家 top%d, n_ff=%d)\n",
+               dn, props.name, NLAYER, NLAYER - NQSA_LAYER, NQSA_LAYER, NEXP, KTOP, IFF);
         q4_t q;
         if (q4_init(&q, dev, ACE_DTYPE_FLOAT16) != 0) {
             printf("[QWEN4] 初始化失败（显存不足？）\n");
@@ -723,7 +724,7 @@ int main(int argc, char** argv) {
         printf("  说明：1 token 前向，不含投机解码与 embedding 查表；权重为合成数据。\n");
         printf("        router 一项不可加：跳过它时 topk 读到的是初始填充值，"
                "选中的专家集合会变，\n        该项真实代价见微基准（2048->256 GEMV "
-               "约 4~5 us/次，48 次约 0.2 ms）。\n");
+               "约 4~5 us/次，NLAYER 次约 0.2 ms）。\n");
         printf("        %s\n", streamed ? "内核在一条流上异步入队，只在 token 边界同步一次。"
                                       : "后端不支持异步入队，内核逐次同步（含约 10 us/次固定开销）。");
         printf("        Strata-gfx906 公开的 decode 中位 115.9 tok/s 是 DFlash2 投机\n"

@@ -41,7 +41,8 @@
 
 /* ---- 模型几何（与 bench_qwen4_decode.c 一致） ---- */
 #define NW 2048
-#define NLAYER 48
+#define NLAYER 40      /* 层数：真实 GGUF 的 qwen4exp.block_count=41，最后 1 层是
+                        * MTP/nextn 草稿层（推理时单独跑），trunk 为 40 层 */
 #define QSA_EVERY 4
 #define HK 16
 #define HV 32
@@ -490,8 +491,8 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        printf("\n[MTP] %s %s：48 层（%d GDN + %d QSA）× MoE(%d 专家 top%d, n_ff=%d)\n",
-               dn, props.name, NLAYER - NQSA_LAYER, NQSA_LAYER, NEXP, KTOP, IFF);
+        printf("\n[MTP] %s %s：%d 层（%d GDN + %d QSA）× MoE(%d 专家 top%d, n_ff=%d)\n",
+               dn, props.name, NLAYER, NLAYER - NQSA_LAYER, NQSA_LAYER, NEXP, KTOP, IFF);
         q4m_t q;
         if (mtp_init(&q, dev, ACE_DTYPE_FLOAT16) != 0) {
             printf("[MTP] 初始化失败（显存不足？）\n");
