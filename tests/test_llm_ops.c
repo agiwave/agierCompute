@@ -1301,6 +1301,80 @@ static int run_moe_decode_kq(ace_device_t dev, void* user_data) {
     return ACE_TEST_PASS;
 }
 
+/* tile 列表容量不足：阶段入口必须在发射任何计算之前返回 INVALID，且不产出
+ * 半截结果。构造 E=4、每专家 128 行、TM=128（nt=4），cap 只给 2：上界是
+ * E + rows/TM = 8 > cap，于是阶段入口读一次 num_tiles[0] 判定为容量不足。
+ * tile 列表由调用方在阶段之前构建，这里按 4 个元素分配（不越界），只把 cap
+ * 说小——阶段能看到的只有 cap 与 num_tiles[0]。 */
+static int run_moe_stage_cap(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int E = 4, N = 128, K = 512, TM = 128, rows = 128 * E, cap = 2;
+    const int scw = K / 32, kw = K / 4, nq = N / 32;
+    const ace_dtype_t dt = ACE_DTYPE_FLOAT32;
+
+    int hoff[5] = {0, 128, 256, 384, 512};
+    int hte[4] = {0, 1, 2, 3}, htr[4] = {0, 0, 0, 0};
+    signed char* hy = (signed char*)malloc((size_t)rows * N);
+    float* hysc = (float*)malloc((size_t)rows * nq * sizeof(float));
+    signed char* hsent = (signed char*)malloc((size_t)rows * N);
+    if (!hy || !hysc || !hsent) { free(hy); free(hysc); free(hsent); return ACE_TEST_FAIL; }
+    memset(hsent, 0x55, (size_t)rows * N);
+
+    ace_buffer_t boff = NULL, bte = NULL, btr = NULL, bnt = NULL;
+    ace_buffer_t bxq = NULL, bxsc = NULL, bgw = NULL, bgsc = NULL, buw = NULL, busc = NULL;
+    ace_buffer_t bw = NULL, bsc = NULL, bhq = NULL, bhsc = NULL, by = NULL;
+    #define CAP_ALLOC(b, sz) ACE_TEST_CHECK(ace_buffer_alloc(dev, (sz), &(b)) == ACE_OK)
+    CAP_ALLOC(boff, sizeof(hoff));
+    CAP_ALLOC(bte, 4 * sizeof(int));
+    CAP_ALLOC(btr, 4 * sizeof(int));
+    CAP_ALLOC(bnt, sizeof(int));
+    CAP_ALLOC(bxq, (size_t)rows * K);
+    CAP_ALLOC(bxsc, (size_t)rows * scw * sizeof(float));
+    CAP_ALLOC(bgw, (size_t)E * N * kw * sizeof(unsigned int));
+    CAP_ALLOC(bgsc, (size_t)E * N * scw * sizeof(float));
+    CAP_ALLOC(buw, (size_t)E * N * kw * sizeof(unsigned int));
+    CAP_ALLOC(busc, (size_t)E * N * scw * sizeof(float));
+    CAP_ALLOC(bw, (size_t)E * N * kw * sizeof(unsigned int));
+    CAP_ALLOC(bsc, (size_t)E * N * scw * sizeof(float));
+    CAP_ALLOC(bhq, (size_t)rows * N);
+    CAP_ALLOC(bhsc, (size_t)rows * nq * sizeof(float));
+    CAP_ALLOC(by, (size_t)rows * N * sizeof(float));
+    #undef CAP_ALLOC
+    ACE_TEST_CHECK(ace_buffer_write(boff, hoff, sizeof(hoff)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bte, hte, sizeof(hte)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(btr, htr, sizeof(htr)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bhq, hsent, (size_t)rows * N) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(by, hsent, (size_t)rows * N) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_moe_tile_alloc(dev, E, TM, boff, bte, btr, bnt) == ACE_OK);
+    int nt = 0;
+    ACE_TEST_CHECK(ace_buffer_read(bnt, &nt, sizeof(nt)) == ACE_OK);
+    ACE_TEST_CHECK(nt == 4);   /* 构建侧的数量与真实 tile 数一致 */
+
+    int used = -1;
+    ace_error_t grc = ace_moe_gu_stage(dev, dt, ACE_DTYPE_Q8_PACKED, rows, E, N, K,
+                                       TM, cap, bte, btr, boff, bnt, bxq, bxsc,
+                                       bgw, bgsc, buw, busc, bhq, bhsc, &used);
+    ACE_TEST_CHECK(grc == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(used == 0);
+    ACE_TEST_CHECK(ace_buffer_read(bhq, hy, (size_t)rows * N) == ACE_OK);
+    ACE_TEST_CHECK(memcmp(hy, hsent, (size_t)rows * N) == 0);   /* 没有半截结果 */
+
+    ace_error_t drc = ace_moe_down_stage(dev, dt, ACE_DTYPE_Q8_PACKED, rows, E, N, K,
+                                         TM, cap, bte, btr, boff, bnt, bxq, bxsc,
+                                         bw, bsc, by);
+    ACE_TEST_CHECK(drc == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_buffer_read(by, hy, (size_t)rows * N) == ACE_OK);
+    ACE_TEST_CHECK(memcmp(hy, hsent, (size_t)rows * N) == 0);
+
+    ace_buffer_free(boff); ace_buffer_free(bte); ace_buffer_free(btr);
+    ace_buffer_free(bnt); ace_buffer_free(bxq); ace_buffer_free(bxsc);
+    ace_buffer_free(bgw); ace_buffer_free(bgsc); ace_buffer_free(buw);
+    ace_buffer_free(busc); ace_buffer_free(bw); ace_buffer_free(bsc);
+    ace_buffer_free(bhq); ace_buffer_free(bhsc); ace_buffer_free(by);
+    free(hy); free(hysc); free(hsent);
+    return ACE_TEST_PASS;
+}
+
 int main(void) {
     ace_test_case_t cases[24];
     static char names[24][80];
@@ -1341,5 +1415,10 @@ int main(void) {
         cases[n].user_data = (void*)(intptr_t)i;
         n++;
     }
+    cases[n].name = "moe stage tile 列表容量不足 → INVALID（无半截结果）";
+    cases[n].run = run_moe_stage_cap;
+    cases[n].user_data = NULL;
+    n++;
+
     return ace_test_run_devices("LLM Ops Header Tests", cases, n);
 }

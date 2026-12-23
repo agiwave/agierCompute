@@ -92,6 +92,39 @@ static ace_error_t moe_relist_tiles(ace_device_t dev, int E, int tm,
                                       num_tiles);
 }
 
+/* tile 数的上界：有行的专家各占至少 1 个 tile，其余行按 TM 切，所以
+ * 总 tile 数 <= E + ceil(rows / TM)。n_e == 0 的专家不占 tile，所以这是上界
+ * 而不是精确值——正好可以当作"不用问设备就一定够"的判据。 */
+static int moe_tiles_ub(int E, int rows, int TM) {
+    if (E <= 0 || rows <= 0 || TM <= 0) return 0;
+    long ub = (long)E + ((long)rows + (long)TM - 1) / (long)TM;
+    return (ub > 0x7fffffffL) ? 0x7fffffff : (int)ub;
+}
+
+/* 容量校验（v1.46.0）：cap 是调用方给的 tile 列表容量（元素数）。
+ *
+ * 以前容量不足没有返回码：内核按 grid=cap 发射、对 tile >= num_tiles[0] 直接
+ * 返回，调用方拿到的是"只算了一部分 tile"的半截输出，而且 tile 列表本身可能
+ * 已被写越界。这里在阶段入口判定一次：
+ *   - cap >= 上界：一定够，不做任何设备读（正常路径零同步）；
+ *   - 否则读一次 num_tiles[0]（4 B，每次阶段调用一次；一次阶段里有 2~3 次发射，
+ *     这里不是每 kernel、更不是每 tile），确实超出就返回 INVALID——cap 是调用方
+ *     给的容量，错的在调用方，不能回退。
+ * INVALID 在发射任何计算之前返回，所以不会产出半截结果。
+ * 注意：tile 列表是调用方在调用本阶段之前自己构建的，构建期的越界写由调用方
+ * 按 include/ace.h 的约定（容量 >= E + T*K/TM）保证；本函数只能判定"这次调用
+ * 的 cap 够不够"，不能替调用方收回已经发生的写。 */
+static ace_error_t moe_tiles_cap_check(int E, int rows, int TM,
+                                       int cap, ace_buffer_t num_tiles) {
+    if (!num_tiles) return ACE_ERROR_INVALID;
+    if (cap >= moe_tiles_ub(E, rows, TM)) return ACE_OK;
+    int nt = 0;
+    ace_error_t rc = ace_buffer_read(num_tiles, &nt, sizeof(nt));
+    if (rc != ACE_OK) return rc;
+    if (nt < 0 || nt > cap) return ACE_ERROR_INVALID;
+    return ACE_OK;
+}
+
 ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
                                      ace_dtype_t fmt,
                                      int rows, int E, int N, int K, int TM, int cap,
@@ -105,6 +138,10 @@ ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
     if (!dev || rows <= 0 || E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0)
         return ACE_ERROR_INVALID;
     if (used_fused) *used_fused = 0;
+    {
+        ace_error_t caprc = moe_tiles_cap_check(E, rows, TM, cap, num_tiles);
+        if (caprc != ACE_OK) return caprc;
+    }
 
     /* 数据格式只经唯一表判定：块值数 256 的格式走原始块数据面（块字节数还要
      * 下发给内核），其余走打包 int8 数据面。没有格式清单，也没有第二张表。 */
@@ -191,6 +228,10 @@ ACE_API ace_error_t ace_moe_down_stage(ace_device_t dev, ace_dtype_t dtype,
                                        ace_buffer_t y) {
     if (!dev || rows <= 0 || E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0)
         return ACE_ERROR_INVALID;
+    {
+        ace_error_t caprc = moe_tiles_cap_check(E, rows, TM, cap, num_tiles);
+        if (caprc != ACE_OK) return caprc;
+    }
     /* Q4_K 表项按 128 个 entry 一个 block（Strata 的 i8b_kernel<·,false>）；
      * 调用方的 tile 行数不足时按 128 重建列表，超过 128 时按 128 一段发射。 */
     if (fmt == ACE_DTYPE_Q4_K && TM < 128) {
