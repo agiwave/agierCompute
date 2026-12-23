@@ -47,6 +47,14 @@ M = 1024 / 4096 / 16384 三个 prompt 长度。
 
 表里只有一列参照（Strata），没有第二列，也不允许把微基准数字塞进来。
 
+**跑法（唯一入口）**：`ACE_BACKEND_DIR=$PWD/build/lib tests/run_l0.sh build/bin/<bench> [args]`。
+脚本强制要求 `ACE_BACKEND_DIR` 已设置、是目录、且目录里有 `libace_be_hip.so`，缺任何
+一条直接退出（退出码 2）；bench 所在目录若含 `ace_be_*.so` 也退出。原因是引擎先扫
+`ACE_BACKEND_DIR`、再扫可执行文件所在目录，把 bench 放在 `/tmp` 这类留着旧插件的地方
+会**静默加载旧后端**：数字看着正常，其实跑的是别的构建（实测把 8.918 ms 的融合内核
+量成 30.987 ms——融合内核返回 -7 后静默回退到四段链路）。任何 L0 数字都要能追到
+`ACE_BACKEND_DIR` 指向的那个构建。
+
 ### 0.6 里程碑门槛
 
 "ace 有资格作为 Strata 标准后端"的判定条件写在
