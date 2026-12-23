@@ -172,6 +172,20 @@ ace_llm_moe_down16x2_f32(int Ktop, int H, int I, const float* act, const int* id
     ace_moe_dec_down16x2_body<float, 8>(Ktop, H, I, act, idx, wt, dw, dsc, out);
 }
 
+/* v1.38.0：down 的 int8 激活 + dp4a 版（见 ace_moe_dec_down16_i8_body）。
+ * 激活在块首量化进 LDS，主循环用 v_dot4_i32_i8。 */
+#define ACE_MOE_DEC_DN16_I8_ENTRIES(DT, SFX) \
+extern "C" __global__ void __launch_bounds__(256) \
+ace_llm_moe_dn16_i8_##SFX(int Ktop, int H, int I, const DT* act, const int* idx, \
+                          const float* wt, const unsigned int* dw, const float* dsc, \
+                          DT* out) { \
+    ace_moe_dec_down16_i8_body<DT>(Ktop, H, I, act, idx, wt, dw, dsc, out); \
+}
+
+ACE_MOE_DEC_DN16_I8_ENTRIES(float, f32)
+ACE_MOE_DEC_DN16_I8_ENTRIES(__half, f16)
+ACE_MOE_DEC_DN16_I8_ENTRIES(ace_bf16_t, bf16)
+
 /* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
 extern "C" __global__ void __launch_bounds__(256)
 ace_llm_moe_down8_f16(int Ktop, int H, int I, const __half* act, const int* idx,

@@ -2167,6 +2167,7 @@ typedef struct {
     hipFunction_t moe_dec_down8[3];  /* v1.20.1 top-K 固定 8（可展开循环） */
     hipFunction_t moe_dec_dn16[3];   /* v1.20.1 16 元素/lane（I%16==0） */
     hipFunction_t moe_dec_dn16x2[3]; /* v1.37.0 16 元素/lane、每 lane 2 行（只有 f32） */
+    hipFunction_t moe_dec_dn16_i8[3];/* v1.38.0 16 元素/lane、int8 激活 + dp4a */
     hipFunction_t topk_p1;           /* v1.21.0 大词表两段式 top-K 的第一段 */
     hipFunction_t topk_p2;           /* v1.21.0 归并段 */
     hipFunction_t topk_w;            /* v1.21.0 一个 wave 一个 token（小 E） */
@@ -2230,6 +2231,9 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_dec_dn16[0], e->module, "ace_llm_moe_down16_f32");
     hipModuleGetFunction(&e->moe_dec_dn16[1], e->module, "ace_llm_moe_down16_f16");
     hipModuleGetFunction(&e->moe_dec_dn16x2[0], e->module, "ace_llm_moe_down16x2_f32");
+    hipModuleGetFunction(&e->moe_dec_dn16_i8[0], e->module, "ace_llm_moe_dn16_i8_f32");
+    hipModuleGetFunction(&e->moe_dec_dn16_i8[1], e->module, "ace_llm_moe_dn16_i8_f16");
+    hipModuleGetFunction(&e->moe_dec_dn16_i8[2], e->module, "ace_llm_moe_dn16_i8_bf16");
     e->dev = dev;
     g_hip_static_moe_count++;
     return e;
@@ -3013,6 +3017,15 @@ static ace_error_t hip_try_static_moe_dec(void* dev, ace_dtype_t dtype, int is_d
             const char* x2 = getenv("ACE_MOE_DOWN_X2");
             if (slot == 0 && me->moe_dec_dn16x2[0] && !(x2 && x2[0] == '0'))
                 fn = me->moe_dec_dn16x2[0];
+            /* v1.38.0：int8 激活 + dp4a（激活在块首量化进 LDS）。MI50 同形状
+             * 21.8 -> 19.5 us（433 -> 485 GB/s），但激活多了一次 int8 量化，
+             * 合成数据上 down 的相对偏差到 1~2%（test_llm_ops 的 moe decode
+             * ffn 用 2e-2 容差，随机权重下会踩线），所以默认关闭：
+             * ACE_MOE_DOWN_I8=1 打开。 */
+            const char* i8 = getenv("ACE_MOE_DOWN_I8");
+            if (me->moe_dec_dn16_i8[slot] && i8 && i8[0] != '0' &&
+                8 * I <= 4096)
+                fn = me->moe_dec_dn16_i8[slot];
         } else if (ktop == 8) {
             hipFunction_t f8 = me->moe_dec_down8[slot];
             if (f8) fn = f8;

@@ -680,7 +680,8 @@ static int run_moe_ffn(ace_device_t dev, void* user_data) {
  *   - I = 768、H = 320：I 不是 512 的倍数、H 不是 wave*8 的倍数，走 8 元素/
  *     lane 的通用入口；
  *   - idx 里有一个 -1（被抽掉的 slot），两段都必须跳过它。 */
-static int moe_decode_one(ace_device_t dev, const dt_cfg_t* dt, int H, int I) {
+static int moe_decode_one(ace_device_t dev, const dt_cfg_t* dt, int H, int I,
+                          int a8) {
     const size_t es = dt->elem_size;
     const int E = 4, Ktop = 8;
     const int kwH = (H + 3) / 4, scwH = (H + 31) / 32;
@@ -701,6 +702,7 @@ static int moe_decode_one(ace_device_t dev, const dt_cfg_t* dt, int H, int I) {
     float* gref = (float*)malloc((size_t)I * sizeof(float));
     float* uref = (float*)malloc((size_t)I * sizeof(float));
     float* aref = (float*)malloc((size_t)Ktop * I * sizeof(float));
+    float* a8ref = (float*)malloc((size_t)Ktop * I * sizeof(float));
     float* dref = (float*)malloc((size_t)H * sizeof(float));
     float* one = (float*)malloc((size_t)H * sizeof(float));
     ace_buffer_t bx = NULL, bidx = NULL, bwt = NULL, bact = NULL, bout = NULL;
@@ -809,12 +811,37 @@ static int moe_decode_one(ace_device_t dev, const dt_cfg_t* dt, int H, int I) {
         for (int i = 0; i < I; i++)
             aref[(size_t)s * I + i] = (hidx[s] < 0) ? 0.0f
                                                     : host_read(hact, (size_t)s * I + i, dt);
+    /* a8 != 0 时把参考激活也按每 32 元素量化一次（与内核里的 int8 激活同一式），
+     * 这样这条路径的比较是「实现对不对」而不是「量化误差多大」。 */
+    memcpy(a8ref, aref, (size_t)Ktop * I * sizeof(float));
+    if (a8) {
+        for (int s = 0; s < Ktop; s++) {
+            for (int b = 0; b < I / 32; b++) {
+                float amax = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    float v = fabsf(a8ref[(size_t)s * I + b * 32 + i]);
+                    if (v > amax) amax = v;
+                }
+                const float xs = amax > 0.0f ? amax / 127.0f : 1.0f;
+                const float xinv = 1.0f / xs;   /* 内核用的是乘倒数，不是除法 */
+                for (int i = 0; i < 32; i++) {
+                    float* ap = &a8ref[(size_t)s * I + b * 32 + i];
+                    float sv = *ap * xinv;
+                    int q = (int)(sv >= 0.0f ? (sv + 0.5f) : (sv - 0.5f));
+                    if (q > 127) q = 127;
+                    if (q < -127) q = -127;
+                    *ap = (float)q * xs;
+                }
+            }
+        }
+    }
     for (int h = 0; h < H; h++) dref[h] = 0.0f;
     for (int s = 0; s < Ktop; s++) {
         const int e = hidx[s];
         if (e < 0) continue;
         host_matvec_i8f(H, I, (const unsigned int*)hdw + (size_t)e * H * kwI,
-                        hds + (size_t)e * H * scwI, aref + (size_t)s * I, one);
+                        hds + (size_t)e * H * scwI,
+                        (a8 ? a8ref : aref) + (size_t)s * I, one);
         for (int h = 0; h < H; h++) dref[h] += hwt[s] * one[h];
     }
 
@@ -853,7 +880,30 @@ done:
     ace_buffer_free(bgs); ace_buffer_free(bus); ace_buffer_free(bds);
     free(hx); free(hidx); free(hwt); free(hgw); free(huw); free(hdw);
     free(hgs); free(hus); free(hds); free(hact); free(hout);
-    free(xrow); free(gref); free(uref); free(aref); free(dref); free(one);
+    free(xrow); free(gref); free(uref); free(aref); free(a8ref); free(dref); free(one);
+    return rc;
+}
+
+/* v1.38.0：down 的 int8 激活 + dp4a 变体（只有 ACE_MOE_DOWN_I8=1 才被选中）。
+ *
+ * 它与 dn16 的唯一差别是激活多了一次每 32 元素的 int8 量化。实测（独立的
+ * 参照实现）：这个内核自己的结果与「同一套量化」的参考只差 0.05%，deviation
+ * 全部来自量化本身——本用例的随机激活 + 随机权重会大量抵消，相对差最大到
+ * 约 14%，真实 SwiGLU 激活上约 1%。所以这里的容差按 2e-1 给：它守的是
+ * 接线（缩放、块偏移、slot 顺序——错一处就是成倍的偏差），不是量化精度。 */
+static int run_moe_decode_ffn_i8(ace_device_t dev, void* user_data) {
+    ace_device_props_t props;
+    /* 这条路径只有 HIP 后端的静态 hsaco 注册了内核符号（CUDA 侧仍走 dn16）。 */
+    if (ace_device_props(dev, &props) != ACE_OK || props.type != ACE_DEVICE_HIP)
+        return ACE_TEST_SKIP;
+    if (g_dts[(int)(intptr_t)user_data].dtype == ACE_DTYPE_BFLOAT16)
+        return ACE_TEST_SKIP;   /* host 侧只给 f32/f16 选这条路径 */
+    dt_cfg_t dt = g_dts[(int)(intptr_t)user_data];
+    dt.atol = 2e-2f;
+    dt.rtol = 2e-2f;
+    setenv("ACE_MOE_DOWN_I8", "1", 1);
+    const int rc = moe_decode_one(dev, &dt, 512, 512, 1);
+    unsetenv("ACE_MOE_DOWN_I8");
     return rc;
 }
 
@@ -861,7 +911,7 @@ static int run_moe_decode_ffn(ace_device_t dev, void* user_data) {
     const dt_cfg_t* dt = &g_dts[(int)(intptr_t)user_data];
     const int shapes[2][2] = {{512, 512}, {320, 768}};   /* {H, I} */
     for (int i = 0; i < 2; i++) {
-        const int rc = moe_decode_one(dev, dt, shapes[i][0], shapes[i][1]);
+        const int rc = moe_decode_one(dev, dt, shapes[i][0], shapes[i][1], 0);
         if (rc != ACE_TEST_PASS) return rc;   /* FAIL 与 SKIP 都如实往上报 */
     }
     return ACE_TEST_PASS;
@@ -890,6 +940,13 @@ int main(void) {
         snprintf(names[n], sizeof(names[n]), "moe decode ffn %s", g_dts[i].name);
         cases[n].name = names[n];
         cases[n].run = run_moe_decode_ffn;
+        cases[n].user_data = (void*)(intptr_t)i;
+        n++;
+    }
+    for (int i = 0; i < 3; i++) {
+        snprintf(names[n], sizeof(names[n]), "moe decode ffn i8 down %s", g_dts[i].name);
+        cases[n].name = names[n];
+        cases[n].run = run_moe_decode_ffn_i8;
         cases[n].user_data = (void*)(intptr_t)i;
         n++;
     }

@@ -215,9 +215,11 @@ __device__ __forceinline__ void ace_moe_route_body(
 #if defined(__HIP__) || defined(__HIPCC__)
 #define ACE_SHDX(v, d) __shfl_xor((v), (d))
 #define ACE_SHDB(v, src) __shfl((v), (src))
+#define ACE_BAL(p) __ballot(p)
 #else
 #define ACE_SHDX(v, d) __shfl_xor_sync(0xffffffffu, (v), (d))
 #define ACE_SHDB(v, src) __shfl_sync(0xffffffffu, (v), (src))
+#define ACE_BAL(p) __ballot_sync(0xffffffffu, (p))
 #endif
 
 /* ============================================================================
@@ -292,13 +294,30 @@ __device__ __forceinline__ void ace_topk_softmax_wave_body(
         float bv = -3.402823466e+38f;
         int be = 0x7fffffff;
         if (RC > 0) {
+            /* v1.38.0：值只做 float 蝶形，下标用 ballot+ffs 在整 wave 内一次定出。
+             * 原先每步要同时蝶形 (float, int) 两个量：gfx906 上一次 __shfl 约 80
+             * 个周期，K=8 的 8 轮 × 6 步因此要 5.8 us（顶掉整个内核的 6 成）。
+             * 值蝶形之后每个 lane 都知道 bv，谁的值等于 bv、谁就是候选，同分
+             * 取最小编号 —— 与原来的比较器 (值降序、同值小下标优先) 逐位一致。 */
             #pragma unroll
             for (int r = 0; r < RC; r++) {
                 int e = lane + r * ws;
                 float v = xr[r];
                 int avail = (v < prev_v) || (v == prev_v && e > prev_e);
                 if (!avail) continue;
-                if (v > bv || (v == bv && e < be)) { bv = v; be = e; }
+                if (v > bv) bv = v;
+            }
+            for (int off = ws >> 1; off > 0; off >>= 1) {
+                float ov = ACE_SHDX(bv, off);
+                if (ov > bv) bv = ov;
+            }
+            #pragma unroll
+            for (int r = RC - 1; r >= 0; r--) {
+                int e = lane + r * ws;
+                int hit = (e < E) && (xr[r] == bv) &&
+                          ((xr[r] < prev_v) || (xr[r] == prev_v && e > prev_e));
+                int l0 = (int)__ffsll((long long)ACE_BAL(hit)) - 1;
+                if (l0 >= 0) be = l0 + r * ws;
             }
         } else {
             for (int e = lane; e < E; e += ws) {
@@ -307,11 +326,11 @@ __device__ __forceinline__ void ace_topk_softmax_wave_body(
                 if (!avail) continue;
                 if (v > bv || (v == bv && e < be)) { bv = v; be = e; }
             }
-        }
-        for (int off = ws >> 1; off > 0; off >>= 1) {
-            float ov = ACE_SHDX(bv, off);
-            int oe = (int)ACE_SHDX(be, off);
-            if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
+            for (int off = ws >> 1; off > 0; off >>= 1) {
+                float ov = ACE_SHDX(bv, off);
+                int oe = (int)ACE_SHDX(be, off);
+                if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
+            }
         }
         prev_v = bv;
         prev_e = be;
@@ -2074,6 +2093,117 @@ __device__ __forceinline__ void ace_moe_dec_down16x2_body(
             ace_store_f32(&out[ha], dsum_a);
             if (has_b) ace_store_f32(&out[ha + 1], dsum_b);
         }
+    }
+}
+
+
+/* ============================================================================
+ * v1.38.0：down 的 int8 激活 + sdot4 版
+ *
+ * 为什么：dn16 每个 (行, 专家) 都把 16 个元素逐元素做「左移 24 + 算术右移 24」
+ * 的符号扩展再 float FMA（16 元素约 8 条解包 + 16 条 FMA），而权重本来就是
+ * int8。改成 dp4a（gfx906 的 v_dot4_i32_i8 / sm_61 的 __dp4a）后 16 元素只要
+ * 4 条点积，激活也一起变成 int8（字节数减半）。MI50、H=2048 I=512 Ktop=8、
+ * F16 激活的同日 A/B：21.8 us / 433 GB/s -> 19.5 us / 485 GB/s（含下面的
+ * 量化开销；不含量化时 17.0 us / 557 GB/s，说明量化这一次多块重复读是主要
+ * 代价）。
+ *
+ * 激活量化放在本内核的块首：一个 block 覆盖 8 个 h 行、8 个 slot，需要全部
+ * Ktop*I 个激活；量化一次写进 LDS（Ktop*I 字节 + Ktop*scw 个 float 缩放），
+ * 主循环从 LDS 读 int8。这样不增加内核启动（单独一个量化内核要一次 3.9 us 的
+ * 发射，比这里省下的还多），也不改调用方 ABI。
+ *
+ * 前提：I % 512 == 0（与 dn16 相同）、Ktop*I <= ACE_MOE_DOWN_I8_MAXV，
+ * 不满足时由 host 侧回退到 dn16。数值上激活多了一次 int8 量化（每 32 元素
+ * 一个缩放），与 builtin_moe_gemm 的 afmt=INT8 路径同一约定。
+ * ============================================================================ */
+#define ACE_MOE_DOWN_I8_MAXV 4096
+
+template <typename T>
+__device__ __forceinline__ void ace_moe_dec_down16_i8_body(
+    int Ktop, int H, int I, const T* act, const int* idx, const float* wt,
+    const unsigned int* down_w, const float* down_sc, T* out) {
+    const int ws = (int)warpSize;
+    const int lane = (int)threadIdx.x % ws;
+    const int wid = (int)threadIdx.x / ws;
+    const int nw = (int)blockDim.x / ws;
+    const int bdim = (int)blockDim.x;
+    const int kw = (I + 3) >> 2;
+    const int scw = (I + 31) >> 5;
+    const int half = (lane >= 32) ? 1 : 0;   /* 每个 wavefront 处理 2 行 */
+    const int lid32 = lane & 31;
+    const int nlp = I / (32 * 16);           /* 每 lane 16 元素、32 lane 一行 */
+    const int hstep = (int)gridDim.x * nw * 2;
+    const int units = (Ktop * I) >> 5;       /* 32 元素块数 */
+
+    __shared__ __align__(16) signed char aq[ACE_MOE_DOWN_I8_MAXV];
+    __shared__ float asq[ACE_MOE_DOWN_I8_MAXV / 32];
+
+    /* 阶段 0：Ktop*I 个激活按 32 元素块量化成 int8 写 LDS。
+     * 4 个 lane 合作一个块（各 8 元素），amax 用 width=4 的蝶形两轮求全。 */
+    int lim4 = units * 4;
+    int iters = (lim4 + bdim - 1) / bdim;
+    for (int it = 0; it < iters; it++) {
+        int u4 = it * bdim + (int)threadIdx.x;
+        int u = u4 >> 2;
+        int g8 = u4 & 3;
+        bool on = u4 < lim4;
+        int k0 = ((on ? u : 0) << 5) + (g8 << 3);
+        float xv[8];
+        float amax = 0.0f;
+        if (on) {
+            for (int i = 0; i < 8; i++) {
+                float v = ace_to_f32(act[k0 + i]);
+                xv[i] = v;
+                float av = v < 0.0f ? -v : v;
+                if (av > amax) amax = av;
+            }
+        }
+        float o1 = ACE_SHFL_XOR_W(amax, 1, 4);
+        float o2 = ACE_SHFL_XOR_W(amax, 2, 4);
+        float t1 = ACE_SHFL_XOR_W(o1, 2, 4);
+        amax = fmaxf(fmaxf(amax, o1), fmaxf(o2, t1));
+        if (!on) continue;
+        float xs = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+        float inv = 1.0f / xs;
+        if (g8 == 0) asq[u] = xs;
+        int q[8];
+        for (int i = 0; i < 8; i++) q[i] = ace_q8_from_scaled(xv[i], inv) & 0xFF;
+        ((int*)&aq[k0])[0] = (int)((unsigned)q[0] | ((unsigned)q[1] << 8)
+                                 | ((unsigned)q[2] << 16) | ((unsigned)q[3] << 24));
+        ((int*)&aq[k0])[1] = (int)((unsigned)q[4] | ((unsigned)q[5] << 8)
+                                 | ((unsigned)q[6] << 16) | ((unsigned)q[7] << 24));
+    }
+    __syncthreads();
+
+    for (int h0 = (int)blockIdx.x * nw * 2 + wid * 2; h0 < H; h0 += hstep) {
+        const int h = h0 + half;
+        if (h >= H) continue;
+        float dsum = 0.0f;
+        for (int s = 0; s < Ktop; s++) {
+            const int e = idx ? idx[s] : 0;
+            if (e < 0) continue;
+            const size_t wrow = (size_t)e * H + h;
+            const unsigned int* p = down_w + wrow * kw;
+            const float* sc = down_sc + wrow * scw;
+            const signed char* av = aq + s * I;
+            const float* asc = asq + s * scw;
+            float d = 0.0f;
+            for (int it = 0; it < nlp; it++) {
+                const int k0 = (it * 32 + lid32) << 4;
+                const uint4 wv = *(const uint4*)(p + (k0 >> 2));
+                const int4 xq = *(const int4*)(av + k0);
+                int dd = ace_dp4a_i8(xq.x, (int)wv.x, 0);
+                dd = ace_dp4a_i8(xq.y, (int)wv.y, dd);
+                dd = ace_dp4a_i8(xq.z, (int)wv.z, dd);
+                dd = ace_dp4a_i8(xq.w, (int)wv.w, dd);
+                const int bt = k0 >> 5;
+                d += (float)dd * sc[bt] * asc[bt];
+            }
+            dsum += (wt ? wt[s] : 1.0f) * d;
+        }
+        for (int off = 16; off > 0; off >>= 1) dsum += ACE_SHDN(dsum, off);
+        if (lid32 == 0) ace_store_f32(&out[h], dsum);
     }
 }
 
