@@ -215,7 +215,7 @@ ACE_MOE_DEC_KQ_ENTRIES(ace_bf16_t, q6k_bf16, AceQ6KFastDec)
 /* v1.41.0：融合 gate/up + SwiGLU + H 量化的分组 GEMM（形态借鉴 Strata-gfx906
  * 的 i8b_kernel，见 moe_device.h 的注释）。256 线程、动态 LDS 45056 B。 */
 #define ACE_MOE_GU_SW_ENTRIES(DT, SFX) \
-extern "C" __global__ void __launch_bounds__(256) \
+extern "C" __global__ void __launch_bounds__(256, 1) \
 builtin_moe_gu_sw_##SFX(int E, int N, int K, int TM, int cap, \
                         const int* tile_expert, const int* tile_row0, \
                         const int* offsets, const int* num_tiles, \
@@ -237,7 +237,7 @@ ACE_MOE_GU_SW_ENTRIES(ace_bf16_t, bf16)
  * gu 的 128 行 tile、down 的 128 行 x 128 entry tile，都是 K 按 64 值一个 stage
  * 双缓冲、激活在 LDS 里被整个 tile 共享。见 src/moe_device.h 的注释。 */
 #define ACE_MOE_GU_KQ_ENTRIES(DT, SFX) \
-extern "C" __global__ void __launch_bounds__(256) \
+extern "C" __global__ void __launch_bounds__(256, 1) \
 builtin_moe_gu_kq_##SFX(int E, int N, int K, int TM, int cap, \
                         const int* tile_expert, const int* tile_row0, \
                         const int* offsets, const int* num_tiles, \

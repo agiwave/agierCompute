@@ -1355,7 +1355,7 @@ __device__ __forceinline__ void ace_moe_gemm_q8_a8_body(
 /* 一个 32 值子块的片上形态：8 个 dword 的码（每字节一个 0..15 的码）+ 三个标量。
  * blk = 144 字节块的起点（16 字节对齐）；ib = 块内子块号 0..7。 */
 __device__ __forceinline__ void ace_q4k_stage32(
-    const unsigned char* blk, int ib, uint4 (&code)[2],
+    const unsigned char* blk, int ib, uint4& c0, uint4& c1,
     int& sc, float& base, float& mn) {
     const int pp = (ib & 1) ? 4 : 0;
     const uint4* const q = (const uint4*)(blk + 16 + ((ib >> 1) << 5));
@@ -1367,7 +1367,7 @@ __device__ __forceinline__ void ace_q4k_stage32(
         o.y = (v.y >> pp) & 0x0F0F0F0Fu;
         o.z = (v.z >> pp) & 0x0F0F0F0Fu;
         o.w = (v.w >> pp) & 0x0F0F0F0Fu;
-        code[k] = o;
+        if (k == 0) c0 = o; else c1 = o;
     }
     const unsigned int h0 = *(const unsigned int*)blk;          /* d | dmin << 16 */
     const unsigned int h1 = *(const unsigned int*)(blk + 4);    /* 6 位缩放的字节 0..3 */
@@ -1465,8 +1465,10 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
     const signed char* const arow = xq + (size_t)(row0 + ea_v) * (size_t)K;
     const float* const asrow = xsc + (size_t)(row0 + ea_v) * (size_t)scw;
 
-    uint4 wraw[2];
-    uint4 araw[2];
+    /* 不用数组：数组一旦被取地址（Q4_K 解码按引用写回）就会落到 scratch，
+     * 实测 80 B/lane 的溢出就是这么来的（docs/KERNEL_BENCH.md §9）。 */
+    uint4 wraw0, wraw1;
+    uint4 araw0, araw1;
     float wsc = 1.0f, asc = 1.0f, asum = 0.0f;
     int wsc_i = 0;
     float wbase = 0.0f, wmin = 0.0f;
@@ -1476,8 +1478,8 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
         if constexpr (FMT == 0) {
             const int wo = st * (ACE_GU_KS >> 2) + wp * 8;
             const uint4* p = (const uint4*)(wrow + wo);
-            wraw[0] = p[0];
-            wraw[1] = p[1];
+            wraw0 = p[0];
+            wraw1 = p[1];
             wsc = srow[st * 2 + wp];
         } else {
             /* Q4_K：本 stage 的 64 个值 = 一个块内相邻的两个 32 值子块
@@ -1485,26 +1487,26 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
             const int k0 = st * ACE_GU_KS;
             const int ib = ((k0 & 255) >> 5) + wp;
             ace_q4k_stage32(wrow4 + (size_t)(k0 / ACE_Q4K_BLK_VALS) * ACE_Q4K_BLK_BYTES,
-                            ib, wraw, wsc_i, wbase, wmin);
+                            ib, wraw0, wraw1, wsc_i, wbase, wmin);
         }
         if (ast) {
             /* 激活是 int8 行主序：偏移按字节算（st*64 个值 + ba 的 32 个值） */
             const int ao = st * ACE_GU_KS + ba * 32;
             const uint4* q = (const uint4*)(arow + ao);
-            araw[0] = q[0];
-            araw[1] = q[1];
+            araw0 = q[0];
+            araw1 = q[1];
             asc = asrow[st * 2 + ba];
             if constexpr (FMT == 1) {
                 /* 激活子块的码和（Σ a）：Q4_K 的 min 项要与它相乘，见文件头的
                  * 「Σ w x = d·sc·Σ q a + (−dmin·m)·Σ a」。 */
-                int s = ace_dp4a_i8((int)araw[0].x, 0x01010101, 0);
-                s = ace_dp4a_i8((int)araw[0].y, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[0].z, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[0].w, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[1].x, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[1].y, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[1].z, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[1].w, 0x01010101, s);
+                int s = ace_dp4a_i8((int)araw0.x, 0x01010101, 0);
+                s = ace_dp4a_i8((int)araw0.y, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw0.z, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw0.w, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw1.x, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw1.y, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw1.z, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw1.w, 0x01010101, s);
                 asum = (float)s;
             }
         }
@@ -1513,8 +1515,8 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
     auto store_stage = [&](int st) {
         const int b = st & 1;
         uint4* d = (uint4*)(sw + b * (ACE_GU_BM * ACE_GU_LD) + wr * ACE_GU_LD + wp * 8);
-        d[0] = wraw[0];
-        d[1] = wraw[1];
+        d[0] = wraw0;
+        d[1] = wraw1;
         if constexpr (FMT == 0) {
             sws[b * (2 * ACE_GU_BM) + wp * ACE_GU_BM + wr] = wsc;
         } else {
@@ -1524,8 +1526,8 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
         }
         if (ast) {
             uint4* q = (uint4*)(sa + b * (ACE_GU_BM * ACE_GU_LD) + ea * ACE_GU_LD + ba * 8);
-            q[0] = araw[0];
-            q[1] = araw[1];
+            q[0] = araw0;
+            q[1] = araw1;
             sas[b * (2 * ACE_GU_BM) + ba * ACE_GU_BM + ea] = asc;
             if constexpr (FMT == 1)
                 ssum[b * (2 * ACE_GU_BM) + ba * ACE_GU_BM + ea] = asc * asum;
@@ -1614,10 +1616,13 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
         const int ej = ebase + j;
         if (ej < nv) {
             const size_t gr = (size_t)(row0 + ej);
-            #pragma unroll 1
+            /* 必须展开：`half` 一旦是运行期变量，`acc[j][half]` 就是动态下标，
+             * 整个 acc（64 个 float）会被赶到 scratch 里，实测溢出 336 B/lane
+             * （见 docs/KERNEL_BENCH.md §9）。展开后下标全是常量。 */
+            #pragma unroll
             for (int half = 0; half < 2; half++) {
-                const float g = acc[j][half];
-                const float u = acc[j][2 + half];
+                const float g = (half == 0) ? acc[j][0] : acc[j][1];
+                const float u = (half == 0) ? acc[j][2] : acc[j][3];
                 const float h = (g / (1.0f + expf(-g))) * u;
                 float amax = fabsf(h);
                 for (int off = 16; off > 0; off >>= 1) {
@@ -1707,8 +1712,10 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
     const signed char* const arow = xq + (size_t)(row0 + ea_v) * (size_t)K;
     const float* const asrow = xsc + (size_t)(row0 + ea_v) * (size_t)scw;
 
-    uint4 wraw[2];
-    uint4 araw[2];
+    /* 不用数组：数组一旦被取地址（Q4_K 解码按引用写回）就会落到 scratch，
+     * 实测 80 B/lane 的溢出就是这么来的（docs/KERNEL_BENCH.md §9）。 */
+    uint4 wraw0, wraw1;
+    uint4 araw0, araw1;
     float wsc = 1.0f, asc = 1.0f, asum = 0.0f;
     int wsc_i = 0;
     float wbase = 0.0f, wmin = 0.0f;
@@ -1717,30 +1724,30 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
         if constexpr (FMT == 0) {
             const int wo = st * (ACE_GU_KS >> 2) + wp * 8;
             const uint4* p = (const uint4*)(wrow + wo);
-            wraw[0] = p[0];
-            wraw[1] = p[1];
+            wraw0 = p[0];
+            wraw1 = p[1];
             wsc = srow[st * 2 + wp];
         } else {
             const int k0 = st * ACE_GU_KS;
             const int ib = ((k0 & 255) >> 5) + wp;
             ace_q4k_stage32(wrow4 + (size_t)(k0 / ACE_Q4K_BLK_VALS) * ACE_Q4K_BLK_BYTES,
-                            ib, wraw, wsc_i, wbase, wmin);
+                            ib, wraw0, wraw1, wsc_i, wbase, wmin);
         }
         if (ast) {
             const int ao = st * ACE_GU_KS + ba * 32;
             const uint4* q = (const uint4*)(arow + ao);
-            araw[0] = q[0];
-            araw[1] = q[1];
+            araw0 = q[0];
+            araw1 = q[1];
             asc = asrow[st * 2 + ba];
             if constexpr (FMT == 1) {
-                int s = ace_dp4a_i8((int)araw[0].x, 0x01010101, 0);
-                s = ace_dp4a_i8((int)araw[0].y, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[0].z, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[0].w, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[1].x, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[1].y, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[1].z, 0x01010101, s);
-                s = ace_dp4a_i8((int)araw[1].w, 0x01010101, s);
+                int s = ace_dp4a_i8((int)araw0.x, 0x01010101, 0);
+                s = ace_dp4a_i8((int)araw0.y, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw0.z, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw0.w, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw1.x, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw1.y, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw1.z, 0x01010101, s);
+                s = ace_dp4a_i8((int)araw1.w, 0x01010101, s);
                 asum = (float)s;
             }
         }
@@ -1748,8 +1755,8 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
     auto store_stage = [&](int st) {
         const int b = st & 1;
         uint4* d = (uint4*)(sw + b * (ACE_GU_BM * ACE_GU_LD) + wr * ACE_GU_LD + wp * 8);
-        d[0] = wraw[0];
-        d[1] = wraw[1];
+        d[0] = wraw0;
+        d[1] = wraw1;
         if constexpr (FMT == 0) {
             sws[b * (2 * ACE_GU_BM) + wp * ACE_GU_BM + wr] = wsc;
         } else {
@@ -1759,8 +1766,8 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
         }
         if (ast) {
             uint4* q = (uint4*)(sa + b * (ACE_GU_BM * ACE_GU_LD) + ea * ACE_GU_LD + ba * 8);
-            q[0] = araw[0];
-            q[1] = araw[1];
+            q[0] = araw0;
+            q[1] = araw1;
             sas[b * (2 * ACE_GU_BM) + ba * ACE_GU_BM + ea] = asc;
             if constexpr (FMT == 1)
                 ssum[b * (2 * ACE_GU_BM) + ba * ACE_GU_BM + ea] = asc * asum;
