@@ -649,6 +649,25 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ **内核模块缓存键冲突**：`builtin_gemv_batch_q8` 与 `builtin_attention`
   （HIP/CUDA）、以及 OpenCL/Vulkan 的 `builtin_gemv` 与 `builtin_gdn_scan`
   共用同一个 id，模块按 id 缓存时会互相串用。改成未占用的号。
+- ✅ **与 Strata 的第三次 A/B 实测**（v1.27.0，同日同一次运行，MI50 gfx906
+  60 CU，`Strata/engine/docs/ACE_INTEGRATION.md` 有完整表）。Q8_0 GEMV 单列：
+  4096→2048（8.91 MB）ace 315.3 GB/s 对 Strata 166.7，**快 1.9 倍**（上一版文档
+  是 1.07 倍，ace 的单列快路径改过之后结论变了）；2048→8192（17.83 MB）ace
+  454.1 对 562.5，仍慢 1.24 倍；2048→512（1.11 MB）ace 69.7 对 204.9，慢 2.94
+  倍，是 1 MB 级形状的发射地板。GDN：T=1 上 ace 递推 27.37 + Strata 的
+  out_norm 13.94 = 41.31 us，对 `fused_gdn_step_norm` 25.54 us 仍慢 1.62 倍；
+  **T=8 上 58.80 us 对 `gdn_step_norm_multi` 82.38 us，快 1.41 倍**（5.53 对
+  10.30 us/token），窗口越长 ace 越占优。
+- ❌ **Q8_0 的多列（验证窗口 4/6 列）照 Q8_PACKED 分块搬一版 —— 退步**。
+  4 列 81.5 GB/s、6 列 68.2 GB/s，是 ace 现在唯一落后 Strata 3 倍以上的形状
+  （Strata 332.6 / 181.6）。每 wave 一行权重、MPAD 列并行时，LDS 每列都要重读
+  同一段激活，列越多 LDS 越成瓶颈：2048→512 的 4 列 28.9→20.5、
+  6 列 68.2→55.0 GB/s。要赢必须换几何（每 lane 一行、激活用寄存器或 shuffle
+  广播），不是把分块搬过来。判据与注释留在 `ace_gemv_batch_dispatch` 里。
+- ❌ **F16/BF16 也走整行激活 LDS 暂存（K≤4096）—— 退步**。16 KB 静态 LDS 把每
+  CU 的 block 数从 8 压到 4：2048→8192 476→466、4096→2048 305→293、248320 行
+  753→746 GB/s。F32 用它的结论不变（那边是 2 block/CU 的持久 grid，占用率不受
+  影响）。
 - ✅ **Q8 batch 按 N 选分块**（v1.26.0）。中小 N 慢的因子是 LDS 分块的屏障
   次数，不是并行度：R=1 与 blockDim 128/512 都无改善（512 还因
   `launch_bounds(256)` 直接失败），每 lane 16 元素（一次 `uint4`）因寄存器
