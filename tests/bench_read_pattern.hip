@@ -37,8 +37,12 @@ __global__ void read_own_block(const unsigned int* __restrict__ src, size_t nblk
     if (bw == 16) {
         for (size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x; b < nblk; b += stride) {
             const uint4* p = (const uint4*)((const char*)src + b * 144);
-            uint4 v = *p;
-            s += v.x ^ v.y ^ v.z ^ v.w;
+            /* 块内的 9 个 uint4 全部读并全部进校验和：少读一个就会被算成虚高带宽
+             * （曾经只读 1 个，把 144 B 那行报成了 1570 GB/s）。 */
+            for (int i = 0; i < 9; i++) {
+                uint4 v = p[i];
+                s += v.x ^ v.y ^ v.z ^ v.w;
+            }
         }
     } else {
         for (size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x; b < nblk; b += stride) {
