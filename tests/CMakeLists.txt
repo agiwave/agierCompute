@@ -291,6 +291,15 @@ else()
     target_link_libraries(bench_qwen4_prefill PRIVATE ace_core m)
 endif()
 
+# 9k. MoE 段：真实 GGUF 专家张量 + Strata 的 routing trace（manual，C++ for ace_llm.h）
+add_executable(bench_moe_gguf bench_moe_gguf.c)
+set_source_files_properties(bench_moe_gguf.c PROPERTIES LANGUAGE CXX)
+if(WIN32)
+    target_link_libraries(bench_moe_gguf PRIVATE ace_core)
+else()
+    target_link_libraries(bench_moe_gguf PRIVATE ace_core m)
+endif()
+
 # 10. Bandwidth benchmark (manual)
 add_executable(benchmark benchmark.c)
 if(WIN32)

@@ -1,0 +1,109 @@
+[MOE] /home/bing/文档/Strata/Models/qwen4-35b-a3b/trunk40-UD-Q4_K_M.gguf
+[MOE] 路由专家张量 120 个（901 个非专家张量忽略），张量数据区起点 11012736
+[MOE]   Q4_K     48 个  7.248 GB
+[MOE]   Q5_K     48 个  8.858 GB
+[MOE]   Q6_K      8 个  1.762 GB
+[MOE]   IQ4_XS   16 个  2.282 GB
+[MOE] 合计 20.149 GB（物理字节，与文件里的一致）
+[MOE] bench/results/2026-12-24-mi50-moe-ab/routing_positions.txt：68 个位置，k=8
+[ACE] Found backend: /home/bing/agierCompute/build/bin/../lib/libace_be_vulkan.so
+[Vulkan] Backend initialized (with shaderc)
+[ACE] Loaded: Vulkan
+[ACE] Found backend: /home/bing/agierCompute/build/bin/../lib/libace_be_cuda.so
+[CUDA] Backend initialized (NVRTC 13.1)
+[ACE] Loaded: CUDA
+[ACE] Found backend: /home/bing/agierCompute/build/bin/../lib/libace_be_cpu.so
+[CPU] Backend initialized (static kernel execution)
+[ACE] Loaded: CPU
+[ACE] Found backend: /home/bing/agierCompute/build/bin/../lib/libace_be_hip.so
+[HIP] Backend initialized (hipRTC 9.0)
+[ACE] Loaded: HIP
+[Vulkan] Device features detected:
+  - shaderFloat16: 0
+  - shaderInt8: 0
+  - shaderInt16: 1
+  - storageBuffer16BitAccess: 0
+  - storageBuffer8BitAccess: 0
+  - shaderFloat64: 1
+  - shaderInt64: 1
+  - storageBuffer64BitAccess: 1
+  - shaderBFloat16: 0
+  - shaderBufferFloat32AtomicAdd: 0
+  - shaderBufferFloat64AtomicAdd: 0
+[Vulkan] Runtime extensions: bda=0 timeline=0 external_mem=1 api12=1
+[Vulkan] Device: Intel(R) Graphics (ARL)
+[Vulkan] Device features detected:
+  - shaderFloat16: 0
+  - shaderInt8: 0
+  - shaderInt16: 1
+  - storageBuffer16BitAccess: 0
+  - storageBuffer8BitAccess: 0
+  - shaderFloat64: 1
+  - shaderInt64: 1
+  - storageBuffer64BitAccess: 1
+  - shaderBFloat16: 0
+  - shaderBufferFloat32AtomicAdd: 0
+  - shaderBufferFloat64AtomicAdd: 0
+[Vulkan] Runtime extensions: bda=0 timeline=0 external_mem=1 api12=1
+[Vulkan] Device: AMD Radeon Graphics (RADV VEGA20)
+[Vulkan] Device features detected:
+  - shaderFloat16: 0
+  - shaderInt8: 0
+  - shaderInt16: 1
+  - storageBuffer16BitAccess: 0
+  - storageBuffer8BitAccess: 0
+  - shaderFloat64: 1
+  - shaderInt64: 1
+  - storageBuffer64BitAccess: 1
+  - shaderBFloat16: 0
+  - shaderBufferFloat32AtomicAdd: 0
+  - shaderBufferFloat64AtomicAdd: 0
+[Vulkan] Runtime extensions: bda=0 timeline=0 external_mem=1 api12=1
+[Vulkan] Device: NVIDIA RTX A3000 Laptop GPU
+[Vulkan] Device features detected:
+  - shaderFloat16: 0
+  - shaderInt8: 0
+  - shaderInt16: 1
+  - storageBuffer16BitAccess: 0
+  - storageBuffer8BitAccess: 0
+  - shaderFloat64: 1
+  - shaderInt64: 1
+  - storageBuffer64BitAccess: 1
+  - shaderBFloat16: 0
+  - shaderBufferFloat32AtomicAdd: 0
+  - shaderBufferFloat64AtomicAdd: 0
+[Vulkan] Runtime extensions: bda=0 timeline=0 external_mem=1 api12=1
+[Vulkan] Device: llvmpipe (LLVM 22.1.2, 256 bits)
+
+[MOE] HIP AMD Radeon Graphics：真实 GGUF 专家张量 + Strata 路由，只跑 MoE 段
+[MOE] 专家权重 20.149 GB 已在显存（上传不计时）；每层 469.8 MB，每专家 1.84 MB
+[MOE] 逐层格式（gate/up/down，来自 GGUF tensor 表）：
+[MOE]    0:IQ4XS/IQ4XS/Q5_K   1:IQ4XS/IQ4XS/Q5_K   2:IQ4XS/IQ4XS/Q5_K   3:IQ4XS/IQ4XS/Q5_K  
+[MOE]    4:IQ4XS/IQ4XS/Q5_K   5:IQ4XS/IQ4XS/Q5_K   6:IQ4XS/IQ4XS/Q5_K   7:IQ4XS/IQ4XS/Q5_K  
+[MOE]    8:Q4_K/Q4_K/Q5_K   9:Q4_K/Q4_K/Q5_K  10:Q4_K/Q4_K/Q5_K  11:Q4_K/Q4_K/Q5_K  
+[MOE]   12:Q4_K/Q4_K/Q5_K  13:Q4_K/Q4_K/Q5_K  14:Q4_K/Q4_K/Q5_K  15:Q4_K/Q4_K/Q5_K  
+[MOE]   16:Q4_K/Q4_K/Q5_K  17:Q4_K/Q4_K/Q5_K  18:Q4_K/Q4_K/Q5_K  19:Q4_K/Q4_K/Q5_K  
+[MOE]   20:Q4_K/Q4_K/Q5_K  21:Q4_K/Q4_K/Q5_K  22:Q4_K/Q4_K/Q5_K  23:Q4_K/Q4_K/Q5_K  
+[MOE]   24:Q4_K/Q4_K/Q5_K  25:Q4_K/Q4_K/Q5_K  26:Q4_K/Q4_K/Q5_K  27:Q4_K/Q4_K/Q5_K  
+[MOE]   28:Q4_K/Q4_K/Q5_K  29:Q4_K/Q4_K/Q5_K  30:Q4_K/Q4_K/Q5_K  31:Q4_K/Q4_K/Q5_K  
+[MOE]   32:Q5_K/Q5_K/Q6_K  33:Q5_K/Q5_K/Q6_K  34:Q5_K/Q5_K/Q6_K  35:Q5_K/Q5_K/Q6_K  
+[MOE]   36:Q5_K/Q5_K/Q6_K  37:Q5_K/Q5_K/Q6_K  38:Q5_K/Q5_K/Q6_K  39:Q5_K/Q5_K/Q6_K  
+  decode   逐位置：T=1，68 个位置 x 40 层，每层 8 个专家（trace 给定）
+           字节口径 = 8 个专家 x gate/up/down 三个矩阵整份（算 512/2048 个输出行
+           必须读完整份权重，与 token 数无关）
+           位置         ms         GB       GB/s
+              0    178.728     0.6297        3.5
+              1    119.186     0.6297        5.3
+              2    119.224     0.6297        5.3
+              3    119.187     0.6297        5.3
+              4    119.216     0.6297        5.3
+              5    119.241     0.6297        5.3
+              6    119.227     0.6297        5.3
+              7    119.231     0.6297        5.3
+           ...（其余略）
+             67    119.262     0.6297        5.3
+           合计 68 个位置   8169.3 ms（平均 120.137 ms/位置，中位 119.268）  ->   8.32 tok/s 折算
+           物理权重字节 0.6297 GB/位置（8 个专家 x 3 个矩阵 x 40 层）  ->  5.3 GB/s（中位 119.268 ms）
+           注意：这是**同一条分组 GEMM（prefill 形状）在 T=1 的代价**——GU 内核的
+           寄存器 tile 是 4 个权重行 x 16 个激活行，1 行有效等于 16 倍空转；
+           引擎真正的 T=1 分派（ace_llm_moe_decode_i8）只吃 Q8_PACKED，要先 repack。

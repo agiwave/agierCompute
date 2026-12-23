@@ -940,3 +940,73 @@ mixed 比纯 Q4_K 慢 4.3%，主要来自占比最大的 Q5_K（49/120）多读�
 
 
 
+### 9.13 真实 GGUF 专家张量 + Strata 的路由跑 MoE 段（2026-12-24，仅新增测具，库未改）
+
+§9.1–§9.12 的权重与路由都是合成的，只能回答"某形状某格式的内核多快"。本节换成
+**真实模型的字节**和**参考实现自己跑出来的路由**，回答"同 prompt 下 MoE 段要多久"。
+
+- 测具：`tests/bench_moe_gguf.c`（新文件，只调用现有公开/内部入口，不改库内路径）。
+- 权重：`trunk40-UD-Q4_K_M.gguf` 的 120 个路由专家张量（40 层 × gate/up/down），
+  按 tensor 表逐张 `mmap` 只读、`ace_buffer_write` 原样上传（块布局不改、不 repack、
+  不转格式、不造中间副本；没有 `ace_buffer_wrap`，上传就是唯一可行路径）。
+  **张量表实测：Q4_K 48、Q5_K 48、Q6_K 8、IQ4_XS 16，共 120 个 / 20.149 GB。**
+  （§9.12 写的"48/49/8/16 共 121 个"是当时的估算；文件里没有第 121 个路由专家
+  张量，`*_shexp` 是共享专家，不参与路由。真实分布 48/48/8/16 与 §9.12 的 mixed
+  摊法差 1 个 Q5_K ↔ 1 个 IQ4_XS，折算到 `bpe` 差 0.13%。）
+- 路由：`bench/results/2026-12-24-mi50-moe-ab/routing_positions.txt`（Strata
+  `--dump-routing` 的 68 个 decode 位置 × 40 层 × top-8）。
+
+**读数**（MI50 32GB / gfx906 60 CU，HIP，同一构建；权重 20.149 GB 全驻留显存，
+`rocm-smi` 实测进程峰值 VRAM 20.56 GB；上传不计时）：
+
+| 工况 | 墙钟 | 物理权重字节 | GB/s | 折算 tok/s |
+| --- | --- | --- | --- | --- |
+| prefill M=1044（3 次中位，最小 818.3） | 818.4 ms | 20.149 GB | 24.6 | 1275.7 |
+| decode T=1（68 个位置的**中位**） | 119.27 ms/位置 | 0.6297 GB/位置 | 5.3 | 8.32 |
+
+prefill 的路由是均匀扫描（每层 256 个专家各 ⌊M·top8/256⌋ ≈ 32 行）：Strata 只导
+decode 的路由，prompt 段一条也没有（`--dump-routing` 的记录由专家池写出，prompt
+路径不经过它）。均匀扫描与真实偏斜路由的**字节数与聚合形状相同**（都是每层整份
+读一遍 + 每 token 8 个专家），差别只在每个专家分到几行。
+
+**与 Strata 同 prompt 对照**（1045 token、同上下文、贪心 64 新 token；
+Strata 数据见 `bench/results/2026-12-24-mi50-moe-ab/README.md`）：
+
+| | Strata（端到端整模型） | ace（只有 MoE 段） |
+| --- | --- | --- |
+| prefill | 1044 token / 837.9 ms → 1246.0 tok/s | 1044 token / 818.4 ms |
+| 专家权重 | 18.77 GiB ≈ 20.16 GB 在 VRAM | 20.149 GB 在 VRAM |
+| 有效带宽 | **24.1 GB/s** | **24.6 GB/s** |
+| decode | 64 token / 411.6 ms → 155.5 tok/s（2-token 验证窗，**带投机**） | 119.27 ms/位置（T=1） |
+
+两条结论必须一起说：
+
+1. **有效带宽两边同级**（24.6 vs 24.1 GB/s）。也就是说"每读一字节专家权重产出多少"
+   我们不落后；差距在别处（Strata 在同样的 838 ms 里把注意力、PLE、embedding、
+   LM head 全做完了，我们这一段只有 MoE）。
+2. **但这两列不能相减得出"谁快多少"**：一个只有 MoE，一个是整模型；decode 那边
+   我们没有任何带投机/批量能力的对应物，8.32 tok/s 也不是引擎的 decode 数值（见下）。
+   要出端到端结论，ace 侧还缺注意力/KV/采样（P3）。
+
+**为什么 decode 是 119 ms/位置**（这一条是本节最有用的发现）：
+
+- T=1 走的还是 prefill 那条分组 GEMM。GU 内核的寄存器 tile 是"4 个权重行 × 16 个
+  激活行"（`ACE_GU_BM 128`），1 行有效 = 16 行空转；权重字节不变（算 512/2048 个
+  输出行必须读完整份），但每 tile 只有 1/16 的行在产出。
+- **tile 容量 `cap` 里的空位不是免费的**：同一次 decode，`cap=782`（工作区按
+  M=1044 分配）是 338.5 ms/位置，`cap=261`（按 M=1 分配）是 119.3 ms/位置。
+  两式相减：每个死 tile 约 10.5 µs/层，活 tile 约 40 µs/层。分组内核没有对
+  `tile >= num_tiles` 提前退出（`cap` 是 grid.y）。这是库内问题，本轮不动，记入 P3。
+- 引擎真正的 T=1 分派是 `ace_llm_moe_decode_i8`，它只吃 Q8_PACKED（int8 打包 +
+  每 32 值浮点缩放），要用真实 K 块就得先 repack——本轮明令禁止，所以这张表里的
+  decode 只能标成"prefill 形状的内核在 T=1 的代价"，不是引擎的 decode 能力。
+
+**复现**：
+
+```sh
+build/bin/bench_moe_gguf HIP prefill 1044        # 需要 MOE_GGUF=…/trunk40-UD-Q4_K_M.gguf
+build/bin/bench_moe_gguf HIP decode              # 另需 MOE_ROUTING=…/routing_positions.txt
+```
+
+原始输出：`bench/results/2026-12-24-mi50-moe-ab/moe_gguf_{both,decode}_std*.txt`。
+
