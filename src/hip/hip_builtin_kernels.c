@@ -993,6 +993,11 @@ static int hip_attn_split_count(int M, int N, int H) {
  * len 是整个 block 真正可见的 KV 长度（window 形状下远小于 N）。 */
 static int hip_attn_gqa_split(int len, int Hkv, int gq) {
     if (len <= 0) return 1;
+    /* v1.29.0 试过让 wave 目标随 len 增长（长上下文 decode 只有 77 GB/s，怀疑
+     * 并行度不足）：结果更慢，N=32768 时 0.436->0.778 ms、N=131072 时
+     * 1.644->2.871 ms。每片太短后 prologue 与 scratch 的写读放大盖过了收益。
+     * 固定 480 wave 是实测最优，长上下文慢的原因在内核指令效率（与 prefill
+     * 同为峰值的 ~9%），不在并行度。 */
     int want = 480 / (Hkv * gq);
     if (want < 1) want = 1;
     int cap = len / 64;

@@ -384,6 +384,9 @@ int main(int argc, char** argv) {
         bench_attention(dev, dn, 128, 16384, 16, 2, 256, 3);
         bench_attention(dev, dn, 128, 32768, 16, 2, 256, 2);
         bench_attention(dev, dn, 512, 32768, 16, 2, 256, 2);
+        /* decode 在长上下文下：注意力随 N 线性增长，256k 窗口时是单 token 的主项 */
+        bench_attention(dev, dn, 1, 32768, 16, 2, 256, 10);
+        bench_attention(dev, dn, 1, 131072, 16, 2, 256, 3);
 
         ace_device_release(dev);
     }

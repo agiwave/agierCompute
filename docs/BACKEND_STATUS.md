@@ -649,6 +649,26 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 - ✅ **内核模块缓存键冲突**：`builtin_gemv_batch_q8` 与 `builtin_attention`
   （HIP/CUDA）、以及 OpenCL/Vulkan 的 `builtin_gemv` 与 `builtin_gdn_scan`
   共用同一个 id，模块按 id 缓存时会互相串用。改成未占用的号。
+- ✅ **长上下文注意力实测**（v1.29.0，MI50 gfx906，bench_strata HIP）。智能体
+  场景一上来就是 30k 输入、窗口常到 256k，所以单独把这一档量出来：
+  prefill（M=128/512）在 N=4096/16384/32768 上是 953/1072/1088 GFLOPS，
+  M=512 N=32768 是 1098 GFLOPS（250.3 ms 一层）——**效率不随 N 衰减**，但只有
+  fp16 峰值的 8%。decode（M=1）N=32768 是 0.437 ms/层（76.8 GB/s KV）、
+  N=131072 是 1.646 ms/层（81.6 GB/s），换到单 token 前向就是 12 层
+  5.2 ms / 19.7 ms：**256k 窗口下 decode 的注意力会超过别的所有项**。
+- ❌ **长上下文 decode 加大 split 数 —— 更慢**。原来固定 480 wave（每 CU 8
+  wave、25% 占用），长 N 只有 76~82 GB/s，怀疑并行度不足；按 N 提到 1200/2400
+  wave 后 N=32768 反而 0.436→0.778 ms、N=131072 1.644→2.871 ms（每片变短后
+  prologue 与 scratch 的写读放大盖过收益）。**长上下文慢的原因是内核指令效率，
+  不是并行度**——与 prefill 同为峰值的 ~9%。真正要做的是 wave 内复用：
+  一个 wave 持 8 个 head 的 q（32 个寄存器），KV 读一次、int8→float 转一次，
+  供 8 个 head 共用，省掉现在每个 head 各付一遍的转换与读。
+  LDS 里存 float 的做法已排除：LDS 读量会涨 4 倍，比省下的转换指令更贵。
+- ✅ **prefill 每 block 放 2 个 m**（v1.28.0）：M=128 N=4096 D=256
+  877→953 GFLOPS；D>=192 才启用（D=128 实测退步 10%）。踩到的坑：block 级
+  `lo_min/hi_max` 原来直接取本 wave 的可见区间，两个 m 往同一块 LDS 装不同
+  内容会让三个 dtype 全部数值错乱；改成取这几个 m 的并集、各 wave 再按自己的
+  区间掩码。
 - ✅ **与 Strata 的第三次 A/B 实测**（v1.27.0，同日同一次运行，MI50 gfx906
   60 CU，`Strata/engine/docs/ACE_INTEGRATION.md` 有完整表）。Q8_0 GEMV 单列：
   4096→2048（8.91 MB）ace 315.3 GB/s 对 Strata 166.7，**快 1.9 倍**（上一版文档
