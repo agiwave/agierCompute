@@ -170,6 +170,89 @@ ace_buffer_read(buf, data, sizeof(data));   // 读取（自动同步）
 ace_buffer_free(buf);
 ```
 
+#### 零拷贝导入已有内存（`ace_buffer_wrap`）
+
+调用方已经把内存拿在手里时（mmap 出来的权重文件、`hipHostMalloc` 的锁页内存、
+自己的分配器给的显存），用 `ace_buffer_wrap` 包成 `ace_buffer_t`，**不复制**。
+
+```c
+/* 底层内存归谁释放 */
+typedef enum {
+    ACE_BUF_OWN_NONE = 0,  /* 调用方持有；ace_buffer_free 只回收句柄与后端视图对象 */
+    ACE_BUF_OWN_FREE = 1,  /* 所有权转移给 ace；v1 只接受 CPU host 内存的分配起点 */
+} ace_buffer_own_t;
+
+#define ACE_BUF_F_READONLY 0x1u  /* 只读视图：不得作为写/拷贝目标（缺省可写） */
+#define ACE_BUF_F_DEVICE   0x2u  /* ptr 是内核可直接寻址的设备地址（否则是主机地址） */
+
+ace_error_t ace_buffer_wrap(ace_device_t dev, void* ptr, size_t size,
+                            ace_dtype_t dtype, ace_buffer_own_t own,
+                            unsigned int flags, ace_buffer_t* out);
+
+/* 包装前先问：caps 是 ACE_CAPF_WRAP_* 的位或，0 = 什么都不支持 */
+ace_error_t ace_buffer_wrap_caps(ace_device_t dev, unsigned int* caps);
+```
+
+**示例（权重留在主机内存，只读映射）：**
+```c
+unsigned int caps = 0;
+ace_buffer_wrap_caps(dev, &caps);                    /* ACE_OK 只表示查询成立 */
+if (caps & ACE_CAPF_WRAP_HOST) {
+    ace_buffer_wrap(dev, weights, bytes, ACE_DTYPE_Q4_K,
+                    ACE_BUF_OWN_NONE, ACE_BUF_F_READONLY, &w);   /* 不复制 */
+} else {
+    /* 回退：ace_buffer_alloc + ace_buffer_write，或自己跑 */
+}
+```
+
+三个参数容易理解错，先说清：
+
+| 参数 | 语义 | **不是** |
+|---|---|---|
+| `dtype` | 只声明**基址对齐粒度**：`align = ace_dtype_align(dtype)`，用它校验 `ptr` | 不是"这块内存的内容类型"；不存进句柄，也不校验 `size % 块字节` |
+| `own` | 谁释放 `ptr` | 不是引用计数，不代表"导入后可以立刻释放" |
+| `flags` | 视图属性（只读、地址空间） | 不是路径开关，不选内核、不改取数方式 |
+
+**能力位**（`ace_buffer_wrap_caps` 的返回）：`ACE_CAPF_WRAP_HOST`（主机地址，
+含页锁定内存）、`ACE_CAPF_WRAP_DEVICE`（设备地址）、`ACE_CAPF_WRAP_FREE`
+（接受 `ACE_BUF_OWN_FREE`）。caps 是**承诺**：`caps & X` 成立时对应形式的
+`ace_buffer_wrap` 不会以能力理由返回 `NOT_SUPPORTED`，不成立时一定会。caps 与
+dtype 无关（17 个 dtype 相同）。
+
+**各后端**：
+
+| 后端 | caps | 说明 |
+|---|---|---|
+| CPU | `HOST｜FREE` | `ptr` 就是裸地址，视图就是调用方的指针；设备地址 `NOT_SUPPORTED` |
+| HIP | `DEVICE` | 建一个视图对象指向调用方的设备地址；`hipHostMalloc` 的映射地址按 `F_DEVICE` 传；host-only 地址与 `OWN_FREE` 为 `NOT_SUPPORTED` |
+| CUDA | `DEVICE` | 同 HIP；`ptr` 必须属于 wrap 时的同一个 context |
+| OpenCL | `0` | `cl_mem` 不透明，没有"给一段地址"的做法（SVM 只在 `ace_buffer_alloc_managed`） |
+| Vulkan | `0` | `VK_EXT_external_memory_host` 未启用 |
+
+**错误码**（检查顺序：参数 → 能力 → 对齐 → 分配）：
+
+| 情形 | 返回 | 调用方动作 |
+|---|---|---|
+| `dev`/`ptr`/`out` 为空、`size == 0`、`own` 或 `flags` 取值非法、`dtype` 未定义 | `ACE_ERROR_INVALID` | 报 bug |
+| 后端没有 wrap（OpenCL/Vulkan） | `ACE_ERROR_NOT_SUPPORTED` | 回退 |
+| 地址空间与后端不匹配（`F_DEVICE` 与 `caps` 不符） | `ACE_ERROR_NOT_SUPPORTED` | 回退，或改用支持的地址形式 |
+| `OWN_FREE` 而后端不接受所有权（HIP/CUDA/OpenCL/Vulkan） | `ACE_ERROR_NOT_SUPPORTED` | 保留所有权，或改用 `ace_buffer_alloc` |
+| `ptr` 未达该 dtype 的基址对齐 | `ACE_ERROR_INVALID` | **不回退**：加载期对齐后重试 |
+| 句柄或后端视图对象分配失败 | `ACE_ERROR_MEM` | 报错 |
+| 成功 | `ACE_OK` | `*out` 可用 |
+
+任何非 `ACE_OK` 返回都保证：没有创建句柄、没有改动 `ptr` 指向的内存、没有改变
+所有权、不写 `*out`。调用方可以原样换成别的路径，不需要清理。
+
+**生命期（唯一的顺序承诺，不加引用计数）**：
+
+1. `ace_finish(dev)`（或同一 stream 的 `ace_stream_sync`）保证用过它的内核已结束；
+2. `ace_buffer_free` 先所有切片、再根句柄；
+3. 仅 `ACE_BUF_OWN_NONE`：此时才由调用方 `free`/`munmap`/`clRelease`。
+
+`OWN_NONE` 下**不能**在导入后立刻释放原内存；`OWN_FREE` 是"ace 在释放时替你
+free"，同样不是"立刻放手"。`ace_buffer_slice` 产生的切片继承 `READONLY`。
+
 ---
 
 ### 内核管理

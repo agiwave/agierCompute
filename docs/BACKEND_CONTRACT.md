@@ -78,7 +78,7 @@ Q4_K 是"新增能力"，没有 A 的参照（A 只吃 Q8_PACKED），所以只�
 | Strata 需要的东西 | ace 现有接口 | 位置 | 结论 |
 |---|---|---|---|
 | 设备与后端发现 | `ace_init` / `ace_enumerate_devices` / `ace_device_get_info` | `include/ace.h` | 够 |
-| 我自己的分配器里的显存零拷贝交给 ace | **无** | — | **缺（见 2.2 第 1 条）** |
+| 我自己的分配器里的显存零拷贝交给 ace | `ace_buffer_wrap` / `ace_buffer_wrap_caps` | `include/ace.h` | **已提供**（CPU 主机内存 + `OWN_FREE`；HIP/CUDA 设备地址；OpenCL/Vulkan `NOT_SUPPORTED`，见 CAPABILITY_OWNERSHIP_DESIGN.md §9） |
 | 在同一 stream 上交错提交 | `ace_stream_create` / `ace_set_active_stream` / `ace_*_async` | `include/ace.h:932-945` | 够 |
 | 按名字取内置内核并自己传参 | `ace_builtin_kernel(name)` + `ace_kernel_invoke` | `include/ace.h:920,965` | 够（但是 ABI 级逃生口，见 2.3） |
 | 分组/变长专家 GEMM（int8 激活） | `ace_builtin_moe_gemm` | `include/ace.h`（`_ace_get_builtin_moe_gemm`） | 够，但 fmt 只认 Q8_PACKED |
@@ -95,6 +95,10 @@ Q4_K 是"新增能力"，没有 A 的参照（A 只吃 Q8_PACKED），所以只�
    的 58 GB 权重在它自己的分配器里，ace 要么复制一份（不可接受），要么由 ace
    重新分配并让 Strata 把权重读进 ace 的 buffer（可行，但等于把权重所有权交给
    库，且要求一次性读盘路径改走 `ace_buffer_write`）。
+   **（2026-12-24 已解决）** 公开头新增 `ace_buffer_wrap` + `ace_buffer_wrap_caps`
+   （`include/ace.h`，语义见 `docs/API.md` 的"零拷贝导入已有内存"与
+   CAPABILITY_OWNERSHIP_DESIGN.md §1/§9）：CPU 收主机地址并可收所有权，HIP/CUDA
+   收设备地址，OpenCL/Vulkan 返回 `NOT_SUPPORTED` 且 caps = 0。
 2. **没有能力查询**。"这个后端、这个算子、这个 fmt 能不能跑"没有 API；现状只能
    发一次调用看返回码，而**返回码语义不一致**：非 HIP 后端对 `fmt=Q4_K` 返回
    `ACE_ERROR_INVALID`（`src/hip/hip_builtin_kernels.c`、`cuda_builtin_kernels.c`、

@@ -164,6 +164,15 @@ static int test_dtype_metadata(ace_device_t dev, void* user_data) {
         ACE_TEST_CHECK_MSG(iq4xs.bytes == 136 && iq4xs.elems == 256,
                            "iq4_xs pack: got %d/%d expect 136/256", iq4xs.bytes, iq4xs.elems);
     }
+
+    /* ace_dtype_is_valid：0..16 全真，未知值全假。ace_dtype_pack_info 的 default
+     * 会把未知 dtype 静默当成 FLOAT32（对齐 4），边界 API 靠这条挡住它。 */
+    for (int d = (int)ACE_DTYPE_FLOAT32; d <= (int)ACE_DTYPE_IQ4_XS; d++) {
+        ACE_TEST_CHECK_MSG(ace_dtype_is_valid((ace_dtype_t)d), "dtype %d should be valid", d);
+    }
+    ACE_TEST_CHECK_MSG(!ace_dtype_is_valid((ace_dtype_t)((int)ACE_DTYPE_IQ4_XS + 1)),
+                       "dtype after the last defined value must be invalid");
+    ACE_TEST_CHECK_MSG(!ace_dtype_is_valid((ace_dtype_t)-1), "dtype -1 must be invalid");
     return ACE_TEST_PASS;
 }
 

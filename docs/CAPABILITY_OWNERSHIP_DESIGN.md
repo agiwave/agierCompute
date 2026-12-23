@@ -1,7 +1,7 @@
-# 所有权与能力层：设计（未实现）
+# 所有权与能力层：设计（已实现 §1，其余仍是设计）
 
-状态：**设计稿，等确认后再改头文件与实现。** 本文只给接口签名、语义、错误码
-矩阵与对现有后端的影响，不含任何代码改动。
+状态：**§1 的零拷贝导入已实现（2026-12-24）**；§2 的算子能力表仍是设计稿。
+§1、§6~§8 是实现口径，§9 是实现记录（与设计稿的偏差、验证与未验证项）。
 
 范围：三项本来是一层——ace 要说清"这块内存是谁的、这块格式我能不能吃、这个块
 要求什么对齐"。三项一起设计，避免各写一套。
@@ -601,3 +601,67 @@ python3 tests/check_api_snapshot.py     # 期望：只报 1 组 -/+（header ace
 没有硬件的后端（OpenCL/Vulkan，以及没有 CUDA 卡的机器）只能验证"返回
 `NOT_SUPPORTED`、caps = 0"，这一点要在提交说明里写明"未在硬件上验证"，不许
 写成"已验证"。
+
+## 9. 实现记录（2026-12-24）
+
+本节只记实际做出来的东西：落地到哪些文件、与设计的偏差、跑了什么没跑什么。
+
+### 9.1 落地范围（三个提交，每个都能单独编译）
+
+| 提交 | 内容 | 文件 |
+|---|---|---|
+| 1/3 接口与内存层 | `ace_dtype_is_valid`、`ace_buffer_own_t`、`ACE_BUF_F_*`、`ACE_CAPF_WRAP_*`、`ace_buffer_wrap`/`_caps`、句柄三个字段、四个写入口的只读判定、切片传播 `READONLY`、后端表三个成员 | `include/ace.h`、`src/ace_backend_api.h`、`src/core/engine_internal.h`、`src/core/engine_memory.c`、`src/core/engine_runtime.c` |
+| 2/3 各后端 | CPU/HIP/CUDA 的 wrap + wrap_free + `wrap_caps`；OpenCL/Vulkan 只加注释 | `src/cpu/cpu_backend.c`、`src/hip/{hip_memory.c,hip_backend.h,hip_runtime_ext.c}`、`src/cuda/{cuda_memory.c,cuda_backend.h,cuda_runtime_ext.c}`、`src/opencl/opencl_runtime_ext.c`、`src/vulkan/vulkan_runtime_ext.c` |
+| 3/3 测试与文档 | `test_memory` 6 个用例、`test_api` 的 `ace_dtype_is_valid` 断言、快照 1 行、文档 | `tests/test_memory.c`、`tests/test_api.c`、`tests/api_snapshot.txt`、`docs/API.md`、`docs/BACKEND_CONTRACT.md`、本文 |
+
+### 9.2 与设计稿的偏差
+
+| # | 设计稿写法 | 实际做法 | 为什么 |
+|---|---|---|---|
+| 1 | §1.7 的 caps 数据源写作 `mem_ext ? mem_ext->wrap_caps : 0` | 同 | 无偏差；OpenCL/Vulkan 的 `mem_ext` 表存在但 `wrap_caps` 为 0，结果一致 |
+| 2 | §1.6 第 7 行只说视图对象分配失败返回 `MEM` | 核心层句柄 `calloc` 失败时先调 `wrap_free(dev, view, 0)` 回收刚建好的后端视图，且明确 `free_external = 0` | 失败不变式要求"不改变所有权"：`OWN_FREE` 在 `MEM` 时底层内存仍归调用方 |
+| 3 | §8 第 6 步只说切片传播 `READONLY` | 切片只传播 `ACE_BUF_F_READONLY`，不传播 `ACE_BUF_F_DEVICE` | 句柄上的 flags 只用于核心层的写入口判定与后端路径选择；`F_DEVICE` 描述的是根地址的来源，切片再传播没有判定用途，留着反而多一条需要同步的语义 |
+| 4 | §8 第 11 步"6 个用例" | `test_memory.c` 6 个用例，一条对应用例（①读回环 ②GEMV 对拍 ③只读拒绝写 ④对齐拒绝 ⑤caps 承诺 ⑥切片与释放顺序） | 无偏差；②的对拍用 `ace_builtin_gemv`（FLOAT32 激活、Q8_PACKED 权重），按**逐字节**比较——同一算子、同一份权重字节，逐字节相同即逐位相同 |
+| 5 | §1.10 "`hipHostMalloc` 按 `F_DEVICE` 传" | 测试里的设备地址取自 ace 自己的分配（`ace_buffer_native_ptr` 的裸地址）再包成 `F_DEVICE` 视图 | 测试进程里没有第二个显存分配器；wrap 不复制、地址来源对语义没有影响。`hipHostMalloc` 的真实路径按 §1.10 属于调用方，未在测试里造（见 9.3） |
+
+### 9.3 验证记录
+
+跑了什么（本机：CPU、CUDA 13.1 @ NVIDIA RTX A3000 Laptop、HIP 9.0 @ gfx906、
+Vulkan 3 个设备；本机没有 OpenCL 插件，OpenCL 后端未编译）：
+
+```sh
+cmake --build build -j                       # 通过
+ctest --test-dir build -R "Memory_Test|API_Test|API_Snapshot_Check" --output-on-failure
+#   API_Test / Memory_Test / API_Snapshot_Check 全过
+#   Memory_Test：72 passed（6 条既有 + 6 条 wrap，每条在 CPU/CUDA/HIP/Vulkan 各跑一遍）
+python3 tests/check_api_snapshot.py          # 快照一致（150 行）
+```
+
+- 零拷贝导入的每条用例在 CPU（主机地址）、CUDA/HIP（设备地址）上真跑过；Vulkan
+  的 caps = 0，用例只验证"提前返回、返回 `NOT_SUPPORTED`"。
+- GEMV 对拍：CPU/CUDA/HIP 三端的输出与复制路径**逐字节**相同。
+- 失败路径：`Q6_K` 用 `ptr+1`、`Q4_K` 用 `ptr+8` 得 `INVALID` 且不写 `*out`；
+  设备地址交给 CPU 得 `NOT_SUPPORTED`；`OWN_FREE` 只在 CPU 为 `OK`；只读视图下
+  `write`/`write_async`/`copy(dst)`/`copy_async(dst)` 全 `INVALID`，读不受限。
+- 快照差异：`header ace.h 7754c106…d65190` → `header ace.h aaa5f2f7…a919428f`，
+  其余三段（`enum`/`pack`/`registry`）零变化，总行数 150 不变，与 §6.2 的预测一致。
+- `python tools/check`（Strata 仓库）里没有读本仓库源码的步骤：它构建的是 Strata
+  engine，与本仓库只通过 `STRATA_ACE_ROOT` 链接 ABI（opt-in 的 `ace_gdn_ab`，默认
+  关），所以这一步与本变更无关；本仓库对应的检查就是上面的 build + ctest + 快照。
+
+没跑什么、不许写成的结论：
+
+- **OpenCL 后端没有编译、也没有设备**：只能从代码上确认 `wrap = NULL`、
+  `wrap_caps = 0`，没有在硬件上跑过。
+- **PLE 那条路径的吞吐没有测**。`hipHostMalloc` 锁页内存 + `F_DEVICE` + 10.7 GiB
+  表按需读的端到端性能，按 `KERNEL_BENCH.md` 的口径**一次都没测**，本文与提交
+  说明都不给估计值、不给结论。要写成"够用"必须先按该文档测过。
+- Vulkan 的 3 个设备只验证了"caps = 0、`NOT_SUPPORTED`"；`VK_EXT_external_memory_host`
+  仍是未启用的（本设计不碰它）。
+
+### 9.4 后续（本设计不覆盖）
+
+- §2 的算子能力表（`ace_capability_query`）仍是设计稿；将来 `op = "buffer_wrap"`
+  落地时，`ace_buffer_wrap_caps` 变成它的薄封装，读同一个 `mem_ext->wrap_caps`。
+- 跨进程 IPC 的 `release_mapped_ptr` 缺口（§1.9）照旧。
+- 隐式页锁定（`hipHostRegister`）不在本设计内。
