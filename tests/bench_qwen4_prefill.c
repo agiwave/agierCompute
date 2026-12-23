@@ -1083,6 +1083,9 @@ int main(int argc, char** argv) {
         }
         printf("  说明：M 行一次前向，投影/共享专家走 GEMM、路由专家走分组 GEMM；\n");
         printf("        权重为合成数据（只对时间/字节/FLOPs 负责），LM head 只算最后一个位置。\n");
+        printf("        **合成权重：这里的性能数字不可引用**，只用于格式/容量/相对差；\n");
+        printf("        MoE 性能数字的唯一权威来源是 tests/bench_moe_gguf（真实 GGUF 字节 + "
+               "原样块布局）。\n");
         printf("        Strata-gfx906 同日 prefill 基线（UD-Q4_K_M）："
                "1132 / 1458 / 1513 tok/s @1K/4K/16K。\n");
         printf("        %s\n", streamed ? "内核在一条流上异步入队，只在整次前向边界同步一次。"
