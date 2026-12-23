@@ -1665,3 +1665,50 @@ ACE_BACKEND_DIR=$PWD/build/lib MOE_GGUF=/home/bing/文档/Strata/Models/qwen4-35
 MOE_ITERS=1 rocprofv3 --pmc TCC_EA_RDREQ SQ_LDS_BANK_CONFLICT --kernel-trace -f csv -o /tmp/p/x -- \
   tests/run_l0.sh build/bin/bench_moe_gguf HIP prefill 1044
 ```
+
+### 9.25 LDS 读再合并：gfx906 上没有更宽的读指令，现有代码已在宽度上限（2026-12-24，MI50）
+
+**问题**：想用 `ds_read2_b128`（或等价）把内层相邻的两次 `uint4` LDS 读合成一条，
+让每 stage 的 LDS 读指令数下降，数据与结果不变。
+
+**限制一：gfx906 没有 `ds_read2_b128`。** 汇编器（`llvm-mc -arch=amdgcn -mcpu=gfx906`）
+直接拒收，这条指令在 gfx9 上不存在：
+
+```sh
+printf 'ds_read2_b128 v[0:7], v8 offset1:4\n' > t.s
+llvm-mc -arch=amdgcn -mcpu=gfx906 -show-encoding t.s
+# t.s:1:1: error: invalid instruction, did you mean: ds_read_b128?
+```
+
+gfx9 的 `DS_READ2` 只有 B32 / B64（外加 ST64 变体，偏移以 256 B 为单位）。按每 lane
+每指令的取数量算：`ds_read_b128` = 16 B，`ds_read2_b64` = 2×8 B = **也是 16 B**，所以
+"两条 128 位读变一条"在算术上不成立——B64 的 read2 拼出来的宽度只有一条 B128。
+
+**限制二：现有内层已经全部是 B128，唯一的可合并对编译器已经合了。**
+`llvm-objdump --mcpu=gfx906` 数 `hip_builtin_moe.hsaco` 里内层体的静态指令
+（gu 与 down 的两个主内核一模一样）：
+
+| 指令 | 静态条数/份内层体（每 stage 执行 2 份：blk 0/1） | 对应源码 |
+| --- | --- | --- |
+| `ds_read_b128` | 44 | 权重码 4 行 × 2 = 8；权重记录 4；激活码 16 j × 2 = 32 |
+| `ds_read2st64_b32` | 16 | `Da[ej]` 与 `Sa[ej]` 的一对 dword（两个数组相距 1024 B，编译器用 ST64 偏移合成了一条） |
+| `ds_read_b32` / `b64` | 0 | 没有留下任何窄读 |
+| `ds_write_b128` / `ds_write2st64_b32` | 10 / 2 | 写侧；激活的两个 dword 也被合成了 read2 的写版本 |
+
+也就是：**每个 lane 每 stage 需要的字节数（权重 4 行 × 32 B、激活 16 行 × 32 B）已经
+按 16 B 一条的硬件上限发出，没有"重排一下就能少一条"的空间**。`ds_read2_b64`
+唯一能做到的"跨行合并"（行距 20 dword = 80 B，`offset1:20` 汇编器接受）拼出来的
+仍是 8 B + 8 B：4 行 × 32 B 要用 4 条，和现在 4 条 `b128` 一样多。
+
+**现状计数器**（profiler 下每 launch 均值，n=80；prefill M=1044、真实 GGUF）：
+
+| 内核 | `SQ_INSTS_LDS` | `SQ_WAIT_INST_LDS` | `SQ_LDS_BANK_CONFLICT` | 每 launch | VGPR / scratch |
+| --- | --- | --- | --- | --- | --- |
+| `builtin_moe_gu_sw_aff_f16` | 14.071 M | 7.742 M | 7.684 M | 4.559 ms | 184 / 0 |
+| `builtin_moe_gemm_t128_f16` | 6.967 M | 4.850 M | 3.842 M | 2.592 ms | 184 / 0 |
+
+**结论：这一条链到此为止，没有改代码**（因此没有 md5/指纹/墙钟可比，也没有要回退的
+东西）。要再降 LDS 读指令只能"少读字节"：要么读更少的数据（tile 更高、每行复用更多），
+要么把权重的 global→寄存器→LDS→寄存器 这一趟绕路去掉——权重在 LDS 里是一次
+换手（装的是 `wr = tid>>1` 的行、算的是 `lane + 32*i` 的行），去掉它就得让每个 lane
+自己解码 4 行 × 32 B = 4 倍解码量，那是设计改动，不是"合并读"。按约定不在宽度上继续凑。
