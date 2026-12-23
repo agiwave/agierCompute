@@ -1,0 +1,4 @@
+strata: gfx906 (MI50/MI60/Radeon VII): 20 exact speed switches on by default (STRATA_GFX906_DEFAULTS=0 turns them off; a switch you set is kept): CKPT_POOL CKPT_POOL_READY SLOT_CKPT_MOVE GFX906_ATTN_QUERY_SWIZZLE GFX906_ATTN_REDUCE12 PREFILL_RING GDN_HEAD GDN_PP GDN_NOY GDN_CONVL2 RDNA2_SGEMM HIP_PROMPT_F16 SIDE_MIXER Q8_PACKED GR_SPLIT GR_FUSE GR_W9 Q8P_SMEM Q8P_R GDN_COMMIT_HI
+strata generate: PCIe probe: 26.9 GB/s host->device (best of 26.8 26.9 26.9 26.9) -> pcie_frac 0.55 (default 0.55)
+strata generate: CPU expert kernels: AVX-2
+strata generate: /home/bing/文档/Strata/Models/qwen4-35b-a3b/pack-trunk40 is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) and --prefill CHUNK

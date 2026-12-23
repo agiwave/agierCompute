@@ -72,28 +72,97 @@ M=/home/bing/文档/Strata/Models/qwen4-35b-a3b
 
 ## 已知限制（会直接影响对比口径，必须跟着数字一起引用）
 
-1. **拿不到"关闭投机"的 Strata decode**：这个 IQ pack 在 generate 模式下强制
-   `--spec T (T >= 2)`，`--spec 1` 被拒（引擎原话：`pack-trunk40 is a native (IQ)
-   pack: it needs --native SHARD1, --spec T (T >= 2) and --prefill CHUNK`）。所以
-   上面 155.5 tok/s 是 2-token 验证窗的每 token 墙钟，不是纯逐 token decode。
+1. **拿不到"关闭投机"的 Strata decode**：这个 IQ pack 强制 `--spec T (T >= 2)`。
+   不是命令行解析层的限制，是代码里的硬条件：`engine/src/program/generate.cpp:6994`
+   的 `if (o.native_preset.empty() || o.spec < 2 || ...)` 直接 `return 2`。
+   `--spec 0` 与 `--spec 1` 都试过，都在
+   `strata generate: .../pack-trunk40 is a native (IQ) pack: it needs --native
+   SHARD1, --spec T (T >= 2) and --prefill CHUNK` 处退 2，原文见
+   `spec0_refused_err.txt` / `spec1_refused_err.txt`。`--no-spec` 之类没有这个开关。
+   所以上面 155.5 tok/s 是验证窗的每 token 墙钟，不是纯逐 token decode；要"无投机"
+   只能换非 native 的 pack（本项目这一轮不做）。
 2. **1024 组那份基线（74.9 / 76.2 / 79.8 tok/s）也带投机**：同日引擎日志里同三条
    计速行都写着 `drafts accepted 2 of 6` / `2 of 4` / `2 of 6`。`71.6 tok/s` 那条是
    另一次短跑（65-token prompt、192 generated、`drafts accepted 4 of 16`）。因此
    任何"我们 vs Strata 的 decode"都必须写明两边各自的投机状态，否则不成立。
-3. **routing trace 还没取到**：`--dump-routing` 只在 serve 路径上写记录
-   （`drive_pool_multi_impl`，generate 模式的文件是 0 条）。serve 模式要一段 prompt
-   文本、由服务端自己分词，因此要么用 HTTP + 本文的 `prompt_text.txt`，要么用引擎的
-   stdin 协议。这一步是 P2 的前置，见下。
+3. **routing trace 只覆盖 decode 位置**：`--dump-routing` 的记录是专家池
+   （`drive_pool` / `drive_pool_multi_impl`，`engine/src/program/generate.cpp:1945`
+   与 `:2009`）写出来的，prompt 路径把非驻留专家交给 `prefill.cpp` 的 CPU share，
+   不经过这两个函数，所以 **prefill 的 token 一条记录也没有**。取法见下节。
 4. prefill 837.9 ms 含 PLE 查表与专家经主机 arena 上卡（PLE 10.7 GiB 在 RAM、专家
    arena 18.77 GiB 在 RAM），**不含**权重加载与分词；ace 侧的对应数目前还不含 PLE。
 
-## P2 还需要什么（下一步）
+## routing trace：`routing.bin`（decode 每层每 token 的 top-8）
 
-- 用 serve 路径 + `--dump-routing` 在**同一段** `prompt_text.txt` 上取 routing
-  （每层每 token 的 8 个专家 id），落成 `routing.bin` + 解析后的文本。
-- ace 侧新增一个测具：读 `prompt_text_ids.txt` 与 routing，按 GGUF 原样把 48/49/8/16
-  混合格式的专家张量读进来（只读，不 repack；无 `ace_buffer_wrap`，只能
-  `ace_buffer_write` 上传），按同一份路由跑 prefill 与 T=1 decode，回报墙钟、物理
-  权重字节、GB/s 与折算 tok/s。
-- 数值口径：记录首个发散的 token 位置 + 发散前逐项一致，不要求全序列相同
-  （Strata 自己 CUDA/HIP 之间首 token 就不同）。
+### 为什么必须改一个参数才拿得到
+
+满驻留（`--expert-cache auto`，10240 slots = 全部 40×256 个专家都在 VRAM）时，
+命中端点直接在 GPU 上算完一层，**根本不叫专家池**，于是 `--dump-routing` 写出 0 条
+（第一次就是这么失败的：`routing dumped ... (0 records)`）。把缓存降到装不下全部
+专家（本例 `--expert-cache 256`，引擎自己定到 300 slots）之后，每个 token 的每一层
+都要向池子要专家，记录才出现。缓存大小只影响"专家在哪儿算"，不影响路由本身。
+
+### 命令（与上面那次读数只差 `--expert-cache` 和 `--dump-routing`）
+
+```sh
+cd /home/bing/Strata-gfx906
+M=/home/bing/文档/Strata/Models/qwen4-35b-a3b
+./build-906-merged/strata --gpu 0 \
+  --pack $M/pack-trunk40 --native $M/trunk40-UD-Q4_K_M.gguf \
+  --native-dense-gguf $M/trunk40-UD-Q4_K_M.gguf \
+  --ple-gguf $M/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
+  --expert-profile $M/expert-profile-40x256.bin \
+  --expert-cache 256 --vram-reserve-mib 512 --max-context 262144 --kv int8 \
+  --spec 2 --prefill 8192 --dump-routing routing.bin \
+  --tokens-file .../prompt_text_ids.txt --greedy --max-new 64
+```
+
+日志：`route_stdout.txt`、`route_stderr.txt`。这一次的读数：prefill 1044 token /
+3995.3 ms（261.3 tok/s）、decode 64 token / 1025.6 ms（62.4 tok/s）——比满驻留那次
+慢得多，因为专家要过 PCIe，**这两个数不是性能参照，只有 trace 是产出**。
+
+### 记录格式与解析
+
+每条 = `int32 layer, int32 k, k×int32 ids, k×float32 weights`（`k=8`）。decode 的
+记录权重全 0（池子把权重融进 kernel 了），**0 表示单位权重，不是"没有专家"**。
+
+```sh
+python3 parse_routing.py routing.bin     # -> routing_positions.txt, routing_summary.json
+```
+
+- `routing.bin`：195840 B = 2720 条 = 68 个位置 × 40 层。
+- `routing_positions.txt`：每行 `位置 层 e0..e7`，给 C 测具（`fscanf` 直接用）。
+- `routing_summary.json`：20 个验证窗、窗内位置数 `[1,1,1,3,2,4×15]`。
+- 68 个位置 = 64 个已提交 token + 4 个被拒绝的草稿位置（`drafts accepted 44 of 48`）。
+  位置号不等于 token 号；P2 把每个位置当作"一次 T=1 的 MoE 前向"来做。
+- 68×40×8 个路由里出现了 256 个专家中的全部 256 个。
+
+### 这一份 trace 的成色
+
+同一次运行的 64 个输出 token 与满驻留那次（`gen_ref_ids.json`）**逐项相同**，所以
+trace 里的 hidden state 序列就是参考生成的那个序列，不是另一条分支。但严格说，
+专家由 CPU 算还是 GPU 算会使 hidden state 有极小差异；本文只声称"输出 token 相同"，
+不声称"逐位相同"。
+
+## 真实 GGUF 的专家张量表（P2 的输入）
+
+`trunk40-UD-Q4_K_M.gguf` 的 tensor 表（只读解析表头，未改文件）：
+
+- 40 层 × 3 个路由专家张量 = **120 个**：`blk.N.ffn_gate_exps.weight`、
+  `ffn_up_exps.weight`（形状 `[2048, 512, 256]`）、`ffn_down_exps.weight`
+  （`[512, 2048, 256]`），dims 按 GGML 顺序即"行内 2048 个值 × 512 行 × 256 个专家"。
+- 类型分布：**Q4_K 48、Q5_K 48、Q6_K 8、IQ4_XS 16**（共 120）。
+  注意这与 C6 时按"48/49/8/16（121 个）"归一出的 48/49/8/15 **不同**；真实表是
+  48/48/8/16。C6 的差异在 `bpe` 上折算约 0.13%，P2 直接用真实逐张量表，不再估算。
+- 另有每层 12 个 ffn 相关张量共 480 个，其中 `*_shexp`（共享专家）与
+  `ffn_gate_inp`（路由门）不是路由专家，P2 不读它们。
+
+## 下一步（P2）
+
+ace 侧新增一个测具：读 `prompt_text_ids.txt` 与 `routing_positions.txt`，把 GGUF 里
+的 120 个真实专家张量按 tensor 表逐张 mmap 读入（原样块布局，不 repack、不转格式），
+用 `ace_buffer_write` 直传显存（没有 `ace_buffer_wrap`，这是唯一可行的"直接读"路径），
+按同一份路由跑 prefill 与 T=1 decode，回报墙钟、物理权重字节、GB/s 与折算 tok/s。
+
+数值口径：记录首个发散的 token 位置 + 发散前逐项一致，不要求全序列相同（Strata 自己
+CUDA/HIP 之间首 token 就不同）。
