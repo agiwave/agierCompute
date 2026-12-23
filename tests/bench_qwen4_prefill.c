@@ -527,6 +527,24 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
        "moe route");
     ST(q, S_MOEGU, ace_builtin_moe_tile_alloc(dev, NEXP, q->TM, q->m_off, q->m_te, q->m_tr,
                                               q->m_nt), "tile alloc");
+    /* 路由分布实测（只在逐阶段模式下、且只看首层与中间层）：活跃专家数与各 tile
+     * 行数下的 tile 数决定了专家权重被读几遍，是 MoE 段有效带宽的唯一依据。 */
+    if (q->prof && (layer == 0 || layer == NLAYER / 2)) {
+        int offs[NEXP + 1];
+        if (ace_buffer_read(q->m_off, offs, sizeof(offs)) == ACE_OK) {
+            int act = 0, mx = 0, t16 = 0, t64 = 0, t128 = 0;
+            for (int e = 0; e < NEXP; e++) {
+                int n = offs[e + 1] - offs[e];
+                if (n > 0) act++;
+                if (n > mx) mx = n;
+                t16 += (n + 15) / 16;
+                t64 += (n + 63) / 64;
+                t128 += (n + 127) / 128;
+            }
+            printf("      层 %2d 路由：活跃专家 %d/%d，每专家最多 %d 行；tile 数 "
+                   "TM16=%d TM64=%d TM128=%d\n", layer, act, NEXP, mx, t16, t64, t128);
+        }
+    }
     ST(q, S_MOEGU, ace_builtin_moe_gather(dev, dt, M, KTOP, NW, q->xn, q->m_slot, q->r_wt,
                                           q->m_sx, q->m_sw), "moe gather");
     if (q->int8_act) {
@@ -659,8 +677,8 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        printf("\n[PREFILL] %s %s：48 层（%d GDN + %d QSA）× MoE(%d 专家 top%d, n_ff=%d)，"
-               "M=%d\n", dn, props.name, NLAYER - NQSA_LAYER, NQSA_LAYER, NEXP, KTOP,
+        printf("\n[PREFILL] %s %s：%d 层（%d GDN + %d QSA）× MoE(%d 专家 top%d, n_ff=%d)，"
+               "M=%d\n", dn, props.name, NLAYER, NLAYER - NQSA_LAYER, NQSA_LAYER, NEXP, KTOP,
                IFF, M);
         pf_t q;
         if (pf_init(&q, dev, ACE_DTYPE_FLOAT16, M) != 0) {

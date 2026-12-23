@@ -1337,3 +1337,260 @@ v1.42 的低占用变体（`ace_moe_gemm_gu2_body`，`builtin_moe_gu_sw2_*`）�
 与 Strata-gfx906 的参照值（1132 / 1458 / 1513 tok/s @1K/4K/16K，Strata 自己的
 口径与权重布局）对比：1K +8%、4K +16%、16K −0.7%。16K 仍略低，下一步正是
 kernel 级的口径对齐（见 §8 的待办）。
+
+## 9. §5h 复现 Strata 的运行条件：参照表与 kernel 级对齐（2026-12-23）
+
+§7 之后 ace 的 prefill 已到 1230 / 1694 / 1503 tok/s（1K/4K/16K，`bench_qwen4_prefill`
+同一构建、同日）。但"端到端比 Strata 快"不等于"内核复现了 Strata 的性能"：本节
+把口径压到 **kernel 级**，先抓 Strata 侧每条主链内核的真实运行条件（内核名、wg、
+动态/静态 LDS、VGPR、scratch、grid、每 CU 驻留块数、单核时间），再在 ace 侧按同一
+条件复现，最后逐项归因。
+
+### 5h.1 抓取方法（同机、同权重、同 prompt）
+
+两侧都用 `rocprofv3 --kernel-trace -f csv`，trace 里带 `LDS_Block_Size`、
+`VGPR_Count`、`Scratch_Size`、`Workgroup_Size_{X,Y,Z}`、`Grid_Size_{X,Y,Z}`：
+
+```sh
+# Strata（参数见 §5e.1；同一份 trunk40-UD-Q4_K_M、KV int8、max-new 1）
+rocprofv3 --kernel-trace -f csv -o /tmp/pf_<M>  -- /tmp/strata_pf.sh /tmp/tok_<M>.txt
+# ace（首次 warmup + 1 次计时，trace 里是 2 次前向，下表已按 2 除）
+rocprofv3 --kernel-trace -f csv -o /tmp/ace_pf_<M>_<变体> -- \
+  env ACE_BACKEND_DIR=build/lib QWEN4_PREFILL_GU=1 ACE_MOE_GU_V=<1|2> \
+  ./build/bin/bench_qwen4_prefill HIP <M> 1
+```
+
+- **只比内核时间，不比 profiler 下的墙钟**：Strata 4K 在 profiler 下墙钟 3907 ms，
+  无 profiler 时 2810 ms（比值 1455 tok/s），差值全是发射间隙。
+- Strata 的 trace 含 1 个 decode token（1K 时约占内核总时间的 6%，4K/16K 可忽略）。
+- 静态 LDS 由 trace 给（两侧都是 0：都在 launch 的第三个参数里动态申请）；
+  动态 LDS 按各自源码的常量算（Strata `I8BSmem<T>::bytes` / `I8Smem<T,TM>::bytes`，
+  ace `ACE_GU_LDS_BYTES` = 45056 / `ACE_GU2_LDS_BYTES` = 16896）。
+- 每 CU 驻留块数按 MI50 的 64 KB LDS、256 KB VGPR/CU 算（gfx906：每 CU 4 个 SIMD、
+  VGPR 分配粒度 4、每 wave 64 lane）。
+
+### 5h.2 Strata 侧参照表：运行条件 + 单核时间
+
+专家段是唯一的主链热点，它按"每专家平均 entry 数"自动选 4 种 tile
+（`native_expert_i8` 里 `tm = (avg >= 96 && b_ok) ? 8 : clamp(2, 4, (avg+8)/16)`）；
+下表是同一批 trace 里出现过的全部实例（`i8b` = 128 行 × 128 entry，`i8` = tile 2/3/4）：
+
+| 内核实例 | 用途 | BM（权行） × entry | wg | 动态 LDS | VGPR | scratch | grid | 每 CU 块 | 每前向 ms 1K / 4K / 16K |
+|---|---|---|---|---|---|---|---|---|---|
+| `i8b_kernel<12,true>` | GU（Q4_K） | 128 × 128 | 256 | 53792 B | 172/180/188 | 0 | (tiles, 8) | 1 | 60.8 / 430.7 / 1647.1 |
+| `i8b_kernel<13,false>` | DOWN（Q5_K） | 128 × 128 | 256 | 53792 B | 188 | 0 | (tiles, 16) | 1 | 34.4 / 310.5 / 1359.5 |
+| `i8_kernel<12,true,4>` | GU | 64 × 64 | 256 | 51216 B | 108/120/128 | 0 | (tiles, 16) | 1 | 43.7 / 30.6 / 29.2 |
+| `i8_kernel<12,true,3>` | GU | 48 × 48 | 256 | 45584 B | 108/116/124 | 0 | (tiles, 16) | 1 | 26.6 / 8.5 / 6.8 |
+| `i8_kernel<12,true,2>` | GU | 32 × 32 | 256 | 39952 B | 84/96 | 0 | (tiles, 16) | 1 | 39.4 / 7.5 / 1.7 |
+| `i8_kernel<13,false,4>` | DOWN | 64 × 64 | 256 | 51216 B | 124/128 | 0 | (tiles, 32) | 1 | 26.0 / 18.1 / 17.5 |
+| `i8_kernel<13,false,3>` | DOWN | 48 × 48 | 256 | 45584 B | 120/124 | 0 | (tiles, 32) | 1 | 15.4 / 4.9 / 4.4 |
+| `i8_kernel<13,false,2>` | DOWN | 32 × 32 | 256 | 39952 B | 96 | 0 | (tiles, 32) | 1 | 21.9 / 4.3 / 0.9 |
+
+三条与性能直接相关的事实（源码 + trace 双向核对）：
+
+1. **四种 tile 全部是每 CU 1 个 block**。最小的 tile 2 也要 39952 B（2 块 = 78 KB >
+   64 KB）。Strata 的取舍是"一个大块、每块把权重读一遍"，用 tile 面积换权重流量，
+   不追求占用。
+2. **权重是 GGUF 原始块，不在显存里展开**：Q4_K 144 B/256 值（0.5625 B/值）、
+   Q5_K 176 B/256 值，缩放与最小值（6 位 sc/mn、fp16 d、fp16 dmin）都在块内；
+   内核把 4 位码解成 int8 放进 LDS，同时把每 32 值的 int8 缩放和 float `min` 放进
+   缩放记录（`s_r`）。DRAM 上每个值 0.5625 B，不是 1 B。
+3. **双缓冲 + 1 次屏障/stage**：`i8b_kernel` 每 stage 先把下一 stage 的权重码读进
+   寄存器（`load_w`）和激活（`load_a`），再跑当前 stage 的点积，stage 末只
+   `__syncthreads()` 一次；空 entry 按 16 entry 一组整组跳过。
+
+### 5h.3 ace 侧同条件：A / B 两条路径的实测形态
+
+ace 现在有两条内部路径（都不对外暴露，`engine_moe.c` 内部判定）：A = 四段公开链路
+（gate GEMM + up GEMM + swiglu + 量化）；B = 融合内核，两个变体：v1（128 行 × 128
+entry，LDS 45056 B，几何照搬 `i8b_kernel`）与 v2（默认，128 行 × 64 entry，LDS
+16896 B）。实测形态：
+
+| 内核 | wg | 动态 LDS | VGPR | scratch | grid | 每 CU 块 | 每前向 ms 1K / 4K / 16K |
+|---|---|---|---|---|---|---|---|
+| `builtin_moe_gu_sw2_f16`（v2，默认） | 256 | 16896 B | 144 | 0 | (cap, 8) | **3** | 299.7 / 586.7 / 1978.3 |
+| `builtin_moe_gu_sw_f16`（v1） | 256 | 45056 B | 152 | **336 B** | (cap, 8) | 1 | 496.5 / 990.1 / 3236.2 |
+| `builtin_moe_gemm_f16`（down，A/B 共用） | 128 | 18944 B | 96 | 528 B | (N/128, cap) | 1 | 139.8 / 468.1 / 1773.1 |
+| A：四段链路（gu+up+down 合计） | — | — | — | — | — | — | 472.7 / 1569.0 / 5879.7 |
+
+v2 的 3 块/CU 与 v1 的 1 块/CU 是本轮唯一改动（§7），占用差在这一组数据里是干净的
+单变量：同 128 行 tile、同 wg、同融合边界，1K 的 gu 从 496.5 降到 299.7（1.66×）。
+
+### 5h.4 kernel 级对齐：等式两边差在哪一项
+
+把 v1（几何与 Strata 的 `i8b` 完全一致：128 行 × 128 entry、wg 256、单块/CU、
+gate/up 融合 + SwiGLU + H 量化在 epilogue）与 Strata `i8b` 逐层比：
+
+| 项 | ace v1 | Strata `i8b` | 比值 |
+|---|---|---|---|
+| 每层 gu（1K / 4K / 16K） | 12.41 / 24.75 / 80.90 ms | 4.81 / 12.04 / 42.08 ms | 2.58 / 2.06 / 1.92 |
+| 每层权重字节（按两边的 tile 数算） | 17.0 / 22.7 / 68.0 MB | 8.5 / 11.3 / 34.0 MB | **2.00** |
+| 有效带宽（字节 / 时间，每层） | 54.7 / 36.6 / 33.6 GB/s | 79.8 / 37.6 / 32.3 GB/s | 0.69 / 0.97 / 1.04 |
+| 有效算力（真值 FLOPs / 时间，每层） | 2.77 / 5.55 / 6.80 TFLOPS | 7.14 / 11.41 / 13.07 TFLOPS | 0.39 / 0.49 / 0.52 |
+
+（tile 数按本机实测的路由分布算：`bench_qwen4_prefill` 在 `QWEN4_PREFILL_PROFILE=1`
+下打印活跃专家与各 tile 行数的 tile 数，1K 时 256/256 活跃、TM16=622 / TM64=320 /
+TM128=288，4K 是 2158 / 618 / 384，16K 是 8313 / 2177 / 1154。Strata 侧同样用
+`bm=128` 的 tile 数即 288 / 384 / 1154。）
+
+对齐结论：**同几何下两者的"每字节效率"已经打平（0.97~1.04×）**，差距几乎全部
+是字节数（2.00×）加低 entry 数时的每块开销（1K 那段 0.69×）。逐项拆开：
+
+| 项 | 证据 | 占 1K 差距的比例（估） |
+|---|---|---|
+| 权重布局：1.125 B/值 vs 0.5625 B/值 | ace `Q8_PACKED` = int8 + 每 32 值一份 float32 缩放（独立张量）；Strata = GGUF Q4_K 块 | 主要项：4K/16K 的 2.0× 字节全在这 |
+| stage 缓冲：v1 双缓冲 / v2 单缓冲 | v2 每 stage 2 次 `__syncthreads`，fill 与点积不重叠；Strata 每 stage 1 次且预取重叠 | 1K（平均 28 entry/tile，点积很短）里是主因 |
+| 寄存器溢出 | v1 trace `Scratch_Size` = 336 B/线程，Strata 0 | 1K/4K 的次要项 |
+| 空 entry 跳过粒度 | Strata 每 wave 16 entry、整组跳过；ace v2 每 wave 8 entry、逐 entry 谓词 | 1K 有效 entry 只占 tile 的 40%，组跳过省得更多 |
+| 占用 | v2 3 块/CU vs 其余全部 1 块/CU | 已在 §7 单独量化：1.66×（1K） |
+
+注：Strata 的 1K 那列其实混了 tile 2/3/4（它的 avg 判据在 1K 选到小 tile），
+所以 1K 的 i8b 单项只覆盖了 40 层里的 17 层左右；上表的 1K 对比按"全用 i8b"归一，
+对 Strata 是**偏保守**的（它实际更快）。
+
+### 5h.5 4K 那 5% 的拆分与 16K 补测
+
+§7 之前 4K 是 1391 tok/s 对 Strata 1458（差 4.6%），现在 1694（+21.8%），差距已反号。
+把当时的 4.6% 按本节证据拆开（每项都在上表的某一列可验）：
+
+| 项 | 拆分方式 | 占 4.6% 的份额 |
+|---|---|---|
+| 占用（1 块/CU → 3 块/CU） | v1→v2 的 gu 990.1 → 586.7 ms（-403 ms，4K 前向 2942 → 2412 ms） | 全部 4.6% 以上（单独就把差距翻成 +16%） |
+| 权重布局（int8 vs Q4_K） | 4K 每层 gu 字节 22.7 MB vs 11.3 MB，同带宽下值 2× | 被上一项掩盖，仍全额存在（见 §5h.6） |
+| stage 缓冲 / 溢出 / 组跳过 | 只影响 v1，v2 已绕开 | 0（相对 v2） |
+
+16K 补测：ace 1503.1 vs Strata 1513（−0.7%）。分段看是 MoE 3751.4 vs 3062.8
+（1.22×），非 MoE 7137.5 vs 8064.6（0.88×）。也就是说 16K 仍有小幅落后**只在专家段**，
+其余段已经领先 12%。
+
+### 5h.6 结论与下一步（融合两边的更优处）
+
+- 保留 ace 的 v2 几何（128 行 × 64 entry、16896 B、3 块/CU）——它是"更多并发 +
+  更少屏障"的赢家，非 MoE 段已经领先。
+- 借 Strata 的**权重布局**：权重在显存里保持 4 位（DB 内已有 `ACE_DTYPE_Q4_K` /
+  `Q5_K` / `Q6_K` 与 GEMV 解码，缺的是 prefill 的分组 GEMM 版本），内核内解成
+  int8 + 每 32 值缩放/min 记录（Strata 的 `s_r` 形态）。按本节数字，gu 段字节从
+  1.125 B/值 降到 0.5625 B/值，4K/16K 的 gu 段有 2× 的字节余量。
+- 顺手补 v2 的单缓冲：权重已不需要解码，可以直接进寄存器（Strata 是"解码必须
+  过 LDS"，ace 没有这个必要），LDS 只留激活（64 × 20 dword = 5120 B，双缓冲
+  10240 B），每 CU 可到 6 块——这是下一步要实测的形态，不实测不写进默认路径。
+
+## 10. §5i pack 格式对照：ace 能否直接吃 Strata 的权重（2026-12-23）
+
+问题：Strata 的 pack / 专家 blob 能不能被 ace 零拷贝消费？下面全部按两边源码核对。
+
+### 5i.1 Strata 的专家 blob（`NativeExpertLayout`）
+
+`engine/include/strata/kernels/iq_kernels.hpp` 与 `engine/src/kernels/cuda/iq_kernels.cu`
+的 `native_expert_layout()`：
+
+```
+L.gu_row   = iq_row_bytes(gu_type, n_embd)      // 每行 = n_embd/块值 × 块字节
+L.up_off   = n_ff * gu_row                       // gate 行之后是 up 行
+L.down_off = 2 * up_off                          // 再之后是 down 行
+L.bytes    = down_off + n_embd * d_row
+```
+
+即**每个专家一个连续 blob：gate 行（n_ff 行）→ up 行（n_ff 行）→ down 行（n_embd 行）**，
+行内就是 GGUF 原始量化块，**不重排、不分离缩放**。Q4_K 行 = n_embd/256 × 144 B
+（2048 → 1152 B），Q5_K 行 = ×176 B，Q6_K 行 = ×210 B。块内字段（GGUF 定义）：
+`d`(fp16) `dmin`(fp16) + 12 B 的 8 组 6 位 `sc`/`mn` + 128 B 的 4 位码 = 144 B / 256 值，
+**非对称**（有最小值），缩放是 6 位定点、按 32 值一组，位置在块首。
+
+### 5i.2 ace 的 `Q8_PACKED`
+
+`include/ace.h` 的 `ace_dtype_pack_t` = `{36, 32}`，实际是两个张量：
+
+```
+w : N × (K/4) uint32      // 4 个 int8 一包，行主序，行宽 K 字节
+sc: N × (K/32) float32    // 每 32 值一个 float 缩放，独立张量
+```
+
+**对称量化、无零点、无最小值**（`scale = amax/127`），缩放是 float32、按 32 值一组、
+存放在另一个张量里（不是块内前置）。`1.125 B/值`。
+
+### 5i.3 ace 的 `Q4_K` / `Q5_K` / `Q6_K`
+
+`ace_dtype_pack_t` = `{144,256}` / `{176,256}` / `{210,256}`，语义与 GGUF 完全一致
+（`gemv_quant_device.h` 的 `ace_q4k_dot16` 等按 `d`/`dmin`/6 位 `sc`/`mn` 解），
+但**只有 GEMV（M ≤ 8）路径**用过它，分组 GEMM（MoE prefill）没有这条分支。
+
+### 5i.4 逐字段对照
+
+| 字段 | Strata 专家 blob | ace `Q8_PACKED` | ace `Q4_K` |
+|---|---|---|---|
+| 块大小（值） | 256 | 32 | 256 |
+| 每块字节 | 144 / 176 / 210 | 36（+ 独立缩放 4 B/32 值） | 144 |
+| 元素宽度 | 4 / 5 / 6 位 | 8 位 | 4 位 |
+| 缩放类型 | fp16 `d` + 6 位定点 `sc` | float32 | fp16 `d` + 6 位 `sc` |
+| 缩放位置 | 块首、块内 | 独立张量、行内按 32 值 | 块首 |
+| 最小值/零点 | fp16 `dmin` + 6 位 `mn`（非对称） | **无**（对称） | fp16 `dmin` + 6 位 `mn` |
+| 张量维序 | 每专家 blob，gate→up→down 行序 | `[N, K]` 行主序 + 缩放 `[N, K/32]` | `[N, K]` 行主序 |
+| 对齐/padding | 行宽 16 的倍数（144/176/210 都满足 16B 对齐的读法），无额外 padding | 行宽 K 字节，`K%4` 补齐到 4 值 | 同上 |
+| 元数据入口 | `NativeExpertLayout{gu_type, d_type, n_embd, n_ff, gu_row, d_row, up_off, down_off, bytes, tail_off}` | 由 `N,K` 推出 | 由 `N,K` 推出 |
+
+### 5i.5 三个结论
+
+1. **不能零拷贝互用。** ace 的 `Q8_PACKED` 与 Strata 的 blob 在元素宽度（8 vs 4 位）、
+   缩放存放（独立 float32 张量 vs 块内 6 位）、是否有最小值（无 vs 有）三处都不同；
+   ace 的 `Q4_K` 与 Strata 的 blob **字段语义相同、容器不同**（ace 按 `[N,K]` 张量，
+   Strata 按专家 blob 的 gate/up/down 三段 + 行步长）。后者只差一个"指针 + 步长"
+   的视图，不是数据变换。
+2. **若走 `Q8_PACKED`，最小 repack 是 3 步且不可能无损**：解 4 位码 → 反量化到实数
+   （含 `min`）→ 按 32 值求对称缩放再量化。`min` 项在新布局里没有位置，除非额外
+   加一份 per-32 float（+0.125 B/值 → 1.25 B/值，比 4 位还大一倍多）。所以
+   **repack 成 Q8_PACKED 在字节数上是负收益**，只在"复用现成 int8 内核"时有意义。
+   一次性开销：全部专家 256 个 × 1.9 MB（Q4_K gate/up + Q5_K down）读 486 MB、
+   写 806 MB，按 600 GB/s 约 2.2 s，可完全放在权重加载期，不影响每 token 路径。
+3. **B 路径当前吃的是 ace 自己的缓冲，跑的是 Strata 的算法。** `builtin_moe_gu_sw*`
+   的 ABI 是 `gw/gsc/uw/usc`（Q8_PACKED int8 + 独立 float32 缩放），tile 几何、融合
+   边界（gate/up + SwiGLU + H 量化）、stage 切分（KS=64）来自 `i8b_kernel`，但
+   **权重布局是 ace 的**——这正是 §5h.4 里那 2.0× 字节差的来源。要让 B 路径真正
+   复现 Strata 的运行条件，下一步不是改内核形状，而是给它一条"原始 K-quant 行"的
+   权重入口（沿用既有的 `fmt` 参数传 `ACE_DTYPE_Q4_K`，不新增公开符号），内核里
+   解 4 位码、算每 32 值的 `int8 sc` 与 `float min` 记录，其余几何不动。
+
+### 5i.6 布局选型：按可量化维度的对照与推荐
+
+判据只用可核对的量，逐项对齐两套候选（A = Strata 的 K-quant 原始块 blob；
+B = ace 的 `Q8_PACKED`）：
+
+| 维度 | A：K-quant 原始块 blob（Strata） | B：`Q8_PACKED`（ace 现用） | 取值依据 |
+|---|---|---|---|
+| 每元素字节 | Q4_K **0.5625**、Q5_K 0.6875、Q6_K 0.8203、IQ4_XS 0.5313 | **1.125**（32 值 32 B + 4 B 缩放） | `144/256`、`176/256`、`210/256`、`136/256` vs `36/32` |
+| 缩放/元数据开销占比 | Q4_K 12.5%（`d`+`dmin`+12 B sc/mn） | 11.1%（4 B/32 值） | 与上一行同源 |
+| 量化精度损失 | **零**（就是 checkpoint 里的位） | 有：按 32 值对称重量化；且 `min` 无位置（要么丢，要么 +0.125 B/值） | GGUF 块字段 vs `scale = amax/127` |
+| 每 lane 解码指令（每 32 值） | 12 个 dword 取数 + 展开/符号修正（`i8_load_bp<12>` + `i8_convert`），结果写 LDS 供 dot | **0**（码本身就是 int8，取数后直接 `v_dot4`） | Strata `i8_expert.cuh`；ace `ace_dp4a_i8` |
+| 能否用 dot 类指令 | 解码后同样落到 `v_dot4_i32_i8`，与 B 完全一致 | `v_dot4_i32_i8` | §5h.2 的 `i8b` 点积段 |
+| 块大小与 LDS 访问宽度 | 块 144/176 B（16 的倍数，可 16 B 对齐读）；**Q6_K 的 210 B 不是 16 的倍数**，只能用 32/16/8 位零散读；进 LDS 后统一展开成 int8 行、行距 20 dword（16 用 + 4 填，16 B 读无 bank 冲突） | 行距 = K 字节（2048 → 16 B 对齐），进 LDS 同样 20 dword 行距 | 两边 LDS 侧完全同构，差异只在 DRAM 侧 |
+| 混合量化（Q4_K/Q5_K/Q6_K/IQ4_XS 混排） | **天然支持**：每个专家 blob 自带 `gu_type`/`d_type`，逐层不同（本机 `trunk40-UD-Q4_K_M.gguf` 的专家张量实测就混了四种：Q4_K 24 个 gate/up、Q5_K 8 个 gate/up + 32 个 down、Q6_K 8 个 down、IQ4_XS 8 个 gate/up） | 不支持：所有来源先归一成 int8 + 对称缩放，混排信息在加载期就丢了 | Strata 按 `gu_type`/`d_type` 分派 12 个模板实例（§5h.2 的 trace 里同时出现 `i8b_kernel<12,true>`、`<13,false>`、`i8_kernel<23,...>`） |
+| 对齐/向量化约束 | 行首 16 B 对齐；块内需要 32/16 位零散读（Q6_K 尤甚） | 全部 16 B 对齐、可 `uint4` 整取 | 同上 |
+| repack 一次性成本 | **0**（直接吃 checkpoint 的块，只做"每专家拼接"） | 全部专家：读 486 MB + 写 806 MB，按 600 GB/s ≈ 2.2 s，可全放在加载期 | §5i.5 第 2 条 |
+| 在 CUDA/CPU 后端实现难度 | 中：需要按类型模板化的解码（每种类型一份 `load_bp` + `convert`，且要逐位对齐 GGUF 语义）；CPU 侧 ggml 已有现成反量化，可复用 | 低：一个格式、一套代码，所有后端共用 | 两边现成代码量为证 |
+
+**推荐结论（定案）**
+
+1. **主格式选 A：Strata 的 K-quant 原始块 blob（按专家 gate→up→down 三段连续）。**
+   理由是可量化的两条：每元素 0.5625 B 对 1.125 B（**2.0×** 差异，§5h.4 已证明这
+   2.0× 就是当前专家段差距的全部来源），以及对 checkpoint **零精度损失**、对混
+   量化天然支持（本机权重本身就是四种类型混排）。它的唯一代价是每 lane 每 32 值
+   多十几条解码指令，而 §5h.4 的实测说明这项代价已经被摊掉：同几何下 A 的
+   "每字节效率"是 B 的 0.97~1.04×，也就是解码没有拖慢每字节的吞吐。
+2. **权重只留一套格式：A。** 不存在"两套权重布局并存的默认路径"。GGUF 加载期
+   一次性落到 A 的布局（每专家 gate→up→down 三段连续、块保持原样），移植过来的
+   内核原生消费它；ace 现有的 int8 分组 GEMM 要么改成消费同一布局（在 LDS 里
+   解出来的 int8 行与现在的 `Q8_PACKED` 行完全同构，见 §5i.4 的 LDS 一行），要么
+   在加载期由 A 一次性解出 `Q8_PACKED` 供它使用——两条路都在加载期完成，
+   **每 token 路径上没有格式转换**。
+3. **B（`Q8_PACKED`）剩下的唯一角色是激活格式**：激活已经是 q8 + 每 32 值 float
+   缩放（`xq/xsc`），与 Strata 的 `block_q8_1` 语义等价，两侧点积段共用这一份
+   约定，与权重布局无关。权重侧不再有 B。
+4. **A 也沿用既有公开类型枚举**：`ACE_DTYPE_Q4_K/Q5_K/Q6_K`（§5i.3）已经是公开
+   类型，MoE 入口沿用它传 `fmt`，不新增符号、不新增"选路径/选格式"的开关；
+   加载期成形，运行期只读。
+5. 落地顺序：先给分组 GEMM 加 Q4_K 一种类型（覆盖 40 层里 24 个 gate/up 专家
+   张量），把 §5h.4 的 2.0× 字节差实测兑现；再补 Q5_K / Q6_K / IQ4_XS 的类型
+   分派。每加一种都要同时给出"`test_moe_ops` 与 `bench_qwen4_prefill` 两侧的
+   对拍 + 单核时间"，不实测不进默认路径。
+6. 基线定义同步更新：**"最合理的 pack（A）+ 最快的内核（v2 的占用与屏障形态）"
+   这一组合**才是后续优化的起点，不再把"int8 权重 + Strata 几何"当作参照。
