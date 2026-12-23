@@ -58,8 +58,11 @@ ace_error_t ace_device_get(ace_device_type_t type, int idx, ace_device_t* dev) {
     ace_device_t d = (ace_device_t)calloc(1, sizeof(*d));
     if (!d) return ACE_ERROR_MEM;
 
-    d->backend = b;
-
+    /* v1.39.0：backend 必须在 device_get 之后再赋值。device_get 收到的是
+     * &d->handle，后端若按自己的结构体大小写这块内存就会踩到前面的 backend
+     * 字段；一旦被踩，ace_kernel_invoke 会按"设备名"找到别的后端的同名内置
+     * 内核并调用它——GPU 设备的内置内核于是落到 CPU 实现上跑（GPU 空闲、
+     * CPU 满载、调用不返回）。放到后面赋值，这个字段任何后端都碰不到。 */
     if (b->ops.device_get) {
         ace_error_t err = b->ops.device_get(idx, &d->handle);
         if (err != ACE_OK) {
@@ -67,6 +70,8 @@ ace_error_t ace_device_get(ace_device_type_t type, int idx, ace_device_t* dev) {
             return err;
         }
     }
+
+    d->backend = b;
 
     *dev = d;
     return ACE_OK;

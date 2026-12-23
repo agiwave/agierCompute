@@ -14,6 +14,13 @@
 #include "ace.h"
 #include "ace_test.h"
 
+/* 分段 trace（ACE_TEST_TRACE=1）：整轮用例里子段很多，一旦超时/挂死，只看得到
+ * 用例名（"FLOAT32"），定位不到是哪一段。打开后每段前打一行到 stderr，
+ * 被 timeout 杀掉时最后一行就是卡点。默认不打印，输出格式不变。 */
+#define SEG(name) do { \
+    if (getenv("ACE_TEST_TRACE")) fprintf(stderr, "[seg] %s\n", name); \
+} while (0)
+
 /* ============================================================================
  * Kernels written with the same portable DSL
  * ============================================================================ */
@@ -947,6 +954,9 @@ static unsigned qsa_rng(unsigned* st) {
 
 static int run_qsa_index(ace_device_t dev, int M, int N, int block, int top_k,
                          int Hq, int D, int mode) {
+    if (getenv("ACE_TEST_TRACE"))
+        fprintf(stderr, "[qsa] M=%d N=%d block=%d top_k=%d Hq=%d D=%d mode=%d\n",
+                M, N, block, top_k, Hq, D, mode);
     const int nblk = (N + block - 1) / block;
     const int sstride = nblk;
     const int sel_stride = top_k + block - 1;
@@ -993,11 +1003,14 @@ static int run_qsa_index(ace_device_t dev, int M, int N, int block, int top_k,
                                              hcells, &bcells) == ACE_TEST_PASS);
     ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, (size_t)M * sizeof(int), hnc, &bnc) == ACE_TEST_PASS);
 
+    SEG("qsa score");
     ACE_TEST_CHECK(ace_builtin_qsa_block_score(dev, M, nblk, Hq, D,
                                                bq, bk, bs, sstride) == ACE_OK);
+    SEG("qsa topk");
     ACE_TEST_CHECK(ace_builtin_qsa_block_topk(dev, M, N, block, top_k, nblk,
                                               bs, sstride, bcells, bnc,
                                               sel_stride) == ACE_OK);
+    SEG("qsa readback");
     ACE_TEST_CHECK(ace_buffer_read(bs, hs, s_elems * sizeof(float)) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bcells, hcells,
                                    (size_t)M * sel_stride * sizeof(int)) == ACE_OK);
@@ -1502,11 +1515,11 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     const llm_cfg_t* cfg = (const llm_cfg_t*)user_data;
     int rc = run_rmsnorm(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_swiglu(dev, cfg);
+    SEG("swiglu"); rc = run_swiglu(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_softmax(dev, cfg);
+    SEG("softmax"); rc = run_softmax(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_matvec(dev, cfg);
+    SEG("matvec"); rc = run_matvec(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;
 
     /* GDN (gated delta net): Qwen4 线性注意力状态更新核心。
@@ -1514,157 +1527,157 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
      * 提前退出，GDN 的覆盖不应被无关失败掩盖。
      * step 覆盖两种 head 配对：0=Qwen4 grouped、1=GGUF modulo；
      * conv（4-tap causal + SiLU + in-place shift）与 L2 norm 为前后处理。 */
-    rc = run_gdn_step(dev, cfg, 0, 0, 16);   /* legacy, Qwen4 grouped pairing */
+    SEG("gdn_step"); rc = run_gdn_step(dev, cfg, 0, 0, 16);   /* legacy, Qwen4 grouped pairing */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_step(dev, cfg, 1, 0, 16);   /* legacy, GGUF modulo pairing */
+    SEG("gdn_step"); rc = run_gdn_step(dev, cfg, 1, 0, 16);   /* legacy, GGUF modulo pairing */
     if (rc != ACE_TEST_PASS) return rc;
     /* 重度路径统一走内置内核（所有后端都实现，CPU 为等价模拟，调用方不区分设备）。
      * S=128 覆盖 Qwen4 典型形状；S=160 覆盖 S>128 的通用路径。 */
-    rc = run_gdn_step(dev, cfg, 0, 2, 128);  /* builtin inline wrapper, Qwen4 grouped */
+    SEG("gdn_step"); rc = run_gdn_step(dev, cfg, 0, 2, 128);  /* builtin inline wrapper, Qwen4 grouped */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_step(dev, cfg, 1, 2, 128);  /* builtin inline wrapper, GGUF modulo */
+    SEG("gdn_step"); rc = run_gdn_step(dev, cfg, 1, 2, 128);  /* builtin inline wrapper, GGUF modulo */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_step(dev, cfg, 0, 3, 32);   /* builtin via ACE_INVOKE */
+    SEG("gdn_step"); rc = run_gdn_step(dev, cfg, 0, 3, 32);   /* builtin via ACE_INVOKE */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_step(dev, cfg, 1, 3, 160);  /* builtin S>128 generic path */
+    SEG("gdn_step"); rc = run_gdn_step(dev, cfg, 1, 3, 160);  /* builtin S>128 generic path */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_scan(dev, cfg, 128, 4);     /* 多 token 扫描：S==128 分块快路径 */
+    SEG("gdn_scan"); rc = run_gdn_scan(dev, cfg, 128, 4);     /* 多 token 扫描：S==128 分块快路径 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_scan(dev, cfg, 32, 3);      /* 多 token 扫描：通用 S 落地 */
+    SEG("gdn_scan"); rc = run_gdn_scan(dev, cfg, 32, 3);      /* 多 token 扫描：通用 S 落地 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_conv(dev, cfg);
+    SEG("gdn_conv"); rc = run_gdn_conv(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_gdn_l2_norm(dev, cfg);
+    SEG("gdn_l2_norm"); rc = run_gdn_l2_norm(dev, cfg);
     if (rc != ACE_TEST_PASS) return rc;
     /* 便于只跑 GDN 覆盖：ACE_LLM_GDN_ONLY=1 ./bin/test_llm_kernels */
     if (getenv("ACE_LLM_GDN_ONLY")) return ACE_TEST_PASS;
 
-    rc = run_attention(dev, cfg, 8);   /* 短 KV */
+    SEG("attention"); rc = run_attention(dev, cfg, 8);   /* 短 KV */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention(dev, cfg, 17);  /* 非对齐 KV，验证在线 softmax 稳健性 */
+    SEG("attention"); rc = run_attention(dev, cfg, 17);  /* 非对齐 KV，验证在线 softmax 稳健性 */
     if (rc != ACE_TEST_PASS) return rc;
 
     /* QSA-like: H=4 query heads, Hkv=2 KV heads (GQA group=2), D=16,
      * int8 KV + per-head scale。decode(causal,M=1)、prefill(causal,M=N)、
      * sliding-window 三种 mask 场景。 */
-    rc = run_attention_gqa_i8(dev, cfg, 1, 16, 4, 2, 16, 1, 0, 0);   /* decode */
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 1, 16, 4, 2, 16, 1, 0, 0);   /* decode */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 8, 8, 4, 2, 16, 1, 0, 0);    /* prefill causal */
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 8, 8, 4, 2, 16, 1, 0, 0);    /* prefill causal */
     /* M>=16 才会走 GEMM 式 prefill 路径（分数 GEMM + softmax + PV GEMM），
      * 覆盖 f32/f16/bf16 三种精度与 causal/window 掩码。 */
-    rc = run_attention_gqa_i8(dev, cfg, 32, 40, 4, 2, 16, 1, 0, 0);
-    rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 2, 16, 0, 8, 0);
-    rc = run_attention_gqa_i8(dev, cfg, 20, 36, 4, 4, 16, 1, 0, 0);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 32, 40, 4, 2, 16, 1, 0, 0);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 2, 16, 0, 8, 0);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 20, 36, 4, 4, 16, 1, 0, 0);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 4, 12, 4, 2, 16, 0, 3, 0); /* sliding window, 非 causal */
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 4, 12, 4, 2, 16, 0, 3, 0); /* sliding window, 非 causal */
     if (rc != ACE_TEST_PASS) return rc;
 
     /* 内置内核 builtin_attention（所有后端都实现，CPU 为等价模拟）：
      * decode(M=1)、prefill(causal,M=N)、sliding-window(非 causal) 三种 mask，
      * 以及 Qwen 常用 head_dim=64 / 128（覆盖 D 维多分量路径）。 */
-    rc = run_attention_gqa_i8(dev, cfg, 1, 16, 4, 2, 16, 1, 0, 1);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 1, 16, 4, 2, 16, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 8, 8, 4, 2, 16, 1, 0, 2);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 8, 8, 4, 2, 16, 1, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 4, 12, 4, 2, 16, 0, 3, 1);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 4, 12, 4, 2, 16, 0, 3, 1);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 1, 24, 4, 2, 64, 1, 0, 1);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 1, 24, 4, 2, 64, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 2, 20, 4, 1, 128, 1, 0, 2);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 2, 20, 4, 1, 128, 1, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
     /* v1.11.0：M>=16 且 D<=128 时内置内核走融合式（flash）prefill 路径
      * （CUDA/HIP 均已装配，CUDA 用动态共享内存），这条路径需要单独覆盖：
      * flash 只写部分在线 softmax 状态，必须再经 combine 归约。 */
-    rc = run_attention_gqa_i8(dev, cfg, 32, 40, 4, 2, 64, 1, 0, 1);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 32, 40, 4, 2, 64, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 1, 128, 0, 0, 2);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 1, 128, 0, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 16, 39, 4, 2, 128, 1, 0, 1);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 16, 39, 4, 2, 128, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
     /* N=512 让 flash 的 KV 分片数 > 1（每片约 384 token），覆盖多分片归约。 */
-    rc = run_attention_gqa_i8(dev, cfg, 32, 512, 4, 2, 128, 1, 0, 2);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 32, 512, 4, 2, 128, 1, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
     /* 长序列 decode：CUDA/HIP 走 split-KV 多 block 归约路径（M*H<64 且 N>=256），
      * 其余后端为等价单 pass；结果应与 host 参考一致。 */
-    rc = run_attention_gqa_i8(dev, cfg, 1, 512, 4, 2, 64, 1, 0, 1);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 1, 512, 4, 2, 64, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 1, 1024, 4, 2, 128, 1, 0, 2);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 1, 1024, 4, 2, 128, 1, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
     /* D=256（Qwen4 head_dim）：combine 一线程一维，D>128 时 block 必须给够
      * 线程，否则 128..D-1 维不会被写回（v1.11.0 修复）。 */
-    rc = run_attention_gqa_i8(dev, cfg, 1, 512, 4, 2, 256, 1, 0, 1);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 1, 512, 4, 2, 256, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
     /* v1.16.0：prefill D=256（Qwen4 QSA head_dim）走 GEMM 式路径（稠密 GEMM 的
      * K 维就是 head_dim，任意 D 都成立）。两条用例覆盖内置入口的两种写法，
      * 不使用上面的 ACE_KERNEL 参考内核——它的 acc[] 上界是 128，D>128 会溢出。 */
-    rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 2, 256, 1, 0, 1);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 24, 40, 4, 2, 256, 1, 0, 1);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_gqa_i8(dev, cfg, 20, 36, 4, 4, 256, 0, 8, 2);
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 20, 36, 4, 4, 256, 0, 8, 2);
     if (rc != ACE_TEST_PASS) return rc;
 
     /* builtin_attention_sel（v1.30.0，Qwen4 QSA 的稀疏消费端）：
      * 奇数行选择列表、偶数行 dense 混用；纯 dense；纯列表且降序。 */
-    rc = run_attention_sel(dev, cfg, 1, 64, 4, 2, 32, 1, 0, 2);
+    SEG("attention_sel"); rc = run_attention_sel(dev, cfg, 1, 64, 4, 2, 32, 1, 0, 2);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_sel(dev, cfg, 1, 2060, 4, 2, 64, 1, 0, 2);   /* > 一个池化块 */
+    SEG("attention_sel"); rc = run_attention_sel(dev, cfg, 1, 2060, 4, 2, 64, 1, 0, 2);   /* > 一个池化块 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_sel(dev, cfg, 4, 64, 8, 2, 128, 1, 0, 0);    /* 混用 */
+    SEG("attention_sel"); rc = run_attention_sel(dev, cfg, 4, 64, 8, 2, 128, 1, 0, 0);    /* 混用 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_sel(dev, cfg, 2, 40, 4, 2, 16, 0, 0, 1);     /* 全 dense、非 causal */
+    SEG("attention_sel"); rc = run_attention_sel(dev, cfg, 2, 40, 4, 2, 16, 0, 0, 1);     /* 全 dense、非 causal */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_sel(dev, cfg, 17, 300, 8, 2, 256, 1, 0, 0);  /* prefill 形状、D=256 */
+    SEG("attention_sel"); rc = run_attention_sel(dev, cfg, 17, 300, 8, 2, 256, 1, 0, 0);  /* prefill 形状、D=256 */
     if (rc != ACE_TEST_PASS) return rc;
     /* gq=8：走「一个 wave 持 8 个 head」的多 head 复用版本（v1.31.0）。 */
-    rc = run_attention_sel(dev, cfg, 2, 64, 16, 2, 128, 1, 0, 0);
+    SEG("attention_sel"); rc = run_attention_sel(dev, cfg, 2, 64, 16, 2, 128, 1, 0, 0);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_attention_sel(dev, cfg, 17, 300, 16, 2, 256, 1, 0, 0);
+    SEG("attention_sel"); rc = run_attention_sel(dev, cfg, 17, 300, 16, 2, 256, 1, 0, 0);
     if (rc != ACE_TEST_PASS) return rc;
 
     /* builtin_qsa_block_score / builtin_qsa_block_topk（v1.32.0，Qwen4 QSA 的
      * 选择端）：随机 {-1,0,1}、分数全不同、分数全相同三种数据；短上下文
      * （恒等选择）、刚过预算、超过预算（边界块只取前 rem 个 cell）三种形状。 */
-    rc = run_qsa_index(dev, 1, 1, 4, 2048, 4, 128, 0);      /* 只有尾部 cell */
+    SEG("qsa_index"); rc = run_qsa_index(dev, 1, 1, 4, 2048, 4, 128, 0);      /* 只有尾部 cell */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 1, 64, 4, 2048, 4, 128, 0);     /* 恒等选择 */
+    SEG("qsa_index"); rc = run_qsa_index(dev, 1, 64, 4, 2048, 4, 128, 0);     /* 恒等选择 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 4, 2060, 4, 2048, 4, 128, 0);   /* 刚过预算、有尾块 */
+    SEG("qsa_index"); rc = run_qsa_index(dev, 4, 2060, 4, 2048, 4, 128, 0);   /* 刚过预算、有尾块 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 3, 4100, 4, 2048, 4, 128, 0);   /* 超过预算：1025 块 */
+    SEG("qsa_index"); rc = run_qsa_index(dev, 3, 4100, 4, 2048, 4, 128, 0);   /* 超过预算：1025 块 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 2, 300, 4, 64, 4, 128, 0);      /* 小预算 */
+    SEG("qsa_index"); rc = run_qsa_index(dev, 2, 300, 4, 64, 4, 128, 0);      /* 小预算 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 2, 300, 4, 64, 2, 64, 1);       /* 分数全不同 */
+    SEG("qsa_index"); rc = run_qsa_index(dev, 2, 300, 4, 64, 2, 64, 1);       /* 分数全不同 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 2, 4100, 4, 2048, 4, 128, 1);
+    SEG("qsa_index"); rc = run_qsa_index(dev, 2, 4100, 4, 2048, 4, 128, 1);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 2, 400, 4, 128, 4, 128, 2);     /* 分数全相同 */
+    SEG("qsa_index"); rc = run_qsa_index(dev, 2, 400, 4, 128, 4, 128, 2);     /* 分数全相同 */
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 1, 4100, 4, 2048, 1, 32, 2);
+    SEG("qsa_index"); rc = run_qsa_index(dev, 1, 4100, 4, 2048, 1, 32, 2);
     if (rc != ACE_TEST_PASS) return rc;
     /* M>=32 且 Hq=4、D=128 走分块打分版（一个 workgroup 同时挂 32 条 query）。
      * 这两组只覆盖「选路」与「末尾组不满」，形状故意压小：软件 Vulkan 后端
      * 跑 QSA 很慢，整轮测试要留在 ctest 的 300 s 以内。 */
-    rc = run_qsa_index(dev, 64, 1100, 4, 2048, 4, 128, 0);
+    SEG("qsa_index"); rc = run_qsa_index(dev, 64, 1100, 4, 2048, 4, 128, 0);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 33, 260, 4, 64, 4, 128, 2);   /* 末组只有 1 条 query */
+    SEG("qsa_index"); rc = run_qsa_index(dev, 33, 260, 4, 64, 4, 128, 2);   /* 末组只有 1 条 query */
     if (rc != ACE_TEST_PASS) return rc;
     /* decode 也走分块打分版（QG=1/BG=32，一组一个块在飞）：M=1 与 M=2 两条，
      * 覆盖「块数比组数多」「组数比块数多」两个方向。 */
-    rc = run_qsa_index(dev, 1, 1234, 4, 300, 4, 128, 0);
+    SEG("qsa_index"); rc = run_qsa_index(dev, 1, 1234, 4, 300, 4, 128, 0);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 2, 260, 4, 64, 4, 128, 0);
+    SEG("qsa_index"); rc = run_qsa_index(dev, 2, 260, 4, 64, 4, 128, 0);
     if (rc != ACE_TEST_PASS) return rc;
     /* decode 长上下文：块数超过 16384 走「每行多 workgroup」的 6 段提交
      * （hist×4 → count → emit），两行 n_kv 差 1，覆盖边界块与尾块。 */
-    rc = run_qsa_index(dev, 2, 65540, 4, 2048, 4, 128, 0);
+    SEG("qsa_index"); rc = run_qsa_index(dev, 2, 65540, 4, 2048, 4, 128, 0);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_qsa_index(dev, 2, 65540, 4, 2048, 4, 128, 2);
+    SEG("qsa_index"); rc = run_qsa_index(dev, 2, 65540, 4, 2048, 4, 128, 2);
     if (rc != ACE_TEST_PASS) return rc;
 
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */
-    rc = run_rope(dev, cfg, 0);
+    SEG("rope"); rc = run_rope(dev, cfg, 0);
     if (rc != ACE_TEST_PASS) return rc;
-    rc = run_rope(dev, cfg, 1);
+    SEG("rope"); rc = run_rope(dev, cfg, 1);
     if (rc != ACE_TEST_PASS) return rc;
 
     return ACE_TEST_PASS;

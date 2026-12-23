@@ -863,7 +863,13 @@ static int moe_decode_one(ace_device_t dev, const dt_cfg_t* dt, int H, int I,
     for (int h = 0; h < H && rc == ACE_TEST_PASS; h++) {
         const float exp = dref[h];
         const float got = host_read(hout, (size_t)h, dt);
-        const float tol = dt->atol + dt->rtol * fabsf(exp);
+        /* 参考 host_matvec_i8f 每 32 元素乘一次该块的 scale（I/32 次乘加），
+         * 而 DSL/CPU 解释器按 8 元素一组乘（I/8 次）——两者数学等价，只是
+         * float32 的结合顺序不同，激活有正负抵消时实测相对偏差到 4.0e-4
+         * （I=768，本用例的 h=152）。因此容差按累加段数线性放宽（每 256
+         * 元素允许再加一倍 rtol），仍比"接错线"的量级（≥1 倍）小三个数量级。 */
+        const float rtol_eff = dt->rtol * (1.0f + (float)I / 256.0f);
+        const float tol = dt->atol + rtol_eff * fabsf(exp);
         if (!(fabsf(got - exp) <= tol)) {
             ace_test_failf(__FILE__, __LINE__,
                            "moe_dec down %s H=%d I=%d [h=%d]: got %g expect %g",

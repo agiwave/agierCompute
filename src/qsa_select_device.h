@@ -39,10 +39,15 @@
 #define ACE_QSA_SHFL(v, s) __shfl((v), (s))
 #else
 #define ACE_QSA_WS() 32
-#define ACE_QSA_SHFL_DOWN(v, o) __shfl_down_sync(0xffffffffu, (v), (o))
-#define ACE_QSA_SHFL_XOR(v, o) __shfl_xor_sync(0xffffffffu, (v), (o))
-#define ACE_QSA_SHFL_UP(v, o) __shfl_up_sync(0xffffffffu, (v), (o))
-#define ACE_QSA_SHFL(v, s) __shfl_sync(0xffffffffu, (v), (s))
+/* CUDA 的 *_sync 变体要求 mask 恰好等于真实参与集合。这些原语大部分在
+ * 「只有 wave 0 / 只有 lane < nwv」这类条件分支里调用，写死 0xffffffff
+ * 会让只到达一部分 lane 的 shfl 死等（sm_86 实测：qsa block topk 的
+ * scan 第二段只有 8 个 lane 活跃，之后卡在 cuda_sm70_shflsync_up_p 里，
+ * GPU 100% 占用、调用永不返回）。__activemask() 才是这里的正确语义。 */
+#define ACE_QSA_SHFL_DOWN(v, o) __shfl_down_sync(__activemask(), (v), (o))
+#define ACE_QSA_SHFL_XOR(v, o) __shfl_xor_sync(__activemask(), (v), (o))
+#define ACE_QSA_SHFL_UP(v, o) __shfl_up_sync(__activemask(), (v), (o))
+#define ACE_QSA_SHFL(v, s) __shfl_sync(__activemask(), (v), (s))
 #endif
 
 /* 块打分：score[m][b] = Σ_h relu(dot(K[b], Q[m,h]))。
@@ -267,45 +272,50 @@ __device__ __forceinline__ void ace_qsa_pick_bucket(
     const int* hist, int need, volatile int* s_pv, volatile int* s_pgt) {
     const int ws = ACE_QSA_WS();
     const int lane = (int)threadIdx.x % ws;
-    if ((int)threadIdx.x >= ws) return;
-    const int per = 256 / ws;                     /* wave64 → 4，wave32 → 8 */
-    int c[8];
-    int local = 0;
-    for (int i = 0; i < 8; i++) {
-        c[i] = (i < per) ? hist[lane * per + i] : 0;
-        local += c[i];
-    }
-    int incl = local;
-    for (int off = 1; off < ws; off <<= 1) {
-        const int t = ACE_QSA_SHFL_UP(incl, off);
-        if (lane >= off) incl += t;
-    }
-    const int total = ACE_QSA_SHFL(incl, ws - 1);
-    int acc = total - incl;                       /* 比本段所有桶都高的键数 */
-    int best = -1, bestgt = 0;
-    /* 只有「本段之上还不够 need」的那一段会跨越：acc >= need 的 lane 说明
-     * 更大的桶已经够数，不能算命中（否则多个 lane 同时命中，gt 会被重复累加）。 */
-    if (acc < need) {
-        for (int i = 7; i >= 0; i--) {
-            if (i < per) {
-                if (acc + c[i] >= need) { best = lane * per + i; bestgt = acc; break; }
-                acc += c[i];
+    /* 只有 wave 0 干活，但**不能提前 return**：调用方在这个函数之后还有
+     * __syncthreads()，而 CUDA 上"部分线程已退出 + 块内屏障"是未定义行为
+     * （sm_86 实测直接挂死，HIP 的 s_barrier 因为能扣掉已退出的 wave 才没事）。
+     * 所以这里把整段包进条件而不是 return，所有线程都能到达后面的屏障。 */
+    if ((int)threadIdx.x < ws) {
+        const int per = 256 / ws;                     /* wave64 → 4，wave32 → 8 */
+        int c[8];
+        int local = 0;
+        for (int i = 0; i < 8; i++) {
+            c[i] = (i < per) ? hist[lane * per + i] : 0;
+            local += c[i];
+        }
+        int incl = local;
+        for (int off = 1; off < ws; off <<= 1) {
+            const int t = ACE_QSA_SHFL_UP(incl, off);
+            if (lane >= off) incl += t;
+        }
+        const int total = ACE_QSA_SHFL(incl, ws - 1);
+        int acc = total - incl;                       /* 比本段所有桶都高的键数 */
+        int best = -1, bestgt = 0;
+        /* 只有「本段之上还不够 need」的那一段会跨越：acc >= need 的 lane 说明
+        * 更大的桶已经够数，不能算命中（否则多个 lane 同时命中，gt 会被重复累加）。 */
+        if (acc < need) {
+            for (int i = 7; i >= 0; i--) {
+                if (i < per) {
+                    if (acc + c[i] >= need) { best = lane * per + i; bestgt = acc; break; }
+                    acc += c[i];
+                }
             }
         }
-    }
-    int bv = best;                                /* 只有一个 lane 命中 */
-    for (int off = ws / 2; off > 0; off >>= 1) {
-        const int t = ACE_QSA_SHFL_XOR(bv, off);
-        if (t > bv) bv = t;
-    }
-    int g = (best >= 0) ? bestgt : 0;
-    for (int off = ws / 2; off > 0; off >>= 1) g += ACE_QSA_SHFL_XOR(g, off);
-    if (lane == 0) {
-        /* need > 全部键数（调用方保证不会）时退回「最高桶、零个更高」，与串行
-         * 版本的初值一致，不让阈值变成无意义的值。 */
-        if (bv < 0) { bv = 0; g = 0; }
-        s_pv[0] = bv;
-        s_pgt[0] = g;
+        int bv = best;                                /* 只有一个 lane 命中 */
+        for (int off = ws / 2; off > 0; off >>= 1) {
+            const int t = ACE_QSA_SHFL_XOR(bv, off);
+            if (t > bv) bv = t;
+        }
+        int g = (best >= 0) ? bestgt : 0;
+        for (int off = ws / 2; off > 0; off >>= 1) g += ACE_QSA_SHFL_XOR(g, off);
+        if (lane == 0) {
+            /* need > 全部键数（调用方保证不会）时退回「最高桶、零个更高」，与串行
+            * 版本的初值一致，不让阈值变成无意义的值。 */
+            if (bv < 0) { bv = 0; g = 0; }
+            s_pv[0] = bv;
+            s_pgt[0] = g;
+        }
     }
 }
 
