@@ -1716,7 +1716,7 @@ ace_error_t hip_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
 typedef struct {
     void* dev;
     hipModule_t module;
-    hipFunction_t score, topk;
+    hipFunction_t score, topk, topk_wide;
 } hip_static_qsa_t;
 
 #define MAX_HIP_STATIC_QSA_DEVS 16
@@ -1737,7 +1737,8 @@ static hip_static_qsa_t* hip_static_qsa_entry(void* dev, hip_device_t* d) {
     }
     hipModuleGetFunction(&e->score, e->module, "builtin_qsa_block_score");
     hipModuleGetFunction(&e->topk, e->module, "builtin_qsa_block_topk");
-    if (!e->score || !e->topk) {
+    hipModuleGetFunction(&e->topk_wide, e->module, "builtin_qsa_block_topk_wide");
+    if (!e->score || !e->topk || !e->topk_wide) {
         printf("[HIP] static builtin QSA function lookup failed\n");
         return NULL;
     }
@@ -1846,13 +1847,16 @@ ace_error_t hip_builtin_qsa_block_topk_launch(void* dev, ace_dtype_t dtype,
         void* pC = (hip_buffer_t*)args[7] ? ((hip_buffer_t*)args[7])->ptr : NULL;
         void* pNc = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
         if (pS && pC) {
+            /* decode：整行只有一个 workgroup，用 1024 线程版；prefill 一行一个
+             * workgroup 已填满 GPU，256 线程版占用率更高。 */
+            const int wide = (M <= 16) && e->topk_wide;
             int fM = M, fN = N, fB = block, fK = top_k, fNb = nblk;
             int fSt = sstride, fSel = sel_stride;
             void* fargs[10] = {&fM, &fN, &fB, &fK, &fNb, &fSt,
                                &pS, &pC, &pNc, &fSel};
             hipStream_t s = stream ? (hipStream_t)stream : 0;
-            hipError_t r = hipModuleLaunchKernel(e->topk,
-                (unsigned)M, 1, 1, 256u, 1, 1, 0, s, fargs, NULL);
+            hipError_t r = hipModuleLaunchKernel(wide ? e->topk_wide : e->topk,
+                (unsigned)M, 1, 1, wide ? 1024u : 256u, 1, 1, 0, s, fargs, NULL);
             if (r != hipSuccess) {
                 printf("[HIP] static builtin qsa topk launch failed: %s\n",
                        hipGetErrorString(r));

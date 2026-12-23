@@ -612,7 +612,43 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.33.0 (最新)
+### v1.34.0 (最新)
+- ✅ **QSA 块选择（`builtin_qsa_block_topk`）：把块内串行段并行化，decode 换
+  1024 线程（模板参数 `NT`）**。上一版测出「固定开销 ≈0.09 ms」并把原因归给
+  「一行只有一个 workgroup」，实际拆开看，固定开销的大头是**每行都用线程 0
+  串行扫**：4 级各一次 256 桶降序扫描、两段 256 项前缀和、边界块的两段归约，
+  四段加起来在 1.5 GHz 上是几十微秒。这一版把四段全换成块内并行原语
+  （`ace_qsa_block_scan`：wave 内 shfl 扫描 + 跨 wave 一次 LDS；`ace_qsa_pick_bucket`：
+  wave 0 每 lane 持 `256/warpSize` 个桶，扫 + 归约 + 广播；`ace_qsa_block_maxu`/
+  `minu` 做边界块归约），并把「一次发起几份未完成访存」的展开从 4 加到 8。
+  另外 topk 主体改成 `ace_qsa_block_topk_body<NT>`，编出 256 / 1024 两个实例：
+  decode（M<=16）用 1024 线程把单行访存并行度拉满，prefill 保持 256 线程的
+  占用率，由 launcher 按 M 选。
+  实测（MI50 gfx906，`bin/bench_attention HIP`，每层，Hq=4 D=128 块 4 预算
+  2048，FLOAT32，topk 一栏）：
+
+  | 形状 | 块数 | v1.32/v1.33 | v1.34.0 |
+  |---|---|---|---|
+  | prefill M=512 N=32768 | 8192 | 0.761 ms | 0.701 ms |
+  | prefill M=512 N=8192 | 2048 | 0.303 ms | 0.146 ms |
+  | decode M=1 N=32768 | 8192 | 0.180 ms | 0.052 ms |
+  | decode M=1 N=131072 | 32768 | 0.451 ms | 0.176 ms |
+
+  decode 128k 的 indexer 合计从 0.578 → 0.303 ms，一层长上下文 attention
+  （indexer + 稀疏）从 0.73 → 0.41 ms（H=16）。prefill 变化小，因为它本来就
+  是 512 行并行、串行段互相重叠，只有 p8k 因为 nblk 小、串行占比高而降了 2×。
+- ⚠️ **踩到的坑：并行选桶时「更大的桶已够数」的 lane 也会命中**。第一版写的是
+  `if (acc + c[i] >= need) 命中`，于是所有位于命中段之下的 lane（它们上方的
+  桶数已经 ≥ need）全部报告命中，`gt` 被多个 lane 的 XOR 归约重复累加
+  （实测 16922 = 474 + 32×514），阈值随之退化成一个不存在的小数
+  （0x80ffffff），解码结果偏了一个块。修法是先判 `acc < need` 再进扫描，
+  让命中唯一；`bnd` 那一路同样保持「只有一个块命中」。这个用例
+  （M=4 N=2060 mode=0，同分很多）现在是 `test_llm_kernels` 的回归覆盖。
+- ✅ **测试**：`test_llm_kernels` 15/15、ctest 24/24 全绿（五后端逐字节比对
+  不变，RTC 源 `ACE_BUILTIN_QSA_TOPK_SRC` 未改动）。CUDA 侧同一模板实例化
+  了 256/1024 两个内核并同样按 M 选，但本机没有 NVIDIA 卡，未实测。
+
+### v1.33.0
 - ✅ **稀疏注意力 decode：wave 内按 16 lane 分组，4 个 token 同时在飞**
   （`ace_attention_gqa_grp_tile_body`，模板参数 `NC`/`LG`/`NW`）。前两代都是
   「整 wave 算一个 token」：点积归约 6 步 shuffle，随后的在线 softmax（比较、

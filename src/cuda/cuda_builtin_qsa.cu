@@ -16,10 +16,18 @@ builtin_qsa_block_score(int M, int nblk, int Hq, int D,
     ace_qsa_block_score_body(M, nblk, Hq, D, Q, K, S, sstride);
 }
 
-/* 一行一个 block（256 线程），grid = M。 */
+/* 一行一个 block，grid = M。decode（M 很小）用 1024 线程把单行访存并行度
+ * 拉满，prefill 用 256 线程保持占用率；两个实例编进同一个 fatbin。 */
 extern "C" __global__ void __launch_bounds__(256)
 builtin_qsa_block_topk(int M, int N, int block, int top_k, int nblk, int sstride,
                        const float* S, int* cells, int* ncells, int sel_stride) {
-    ace_qsa_block_topk_body(M, N, block, top_k, nblk, sstride,
-                            S, cells, ncells, sel_stride);
+    ace_qsa_block_topk_body<256>(M, N, block, top_k, nblk, sstride,
+                                 S, cells, ncells, sel_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_qsa_block_topk_wide(int M, int N, int block, int top_k, int nblk, int sstride,
+                            const float* S, int* cells, int* ncells, int sel_stride) {
+    ace_qsa_block_topk_body<1024>(M, N, block, top_k, nblk, sstride,
+                                  S, cells, ncells, sel_stride);
 }
