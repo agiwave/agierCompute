@@ -961,32 +961,45 @@ mixed 比纯 Q4_K 慢 4.3%，主要来自占比最大的 Q5_K（49/120）多读�
 
 | 工况 | 墙钟 | 物理权重字节 | GB/s | 折算 tok/s |
 | --- | --- | --- | --- | --- |
-| prefill M=1044（3 次中位，最小 818.3） | 818.4 ms | 20.149 GB | 24.6 | 1275.7 |
-| decode T=1（68 个位置的**中位**） | 119.27 ms/位置 | 0.6297 GB/位置 | 5.3 | 8.32 |
+| ~~prefill M=1044（3 次中位，最小 818.3）~~ | ~~818.4 ms~~ | 20.149 GB | ~~24.6~~ | ~~1275.7~~ |
+| ~~decode T=1（68 个位置的**中位**）~~ | ~~119.27 ms/位置~~ | 0.6297 GB/位置 | ~~5.3~~ | ~~8.32~~ |
+
+**这两行作废**（测具把 GU 段重排过的 128 行 tile 列表按 16 行交给 down 段，每个 tile
+只算了头 16 行；原因与修正见 §9.14）。修正后的数：prefill **623.6 ms / 32.3 GB/s**
+（死 tile 修完 598.2 ms / 33.7 GB/s）、decode **117.13 ms/位置**（修完 12.98 ms /
+48.5 GB/s）。
 
 prefill 的路由是均匀扫描（每层 256 个专家各 ⌊M·top8/256⌋ ≈ 32 行）：Strata 只导
 decode 的路由，prompt 段一条也没有（`--dump-routing` 的记录由专家池写出，prompt
 路径不经过它）。均匀扫描与真实偏斜路由的**字节数与聚合形状相同**（都是每层整份
 读一遍 + 每 token 8 个专家），差别只在每个专家分到几行。
 
-**与 Strata 同 prompt 对照**（1045 token、同上下文、贪心 64 新 token；
-Strata 数据见 `bench/results/2026-12-24-mi50-moe-ab/README.md`）：
+**与 Strata 同 prompt 对照**（1045 token、同上下文、贪心 64 新 token；Strata 侧用
+`STRATA_PREFILL_TIMING=1` 的分阶段计时，见 §9.14.1）：
 
 | | Strata（端到端整模型） | ace（只有 MoE 段） |
 | --- | --- | --- |
-| prefill | 1044 token / 837.9 ms → 1246.0 tok/s | 1044 token / 818.4 ms |
+| prefill | 1044 token / 837.9 ms → 1246.0 tok/s | 1044 token / 623.6 ms（修正后） |
 | 专家权重 | 18.77 GiB ≈ 20.16 GB 在 VRAM | 20.149 GB 在 VRAM |
-| 有效带宽 | **24.1 GB/s** | **24.6 GB/s** |
-| decode | 64 token / 411.6 ms → 155.5 tok/s（2-token 验证窗，**带投机**） | 119.27 ms/位置（T=1） |
+| **MoE / 专家 GEMM 单独的有效带宽** | **58.4 GB/s**（345 ms 含 router/gather/combine）／专家 GEMM 本身 **69.5 GB/s**（290 ms） | **32.3 GB/s**（623.6 ms，全 MoE 段） |
+| decode | 64 token / 411.6 ms → 155.5 tok/s（带投机） | 117.13 ms/位置（T=1，死 tile 修完 12.98） |
 
-两条结论必须一起说：
+Strata 那 862 ms 的分解（同一份工况，`STRATA_PREFILL_TIMING=1` 实测）：
 
-1. **有效带宽两边同级**（24.6 vs 24.1 GB/s）。也就是说"每读一字节专家权重产出多少"
-   我们不落后；差距在别处（Strata 在同样的 838 ms 里把注意力、PLE、embedding、
-   LM head 全做完了，我们这一段只有 MoE）。
-2. **但这两列不能相减得出"谁快多少"**：一个只有 MoE，一个是整模型；decode 那边
-   我们没有任何带投机/批量能力的对应物，8.32 tok/s 也不是引擎的 decode 数值（见下）。
-   要出端到端结论，ace 侧还缺注意力/KV/采样（P3）。
+| 部分 | ms | 占比 |
+| --- | --- | --- |
+| **MoE 专家**（router+shared 44、grouping/gather/dequant 6、gemm 290、combine 5） | 345 | 40.0% |
+| 注意力（GDN 227 + QSA 110） | 337 | 39.1% |
+| hyper-connection 读写（hc read/write/down+silu/up/inject/mix） | 141 | 16.4% |
+| embed+steps | 36 | 4.2% |
+| **PLE** | **4** | **0.5%** |
+
+结论（上一版这里的"有效带宽同级"是错的，已改）：
+
+1. **MoE 对 MoE：我们 32.3 GB/s，Strata 58.4 GB/s（专家 GEMM 69.5），差 1.8–2.2 倍。**
+   拿它的 24.1 GB/s 整模型有效带宽当参照会把它看低——那个数里只有 40% 是 MoE。
+2. **端到端不可比，而且缺的不是 MoE**：我们缺的是注意力 337 ms 和 hc 141 ms。
+   **PLE 只有 4 ms（0.5%）**——之前把 PLE 当大头去规划 wrap/零拷贝是判断偏了。
 
 **为什么 decode 是 119 ms/位置**（这一条是本节最有用的发现）：
 
@@ -1010,3 +1023,59 @@ build/bin/bench_moe_gguf HIP decode              # 另需 MOE_ROUTING=…/routin
 
 原始输出：`bench/results/2026-12-24-mi50-moe-ab/moe_gguf_{both,decode}_std*.txt`。
 
+### 9.14 死 tile 提前返回 + 一个测具缺陷（2026-12-24）
+
+#### 9.14.1 参照方的分阶段构成（决定"差距"到底在哪）
+
+`STRATA_PREFILL_TIMING=1`（`engine/src/prefill/prefill.cpp:4508` 的 `PfTimer`，相位名
+`:4516`，报告打印 `:9988`；注意它跳过 `ms<=0` 的相位，所以 `gemm down`/`wait copy`
+不打印——满驻留时 down 并进了 `gemm gate/up` 那条一次发射的融合分支 `:8951`）。
+同一 prompt、同上下文的实测：**861 ms 里 MoE 345 ms（40.0%）、注意力 337 ms
+（39.1%）、hc 141 ms（16.4%）、embed 36 ms、PLE 4 ms（0.5%）**。
+
+所以 MoE 单段带宽 = 20.16 GB / 0.345 s ≈ **58.4 GB/s**，专家 GEMM 内核本身
+= 20.16 / 0.290 ≈ **69.5 GB/s**。§9.13 拿它的整模型 24.1 GB/s 当参照是错的。
+
+#### 9.14.2 测具缺陷：同一份 tile 列表给了两种行数（§9.13 的数因此作废）
+
+`ace_moe_gu_stage` 在 `TM < 128` 时会把 tile 列表按 128 行重排
+（`src/core/engine_moe.c:157`），而测具的 down 段当时调公开 `ace_builtin_moe_gemm`
+并沿用 `TM=16`：同一份 128 行 tile 被 down 按 16 行理解，**每个 tile 只算头 16 行，
+其余 15/16 的行没有算**。症状是同一构建连跑两次，`M x NW` 的 F16 输出里有
+1,089,498 / 2,138,112 个元素不同、还出现 inf。修正：测具固定 `TM=128`，两段同几何
+（`tests/bench_moe_gguf.c` 的 `moe_alloc`），修完同构建两次运行 **0 个元素不同**。
+
+因此 §9.13 的 818.4 ms / 24.6 GB/s（以及 119.27 ms / 5.3 GB/s）作废；修正后的
+基线是 **prefill 623.6 ms / 32.3 GB/s**、**decode 117.13 ms/位置 / 5.4 GB/s**。
+
+#### 9.14.3 死 tile 提前返回
+
+`cap` 是分组内核的 grid 维度，tile 数常小于 `cap`。原来 `nv==0` 的块照样把整个
+128 行 x K 的 stage 循环跑完（`e`/`row0` 停在 0，只是不写输出；写回另有 `ej < nv`
+保护），实测每个死 tile 约 10.5 µs/层。修法：`ace_moe_gemm_gu_body` 与
+`ace_moe_gemm_dn_body` 在算出 `nv` 之后加 `if (nv <= 0) return;`——判断只看
+`blockIdx` 与 tile 表，块内一致，且在全部 `__syncthreads()` 之前，所以不触发
+`ace_moe_gemm_i8_body` 里那条 gfx906 屏障告警（那条针对"块内部分线程提前返回"）。
+`i8_body` 未改动。
+
+| 工况（MI50 32GB / gfx906 60 CU，权重 20.149 GB 驻留，TM=128） | 修前 | 修后 | 变化 |
+| --- | --- | --- | --- |
+| prefill M=1044（3 次中位） | 623.6 ms / 32.3 GB/s | **598.2 ms / 33.7 GB/s** | 1.04x |
+| decode T=1（68 位置中位，cap=261） | 117.13 ms / 5.4 GB/s | **12.98 ms / 48.5 GB/s** | 9.0x |
+| cap 敏感性（decode，cap=782 对 261） | 338.5 对 119.3 ms（2.84x） | 15.92 对 15.13 ms（1.05x） | 收敛 |
+
+- 输出不变：`MOE_DUMP_OUT` 把 2,138,112 个 F16 元素写盘，修前修后 **0 个不同**，
+  指纹同为 `54b027c97b52480a`。
+- 0 spill：`rocprofv3 --kernel-trace` 读 `builtin_moe_gu_sw_aff_f16` 与
+  `builtin_moe_gemm_t128_f16` 都是 **VGPR 192 / SGPR 80 / scratch 0**。
+- 精度与格式：`MoE_Ops_Test`、`LLM_Ops_Test`（Q4_K/Q5_K/Q6_K/IQ4_XS/Q8_PACKED 的
+  host 参考对拍）全绿。
+
+#### 9.14.4 门槛（之后每次动 MoE 段都按这个判）
+
+- 真实路由、M=1044、同一份 20.149 GB：**MoE 段 ≤ 345 ms 才算不退化**（= Strata 的
+  整段 MoE 时间，58.4 GB/s）；**290 ms 是拉伸目标**（= Strata 专家 GEMM 内核那一档，
+  69.5 GB/s）。现状 598.2 ms / 33.7 GB/s。
+- 分布核对：prefill 段我们的路由是均匀扫描（Strata 不导 prompt 段路由），实测每专家
+  min 32 / 均值 32.6 / max 33 行，按 128 行重排后每专家恰好 1 个 tile；真实偏斜只能
+  从 decode trace 看出来——每层每专家均值 2.12 个 token（0.6–5.5）。

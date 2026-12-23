@@ -369,7 +369,12 @@ typedef struct {
 static int moe_alloc(moe_t* q, ace_device_t dev, int M) {
     memset(q, 0, sizeof(*q));
     q->M = M;
-    q->TM = 16;
+    /* tile 行数必须与内核的 128 行形态一致：GU 段与 down 段共用同一份 tile 列表，
+     * GU 那边会把 TM<128 的列表按 128 行重排（engine_moe.c:157），down 段若仍按
+     * 16 行理解同一份列表，就只会算每个 128 行 tile 的头 16 行——输出里 15/16 的
+     * 行根本没算（实测：两次运行的输出有 51% 元素不同、出现 inf）。所以这里固定
+     * 128，两段同几何。 */
+    q->TM = 128;
     {
         const char* e = getenv("MOE_TM");
         if (e && atoi(e) > 0) q->TM = atoi(e);
@@ -484,6 +489,34 @@ static size_t moe_bytes_for(const moe_t* q, int active) {
     return b;
 }
 
+/* 输出指纹：把 out（M x NW，F16）读回来做 FNV-1a 64。改了内核路径之后逐字节
+ * 比对这一个数就够了（输入是固定种子，路由固定，权重是真实字节）。 */
+static unsigned long long moe_out_hash(moe_t* q, int M) {
+    const size_t bytes = (size_t)M * NW * 2;
+    unsigned char* h = (unsigned char*)malloc(bytes);
+    if (!h) return 0;
+    if (ace_buffer_read(q->out, h, bytes) != ACE_OK) {
+        free(h);
+        return 0;
+    }
+    /* MOE_DUMP_OUT：把 out 原样写盘，供两次运行/两个构建逐字节比 */
+    const char* dp = getenv("MOE_DUMP_OUT");
+    if (dp && dp[0]) {
+        FILE* f = fopen(dp, "wb");
+        if (f) {
+            fwrite(h, 1, bytes, f);
+            fclose(f);
+        }
+    }
+    unsigned long long x = 1469598103934665603ull;
+    for (size_t i = 0; i < bytes; i++) {
+        x ^= h[i];
+        x *= 1099511628211ull;
+    }
+    free(h);
+    return x;
+}
+
 /* prefill：均匀扫描（每层 256 个专家各 M*KTOP/NEXP 行），与真实路由同字节同形状。 */
 static int run_prefill(moe_t* q, ace_device_t dev, ace_dtype_t dt, int iters) {
     const int M = q->M;
@@ -503,6 +536,25 @@ static int run_prefill(moe_t* q, ace_device_t dev, ace_dtype_t dt, int iters) {
     }
     free(idx);
     free(wt);
+
+    /* 每个专家分到多少行（决定 tile 数，进而决定权重被读几遍）。均匀扫描下是
+     * 确定的：⌊TK/256⌋ 或 +1。真实路由拿不到（Strata 只导 decode），所以这里
+     * 印的是本段实际用的分布，不是猜的。 */
+    {
+        int cnt[NEXP];
+        memset(cnt, 0, sizeof(cnt));
+        for (int i = 0; i < TK; i++) cnt[i % NEXP]++;
+        int mn = cnt[0], mx = cnt[0];
+        double sum = 0;
+        for (int e = 0; e < NEXP; e++) {
+            if (cnt[e] < mn) mn = cnt[e];
+            if (cnt[e] > mx) mx = cnt[e];
+            sum += cnt[e];
+        }
+        printf("           每专家行数：min %d  均值 %.1f  max %d（%d 行 slot / %d 专家）；"
+               "按 128 行 tile 重排后每专家 %d 个 tile\n",
+               mn, sum / NEXP, mx, TK, NEXP, (mx + 127) / 128);
+    }
 
     /* 预热一次，再计时；报中位 */
     double best[16];
@@ -540,6 +592,7 @@ static int run_prefill(moe_t* q, ace_device_t dev, ace_dtype_t dt, int iters) {
            M, TK, med_ms, n, min_ms, 1000.0 * (double)M / med_ms);
     printf("           物理权重字节 %.3f GB  ->  %.1f GB/s（中位）\n",
            (double)bytes / 1e9, (double)bytes / 1e9 / (med_ms / 1000.0));
+    printf("           输出指纹 %016llx（M x NW 的 F16，FNV-1a 64）\n", moe_out_hash(q, M));
     return 0;
 }
 
@@ -551,6 +604,33 @@ static int run_decode(moe_t* q, ace_device_t dev, ace_dtype_t dt, int iters) {
     if (!ms) return -1;
 
     printf("  decode   逐位置：T=1，%d 个位置 x 40 层，每层 8 个专家（trace 给定）\n", g_npos);
+    /* 真实路由的偏斜：把 68 个位置的 8 个专家摊到 256 个专家上，看每层每专家
+     * 拿到多少个 token。strata 那份 trace 的实际分布，不是估算。 */
+    {
+        int all[256];
+        int tot = 0;
+        memset(all, 0, sizeof(all));
+        for (int l = 0; l < NLAYER; l++) {
+            int cnt[256];
+            memset(cnt, 0, sizeof(cnt));
+            for (int p = 0; p < g_npos; p++)
+                for (int i = 0; i < KTOP; i++) cnt[g_route[p][l][i]]++;
+            for (int e = 0; e < 256; e++) all[e] += cnt[e];
+            tot += g_npos * KTOP;
+        }
+        int mn = all[0], mx = all[0];
+        double sum = 0;
+        int used = 0;
+        for (int e = 0; e < 256; e++) {
+            if (all[e] < mn) mn = all[e];
+            if (all[e] > mx) mx = all[e];
+            sum += all[e];
+            if (all[e]) used++;
+        }
+        printf("           真实路由的偏斜（40 层合计）：每专家 min %d  均值 %.2f  max %d，"
+               "用到 %d/256；折算到每层每专家 %.2f 个 token\n",
+               mn, sum / 256.0, mx, used, (double)tot / (double)NLAYER / 256.0);
+    }
     printf("           字节口径 = 8 个专家 x gate/up/down 三个矩阵整份（算 512/2048 个输出行\n"
            "           必须读完整份权重，与 token 数无关）\n");
     printf("           %4s %10s %10s %10s\n", "位置", "ms", "GB", "GB/s");

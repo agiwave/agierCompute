@@ -1672,6 +1672,14 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
     }
     const int nv = valid ? (row_end - row0) : 0;
 
+    /* 死 tile（tile >= num_tiles，或这个 tile 的行全被上界截掉）直接整块返回。
+     * 之前没有这一行：e/row0 停在 0，整个 128 行 x K 的 stage 循环照跑，只是不写
+     * 输出——实测每个死 tile 约 10.5 us/层，cap 里的空位因此不是免费的
+     * （docs/KERNEL_BENCH.md §9.14）。返回点是块内一致的（只看 blockIdx 与 tile
+     * 表），且在所有 __syncthreads() 之前，所以不触发 gfx906 上"部分线程提前退出"
+     * 的那条屏障告警（见 ace_moe_gemm_i8_body 的 v1.9.1 注释）。 */
+    if (nv <= 0) return;
+
     const int kw = (K + 3) >> 2;
     const int scw = (K + 31) >> 5;
     const int rowb = (FMT == ACE_DTYPE_Q8_PACKED)
@@ -1930,6 +1938,10 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
         if (row0 >= row_end) valid = 0;
     }
     const int nv = valid ? (row_end - row0) : 0;
+
+    /* 与 gate/up 段同样的死 tile 提前返回（见 ace_moe_gemm_gu_body 的注释）：
+     * 块内一致、在所有 __syncthreads() 之前，输出逐字节不变。 */
+    if (nv <= 0) return;
 
     const int kw = (K + 3) >> 2;
     const int scw = (K + 31) >> 5;
