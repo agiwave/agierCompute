@@ -997,6 +997,155 @@ gq 个 q head 共享一份 K/V）本来就支持 D≤256，却因为**一次物�
 M=520 两块非 causal window），与 host 参考逐元素一致；`ctest` 24/24、
 `test_moe_ops` / `test_llm_ops` 全绿。
 
+## 5e. 2026-12-23：与 Strata 的 kernel 级逐段对照（同机、同权重、同 prompt 长度）
+
+§5d 之前所有 tok/s 都是**48 层**口径，而真实模型的 GGUF 元数据是
+`qwen4exp.block_count = 41` / `nextn_predict_layers = 1`，即 40 层 trunk 加 1 层
+MTP 草稿层（Strata 的 `pack-trunk40` 与引擎日志 "40 of 40 layers" 也是 40 层）。
+本节统一改到 40 层，两个口径的数字不可直接比（同一套内核，40 层比 48 层少 17%
+的层数）。
+
+### 5e.1 两边的取数方式
+
+**ace 侧**：`bench_qwen4_prefill HIP <M> 1`，`QWEN4_PREFILL_PROFILE=1`（每次发射
+前后各同步一次，如实测与墙钟差 ≤0.5%，因为发射次数少、同步开销可忽略），
+`QWEN4_PREFILL_TM=8`。一次前向 M 行，投影/共享专家走稠密 GEMM，路由专家走分组
+GEMM 全链，注意力走分块 GEMM 式路径，GDN 走 `builtin_gdn_scan`。
+
+**Strata 侧**：不经过 server，直接跑引擎的 prompt 路径并用 rocprofv3 抓逐内核时间：
+
+```sh
+rocprofv3 --kernel-trace -f csv -o /tmp/pf_4096 -- \
+  /tmp/strata_pf.sh /tmp/tok_4096.txt      # 参数见下
+```
+
+参数与 `strata-gfx906-qwen4.json` + `tuning/best.json` 一致（`--kv int8
+--kv-resident 20480 --expert-cache auto --vram-reserve-mib 512 --max-context
+262144 --prefill auto --native/-native-dense-gguf/-ple-gguf/-expert-profile`
+同一份文件，外加 `STRATA_Q8_PACKED=1 / STRATA_HIP_PROMPT_F16=1 /
+STRATA_RDNA2_SGEMM=all / STRATA_GR_FUSE=1 / ...` 全套），只去掉 `--serve` 专属项，
+一次 `generate` 读一个 prompt 后只生成 1 个 token。
+
+**这份 trace 与 1132/1458/1513 tok/s 是同工况**：trace 的内核总时间是
+1K **868 ms**、4K **2815 ms**、16K **11127 ms**，折算 1179 / 1455 / 1472 tok/s，
+与基线差 ≤3%（基线里 PLE 表命中、trace 有采样开销，两个方向相抵）。
+
+两处**不能混进对照**的项，下面所有 Strata 数字都已把它们排除在内核时间之外：
+
+- **PLE 表**（每层一次 n-gram 行查表，10.7 GiB 常驻 RAM）：合成 token id 的随机性
+  会让它冷读到 4K 859 ms、16K 6465 ms（热起来后 1K 只要 1.4 ms）；真实文本重复
+  度高，基线里这项接近 0。内核 trace 里它表现为 `widen_rows_f16_fast` 等搬运内核
+  与主机空档，已单列。
+- **CPU 专家池**：`--expert-cache auto` 把 10240 个专家全部驻 VRAM，prompt 期间
+  CPU 池 0 次派发（引擎日志 "on the CPU 0 (share 0.00)"），所以没有跨 PCIe 的项。
+
+### 5e.2 逐段耗时（同一批 prompt，1K/4K/16K，单位 ms）
+
+| 段 | 1K ace | 1K Strata | 倍 | 4K ace | 4K Strata | 倍 | 16K ace | 16K Strata | 倍 |
+|---|---|---|---|---|---|---|---|---|---|
+| 专家 GU（gate+up） | 339.1 | **192.4** | **1.76×** | 1128.5 | **481.6** | **2.34×** | 4362.1 | **1683.3** | **2.59×** |
+| 专家 DOWN | 136.2 | **75.8** | **1.80×** | 487.3 | **333.5** | **1.46×** | 1893.2 | **1379.5** | **1.37×** |
+| 注意力（10 层 QSA） | 23.0 | 55.1 | 0.42× | **186.2** | 448.5 | 0.42× | 2542.1 | 2218.1+225.2 | 1.04× |
+| GDN（30 层） | 55.6 | 65.3 | 0.85× | 220.5 | 248.9 | 0.89× | 906.0 | 989.5 | 0.92× |
+| 稠密投影 + 共享专家 + router | 272.7 | 317.2+7.4 | 0.84× | 836.9 | 989.4+7.4 | 0.84× | 3217.5 | 3711.6+90.1 | 0.85× |
+| 残差 + norm（融合） | 5.1 | 27.2 | 0.19× | 12.9 | 87.5 | 0.15× | 41.9 | 316.2 | 0.13× |
+| memset/fill（引擎内部的清零） | — | 98.4 | — | — | 159.6 | — | — | 427.7 | — |
+| **合计（内核时间）** | **833** | **868** | 1.04× | **2875** | **2815** | 1.02× | **12944** | **11127** | 1.16× |
+
+rope/kv 写入、head 与采样两边都在小量级：ace 1K/4K/16K 是 1.8 / 3.9 / 12.1 ms，
+Strata 是 3.1 / 3.1 / 35.3 ms（其中 kv 的环形写 0.7 ms）。Strata 的 memset/fill
+是引擎自己的缓冲区清零（16K 上 428 ms、3.8%），ace 没有对应项（缓冲区复用不重新
+清零），这一列不计入任何一侧的算子比较。
+
+**「残差 + norm」这一行不是 ace 的胜利**：Strata 的这组里含超连接
+（hyper-connection，模型每层 4 路 `hc_*` 低秩读写，跑在
+`gr_write_norm_rs_kernel` / `gr_mix_r_kernel` / `gr_read_*` 上），ace 的基准没有
+建模这一路，所以它少算了工作量。同理 `--ple-gguf` 的逐层 n-gram 表 ace 也没做。
+这两项都记在 §6 的局限里，不并入算子对照。
+
+折算 tok/s：1K ace 1246 / Strata 1179、4K 1431 / 1455、16K 1263 / 1472。
+Strata 的注意力在 16K 列了两个数：分块注意力 2218 ms + 稀疏 indexer
+（`block_scores_kernel`，模型的 `attention.indexer.top_k = 2048`）225 ms，
+**ace 侧没有 indexer，走的是 dense 注意力**，所以 16K 这一行对 ace 是偏乐观的。
+
+### 5e.3 形态表（同一个 MoE 链，两边的组织方式）
+
+| 环节 | Strata（gfx906 上实际跑的 `i8b_kernel` / `i8_kernel`） | ace（`ace_moe_gemm_i8_body`） |
+|---|---|---|
+| 权重格式 | 直接吃 GGUF K-quant（Q4_K 12 / Q5_K 13 / Q6_K 14 / IQ4_XS 23），内核里解 | Q8_PACKED（每元素 1.156 B），内核里解 |
+| 激活格式 | q8_1 块（`{float d; int8 q[32]}`，MMQ 的量化数），**进 LDS**，每块只量化一次 | int8 + 每 32 元素一个 fp32 scale，量化后放全局内存，内核再逐块取 |
+| tile 行数（一次解码权重覆盖的 (token,专家) 行数） | **128 行**（`I8B_BM`）；`i8_kernel` 的 tile 按 TM=2/3/4 × 32 行 | **8 行**（TM=8，受 LDS 限制） |
+| K 方向分块 | 每 stage 64 个值（`i8b`）/ 128 个值（`i8`），权重按 stage 解成 int8 进 LDS，双缓冲 | 每 lane 一次取满 128 B（4 个 32 元素块 = 8 个 int4），4 个 int32 累加器，权重不进 LDS |
+| 每 lane 负责什么 | 8 元素切片、2 个权重行/线程（tile-8 变体），对 128 行的寄存器 tile 做 dp4a | 一个输出列，对该列的 8 行做 dp4a |
+| 权重解码次数（每层、每专家） | 4K 1 次、16K 4 次（= 行数/128） | 4K 16 次、16K 64 次（= 行数/8） |
+| gate/up | **一个内核**：一个线程持同一 feature 的 32 门行 + 32 上行，epilogue 直接算 SwiGLU 并把 H 量化成 q8_1，H 不落内存 | **两个内核**（gate、up 各一次），再两次独立内核做 swiglu、量化 H |
+| down | 单独一次发射，`grid.y = n_embd/64 = 32` 个输出块，输出 FP32 | 单独一次发射，128 列一块 |
+| LDS / 块大小 | `i8b` 约 53 KB/块、256 线程（4 个 wave），每 CU 1 个块 | 18 KB/块、128 线程，每 CU 3 个块 |
+| 输出 | gate/up 走 H 的 q8_1；down 直接 FP32 到 combine | 同 |
+
+### 5e.4 差在哪、差几倍、是形态还是实现
+
+**结论：落后只落在专家 GEMM，而且是形态问题，不是实现问题。**
+
+- **专家 GU：1.76× / 2.34× / 2.59×（1K/4K/16K），唯一显著落后的段。**
+  根因是「一次解码的权重覆盖多少行」：ace 一个 tile 只覆盖 8 行，Strata 覆盖
+  128 行，于是**同一个权重块被解码的次数是 16 倍**（4K：ace 16 次/专家、Strata
+  1 次；16K：64 次 vs 4 次）。ptx 级看，权重块解出来的成本（K-quant 的位解包 +
+  两组整数 scale + 一次 fp32 fma）与 dp4a 本身同量级，所以复用行数直接决定
+  ALU 里有多少比例在做有用的乘加。
+  另外 Strata 把 gate 与 up 融合进一个内核、SwiGLU 与 H 的 q8_1 量化都在 epilogue
+  完成；ace 是 4 次发射、H 落内存再读回（4K 时 H 是 32768×512 的 FP16 = 33.5 MB，
+  一去一回 67 MB，约 0.1 ms/层，不是主因但与主因同向）。
+- **专家 DOWN：1.37×~1.80×。** 同一形态问题，但 down 的 K 只有 512（一行权重
+  512 B），每 stage 就能把整行装进 LDS，解码成本占比低，所以差距比 GU 小。
+- **注意力：ace 在 1K/4K 快 2.4×，16K 持平。** 这一项 ace 已经不比 Strata 差，
+  差距来自 Strata 的 16K 用了稀疏 indexer 而 ace 是 dense——**这一项不需要移植
+  Strata 的做法**（它快的部分 ace 用分块 GEMM 已经拿到）。
+- **GDN、投影、共享专家：ace 持平或更快**（0.84×~0.92×）。投影之所以能持平，
+  是两边同一条路（权重解表成 F16 + rocBLAS / 自研 dense F16 GEMM）。
+- 因此「ace 的 prefill 为什么不如 Strata」的答案只有一条：**专家 GU 的 tile
+  行数 8 vs 128**。4K 上它值 647 ms（2.34× 的那部分），16K 上值 2679 ms，
+  正好是整个 16K 差距（12944 vs 11127 = +1817 ms）的量级。
+
+### 5e.5 两段的 roofline（同一批 prompt，MI50）
+
+FLOPs 口径：每层每行 gate+up = 2×2×512×2048、down = 2×2×2048×512，
+行数 = token 数 × top-8，层数 40。
+
+| 项 | 4K 计算量 | ace | Strata | 差 | 权重流量（下限） | ace 有效带宽 | Strata 有效带宽 |
+|---|---|---|---|---|---|---|---|
+| 专家 GU | 5.50 TFLOP | 4.87 TFLOPS | **11.42 TFLOPS** | 2.34× | 24.8 GB | 22 GB/s | 52 GB/s |
+| 专家 DOWN | 2.75 TFLOP | 5.64 TFLOPS | **8.24 TFLOPS** | 1.46× | 12.4 GB | 25 GB/s | 37 GB/s |
+| 16K 专家 GU | 22.0 TFLOP | 5.04 TFLOPS | **13.07 TFLOPS** | 2.59× | 24.8 GB | 5.7 GB/s | 14.7 GB/s |
+
+按本仓库沿用的 INT8 峰值口径（26.5 TMAC/s = 53 TFLOPS，见 §0），Strata 的 GU 是
+峰值的 **25%**、ace 是 **9%**；若按 AMD 标称的 26.5 TOPS（= 13.25 TMAC/s）算，
+两者分别是 49% 与 18%。两个读法的差别只是 dp4a 是 1 还是 2 MAC/lane·cycle，
+**相对关系不变**：ace 的 GU 只有 Strata 的四成。
+
+带宽两项都远低于 HBM 实测 685 GB/s（最高 52 GB/s，7.6%），所以**这不是带宽题**：
+同一批权重被反复解码，瓶颈在解码 ALU 与每 tile 的复用，而不在把权重读进来。
+
+### 5e.6 可执行的改法（只改落后的一段，借鉴来源写在括号里）
+
+1. **把专家 GEMM 的 tile 行数从 8 提到 64/128，权重解出来的 int8 块进 LDS。**
+   按 Strata `i8b_kernel` 的形状（`engine/src/kernels/cuda/i8_expert.cuh`：
+   `I8B_BM=128` 行、`I8B_KS=64` 个 K 值一个 stage、256 线程、双缓冲 LDS 约 53 KB，
+   每 CU 1 块），ace 现有的 `ace_moe_gemm_i8_body`（`src/moe_device.h`）里
+   `TM_MAX=8` 的约束来自"激活量化块放 LDS"，把权重也放进 LDS 之后激活只占
+   128×64 B×2 = 16 KB，剩下的给权重，54 KB 的 LDS 够用。
+2. **gate 与 up 融合成一个内核**：一个线程持同一 feature 的 gate/up 行，epilogue
+   直接 SwiGLU + 量化 H（同上文件的 `GU=true` 分支），省一次发射、一次激活读、
+   两次全量 H 访存。
+3. **DOWN 同样 tile 化**（K=512 一个 stage 装完，LDS 需求更小）。
+4. 接口不动：`ace_builtin_moe_gemm(dev, dt, wfmt, afmt, E, N, K, TM, cap, ...)` 的
+   签名与语义不变，只改 `src/moe_device.h` 的内核主体与后端发射时的
+   LDS/线程数选择，跨设备抽象不引入单卡分支。
+
+预期（按 §5e.5 的下限）：4K 的专家 GU 从 1128 ms 落到 ≈490 ms，16K 从 4362 ms
+落到 ≈1700 ms；加上 DOWN 的收益，4K 端到端 ≈2.3 s（≈1780 tok/s）、16K ≈8.9 s
+（≈1840 tok/s）。这两条要在实现后用同一套 bench 复测，做不到就回退。
+
 ## 6. 局限说明
 - §1~§3 的单核数字来自 `bench_strata`/`bench_moe_gemm`；**端到端已有实测**
   （v1.18.0 起 `tests/bench_qwen4_decode.c`：48 层 + LM head + 采样按真实数据流
