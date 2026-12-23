@@ -1461,3 +1461,41 @@ sa 2×128×20 | 激活缩放 2×2×128 | 激活码和 2×2×128 = **53248 B**，
 在本机量不到、bank 冲突已否；屏障那层在纯读代理里只值 18~23%（§9.16，且那里 8 个
 软件组都活）。**所以下一步要判定第 1 层，必须在库内做一次只改"代码体积"或只改
 "每 stage 的等待结构"的 A/B**（例如 j 循环 16 → 4 展开），那是改内核，等批。
+
+### 9.20 j 循环 16→4 展开：结构上无法做到 0 spill，结果反而慢 24%（2026-12-24，MI50）
+
+**先补一个一直缺的量：代码体积**。`build/src/hip/hip_builtin_moe.hsaco` 是
+clang offload bundle，用 `clang-offload-bundler --unbundle --targets=hipv4-amdgcn-amd-amdhsa--gfx906`
+解出 gfx906 ELF 后 `readelf -sW` 直接读符号尺寸（gfx906 每指令 8 B）：
+
+| 内核 | 代码字节 | 折算指令数 |
+| --- | --- | --- |
+| `builtin_moe_gu_sw_aff_f16`（gate/up） | 30 120 | 3 765 |
+| `builtin_moe_gemm_t128_f16`（down） | 14 300 | 1 788 |
+
+**A/B**：只把 [moe_device.h](../src/moe_device.h) gu 段 j 循环的 `#pragma unroll` 改成
+`#pragma unroll 4`（down 段不动，算术语义与结果不变——`MOE_DUMP_OUT` 4 276 224 B
+**逐字节相同**，md5 `e66474e4…`，指纹 `54b027c97b52480a`）：
+
+| 量 | 16 展开（HEAD） | 4 展开 |
+| --- | --- | --- |
+| 代码字节 | 30 120 | **25 908（−14%）** |
+| VGPR / SGPR | 192 / 80 | 124 / 48 |
+| **scratch** | **0** | **272 B** |
+| gu 每 launch | 9.386 ms | **12.962 ms（+38%）** |
+| **每 stage**（34.1 块/CU × 32 stage） | **8.60 µs** | **11.87 µs** |
+| prefill M=1044 墙钟 | 598.0 ms / 33.7 GB/s | 742.5 ms / 27.1 GB/s（+24.1%） |
+
+**为什么 spill**：`acc[16][4]` 是跨 stage 活的寄存器数组，两个下标都必须编译期已知。
+j 只展开 4 份后 `acc[j][i]` 的 j 变成运行期值 → 整个 acc 掉进 local memory
+（272 B ≈ 64 个 float 的 acc + 16 B）。**所以"只改代码体积、且 0 spill"这个 A/B 在本
+结构下做不出来**：要减代码就必须破掉 acc 按 j 一一对应的结构（那是第二个变量）。
+
+**判定**：唯一拿到的一点数据是"代码少 14%、但多了 272 B/线程的 local 往返"，
+每 launch 慢 38%。它既不支持 i-cache 假说，也不能当作干净的反证（spill 是混杂项）。
+按约定的判据 **i-cache 这条到此为止，不再猜下一个候选**。已回退（`git checkout --`），
+重建后 `ctest -R "MoE|LLM"` 4/4 绿，prefill 复测 598.0 ms。
+
+**留下的可用事实**：gu 内核的 SASS 是 30 KB 量级，`per-stage` 基准量仍为 **8.60 µs**
+（6 KB/stage、0.7 GB/s/CU）。本机没有测到 gfx906 每 CU 的指令缓存容量，所以 30 KB
+与容量的关系只是量级上的接近，不作为结论。
