@@ -140,6 +140,28 @@ ACE_API ace_error_t ace_capability_query(ace_cap_query_t* q);
 1. **格式/形状超出该后端实现范围 → `ACE_ERROR_NOT_SUPPORTED`**（可回退）。
 2. **调用参数本身不合法 → `ACE_ERROR_INVALID`**（不可回退，是调用方的 bug）。
 
+### 2.3.1 判据表（2026-12-23 定稿，逐条对得上代码）
+
+"能力缺失"与"这条路径的几何/数据面不支持"都算**可回退**，返回
+`ACE_ERROR_NOT_SUPPORTED`；"参数"与"容量"都是**调用方的错**，返回
+`ACE_ERROR_INVALID`。两类不允许混用，混用会让调用方要么白回退、要么带着 bug
+继续跑。
+
+| 情形 | 返回码 | 判据（代码落点） |
+|---|---|---|
+| 格式的"形状类"认出来了（每 256 值一块），但本后端没实现这一种 | `NOT_SUPPORTED` | `src/hip/hip_builtin_kernels.c:3286`（down）、`:3407`（gate/up）；CPU/CUDA/OpenCL/Vulkan 的 `*_builtin_moe_gemm_launch` 同一条 |
+| 数据面不支持：原始块只做 int8 激活（`afmt != INT8`） | `NOT_SUPPORTED` | `src/hip/hip_builtin_kernels.c:3289` |
+| 几何不支持：down 要求 `K%256==0`、`N%128==0`、`TM<=128` | `NOT_SUPPORTED` | `src/hip/hip_builtin_kernels.c:3290`（gate/up 是 `N%64`、`:3408`） |
+| 几何不支持：Q4_K 的 down 段要求调用方 tile 行数 ≤128 | `NOT_SUPPORTED` | `src/core/engine_moe.c:245` |
+| 参数不合法：空指针、`E/N/K/TM/cap<=0`、`afmt` 取值非法 | `INVALID` | 各 `*_builtin_*_launch` 的入口校验 |
+| 参数不合法：权重基址不满足该格式的对齐（`ace_dtype_align`） | `INVALID` | `src/hip/hip_builtin_kernels.c:3294`、`:3412` |
+| 容量不足：tile 列表容量 `cap < num_tiles[0]` | `INVALID` | `src/core/engine_moe.c:117-126`（两个阶段入口各判一次） |
+| 缓冲区越界：读写/切片/拷贝超过 `ace_buffer_t.size` | `INVALID` | `src/core/engine_memory.c:38,82,90,97`、`engine_runtime.c:307,320,333` |
+
+容量的判定方式（不加每次发射的同步）：`cap >= E + ceil(rows/TM)`（tile 数上界）
+时直接放行，不做设备读；只有小于上界时才读一次 `num_tiles[0]`（4 B，每次阶段
+调用最多一次），确实超出就 `INVALID`，且在发射任何计算之前返回。
+
 ### 2.4 调用方（Strata）的用法
 
 ```
