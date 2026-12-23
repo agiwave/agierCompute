@@ -467,6 +467,10 @@ static const mgemm_case_t g_mgemm_cases[] = {
     {2, 8, 2, 64, 8, 2048, 8},     /* scw = 64 -> LPC 64 */
     {0, 48, 2, 64, 8, 256, 8},     /* rows=96，每专家 1~2 行 */
     {0, 2, 2, 6, 24, 17, 1},
+    /* v1.46.0 packed 的 128 行 tile（builtin_moe_gemm_t128_ext）：K % 64、N % 128、
+     * TM > 8 才走这条，与 8 行几何的参考逐元素对上才算数。 */
+    {1, 32, 4, 4, 256, 512, 128},
+    {0, 96, 8, 8, 384, 768, 64},
 };
 
 static int run_moe_gemm_case(ace_device_t dev, void* user_data) {

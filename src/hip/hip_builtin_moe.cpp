@@ -277,6 +277,28 @@ ACE_MOE_GEMM_T128_ENTRIES(float, f32)
 ACE_MOE_GEMM_T128_ENTRIES(__half, f16)
 ACE_MOE_GEMM_T128_ENTRIES(ace_bf16_t, bf16)
 
+/* v1.46.0：down 的 128 行 tile，缩放数组在块外的那种数据格式（打包 int8）。
+ * 同一份 ace_moe_gemm_dn_body 的另一个编译期特化：符号名只表达形状（t128）与
+ * 策略（ext = 缩放是块外的每 32 值一条记录），不带数据格式词。分两个符号而不是
+ * 在内核里按 fmt 运行期分支，是因为两套取数路径编进同一个内核会让寄存器分配
+ * 互相牵扯（gu 上实测 2.0~2.3% 的代价，见 builtin_moe_gu_sw 的注释）。 */
+#define ACE_MOE_GEMM_T128_EXT_ENTRIES(DT, SFX) \
+extern "C" __global__ void __launch_bounds__(256) \
+builtin_moe_gemm_t128_ext_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afmt, \
+                          const int* tile_expert, const int* tile_row0, \
+                          const int* offsets, const int* num_tiles, \
+                          const DT* sorted_x, const signed char* sorted_xq, \
+                          const float* sorted_xsc, const unsigned int* w, \
+                          const float* sc, DT* sorted_y) { \
+    (void)fmt; (void)afmt; (void)sorted_x; \
+    ace_moe_gemm_dn_body<DT, 0>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
+                                num_tiles, sorted_xq, sorted_xsc, w, sc, sorted_y); \
+}
+
+ACE_MOE_GEMM_T128_EXT_ENTRIES(float, f32)
+ACE_MOE_GEMM_T128_EXT_ENTRIES(__half, f16)
+ACE_MOE_GEMM_T128_EXT_ENTRIES(ace_bf16_t, bf16)
+
 /* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
 extern "C" __global__ void __launch_bounds__(256)
 ace_llm_moe_down8_f16(int Ktop, int H, int I, const __half* act, const int* idx,

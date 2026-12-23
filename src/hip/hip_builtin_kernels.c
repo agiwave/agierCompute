@@ -2449,6 +2449,7 @@ typedef struct {
     hipFunction_t moe_gu_sw[2][3];   /* v1.46.0 gate/up 融合内核：按聚合策略分两档
                                         （0 = 打包 int8 的块外缩放，1 = 块内仿射） */
     hipFunction_t moe_gemm_t128[3];  /* v1.46.0 原始块的分组 GEMM（down，128 行 tile） */
+    hipFunction_t moe_gemm_t128_ext[3]; /* v1.46.0 同上形状，缩放外置（打包 int8） */
     hipFunction_t topk_p1;           /* v1.21.0 大词表两段式 top-K 的第一段 */
     hipFunction_t topk_p2;           /* v1.21.0 归并段 */
     hipFunction_t topk_w;            /* v1.21.0 一个 wave 一个 token（小 E） */
@@ -2524,6 +2525,9 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_gemm_t128[0], e->module, "builtin_moe_gemm_t128_f32");
     hipModuleGetFunction(&e->moe_gemm_t128[1], e->module, "builtin_moe_gemm_t128_f16");
     hipModuleGetFunction(&e->moe_gemm_t128[2], e->module, "builtin_moe_gemm_t128_bf16");
+    hipModuleGetFunction(&e->moe_gemm_t128_ext[0], e->module, "builtin_moe_gemm_t128_ext_f32");
+    hipModuleGetFunction(&e->moe_gemm_t128_ext[1], e->module, "builtin_moe_gemm_t128_ext_f16");
+    hipModuleGetFunction(&e->moe_gemm_t128_ext[2], e->module, "builtin_moe_gemm_t128_ext_bf16");
     {
         static const char* kq_fmt[3] = {"q4k", "q5k", "q6k"};
         static const char* kq_dt[3] = {"f32", "f16", "bf16"};
@@ -3322,6 +3326,30 @@ ace_error_t hip_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
 
     hip_device_t* d = (hip_device_t*)dev;
     hipSetDevice(d->device_id);
+    /* v1.46.0：packed（Q8_PACKED）的 down 段在"128 行 tile"下走与原始块同一形态的
+     * 内核（builtin_moe_gemm_t128_ext，FMT=0 特化）：一个 block 覆盖 tile 的全部
+     * 激活行（<=128）x 128 个输出特征，K 按 64 值一个 stage 双缓冲，权重在 tile
+     * 内只读一遍。旧几何（一列一线程、每 8 行重读一次权重）在 4K、每专家 128~256
+     * 行时把同一份权重读 16~33 次，实测 down 单段 11.145 ms；新形态的目标是把
+     * 重读降到 1 次（判据与数字见 docs/KERNEL_BENCH.md §9.6、§9.7）。
+     *
+     * 只在 TM > 8 时走：TM <= 8 的调用（decode、T=1 与既有测试的几何）保持原来的
+     * 内核不动，数值逐位不变。形状要求与内核一一对应：K % 64 == 0（stage 整块）、
+     * N % 128 == 0（一个 block 覆盖 128 个特征）、TM <= 128（entry 上限）、
+     * 激活必须已量化成 int8（afmt=INT8，缩放数组非空）。 */
+    if (afmt == (int)ACE_ACT_FMT_INT8 && TM > 8 && TM <= 128 &&
+        (K % 64) == 0 && (N % 128) == 0 && args[13] && args[14]) {
+#ifdef ACE_HIP_STATIC_BUILTIN
+        hip_static_moe_t* me_ext = hip_static_moe_entry(dev, d);
+        if (me_ext && me_ext->moe_gemm_t128_ext[slot]) {
+            void* a128[32];
+            for (int i = 0; i < nargs; i++) a128[i] = args[i];
+            return hip_static_launch_moe(me_ext->moe_gemm_t128_ext[slot], (unsigned)cap,
+                                         (unsigned)(N / 128), 256, a128, sizes, nargs,
+                                         stream, "moe_gemm_t128_ext", 53248u);
+        }
+#endif
+    }
 #ifdef ACE_HIP_STATIC_BUILTIN
     hip_static_moe_t* me = hip_static_moe_entry(dev, d);
     if (me && me->moe_gemm[slot]) {
