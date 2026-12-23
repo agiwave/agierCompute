@@ -11,7 +11,8 @@
  *
  * 另有"三点实验"（a/b/c + 一档对照 d，见 read_stage_bw 的注释）：同一套映射、每 stage
  * 推进 64 个 K 值，只变"每 stage 一次屏障"与"每 CU 的 block 数"，用来把屏障代价与
- * 并发收益分开量。
+ * 并发收益分开量；以及"增量阶梯"（STEP 1..4，见 ladder_bw 的注释）：同一套取数映射下
+ * 逐段加上 Q4_K 解码与 LDS 往返，看每一段各值多少。
  *
  * 不碰库内任何文件、不加注册名、不需要 ace 头；设备缓冲直接用 HIP 运行时。
  * 用法：MOE_GGUF=<path> ./bench_read_pattern [cuda|hip] [GiB]
@@ -150,6 +151,124 @@ static int launch_stage(int grid, int lds_bytes, size_t nblk, int niter, const u
     return occ;
 }
 
+/* ============================================================================
+ * 增量阶梯（STEP 1..4）：每档只比上一档多一段，量"解码""LDS 往返"各值多少
+ *
+ * 五档同一份字节、同一套取数映射、同一 1 block/CU、每 stage 恰好一次屏障：
+ *   STEP 1 纯读：每 stage 读 16 B 块头 + 32 B 载荷——就是内核 load_stage 对
+ *          Q4_K 的读法（`ace_q4k_stage32` 每次调用都重读块头 d0..d3，所以一个
+ *          144 B 块在 4 个 stage 里会被读 192 B；这不是本测具发明的）
+ *   STEP 2 + Q4_K 解码（与 ace_q4k_stage32 同一套位运算），结果留寄存器，不写 LDS
+ *   STEP 3 + 写 LDS 再读回（不解码，只测往返）。LDS 布局与内核一致：2 个 ping-pong
+ *          缓冲、行步长 20 dword（16 用 + 4 填充，= ACE_GU_LD）、uint4 粒度；
+ *          每线程写自己那 8 个 dword（wr = tid>>1、wp = tid&1），读回 4 行
+ *          （lane + 32*i, i<4）x 2 个 blk，与内核 compute 段读权重的形态一致
+ *   STEP 4 + 解码 + 写 LDS 读回，不做 dp4a
+ *   STEP 5 是库内的完整 body，不在本测具里（见 docs/KERNEL_BENCH.md §9.15）
+ *
+ * 与内核的已知差距（有意不补，免得把两件事混在一起）：只有权重流，没有激活流
+ * （内核每 stage 还要写 8 个 dword 激活、读 16 个激活行）、没有 epilogue、没有
+ * 128 行 tile 的跨 stage 复用。
+ * ============================================================================ */
+#define LAD_LD 20       /* = ACE_GU_LD：LDS 每行 20 dword（16 用 + 4 填充） */
+#define LAD_BM 128      /* = ACE_GU_BM：LDS 每缓冲 128 行 */
+
+template <int STEP>
+__global__ void ladder_bw(const unsigned int* __restrict__ src, size_t nblk, int niter,
+                          unsigned int* __restrict__ sink) {
+    extern __shared__ __align__(16) unsigned int lds_lad[];
+    unsigned int s = 0;
+    const int tid = (int)threadIdx.x;
+    const int wr = tid >> 1, wp = tid & 1;      /* 与内核的权重写入映射一致 */
+    const int lane = tid & 31;                  /* 与内核的权重读回映射一致 */
+    const size_t nt = (size_t)gridDim.x * (size_t)blockDim.x;
+    const size_t gtid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    for (int it = 0; it < niter; it++) {
+        const size_t b = gtid + (size_t)it * nt;
+        const int ok = (b < nblk) ? 1 : 0;
+        const unsigned char* const blk = (const unsigned char*)src + (ok ? b : 0) * 144;
+        #pragma unroll 1
+        for (int st = 0; st < 4; st++) {
+            const uint4 hdr = *(const uint4*)blk;                    /* d | dmin | 6 位缩放 */
+            const uint4 p0 = *(const uint4*)(blk + 16 + st * 32);
+            const uint4 p1 = *(const uint4*)(blk + 16 + st * 32 + 16);
+            if (STEP == 1) {
+                if (ok)
+                    s += hdr.x ^ hdr.y ^ hdr.z ^ hdr.w ^ p0.x ^ p0.y ^ p0.z ^ p0.w ^
+                         p1.x ^ p1.y ^ p1.z ^ p1.w;
+                __syncthreads();
+            } else {
+                uint4 c0, c1;
+                unsigned int si = 0, mi = 0;
+                if (STEP == 3) {
+                    c0 = p0;                        /* 不解码，只测 LDS 往返 */
+                    c1 = p1;
+                } else {
+                    /* Q4_K 子块解码，位运算与 ace_q4k_stage32 逐条对应 */
+                    const int ib = 2 * st + wp;
+                    const unsigned int pp = (ib & 1) ? 4 : 0;
+                    const int j = ib & 3;
+                    if (ib < 4) {
+                        si = (hdr.y >> (8 * j)) & 63u;
+                        mi = (hdr.z >> (8 * j)) & 63u;
+                    } else {
+                        const unsigned int s_hi = (hdr.y >> (8 * j)) & 255u;
+                        const unsigned int s_md = (hdr.z >> (8 * j)) & 255u;
+                        const unsigned int s_lo = (hdr.w >> (8 * j)) & 255u;
+                        si = (s_lo & 15u) | ((s_hi >> 6) << 4);
+                        mi = (s_lo >> 4) | ((s_md >> 6) << 4);
+                    }
+                    c0.x = (p0.x >> pp) & 0x0F0F0F0Fu;
+                    c0.y = (p0.y >> pp) & 0x0F0F0F0Fu;
+                    c0.z = (p0.z >> pp) & 0x0F0F0F0Fu;
+                    c0.w = (p0.w >> pp) & 0x0F0F0F0Fu;
+                    c1.x = (p1.x >> pp) & 0x0F0F0F0Fu;
+                    c1.y = (p1.y >> pp) & 0x0F0F0F0Fu;
+                    c1.z = (p1.z >> pp) & 0x0F0F0F0Fu;
+                    c1.w = (p1.w >> pp) & 0x0F0F0F0Fu;
+                }
+                if (STEP == 2) {
+                    if (ok)
+                        s += c0.x ^ c0.y ^ c0.z ^ c0.w ^ c1.x ^ c1.y ^ c1.z ^ c1.w ^ si ^ mi;
+                    __syncthreads();
+                } else {
+                    /* 写自己那 8 个 dword → 屏障 → 读回 4 行 x 2 个 blk（内核形态） */
+                    unsigned int* const W = lds_lad + (st & 1) * (LAD_BM * LAD_LD);
+                    if (ok) {
+                        uint4* const d = (uint4*)(W + wr * LAD_LD + wp * 8);
+                        d[0] = c0;
+                        d[1] = c1;
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int blk2 = 0; blk2 < 2; blk2++) {
+                        #pragma unroll
+                        for (int i = 0; i < 4; i++) {
+                            const unsigned int* q = W + (lane + 32 * i) * LAD_LD + blk2 * 8;
+                            const uint4 a0 = *(const uint4*)q;
+                            const uint4 a1 = *(const uint4*)(q + 4);
+                            s += a0.x ^ a0.y ^ a0.z ^ a0.w ^ a1.x ^ a1.y ^ a1.z ^ a1.w;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (s == 0xdeadbeefu) sink[threadIdx.x] = s;
+}
+
+template <int STEP>
+static int launch_ladder(int grid, int lds_bytes, size_t nblk, int niter, const unsigned int* d,
+                         unsigned int* sink) {
+    CK(hipFuncSetAttribute((const void*)&ladder_bw<STEP>,
+                           hipFuncAttributeMaxDynamicSharedMemorySize, lds_bytes));
+    int occ = 0;
+    CK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, ladder_bw<STEP>, 256,
+                                                    (size_t)lds_bytes));
+    ladder_bw<STEP><<<grid, 256, (size_t)lds_bytes>>>(d, nblk, niter, sink);
+    return occ;
+}
+
 static double now_ms(hipEvent_t a, hipEvent_t b) {
     float ms = 0.0f;
     CK(hipEventElapsedTime(&ms, a, b));
@@ -284,6 +403,53 @@ int main(int argc, char** argv) {
         }
         printf("（CU 数 %d；每档 grid = CU × block/CU，niter 由块数均分，屏障对全块一致）\n",
                ncu);
+    }
+
+    /* ---- 增量阶梯 STEP 1..4（STEP 5 = 库内完整 body，见 docs/KERNEL_BENCH.md §9.15）----
+     * 全部 1 block/CU（dynLDS 48 KB，里面只用到 20 KB 的 ping-pong 缓冲）、每 stage
+     * 一次屏障、同一份字节与同一套取数映射，所以相邻两档的差就是新增那一段的代价。 */
+    {
+        int ncu2 = 0;
+        hipDeviceProp_t prop2;
+        CK(hipGetDeviceProperties(&prop2, 0));
+        ncu2 = prop2.multiProcessorCount;
+        const size_t nblk144 = bytes / 144;
+        const int grid = ncu2;                      /* 1 block/CU */
+        const size_t nt = (size_t)grid * nthreads;
+        const int niter = (int)((nblk144 + nt - 1) / nt);
+        const char* names[4] = {
+            "1 纯读（块头 4 + 载荷 8 dword/stage）",
+            "2 + Q4_K 解码（留寄存器，不写 LDS）",
+            "3 + 写 LDS 读回（不解码，4 行放大）",
+            "4 + 解码 + 写 LDS 读回（无 dp4a）",
+        };
+        printf("\n增量阶梯（1 block/CU、每 stage 一次屏障、同一套取数映射；每档 5 次取最小）\n");
+        printf("%-40s %9s %8s %10s\n", "档", "GB/s", "ms", "对上一档");
+        double prev = 0.0;
+        for (int st = 1; st <= 4; st++) {
+            double best = 1e30;
+            for (int r = 0; r < 5; r++) {
+                CK(hipEventRecord(e0));
+                switch (st) {
+                    case 1: launch_ladder<1>(grid, 48 * 1024, nblk144, niter, d, sink); break;
+                    case 2: launch_ladder<2>(grid, 48 * 1024, nblk144, niter, d, sink); break;
+                    case 3: launch_ladder<3>(grid, 48 * 1024, nblk144, niter, d, sink); break;
+                    default: launch_ladder<4>(grid, 48 * 1024, nblk144, niter, d, sink); break;
+                }
+                CK(hipEventRecord(e1));
+                CK(hipEventSynchronize(e1));
+                const double ms = now_ms(e0, e1);
+                if (ms < best) best = ms;
+            }
+            const double gbps = (double)nblk144 * 144.0 / 1e9 / (best / 1000.0);
+            char dlt[32];
+            if (prev > 0.0) snprintf(dlt, sizeof(dlt), "%+.1f%%", (gbps / prev - 1.0) * 100.0);
+            else snprintf(dlt, sizeof(dlt), "—");
+            printf("%-40s %9.1f %8.3f %10s\n", names[st - 1], gbps, best, dlt);
+            prev = gbps;
+        }
+        printf("（STEP 5 = 库内完整 body，不在本测具里：M=1044 prefill 段 33.7 GB/s，"
+               "见 §9.15）\n");
     }
     return 0;
 }
