@@ -293,8 +293,39 @@ indexer 本身已实现在 §3.5d，端到端要把那里的每层数字加上�
 下一步该动的是归约与 softmax，而不是转换：把一次算 4 个 token 的 score 再统一
 做 max/exp（softmax 从 ~10 条/token 降到 ~3 条），以及把归约组从整 wave(64)
 缩到 8~16 lane（12 条 → 3~4 条，代价是每个 lane 要持 16 个维度的 q）。
-按 SASS 估算这两项合起来能把 p32k16 从 18.0 ms 压到 10 ms 量级，但都还没做，
-也没有测量。
+
+#### 3.5e 归约组缩到 16 lane + 4 token 同时在飞（v1.33.0，实测）
+
+上面那两件事做了（`ace_attention_gqa_grp_tile_body`），结果与估算**不一致**：
+
+| 形状 | 4 head/wave + LDS tile（v1.31） | 16 lane 一组、4 token 并行（v1.33） |
+|---|---|---|
+| p32k16（prefill） | 19.2 ms | 21.4 ms（慢 11%） |
+| p32k24（prefill） | 27.8 ms | 31.5 ms（慢 13%） |
+| d128k16（decode） | 0.146 ms | 0.106 ms（快 27%） |
+| d128k24（decode） | 0.146 ms | 0.128 ms（快 24%） |
+
+按 SASS 估算本该在 prefill 也赢，实际反了。读数：
+
+1. **prefill 不缺并行度，缺的是每 token 的固定成本能被多 head 摊**。v1.31 的
+   4 head/wave 里，同一 token 的 int8→float 转换和 LDS 读做一次给 4 个 head
+   用；分组版一个 wave 只算一个 head，这部分回到 1/4 复用率，正好抵掉归约
+   与 softmax 省下的指令。
+2. **prefill 的寄存器更紧**：NC=D/16=16，q 与 acc 各 16 个，加上 tile 的
+   int4 暂存，占用率比 v1.31 低；M 大时本来已经有足够多的 block 在跑，
+   占用率一降就直接体现在时间上。
+3. **decode 正好相反**：M=1 时行并行度只有 1，v1.31 的 4 head/wave 让 block
+   里只剩 1~2 个 wave，GPU 填不满；分组版把 4 个 token 的活压进一个 wave，
+   指令级并行和 occupancy 都上来了，所以拿到 24~27%。
+
+现在的选择：`M < 16`（decode）走分组版，prefill 留在 v1.31 的 4 head/wave
+（gq=12）或逐 head（gq=8）。合并后一层长上下文的成本：prefill 32k 仍是
+8.2 + 18.0 = 26.2 ms，decode 128k 变成 0.58 + 0.11 = 0.69 ms（对 dense
+1.425 ms，2.1×）。
+
+还没试的方向（都没实现、没测量）：把两版的优点合起来——分组版里一个 wave
+同时持 2 个 head（NH=2、NC 减半），或者在分组版内让相邻组处理同一 token 的
+不同 head（那样 K/V 转换又能在组间复用）。
 
 #### 3.5d indexer（选择端：`builtin_qsa_block_score` + `builtin_qsa_block_topk`，v1.32.0）
 

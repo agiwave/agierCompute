@@ -748,3 +748,29 @@ ACE_SEL_MH_ENTRY(bf16, ace_bf16_t, 4, 2)
 ACE_SEL_MH_ENTRY(f32, float, 4, 3)
 ACE_SEL_MH_ENTRY(f16, __half, 4, 3)
 ACE_SEL_MH_ENTRY(bf16, ace_bf16_t, 4, 3)
+
+/* ---- 分组版（v1.33.0）：wave 内每 LG=16 lane 一组，4 个 token 同时在飞。
+ * 一个 block 有 NW=4 个 wave、各管一个 head，blockDim = ws*4 = 256；
+ * grid = (ceil(H/4), nsplit, M)。NC 是每个 lane 持的维度数（D<=NC*LG）。 */
+#define ACE_SEL_GRP_ENTRY(NAME, TYPE, NC)                                      \
+    extern "C" __global__ void __launch_bounds__(256)                          \
+    builtin_attention_sel_grp##NC##_##NAME(int M, int N, int H, int Hkv,        \
+                                           int D, float scale, int causal,      \
+                                           int winsz, const TYPE* Q,            \
+                                           const signed char* Kq,               \
+                                           const signed char* Vq,               \
+                                           const float* Ksc, const float* Vsc,  \
+                                           const int* cells, const int* ncells, \
+                                           int sel_stride, float* scratch,      \
+                                           int nsplit) {                        \
+        ace_attention_gqa_grp_tile_body<TYPE, NC, 256, 16, 4, 1>(               \
+            M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc,         \
+            scratch, nsplit, cells, ncells, sel_stride);                        \
+    }
+
+ACE_SEL_GRP_ENTRY(f32, float, 8)
+ACE_SEL_GRP_ENTRY(f16, __half, 8)
+ACE_SEL_GRP_ENTRY(bf16, ace_bf16_t, 8)
+ACE_SEL_GRP_ENTRY(f32, float, 16)
+ACE_SEL_GRP_ENTRY(f16, __half, 16)
+ACE_SEL_GRP_ENTRY(bf16, ace_bf16_t, 16)

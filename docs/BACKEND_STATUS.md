@@ -612,7 +612,30 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.32.0 (最新)
+### v1.33.0 (最新)
+- ✅ **稀疏注意力 decode：wave 内按 16 lane 分组，4 个 token 同时在飞**
+  （`ace_attention_gqa_grp_tile_body`，模板参数 `NC`/`LG`/`NW`）。前两代都是
+  「整 wave 算一个 token」：点积归约 6 步 shuffle，随后的在线 softmax（比较、
+  exp、den/acc 缩放）也占满整个 wave。这一版把 wave 切成 NG = ws/LG = 4 组，
+  每组各持自己的 mx/den/acc、各管一组 token：归约降到 4 步，4 个 token 的
+  softmax 与 acc 更新在同一条指令里一起推进，在线 softmax 的依赖链也变成 4 条
+  并行；循环结束每组状态经 LDS 逐组并入组 0（NG-1 轮，每轮 2 个 exp + NC 个
+  acc 合并）。代价是每个 lane 要持 NC = D/LG 个维度的 q 与 acc（D=256 时
+  16+16 个寄存器），所以一个 wave 只算一个 head。
+  实测（MI50，每层，FLOAT32/16 一致）：decode 128k gq=8 0.146 → 0.106 ms
+  （+27%）、gq=12 0.168 → 0.128 ms（+24%）；prefill 32k 反而变慢
+  （gq=8 18.0 → 21.4 ms、gq=12 27.9 → 31.5 ms），所以**只在 M<16 时启用**
+  （prefill 的行并行本来就够，且分组版没法在多 head 间复用 K/V 转换）。
+  `ACE_ATTN_SEL_GRP=0` 关闭。只在 HIP 静态内核上接线；CUDA 的同一模板可复用
+  但未接入、也没有实测数字。
+- ⚠️ **踩到的坑：跨组状态缓冲不能按 lane 号共享**。第一版把 4 个 wave 的
+  分组状态都按 `lane`（0..63）写进同一块 LDS，而同一个 block 的 4 个 wave
+  是 4 个不同 head，写进去立刻互相覆盖——表现为「K 全 0 的均匀权重用例
+  完全正确、真实数据全错」。改成按 `wave` 分段后逐字节吻合。另一版用
+  `__shfl(v, src)`（按 lane 号跨组取值）合并，在本机也没得到正确结果，最后
+  统一改成 LDS 逐组并入。
+
+### v1.32.0
 - ✅ **新增内置内核 `builtin_qsa_block_score` + `builtin_qsa_block_topk`（Qwen4
   QSA 的选择端：选哪些 KV 位置）**。至此 QSA 的两半都在 ace 里：选择端产出
   `cells/ncells`，消费端 `builtin_attention_sel` 直接吃这份列表。

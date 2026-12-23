@@ -30,6 +30,7 @@
 
 #if defined(__HIP__) || defined(__HIPCC__)
 #define ACE_ATT_SHFL_XOR(v, m) __shfl_xor((v), (m))
+#define ACE_ATT_SHFL(v, s) __shfl((v), (s))
 #define ACE_ATT_WARP_SIZE() ((int)warpSize)
 /* 每 lane 保存的 D 维槽位必须是非变量长度的编译期常量（v1.9.3 修复：
  * 原来用 `(ws == 64) ? 4 : 8` 作数组长度，nvcc 报
@@ -40,6 +41,7 @@
 #else
 #define ACE_ATT_DMAX 8
 #define ACE_ATT_SHFL_XOR(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))
+#define ACE_ATT_SHFL(v, s) __shfl_sync(0xffffffffu, (v), (s))
 #define ACE_ATT_WARP_SIZE() 32
 #endif
 
@@ -975,6 +977,230 @@ __device__ __forceinline__ void ace_attention_gqa_mh_tile_body(
         if (lane == 0) {
             scratch[sb + D] = mx[i];
             scratch[sb + D + 1] = den[i];
+        }
+    }
+}
+
+/* ============================================================================
+ * 稀疏注意力第三代（v1.33.0）：wave 内按 LG 个 lane 分组，多个 token 同时在飞
+ *
+ * 前两代都是「整 wave（64 lane）算一个 token」：点积归约 6 步 shuffle，随后的
+ * 在线 softmax（~10 条标量指令：比较、exp、den/acc 缩放）也占满整个 wave。
+ * 本版把 wave 切成 NG = ws/LG 组（LG=16 → 4 组），每组持自己的 mx/den/acc，
+ * 各管一组 token（组 g 管第 g、g+NG、g+2NG… 个 token）：
+ *   - 归约从 6 步降到 4 步（组内 xor，组号在归约中不变）；
+ *   - NG 个 token 的 softmax 与 acc 更新在同一条指令里一起推进，标量开销摊掉
+ *     NG 倍；在线 softmax 的依赖链也从「每 token 串行」变成 NG 条并行；
+ *   - 每组状态独立，循环结束跨组合并一次（shfl 按 lane 号跨组取，NG-1 次
+ *     合并、每次 2 个 exp + NC 个 acc 相加）。
+ * 代价：每个 lane 持 NC = D/LG 个维度的 q 与 acc（D=256、LG=16 时各 16 个
+ * 寄存器），所以 NH=1（一个 wave 一个 head）。数值等价于逐 head 版（同一个
+ * 在线 softmax，只是求和的分组不同，浮点结合律差异在容差内）。
+ */
+template <typename T, int NC, int DCAP, int LG, int NW, int SEL>
+__device__ __forceinline__ void ace_attention_gqa_grp_tile_body(
+    int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
+    const T* Q, const signed char* Kq, const signed char* Vq,
+    const float* Ksc, const float* Vsc, float* scratch, int nsplit,
+    const int* sel_cells = 0, const int* sel_n = 0, int sel_stride = 0) {
+    const int ws = ACE_ATT_WARP_SIZE();
+    const int NG = (LG < ws) ? (ws / LG) : 1;
+    const int lid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    const int wave = lid / ws;
+    const int lane = lid - wave * ws;
+    const int lg = (LG < ws) ? (lane / LG) : 0;   /* 组号 = 本 lane 负责的 token 槽 */
+    const int ln = (LG < ws) ? (lane - lg * LG) : lane; /* 组内号 = 维度偏移 */
+
+    const int hk = (int)blockIdx.x;
+    const int split = (int)blockIdx.y;
+    const int m = (int)blockIdx.z;
+    if (m >= M) return;
+
+    const int gq = H / Hkv;
+    /* 一个 block 覆盖 NW 个 head（不依赖 gq 是否为 NW 的倍数）；越界的 wave
+     * 读最后一个 head 但绝不写，保证块内所有 wave 都能走到 __syncthreads()。 */
+    int h = hk * NW + wave;
+    int hwrite = (h < H) ? 1 : 0;
+    if (!hwrite) h = H - 1;
+    const int kvh = h / gq;
+
+    int lo = 0, hi = N;
+    {
+        int cur = N - M + m;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) {
+            int wl = cur - winsz + 1;
+            if (wl > lo) lo = wl;
+        }
+        if (lo < 0) lo = 0;
+        if (hi < lo) hi = lo;
+    }
+    const int* rlist = 0;
+    if (SEL) {
+        int cn = (sel_n && sel_cells) ? sel_n[m] : -1;
+        if (cn >= 0) {
+            if (cn > 0) rlist = sel_cells + (size_t)m * (size_t)sel_stride;
+            lo = 0;
+            hi = cn;
+        }
+    }
+
+    int len = hi - lo;
+    int chunk = (len > 0) ? ((len + nsplit - 1) / nsplit) : 0;
+    int slo = lo + split * chunk;
+    int shi = slo + chunk;
+    if (slo > hi) slo = hi;
+    if (shi > hi) shi = hi;
+    if (shi < slo) shi = slo;
+
+    __shared__ __align__(16) signed char sh_k[ACE_GQA_TK * DCAP + ACE_GQA_PAD];
+    __shared__ __align__(16) signed char sh_v[ACE_GQA_TK * DCAP + ACE_GQA_PAD];
+    __shared__ float sh_ks[ACE_GQA_TK];
+    __shared__ float sh_vs[ACE_GQA_TK];
+    /* 跨组合并用：一次只搬一个组的状态，逐组并入组 0。缓冲区按 wave 分开
+     * ——同一个 block 的每个 wave 是不同 head，共用一份会互相覆盖。 */
+    constexpr int NBL = LG * NC + 2;
+    __shared__ float sh_mg[NW * NBL];
+
+    const int dv = D / 16;
+    const int nv = ACE_GQA_TK * dv;
+    constexpr int NRT = (ACE_GQA_TK * DCAP / 16 + (ACE_ATT_WARP_N * NW) - 1) / (ACE_ATT_WARP_N * NW);
+
+    /* q：本 lane 只持组内偏移 ln + j*LG 这 NC 个维度 */
+    int qb = (m * H + h) * D;
+    float qv[NC];
+    #pragma unroll
+    for (int j = 0; j < NC; j++) {
+        int d = ln + j * LG;
+        qv[j] = (d < D) ? ace_to_f32(Q[qb + d]) : 0.0f;
+    }
+
+    float mx = -3.402823466e+38f, den = 0.0f;
+    float acc[NC];
+    #pragma unroll
+    for (int j = 0; j < NC; j++) acc[j] = 0.0f;
+
+    int ntiles = (shi > slo) ? ((shi - slo + ACE_GQA_TK - 1) / ACE_GQA_TK) : 0;
+    int4 kreg[NRT], vreg[NRT];
+    float ksreg = 0.0f, vsreg = 0.0f;
+    if (ntiles > 0) {
+        #pragma unroll
+        for (int r = 0; r < NRT; r++) {
+            kreg[r].x = 0; kreg[r].y = 0; kreg[r].z = 0; kreg[r].w = 0;
+            vreg[r] = kreg[r];
+        }
+        ace_gqa_fetch_tile<NRT, ACE_GQA_TK, SEL>(kreg, vreg, &ksreg, &vsreg, nv, nthreads,
+                                                lid, dv, Kq, Vq, Ksc, Vsc, slo, shi,
+                                                kvh, D, Hkv, rlist);
+    }
+
+    for (int ti = 0; ti < ntiles; ti++) {
+        int kt0 = slo + ti * ACE_GQA_TK;
+        int ntok = shi - kt0;
+        if (ntok > ACE_GQA_TK) ntok = ACE_GQA_TK;
+
+        #pragma unroll
+        for (int r = 0; r < NRT; r++) {
+            int i = lid + r * nthreads;
+            if (i < nv) {
+                ((int4*)sh_k)[i] = kreg[r];
+                ((int4*)sh_v)[i] = vreg[r];
+            }
+        }
+        if (lid < ACE_GQA_TK && lid < ntok) {
+            sh_ks[lid] = ksreg;
+            sh_vs[lid] = vsreg;
+        }
+        __syncthreads();
+
+        if (ti + 1 < ntiles) {
+            ace_gqa_fetch_tile<NRT, ACE_GQA_TK, SEL>(kreg, vreg, &ksreg, &vsreg, nv, nthreads,
+                                                    lid, dv, Kq, Vq, Ksc, Vsc,
+                                                    kt0 + ACE_GQA_TK, shi, kvh, D, Hkv,
+                                                    rlist);
+        }
+
+        /* 每组依次处理属于它的 token；最后一步可能有的组没有活，用「读 0 号
+         * token、丢弃结果」保持组间不分支（shuffle 需要同组 lane 全部在）。 */
+        int nsteps = (ntok + NG - 1) / NG;
+        for (int it = 0; it < nsteps; it++) {
+            int tt = it * NG + lg;
+            int ok = (tt < ntok) ? 1 : 0;
+            int tv = ok ? tt : 0;
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < NC; j++) {
+                int d = ln + j * LG;
+                float kf = (d < D) ? (float)sh_k[tv * D + d] : 0.0f;
+                s += qv[j] * kf;
+            }
+            #pragma unroll
+            for (int off = LG >> 1; off > 0; off >>= 1) s += ACE_ATT_SHFL_XOR(s, off);
+            float score = s * (sh_ks[tv] * scale);
+            float vs = sh_vs[tv];
+            if (ok) {
+                int up = (score > mx);
+                float nm = up ? score : mx;
+                float alpha = up ? expf(mx - nm) : 1.0f;
+                float p = up ? 1.0f : expf(score - nm);
+                den = den * alpha + p;
+                float pv = p * vs;
+                #pragma unroll
+                for (int j = 0; j < NC; j++) {
+                    int d = ln + j * LG;
+                    float vf = (d < D) ? (float)sh_v[tv * D + d] : 0.0f;
+                    acc[j] = acc[j] * alpha + pv * vf;
+                }
+                mx = nm;
+            }
+        }
+        __syncthreads();
+    }
+
+    /* 跨组合并：逐组把状态搬进本 wave 的缓冲区，并入组 0。 */
+    float* mg = sh_mg + wave * NBL;
+    for (int g = 1; g < NG; g++) {
+        if (lg == g) {
+            #pragma unroll
+            for (int j = 0; j < NC; j++) mg[ln * NC + j] = acc[j];
+            if (ln == 0) {
+                mg[LG * NC] = mx;
+                mg[LG * NC + 1] = den;
+            }
+        }
+        __syncthreads();
+        if (lg == 0) {
+            float om = mg[LG * NC];
+            float od = mg[LG * NC + 1];
+            float nm = (om > mx) ? om : mx;
+            /* 两组都没 token 时 mx = om = -inf，exp(-inf - (-inf)) 是 NaN；
+             * 用相等判断挡掉（此时 od = 0，den 不变）。 */
+            float beta = (mx == nm) ? 1.0f : expf(mx - nm);
+            float gamma = (om == nm) ? 1.0f : expf(om - nm);
+            den = den * beta + od * gamma;
+            #pragma unroll
+            for (int j = 0; j < NC; j++) {
+                float oa = mg[ln * NC + j];
+                acc[j] = acc[j] * beta + oa * gamma;
+            }
+            mx = nm;
+        }
+        __syncthreads();
+    }
+
+    /* 只有组 0 的 lane 覆盖了全部 D 个维度（ln + j*LG，ln < LG、j < NC）。 */
+    if (lg == 0 && hwrite) {
+        size_t sb = ((size_t)split * (size_t)(M * H) + (size_t)(m * H + h)) *
+                    (size_t)(D + 2);
+        #pragma unroll
+        for (int j = 0; j < NC; j++) {
+            int d = ln + j * LG;
+            if (d < D) scratch[sb + d] = acc[j];
+        }
+        if (ln == 0) {
+            scratch[sb + D] = mx;
+            scratch[sb + D + 1] = den;
         }
     }
 }

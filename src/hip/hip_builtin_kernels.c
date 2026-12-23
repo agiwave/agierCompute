@@ -882,6 +882,8 @@ typedef struct {
     hipFunction_t sel[3];     /* v1.30.0：稀疏选择路径（Qwen4 QSA），一行一 block */
     hipFunction_t selmh4w2[3]; /* v1.31.0：一个 wave 4 个 head，block 2 wave（gq=8） */
     hipFunction_t selmh4w3[3]; /* v1.31.0：同上，3 wave（gq=12） */
+    hipFunction_t selg8[3];    /* v1.33.0：wave 内 16 lane 一组 × 4 组（D<=128） */
+    hipFunction_t selg16[3];   /* v1.33.0：同上（D<=256） */
     void* scratch;
     size_t scratch_bytes;
     /* prefill 的 GEMM 式路径 */
@@ -960,6 +962,12 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->selmh4w3[0], e->module, "builtin_attention_sel_mh4w3_f32");
     hipModuleGetFunction(&e->selmh4w3[1], e->module, "builtin_attention_sel_mh4w3_f16");
     hipModuleGetFunction(&e->selmh4w3[2], e->module, "builtin_attention_sel_mh4w3_bf16");
+    hipModuleGetFunction(&e->selg8[0], e->module, "builtin_attention_sel_grp8_f32");
+    hipModuleGetFunction(&e->selg8[1], e->module, "builtin_attention_sel_grp8_f16");
+    hipModuleGetFunction(&e->selg8[2], e->module, "builtin_attention_sel_grp8_bf16");
+    hipModuleGetFunction(&e->selg16[0], e->module, "builtin_attention_sel_grp16_f32");
+    hipModuleGetFunction(&e->selg16[1], e->module, "builtin_attention_sel_grp16_f16");
+    hipModuleGetFunction(&e->selg16[2], e->module, "builtin_attention_sel_grp16_bf16");
     hipModuleGetFunction(&e->cvtq, e->module, "builtin_attn_cvtq_f16");
     hipModuleGetFunction(&e->deqk, e->module, "builtin_attn_deqk_f16");
     hipModuleGetFunction(&e->deqv, e->module, "builtin_attn_deqv_f16");
@@ -1551,12 +1559,32 @@ ace_error_t hip_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
          * gq=8 的 prefill 反而慢 6%（block 内 wave 从 8 降到 2、并行度不够）。
          * 所以 gq=8 只在 decode（M<16）时走多 head 版。 */
         int prefer_mh = (gq >= 12) || (M < 16);
-        if (mh_on && prefer_mh && ws == 64 && gq == 8 && e->selmh4w2[slot]) {
+        /* v1.33.0：分组版（每 16 lane 一组、4 个 token 同时在飞）。ACE_ATTN_SEL_GRP=0
+         * 关掉；D<=128 用 NC=8 的实例，D<=256 用 NC=16。 */
+        const char* grpe = getenv("ACE_ATTN_SEL_GRP");
+        int grp_on = !(grpe && grpe[0] == '0');
+        /* 一个 block 的 4 个 wave 共用一个 LDS KV tile，因此这 4 个 head 必须
+         * 属于同一个 KV head（gq 是 4 的倍数），否则各 wave 要的 K/V 行不同。 */
+        /* 形状选择（MI50 实测）：分组版在 decode（M<16）上更快（每层 d128k16
+         * 0.146 → 0.115、d128k24 0.146 → 0.129），但 prefill 更慢（32k
+         * 18.0 → 21.4、gq=12 27.9 → 31.5）：prefill 的行并行本来够，分组版
+         * 每 lane 要多持 NC=D/16 个 q/acc，且一个 wave 只算一个 head、
+         * K/V 转换没法在多 head 间复用。所以只在 M<16 时走分组版。 */
+        if (grp_on && M < 16 && ws == 64 && gq >= 4 && (gq % 4) == 0 && D <= 256) {
+            hipFunction_t gf = (D <= 128) ? e->selg8[slot] : e->selg16[slot];
+            if (gf) {
+                sfn = gf;
+                nh = 4;   /* 一个 block 4 个 wave、各管一个 head */
+                wpb = 4;
+                bdim = (long)ws * 4;
+            }
+        }
+        if (sfn == e->sel[slot] && mh_on && prefer_mh && ws == 64 && gq == 8 && e->selmh4w2[slot]) {
             sfn = e->selmh4w2[slot];
             nh = 4;
             wpb = 2;
             bdim = (long)ws * 2;
-        } else if (mh_on && prefer_mh && ws == 64 && gq == 12 && e->selmh4w3[slot]) {
+        } else if (sfn == e->sel[slot] && mh_on && prefer_mh && ws == 64 && gq == 12 && e->selmh4w3[slot]) {
             sfn = e->selmh4w3[slot];
             nh = 4;
             wpb = 3;
@@ -1630,8 +1658,11 @@ ace_error_t hip_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
                                    &pKs, &pVs, &pCells, &pNc, &fst,
                                    &pScr, &fns};
                 hipStream_t s = stream ? (hipStream_t)stream : 0;
+                /* 分组版（wpb=4）一个 block 覆盖 4 个 head，grid.x = ceil(H/4)；
+                 * 逐 head 与 4-head/wave 版的 grid.x 是 Hkv（wave 由 gq 推出）。 */
+                unsigned gx = (wpb == 4) ? (unsigned)((H + 3) / 4) : (unsigned)Hkv;
                 hipError_t r = hipModuleLaunchKernel(sfn,
-                    (unsigned)Hkv, (unsigned)nsplit, (unsigned)M,
+                    gx, (unsigned)nsplit, (unsigned)M,
                     (unsigned)bdim, 1, 1, 0, s, fargs, NULL);
                 if (r == hipSuccess) {
                     int cM = M, cH = H, cD = D, cns = nsplit;
