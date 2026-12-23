@@ -223,7 +223,10 @@ ACE_MOE_DEC_KQ_ENTRIES(ace_bf16_t, q6k_bf16, AceQ6KFastDec)
  * 分成两个符号的唯一原因是性能：把两份 tile 循环编进同一个 kernel 会让 L0 的
  * 三次中位退化 2.0%（Q8_PACKED）与 2.3%（Q4_K），超过 1% 的门槛；策略名不进
  * 数据格式词（docs/BACKEND_CONTRACT.md §4），新增块格式只会在 aff 符号里加一个
- * 解码分支，不新增名字。 */
+ * 解码分支，不新增名字。
+ * v1.47.0：aff 符号里的块格式种类（Q4_K 144 B / Q5_K 176 B）是运行期参数 fmt，
+ * 只在 stage 粒度选解码原语（ace_kq_stage32）；tile 循环、LDS 布局与 epilogue
+ * 一份，格式数与内核数无关。 */
 #define ACE_MOE_GU_SW_ENTRIES(DT, SFX) \
 extern "C" __global__ void __launch_bounds__(256, 1) \
 builtin_moe_gu_sw_##SFX(int E, int N, int K, int TM, int cap, \
@@ -235,7 +238,7 @@ builtin_moe_gu_sw_##SFX(int E, int N, int K, int TM, int cap, \
                         signed char* hq, float* hsc, int fmt, int wblk_bytes) { \
     (void)fmt; (void)wblk_bytes; \
     ace_moe_gemm_gu_body<DT, ACE_DTYPE_Q8_PACKED>(E, N, K, TM, cap, tile_expert, \
-        tile_row0, offsets, num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc, 0); \
+        tile_row0, offsets, num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc, 0, 0); \
 } \
 extern "C" __global__ void __launch_bounds__(256, 1) \
 builtin_moe_gu_sw_aff_##SFX(int E, int N, int K, int TM, int cap, \
@@ -245,9 +248,8 @@ builtin_moe_gu_sw_aff_##SFX(int E, int N, int K, int TM, int cap, \
                             const unsigned int* gw, const float* gsc, \
                             const unsigned int* uw, const float* usc, \
                             signed char* hq, float* hsc, int fmt, int wblk_bytes) { \
-    (void)fmt; \
     ace_moe_gemm_gu_body<DT, ACE_DTYPE_Q4_K>(E, N, K, TM, cap, tile_expert, \
-        tile_row0, offsets, num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc, wblk_bytes); \
+        tile_row0, offsets, num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc, wblk_bytes, fmt); \
 }
 
 ACE_MOE_GU_SW_ENTRIES(float, f32)
@@ -259,7 +261,9 @@ ACE_MOE_GU_SW_ENTRIES(ace_bf16_t, bf16)
  * `i8b_kernel<12,false>`（down）一致：128 行 x 128 entry tile、K 按 64 值一个
  * stage 双缓冲、激活在 LDS 里被整个 tile 共享。
  * v1.46.0：符号名改成几何名 t128（128 行 tile），不再带数据格式词；权重格式走
- * fmt 参数，本符号族的解码实例化由 moe_device.h 的模板决定。 */
+ * fmt 参数，本符号族的解码实例化由 moe_device.h 的模板决定。
+ * v1.47.0：块格式（Q4_K/Q5_K）是运行期参数 fmt，解码原语按 stage 分派；同一个
+ * 符号覆盖多种块格式，块格式数不为每种格式复制内核。 */
 #define ACE_MOE_GEMM_T128_ENTRIES(DT, SFX) \
 extern "C" __global__ void __launch_bounds__(256) \
 builtin_moe_gemm_t128_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afmt, \
@@ -268,9 +272,9 @@ builtin_moe_gemm_t128_##SFX(int E, int N, int K, int TM, int cap, int fmt, int a
                           const DT* sorted_x, const signed char* sorted_xq, \
                           const float* sorted_xsc, const unsigned int* w, \
                           const float* sc, DT* sorted_y) { \
-    (void)fmt; (void)afmt; (void)sorted_x; \
+    (void)afmt; (void)sorted_x; \
     ace_moe_gemm_dn_body<DT, 1>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
-                                num_tiles, sorted_xq, sorted_xsc, w, sc, sorted_y); \
+                                num_tiles, sorted_xq, sorted_xsc, w, sc, sorted_y, fmt); \
 }
 
 ACE_MOE_GEMM_T128_ENTRIES(float, f32)
@@ -290,9 +294,9 @@ builtin_moe_gemm_t128_ext_##SFX(int E, int N, int K, int TM, int cap, int fmt, i
                           const DT* sorted_x, const signed char* sorted_xq, \
                           const float* sorted_xsc, const unsigned int* w, \
                           const float* sc, DT* sorted_y) { \
-    (void)fmt; (void)afmt; (void)sorted_x; \
+    (void)afmt; (void)sorted_x; \
     ace_moe_gemm_dn_body<DT, 0>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
-                                num_tiles, sorted_xq, sorted_xsc, w, sc, sorted_y); \
+                                num_tiles, sorted_xq, sorted_xsc, w, sc, sorted_y, fmt); \
 }
 
 ACE_MOE_GEMM_T128_EXT_ENTRIES(float, f32)

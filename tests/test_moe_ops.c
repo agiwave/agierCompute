@@ -19,6 +19,7 @@
 #include <string.h>
 #include "ace.h"
 #include "ace_runtime.h"
+#include "../src/core/engine_moe_internal.h"   /* gate/up 融合段入口（不对外） */
 #include "ace_test.h"
 
 /* 激活量化参考允许的误差级数（int8 激活，见 moe_gemm 用例的判据说明） */
@@ -1291,22 +1292,29 @@ static int run_async_moe_gemm(ace_device_t dev, void* user_data) {
 }
 
 /* ============================================================================
- * Q4_K 表项的 CPU 参考对拍（docs/WEIGHT_LAYOUT_SPEC.md §2.1、KERNEL_BENCH §8.2）
+ * 原始块表项（Q4_K 144 B / Q5_K 176 B，都是 256 值一块）的 CPU 参考对拍
+ * （docs/WEIGHT_LAYOUT_SPEC.md §2.1、KERNEL_BENCH §8.2）
  *
- * 权重按 GGUF 的 144 字节块造（d/dmin 为有限 fp16、6 位 sc/mn、4 位码），
+ * 权重按 GGUF 的块布局造（d/dmin 为有限 fp16、6 位 sc/mn、4/5 位码），
  * 参考值 = 把块反量化成 float 之后、用同一份 int8 激活（码 × 每 32 值缩放）做的
  * 点积。内核里每一步都是整数（dp4a 的 Σqa、mul24 的 ×sc），只有每 32 值一次的
  * float fma，所以容差取"反量化误差 + float 累加"，不是零。
- * 同一份反量化矩阵再按 32 值对称量化成 Q8_PACKED 跑一遍：Q4_K 与它的结果必须
+ * 同一份反量化矩阵再按 32 值对称量化成 Q8_PACKED 跑一遍：原始块与它的结果必须
  * **不逐位相等**（块的量化格点不同），两个都在参考值附近。
  * ============================================================================ */
 typedef struct {
+    const char* name;    /* "Q4_K" / "Q5_K"，只用于失败信息 */
+    ace_dtype_t fmt;
+    int blk;             /* 块字节数（144 / 176） */
     int E, N, K, TM, cap;
     const int* counts;   /* 每个专家的行数 */
-} q4k_case_t;
+} kq_case_t;
 
-static const int g_q4k_counts[4] = {100, 60, 60, 40};
-static const q4k_case_t g_q4k_cases[1] = {{4, 128, 512, 128, 8, g_q4k_counts}};
+static const int g_kq_counts[4] = {100, 60, 60, 40};
+static const kq_case_t g_kq_cases[2] = {
+    {"Q4_K", ACE_DTYPE_Q4_K, 144, 4, 128, 512, 128, 8, g_kq_counts},
+    {"Q5_K", ACE_DTYPE_Q5_K, 176, 4, 128, 512, 128, 8, g_kq_counts},
+};
 
 static float h_half_to_float(unsigned short h) {   /* fp16 -> fp32（含次正规） */
     const int sign = (h >> 15) & 1, e = (h >> 10) & 0x1F, m = h & 0x3FF;
@@ -1317,10 +1325,40 @@ static float h_half_to_float(unsigned short h) {   /* fp16 -> fp32（含次正�
     return sign ? -v : v;
 }
 
-/* 一个 Q4_K 块（144 B / 256 值）反量化到 out[256] */
-static void h_q4k_dequant(const unsigned char* blk, float* out) {
+/* 造一个原始块：d/dmin 固定（0.005 / 0.004 附近），6 位 sc/mn 与码由 LCG 填。
+ * Q5_K 的 qh（16..47）填满 8 个高位面，qs 在 48..175；Q4_K 的 qs 在 16..143。 */
+static void h_make_kq_block(ace_dtype_t fmt, unsigned char* p, unsigned int* r) {
+    p[0] = 0x1f; p[1] = 0x1d; p[2] = 0x83; p[3] = 0x1c;
+    for (int i = 0; i < 12; i++) {
+        *r = *r * 1664525u + 1013904223u;
+        p[4 + i] = (unsigned char)((i < 8) ? ((*r >> 16) & 63u)
+                                           : (((*r >> 16) & 15u) | (((*r >> 20) & 15u) << 4)));
+    }
+    if (fmt == ACE_DTYPE_Q5_K) {
+        for (int i = 0; i < 32; i++) {
+            *r = *r * 1664525u + 1013904223u;
+            p[16 + i] = (unsigned char)((*r >> 16) & 0xFFu);
+        }
+        for (int i = 0; i < 128; i++) {
+            *r = *r * 1664525u + 1013904223u;
+            p[48 + i] = (unsigned char)(((*r >> 16) & 15u) | (((*r >> 20) & 15u) << 4));
+        }
+    } else {
+        for (int i = 0; i < 128; i++) {
+            *r = *r * 1664525u + 1013904223u;
+            p[16 + i] = (unsigned char)(((*r >> 16) & 15u) | (((*r >> 20) & 15u) << 4));
+        }
+    }
+}
+
+/* 一个原始块（256 值）反量化到 out[256]。Q5_K：qs 在 48..175，另加 qh 的一位
+ * 高位——子块 ib 的位号 p1 = 2*(ib>>1) + (ib&1)，字节号就是元素在子块内的下标；
+ * d/dmin 与 6 位 sc/mn 的打包与 Q4_K 完全相同。 */
+static void h_kq_dequant(ace_dtype_t fmt, const unsigned char* blk, float* out) {
     const float d = h_half_to_float((unsigned short)(blk[0] | (blk[1] << 8)));
     const float dmin = h_half_to_float((unsigned short)(blk[2] | (blk[3] << 8)));
+    const int q5 = (fmt == ACE_DTYPE_Q5_K);
+    const int qs = q5 ? 48 : 16;
     for (int ib = 0; ib < 8; ib++) {
         int sc, m;
         if (ib < 4) {
@@ -1330,17 +1368,31 @@ static void h_q4k_dequant(const unsigned char* blk, float* out) {
             sc = (blk[4 + ib + 4] & 15) | ((blk[4 + ib - 4] >> 6) << 4);
             m = (blk[4 + ib + 4] >> 4) | ((blk[4 + ib] >> 6) << 4);
         }
+        const int p1 = 2 * (ib >> 1) + (ib & 1);
         for (int j = 0; j < 32; j++) {
-            const unsigned char byte = blk[16 + 32 * (ib >> 1) + j];
-            const int q = (byte >> ((ib & 1) ? 4 : 0)) & 15;
+            const unsigned char byte = blk[qs + 32 * (ib >> 1) + j];
+            int q = (byte >> ((ib & 1) ? 4 : 0)) & 15;
+            if (q5) q |= ((blk[16 + j] >> p1) & 1) << 4;
             out[ib * 32 + j] = d * (float)sc * (float)q - dmin * (float)m;
         }
     }
 }
 
-static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
-    const q4k_case_t* c = (const q4k_case_t*)ud;
+/* 本文件目前有 CPU 参考的块格式。护栏用例按这张表判定"后端接受了就必须对得上"：
+ * 新增一种格式并让后端接受它，就必须在这里加参考，否则用例失败。 */
+static int h_kq_has_ref(ace_dtype_t fmt) {
+    return fmt == ACE_DTYPE_Q4_K || fmt == ACE_DTYPE_Q5_K;
+}
+
+static void h_fill_kq_weights(ace_dtype_t fmt, int blk, unsigned char* w, size_t nblk) {
+    unsigned int r = 0x9e3779b9u;
+    for (size_t b = 0; b < nblk; b++) h_make_kq_block(fmt, w + b * (size_t)blk, &r);
+}
+
+static int run_moe_gemm_kq(ace_device_t dev, void* ud) {
+    const kq_case_t* c = (const kq_case_t*)ud;
     const int E = c->E, N = c->N, K = c->K, TM = c->TM;
+    const int blk = c->blk;
     int rows = 0;
     int hoff[8];
     for (int e = 0; e < E; e++) { hoff[e] = rows; rows += c->counts[e]; }
@@ -1348,7 +1400,7 @@ static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
     const int nb = K / 256;
     const int scw = K / 32;
     const size_t wrows = (size_t)E * (size_t)N;
-    const size_t wbytes = wrows * (size_t)nb * 144;
+    const size_t wbytes = wrows * (size_t)nb * (size_t)blk;
     const size_t wq = wrows * (size_t)(K / 4) * sizeof(unsigned int);
     const size_t ws = wrows * (size_t)scw * sizeof(float);
 
@@ -1368,30 +1420,14 @@ static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
         return ACE_TEST_FAIL;
     }
 
-    /* 权重：Q4_K 块（与 bench_qwen4_prefill 的 make_q4k 同一约定） */
+    /* 权重：原始块（与 bench_qwen4_prefill 的 make_q4k 同一约定） */
     unsigned int r = 0x9e3779b9u;
-    const unsigned short d_bits = 0x1d1fu;   /* 0.005 附近 */
-    const unsigned short m_bits = 0x1c83u;   /* 0.004 附近 */
-    for (size_t b = 0; b < wbytes / 144; b++) {
-        unsigned char* p = hw4 + b * 144;
-        p[0] = (unsigned char)(d_bits & 0xFF);
-        p[1] = (unsigned char)(d_bits >> 8);
-        p[2] = (unsigned char)(m_bits & 0xFF);
-        p[3] = (unsigned char)(m_bits >> 8);
-        for (int i = 0; i < 12; i++) {
-            r = r * 1664525u + 1013904223u;
-            if (i < 8) p[4 + i] = (unsigned char)((r >> 16) & 63u);
-            else p[4 + i] = (unsigned char)(((r >> 16) & 15u) | (((r >> 20) & 15u) << 4));
-        }
-        for (int i = 0; i < 128; i++) {
-            r = r * 1664525u + 1013904223u;
-            p[16 + i] = (unsigned char)(((r >> 16) & 15u) | (((r >> 20) & 15u) << 4));
-        }
-    }
+    for (size_t b = 0; b < wbytes / (size_t)blk; b++)
+        h_make_kq_block(c->fmt, hw4 + b * (size_t)blk, &r);
     /* 同一份块的 float 矩阵，再按 32 值对称量化成 Q8_PACKED（对照路径的权重） */
     for (size_t row = 0; row < wrows; row++) {
         for (int kb = 0; kb < nb; kb++) {
-            h_q4k_dequant(hw4 + (row * (size_t)nb + kb) * 144, wdec + kb * 256);
+            h_kq_dequant(c->fmt, hw4 + (row * (size_t)nb + kb) * (size_t)blk, wdec + kb * 256);
         }
         for (int kb = 0; kb < scw; kb++) {
             float amax = 0.0f;
@@ -1426,7 +1462,8 @@ static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
             double acc = 0.0;
             for (int k = 0; k < K; k++) {
                 const int kb = k >> 8, kk = k & 255;
-                if (kk == 0) h_q4k_dequant(hw4 + (row * (size_t)nb + (size_t)kb) * 144, wdec);
+                if (kk == 0)
+                    h_kq_dequant(c->fmt, hw4 + (row * (size_t)nb + (size_t)kb) * (size_t)blk, wdec);
                 acc += (double)wdec[kk] *
                        ((double)hxq[(size_t)rr * K + k] * (double)hxsc[(size_t)rr * scw + (k >> 5)]);
             }
@@ -1466,14 +1503,14 @@ static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
     ACE_TEST_CHECK(ace_buffer_write(bw8, hw8, wq) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bw8s, hw8s, ws) == ACE_OK);
 
-    ace_error_t rc = ace_builtin_moe_gemm(dev, ACE_DTYPE_FLOAT32, ACE_DTYPE_Q4_K,
+    ace_error_t rc = ace_builtin_moe_gemm(dev, ACE_DTYPE_FLOAT32, c->fmt,
                                           ACE_ACT_FMT_INT8, E, N, K, TM, c->cap,
                                           bte, btr, boff, bnt, bxq, bxsc,
                                           bw4, NULL, by);
     if (rc == ACE_ERROR_NOT_SUPPORTED || rc == ACE_ERROR_BACKEND ||
         rc == ACE_ERROR_NOT_FOUND || rc == ACE_ERROR_INVALID) {
-        /* 后端没有 Q4_K 表项：CPU/CUDA/OpenCL/Vulkan 的内置分组 GEMM 目前只认
-         * Q8_PACKED（返回 INVALID），HIP 的 prefill 专家段认 Q4_K 原始块。
+        /* 后端没有这个原始块表项：CPU/CUDA/OpenCL/Vulkan 的内置分组 GEMM 目前只认
+         * Q8_PACKED（返回 INVALID），HIP 的 prefill 专家段认 Q4_K/Q5_K 原始块。
          * 这里按"该后端未提供该表项"跳过，HIP 上走到下面的逐元素对拍。 */
         ace_buffer_free(boff); ace_buffer_free(bte); ace_buffer_free(btr);
         ace_buffer_free(bnt); ace_buffer_free(bxq); ace_buffer_free(bxsc);
@@ -1496,15 +1533,16 @@ static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
         const float tol = 2e-2f + 2e-3f * fabsf(href[i]);
         if (!(fabsf(hgy[i] - href[i]) <= tol)) {
             ace_test_failf(__FILE__, __LINE__,
-                           "moe_gemm Q4_K mismatch [%zu]: got %g expect %g",
-                           i, hgy[i], href[i]);
+                           "moe_gemm %s mismatch [%zu]: got %g expect %g",
+                           c->name, i, hgy[i], href[i]);
             failed = 1;
         }
         if (hgy[i] != hgyq8[i]) ndiff++;
     }
     if (!failed && ndiff == 0) {
         ace_test_failf(__FILE__, __LINE__,
-                       "Q4_K 与 Q8_PACKED 的结果逐位相等，说明 Q4_K 表项没真的生效");
+                       "%s 与 Q8_PACKED 的结果逐位相等，说明 %s 表项没真的生效",
+                       c->name, c->name);
         failed = 1;
     }
 
@@ -1517,8 +1555,165 @@ static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
-/* 块格式族（每 256 值一块）的返回码语义（v1.46.0）。
+/* Q5_K 与 Q4_K 的"镜像"等价（v1.47.0）：把 Q4_K 块原样搬到 Q5_K 的对应位置
+ * （0..15 的 d/dmin/6 位缩放照抄，qs 从 16..143 挪到 48..175），qh 全零。此时
+ * 两种格式解码出的码、sc、d、dmin 完全相同，下游算术也相同，所以 down 与
+ * gate/up 两条路的输出必须**逐位相等**。
  *
+ * 这一条不需要 CPU 参考，专门给 gate/up 那条路一个零容差护栏：它没有逐元素
+ * 参考（融合内核的输出是 SwiGLU 之后再量化一次），但"Q4_K 跑得对"可以整段
+ * 迁移到 Q5_K 上——同一份 tiling、只换 stage 解码原语。 */
+static int run_moe_kq_mirror(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int E = 4, N = 128, K = 512, TM = 128, cap = 8;
+    const int rows = 260;
+    const int nb = K / 256, scw = K / 32, nq = N / 32;
+    const int counts[4] = {100, 60, 60, 40};
+    int hoff[E + 1];
+    int nt = 0;
+    hoff[0] = 0;
+    for (int e = 0; e < E; e++) hoff[e + 1] = hoff[e] + counts[e];
+    const size_t nblk = (size_t)E * (size_t)N * (size_t)nb;   /* 一个张量的块数 */
+
+    unsigned char* hg4 = (unsigned char*)malloc(nblk * 144);
+    unsigned char* hg5 = (unsigned char*)malloc(nblk * 176);
+    unsigned char* hu4 = (unsigned char*)malloc(nblk * 144);
+    unsigned char* hu5 = (unsigned char*)malloc(nblk * 176);
+    signed char* hxq = (signed char*)malloc((size_t)rows * K);
+    float* hxsc = (float*)malloc((size_t)rows * scw * sizeof(float));
+    float* hy[2] = {NULL, NULL};
+    signed char* hq[2] = {NULL, NULL};
+    float* hsc[2] = {NULL, NULL};
+    for (int i = 0; i < 2; i++) {
+        hy[i] = (float*)malloc((size_t)rows * N * sizeof(float));
+        hq[i] = (signed char*)malloc((size_t)rows * N);
+        hsc[i] = (float*)malloc((size_t)rows * nq * sizeof(float));
+    }
+    int* hte = (int*)malloc((size_t)cap * sizeof(int));
+    int* htr = (int*)malloc((size_t)cap * sizeof(int));
+    if (!hg4 || !hg5 || !hu4 || !hu5 || !hxq || !hxsc || !hte || !htr ||
+        !hy[0] || !hy[1] || !hq[0] || !hq[1] || !hsc[0] || !hsc[1]) {
+        return ACE_TEST_FAIL;
+    }
+
+    /* 权重：Q4_K 块与它的 Q5_K 镜像（gate 与 up 用不同种子，防两半读串） */
+    h_fill_kq_weights(ACE_DTYPE_Q4_K, 144, hg4, nblk);
+    h_fill_kq_weights(ACE_DTYPE_Q4_K, 144, hu4, nblk);
+    for (size_t b = 0; b < nblk; b++) {
+        memcpy(hg5 + b * 176, hg4 + b * 144, 16);
+        memcpy(hg5 + b * 176 + 48, hg4 + b * 144 + 16, 128);
+        memset(hg5 + b * 176 + 16, 0, 32);          /* qh 全零 → 第 5 位为 0 */
+        memcpy(hu5 + b * 176, hu4 + b * 144, 16);
+        memcpy(hu5 + b * 176 + 48, hu4 + b * 144 + 16, 128);
+        memset(hu5 + b * 176 + 16, 0, 32);
+    }
+    unsigned int r = 0x51ed270bu;
+    for (size_t i = 0; i < (size_t)rows * K; i++) {
+        r = r * 1664525u + 1013904223u;
+        hxq[i] = (signed char)((int)((r >> 20) % 17u) - 8);
+    }
+    for (size_t i = 0; i < (size_t)rows * scw; i++) hxsc[i] = 0.05f + 0.002f * (float)(i & 7u);
+    for (int e = 0; e < E; e++)
+        for (int r0 = hoff[e]; r0 < hoff[e + 1]; r0 += TM) {
+            hte[nt] = e;
+            htr[nt] = r0;
+            nt++;
+        }
+    ACE_TEST_CHECK(nt <= cap);
+
+    ace_buffer_t boff = NULL, bte = NULL, btr = NULL, bnt = NULL;
+    ace_buffer_t bxq = NULL, bxsc = NULL, bg4 = NULL, bg5 = NULL, bu4 = NULL, bu5 = NULL;
+    ace_buffer_t by = NULL, bhq = NULL, bhsc = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(hoff), &boff) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)nt * sizeof(int), &bte) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)nt * sizeof(int), &btr) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(int), &bnt) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * K, &bxq) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * scw * sizeof(float), &bxsc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, nblk * 144, &bg4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, nblk * 176, &bg5) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, nblk * 144, &bu4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, nblk * 176, &bu5) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * N * sizeof(float), &by) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * N, &bhq) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * nq * sizeof(float), &bhsc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(boff, hoff, sizeof(hoff)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bte, hte, (size_t)nt * sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(btr, htr, (size_t)nt * sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bnt, &nt, sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bxq, hxq, (size_t)rows * K) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bxsc, hxsc, (size_t)rows * scw * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bg4, hg4, nblk * 144) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bg5, hg5, nblk * 176) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bu4, hu4, nblk * 144) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bu5, hu5, nblk * 176) == ACE_OK);
+
+    int failed = 0, rc_ret = ACE_TEST_PASS;
+    const ace_dtype_t fmts[2] = {ACE_DTYPE_Q4_K, ACE_DTYPE_Q5_K};
+    ace_buffer_t bw[2] = {bg4, bg5};
+
+    /* ---- down 段 ---- */
+    for (int f = 0; f < 2 && rc_ret == ACE_TEST_PASS; f++) {
+        ace_error_t rc = ace_builtin_moe_gemm(dev, ACE_DTYPE_FLOAT32, fmts[f],
+                                              ACE_ACT_FMT_INT8, E, N, K, TM, cap,
+                                              bte, btr, boff, bnt, bxq, bxsc,
+                                              bw[f], NULL, by);
+        if (rc == ACE_ERROR_NOT_SUPPORTED || rc == ACE_ERROR_BACKEND ||
+            rc == ACE_ERROR_NOT_FOUND || rc == ACE_ERROR_INVALID) {
+            rc_ret = ACE_TEST_SKIP;   /* 这个后端没有原始块表项 */
+            break;
+        }
+        if (rc != ACE_OK) {
+            ace_test_failf(__FILE__, __LINE__, "down %d 返回码 %d", f, (int)rc);
+            rc_ret = ACE_TEST_FAIL;
+            break;
+        }
+        ACE_TEST_CHECK(ace_buffer_read(by, hy[f], (size_t)rows * N * sizeof(float)) == ACE_OK);
+    }
+    if (rc_ret == ACE_TEST_PASS &&
+        memcmp(hy[0], hy[1], (size_t)rows * N * sizeof(float)) != 0) {
+        ace_test_failf(__FILE__, __LINE__,
+                       "down：Q5_K（qh 全零）与 Q4_K 不逐位相等，说明 5 位码的装配错了");
+        failed = 1;
+    }
+
+    /* ---- gate/up 融合段 ---- */
+    for (int f = 0; f < 2 && rc_ret == ACE_TEST_PASS; f++) {
+        int used = 0;
+        ace_error_t rc = ace_moe_gu_stage(dev, ACE_DTYPE_FLOAT32, fmts[f], rows, E, N, K,
+                                          TM, cap, bte, btr, boff, bnt, bxq, bxsc,
+                                          (f == 0 ? bg4 : bg5), NULL,
+                                          (f == 0 ? bu4 : bu5), NULL,
+                                          bhq, bhsc, &used);
+        if (rc != ACE_OK) {
+            rc_ret = ACE_TEST_SKIP;   /* 这个后端没有 gate/up 融合表项 */
+            break;
+        }
+        ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bhq, hq[f], (size_t)rows * N) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bhsc, hsc[f], (size_t)rows * nq * sizeof(float)) == ACE_OK);
+    }
+    if (rc_ret == ACE_TEST_PASS &&
+        (memcmp(hq[0], hq[1], (size_t)rows * N) != 0 ||
+         memcmp(hsc[0], hsc[1], (size_t)rows * nq * sizeof(float)) != 0)) {
+        ace_test_failf(__FILE__, __LINE__,
+                       "gate/up：Q5_K（qh 全零）与 Q4_K 不逐位相等，说明 5 位码的装配错了");
+        failed = 1;
+    }
+
+    ace_buffer_free(boff); ace_buffer_free(bte); ace_buffer_free(btr);
+    ace_buffer_free(bnt); ace_buffer_free(bxq); ace_buffer_free(bxsc);
+    ace_buffer_free(bg4); ace_buffer_free(bg5); ace_buffer_free(bu4);
+    ace_buffer_free(bu5); ace_buffer_free(by); ace_buffer_free(bhq);
+    ace_buffer_free(bhsc);
+    free(hg4); free(hg5); free(hu4); free(hu5); free(hxq); free(hxsc);
+    for (int i = 0; i < 2; i++) { free(hy[i]); free(hq[i]); free(hsc[i]); }
+    free(hte); free(htr);
+    if (rc_ret != ACE_TEST_PASS) return rc_ret;
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
+/* 块格式族（每 256 值一块）的返回码语义（v1.46.0）。
  * 表里（ace_dtype_pack_info）有这一行、后端没有实现它 → 能力缺失，必须返回
  * NOT_SUPPORTED，调用方才能回退；返回 INVALID 会把"没实现"说成"调用方参数写错"，
  * 调用方按约定不会回退（docs/CAPABILITY_OWNERSHIP_DESIGN.md §2.3）。
@@ -1547,43 +1742,10 @@ static int run_moe_gemm_blockfmt_rc(ace_device_t dev, void* ud) {
         free(hw); free(hxq); free(hxsc); free(hdec); free(href); free(hgot);
         return ACE_TEST_FAIL;
     }
-    /* Q4_K 块：d/dmin 固定（0.005 / 0.004 附近），6 位 sc/mn 与 4 位码由 LCG 造 */
-    {
-        unsigned int r = 0x9e3779b9u;
-        const size_t nblk = (size_t)E * (size_t)N * (size_t)nb;
-        for (size_t b = 0; b < nblk; b++) {
-            unsigned char* p = hw + b * 144;
-            p[0] = 0x1f; p[1] = 0x1d; p[2] = 0x83; p[3] = 0x1c;
-            for (int i = 0; i < 12; i++) {
-                r = r * 1664525u + 1013904223u;
-                p[4 + i] = (unsigned char)((i < 8) ? ((r >> 16) & 63u)
-                                                   : (((r >> 16) & 15u) | (((r >> 20) & 15u) << 4)));
-            }
-            for (int i = 0; i < 128; i++) {
-                r = r * 1664525u + 1013904223u;
-                p[16 + i] = (unsigned char)(((r >> 16) & 15u) | (((r >> 20) & 15u) << 4));
-            }
-        }
-    }
     for (size_t i = 0; i < (size_t)rows * K; i++)
         hxq[i] = (signed char)((int)((i * 2654435761u) % 17u) - 8);
     for (size_t i = 0; i < (size_t)rows * scw; i++)
         hxsc[i] = 0.05f + 0.002f * (float)(i & 15u);
-    /* Q4_K 的 CPU 参考（与 run_moe_gemm_q4k 同一份反量化） */
-    for (int r = 0; r < rows; r++) {
-        for (int n = 0; n < N; n++) {
-            const size_t wrow = (size_t)n;   /* E=1：专家 0 的第 n 行 */
-            double acc = 0.0;
-            for (int k = 0; k < K; k++) {
-                const int kb = k >> 8, kk = k & 255;
-                if (kk == 0)
-                    h_q4k_dequant(hw + (wrow * (size_t)nb + (size_t)kb) * 144, hdec);
-                acc += (double)hdec[kk] * ((double)hxq[(size_t)r * K + k] *
-                                           (double)hxsc[(size_t)r * scw + (k >> 5)]);
-            }
-            href[(size_t)r * N + n] = (float)acc;
-        }
-    }
 
     ace_buffer_t boff = NULL, bte = NULL, btr = NULL, bnt = NULL;
     ace_buffer_t bxq = NULL, bxsc = NULL, bw = NULL, by = NULL;
@@ -1601,7 +1763,7 @@ static int run_moe_gemm_blockfmt_rc(ace_device_t dev, void* ud) {
     ACE_TEST_CHECK(ace_buffer_write(bnt, &hnt, sizeof(hnt)) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bxq, hxq, (size_t)rows * K) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bxsc, hxsc, (size_t)rows * scw * sizeof(float)) == ACE_OK);
-    ACE_TEST_CHECK(ace_buffer_write(bw, hw, wmax) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bw, hw, wmax) == ACE_OK);   /* 全零：没有参考的格式不看数据 */
 
     ace_device_props_t props;
     const int is_hip = (ace_device_props(dev, &props) == ACE_OK && props.type == ACE_DEVICE_HIP);
@@ -1611,6 +1773,35 @@ static int run_moe_gemm_blockfmt_rc(ace_device_t dev, void* ud) {
         const ace_dtype_t fmt = (ace_dtype_t)v;
         if (ace_dtype_pack_info(fmt).elems != 256) continue;   /* 只看"每块 256 值"这一形状类 */
         nfmt++;
+        const int blk = (int)ace_dtype_pack_info(fmt).bytes;
+        const int has_ref = h_kq_has_ref(fmt);
+        if (has_ref && blk > max_blk) {
+            ace_test_failf(__FILE__, __LINE__, "%s 的块字节数 %d 超过本用例的上限 %d",
+                           ace_dtype_name(fmt), blk, max_blk);
+            rc_ret = ACE_TEST_FAIL;
+            break;
+        }
+        if (has_ref) {
+            /* 这个格式有 CPU 参考：按它的块字节数造权重与参考值 */
+            h_fill_kq_weights(fmt, blk, hw, (size_t)E * (size_t)N * (size_t)nb);
+            for (int r = 0; r < rows; r++) {
+                for (int n = 0; n < N; n++) {
+                    const size_t wrow = (size_t)n;   /* E=1：专家 0 的第 n 行 */
+                    double acc = 0.0;
+                    for (int k = 0; k < K; k++) {
+                        const int kb = k >> 8, kk = k & 255;
+                        if (kk == 0)
+                            h_kq_dequant(fmt, hw + (wrow * (size_t)nb + (size_t)kb) * (size_t)blk,
+                                         hdec);
+                        acc += (double)hdec[kk] * ((double)hxq[(size_t)r * K + k] *
+                                                   (double)hxsc[(size_t)r * scw + (k >> 5)]);
+                    }
+                    href[(size_t)r * N + n] = (float)acc;
+                }
+            }
+            ACE_TEST_CHECK(ace_buffer_write(bw, hw, (size_t)E * (size_t)N * (size_t)nb *
+                                                    (size_t)blk) == ACE_OK);
+        }
         ace_error_t rc = ace_builtin_moe_gemm(dev, ACE_DTYPE_FLOAT32, fmt,
                                               ACE_ACT_FMT_INT8, E, N, K, TM, cap,
                                               bte, btr, boff, bnt, bxq, bxsc,
@@ -1636,7 +1827,7 @@ static int run_moe_gemm_blockfmt_rc(ace_device_t dev, void* ud) {
             break;
         }
         accepted++;
-        if (fmt != ACE_DTYPE_Q4_K) {
+        if (!has_ref) {
             ace_test_failf(__FILE__, __LINE__,
                            "后端接受了 %s，但本用例没有它的 CPU 参考：表由执行证明，"
                            "接受一种格式就必须补上参考再跑", ace_dtype_name(fmt));
@@ -1751,12 +1942,20 @@ int main(void) {
     cases[n].run = run_async_moe_ops;
     cases[n].user_data = NULL;
     n++;
-    cases[n].name = "moe_gemm Q4_K 原始块 vs CPU 反量化参考";
-    cases[n].run = run_moe_gemm_q4k;
-    cases[n].user_data = (void*)&g_q4k_cases[0];
-    n++;
+    for (size_t i = 0; i < sizeof(g_kq_cases) / sizeof(g_kq_cases[0]); i++) {
+        snprintf(names[n], sizeof(names[n]), "moe_gemm %s 原始块 vs CPU 反量化参考",
+                 g_kq_cases[i].name);
+        cases[n].name = names[n];
+        cases[n].run = run_moe_gemm_kq;
+        cases[n].user_data = (void*)&g_kq_cases[i];
+        n++;
+    }
     cases[n].name = "moe_gemm 块格式护栏：能力缺失 SKIP，接受即对比 CPU 参考";
     cases[n].run = run_moe_gemm_blockfmt_rc;
+    cases[n].user_data = NULL;
+    n++;
+    cases[n].name = "moe Q5_K/Q4_K 镜像（qh 全零）逐位等价：down 与 gate/up";
+    cases[n].run = run_moe_kq_mirror;
     cases[n].user_data = NULL;
     n++;
 

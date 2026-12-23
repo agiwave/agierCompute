@@ -232,9 +232,11 @@ ACE_API ace_error_t ace_moe_down_stage(ace_device_t dev, ace_dtype_t dtype,
         ace_error_t caprc = moe_tiles_cap_check(E, rows, TM, cap, num_tiles);
         if (caprc != ACE_OK) return caprc;
     }
-    /* Q4_K 表项按 128 个 entry 一个 block（Strata 的 i8b_kernel<·,false>）；
+    /* 原始块格式（每 256 个值一块）的 down 段按 128 个 entry 一个 block（Strata 的
+     * i8b_kernel<·,false>）；这是形状决定，由唯一表的块值数判定，不看格式名。
      * 调用方的 tile 行数不足时按 128 重建列表，超过 128 时按 128 一段发射。 */
-    if (fmt == ACE_DTYPE_Q4_K && TM < 128) {
+    const int kq_shape = (ace_dtype_pack_info(fmt).elems == 256);
+    if (kq_shape && TM < 128) {
         ace_error_t rr = moe_relist_tiles(dev, E, 128, offsets, num_tiles,
                                           tile_expert, tile_row0);
         if (rr != ACE_OK) return rr;
@@ -242,7 +244,7 @@ ACE_API ace_error_t ace_moe_down_stage(ace_device_t dev, ace_dtype_t dtype,
         int cap2 = E + (rows + 127) / 128 + 4;
         if (cap2 < cap) cap = cap2;
     }
-    if (fmt == ACE_DTYPE_Q4_K && TM > 128) return ACE_ERROR_NOT_SUPPORTED;
+    if (kq_shape && TM > 128) return ACE_ERROR_NOT_SUPPORTED;
     return ace_builtin_moe_gemm(dev, dtype, fmt, ACE_ACT_FMT_INT8,
                                 E, N, K, TM, cap, tile_expert, tile_row0, offsets,
                                 num_tiles, xq, xsc, w, sc, y);

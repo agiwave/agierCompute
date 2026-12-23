@@ -682,4 +682,60 @@ block，占用没有因为这次改动再降一档；`ace_llm_moe_ffn_i8`（`afm
 43.935 / 44.219 / 44.741 ms，与改动前的 43.504 ms 同在一个噪声带内，且它走的内核与
 发射参数一行未变。Q4_K 的 down（t128）代码零改动。
 
+### 9.8 128 行 tile 的 prefill 补上 Q5_K：一个符号、stage 粒度分派（2026-12-23，v1.47.0）
+
+**做了什么**：`builtin_moe_gemm_t128_<dt>`（down）与 `builtin_moe_gu_sw_aff_<dt>`
+（gate/up）此前只实现 Q4_K（144 B / 256 值）。这次让同一个符号也吃 Q5_K
+（176 B / 256 值），**不为新格式复制内核、也不加注册名**：tile 循环、LDS 布局、
+epilogue 一份，只在 stage 粒度（每 64 个 K 值一次）按运行期参数 `fmt` 选一个解码
+原语（`ace_kq_stage32` → `ace_q4k_stage32` / `ace_q5k_stage32`）。
+
+依据是 Q5_K 的块布局与 Q4_K 同构（`AceQ5KFastDec` 早已按这一套读 decode）：
+
+| 字节 | 内容 | 与 Q4_K 的关系 |
+| --- | --- | --- |
+| 0..3 | d(fp16) \| dmin(fp16) | 逐字节相同 |
+| 4..15 | 12 B 的 6 位 sc/mn | 逐字节相同（同一套打包） |
+| 16..47 | qh：每元素一位高位，位号 `2*(s>>1)+(s&1)`，字节号 = 子块内下标 | Q5_K 独有 |
+| 48..175 | qs：每字节两个 4 位码 | 排列与 Q4_K 的 qs（16..143）相同 |
+
+所以两个原语产出同一形态（8 个 dword 的 0..31 码 + `sc` 整数 + `d` + `−dmin·m`），
+内层 dp4a 循环与 epilogue 一个字都不用改。down 的 ABI 里没有 `wblk_bytes`，块字节数
+在设备端按 `fmt` 取常量（144 / 176），host 侧 `hip_moe_aff_blk_bytes` 用唯一表
+`ace_dtype_pack_info` 核对一遍：表若漂移就返回 NOT_SUPPORTED，不会按错的步长静默
+读错。
+
+**判据与结果**（MI50 32GB / gfx906 60 CU，`build/` 同一份构建；down 的 shape 同
+§9.6/§9.7：E=128、top-8、T=4096、H=2048、I=512、F16、`afmt=INT8`、TM=128；
+每次进程跑三次取中位，再取三次进程的中位）：
+
+| 项目 | 改前 | 改后 | 判据 |
+| --- | --- | --- | --- |
+| down（Q4_K）单段三次中位 | 7.661 / 7.556 / 7.606 ms → **7.606** | 7.555 / 7.635 / 7.689 ms → **7.635**（+0.4%） | ≤2% ✅（另一次改后 7.586，−0.3%，都在噪声带内） |
+| `builtin_moe_gemm_t128_f16` 资源 | 183 VGPR / 0 B spill | **182 VGPR / 0 B spill** | 0 B spill ✅ |
+| `builtin_moe_gu_sw_aff_f16` 资源 | 182 VGPR / 0 B spill | **182 VGPR / 0 B spill** | 0 B spill ✅ |
+| Q4_K 输出指纹（FNV-1a） | down 小形状 `9fdbe367162c9506`、gate/up `10d8826533233e50`、down 大形状 `0f2053016bde2409` | **三个都逐位不变** | 逐字节不变 ✅ |
+| Q5_K 同形状 down | — | 7.673 / 7.748 / 7.695 ms → **7.695**（权重 96 MB，68.7 GFLOP → 8.9 TFLOPS） | 跑通并记录 ✅ |
+
+资源数字用 `hipcc --genco -Rpass-analysis=kernel-resource-usage` 导出（与
+`builtin_moe_gu_sw_f16` 的 166 VGPR 同量级，LDS 53248 B 不变，占用没变）。
+
+**正确性**（`tests/test_moe_ops.c`，HIP 上全绿；其它后端没有这一项能力时 SKIP）：
+
+1. `moe_gemm Q4_K/Q5_K 原始块 vs CPU 反量化参考`：按 GGUF 布局造块（Q5_K 的 qh 填满
+   8 个高位面），CPU 参考逐元素对拍，容差 `2e-2 + 2e-3·|ref|`；同时要求与该矩阵
+   重打包成 Q8_PACKED 的结果**不逐位相等**（否则说明表项没生效）。
+2. `moe_gemm 块格式护栏`：格式清单从 `ace_dtype_pack_info(...).elems == 256` 枚举，
+   每种格式按它自己的块字节数造权重与参考；后端接受就必须对上 CPU 参考，没有参考
+   就失败（这次就是它先报出"接受了 q5_k 但没有参考"）。
+3. `moe Q5_K/Q4_K 镜像（qh 全零）逐位等价`：把 Q4_K 块搬到 Q5_K 的对应位置、qh 置零，
+   两种格式解码出的码与标量完全相同 → down 与 gate/up 两条路的输出必须**逐位相等**。
+   gate/up 没有逐元素参考（它的输出是 SwiGLU 之后再量化一次），这一条给它零容差护栏。
+   做了变异核对：把 stage 分派强制回 Q4_K 解码，L1 对拍、护栏、镜像三条同时失败。
+
+**没做的**：Q6_K（210 B / 256 值，2 字节对齐，`ql/qh` 要按 16 位拼字读）仍未实现，
+`hip_moe_aff_covered` 不含它，路由返回 NOT_SUPPORTED；IQ4_XS 同理。Q5_K 的
+decode（`builtin_moe_*_kq`）走的是既有的 `AceQ5KFastDec` 实例化，本次未动。
+
+
 

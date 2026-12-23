@@ -1324,9 +1324,13 @@ __device__ __forceinline__ void ace_moe_gemm_q8_a8_body(
  *    const signed char* xq, const float* xsc,
  *    const unsigned int* gw, const float* gsc,
  *    const unsigned int* uw, const float* usc,
- *    signed char* hq, float* hsc)
+ *    signed char* hq, float* hsc,
+ *    int fmt, int wblk_bytes)
  *   xq[T*K], xsc[T, scw]：分组后的 int8 激活与每 32 K 值的缩放（scw=(K+31)/32）；
- *   gw/uw 为 [E, N, kw]（kw=(K+3)/4）的 Q8_PACKED 权重，gsc/usc 为 [E, N, scw]；
+ *   Q8_PACKED 时 gw/uw 为 [E, N, kw]（kw=(K+3)/4）、gsc/usc 为 [E, N, scw]；
+ *   原始块（Q4_K/Q5_K 或将来别的块格式）时 gw/uw 为 GGUF 块原样
+ *   [E, N, K/256, wblk_bytes]、gsc/usc 不用（缩放与最小值都在块内），块格式由
+ *   fmt 在 stage 粒度分派；
  *   输出 hq[T*N]（int8）与 hsc[T, N/32]（每 32 个特征一个 float 缩放），语义等于
  *   "gate/up 两个分组 GEMM + swiglu + ace_llm_quantize_q8"。
  * ============================================================================ */
@@ -1337,7 +1341,7 @@ __device__ __forceinline__ void ace_moe_gemm_q8_a8_body(
  * dword = 45056 B，gfx906 每 CU 64 KB 只能放 1 个 block（与 Strata 的 53 KB 同量级）。 */
 #define ACE_GU_LDS_BYTES (4 * ((2 * ACE_GU_BM * ACE_GU_LD * 2) + (2 * 2 * ACE_GU_BM * 2)))
 
-/* ---- 原始 K-quant 块（Q4_K：144 B / 256 值）在片上解成 int8 码 ----
+/* ---- 原始 K-quant 块（Q4_K 144 B、Q5_K 176 B，都是 256 值一个块）在片上解成 int8 码 ----
  *
  * 依据：docs/WEIGHT_LAYOUT_SPEC.md §2.1（块 = 256 值，8 个 32 值子块；块首 16 字节
  * 是 fp16 d、fp16 dmin 与 12 字节的 6 位 sc/mn，之后是 128 字节的 4 位码）。
@@ -1354,8 +1358,18 @@ __device__ __forceinline__ void ace_moe_gemm_q8_a8_body(
  *   Σ w x = d·sc·Σ q a + (−dmin·m)·Σ a，x = d_x·a
  * 其中 Σ a 是激活子块码和（激活侧在搬进 LDS 时用 dp4a 求一次，乘上 d_x 存下），
  * 与 Strata 的 s_as 完全一致。 一条 32 值子块只要 8 条 `(w >> pp) & 0x0F0F0F0F`
- * 就有 8 个 dword 的 int8 码，所以格式切换不改内层循环的算术形态。 */
-#define ACE_Q4K_BLK_BYTES 144   /* dn 体暂时仍只吃 Q4_K；块字节数由 host 按表下发前留作常量 */
+ * 就有 8 个 dword 的 int8 码，所以格式切换不改内层循环的算术形态。
+ *
+ * v1.47.0：同一份 tile 循环里加 Q5_K（176 B / 256 值，布局见 ace_q5k_stage32）。
+ * 分派只在 stage 粒度（每 64 个 K 值一次）发生在解码原语上，循环与 epilogue
+ * 共享；不为每种格式再实例化一份内核（C1 的"两套 tile 循环进同一内核"是反例）。 */
+
+/* 块字节数。gate/up 的块字节数由 host 按唯一表下发（wblk_bytes），down 的 ABI
+ * 里没有这个参数，所以这里留两种块格式的常量，并在 host 的
+ * hip_builtin_moe_gemm_launch 里用 ace_dtype_pack_info 核对一遍：表若漂移，
+ * 路由返回 NOT_SUPPORTED，不会按错的步长静默读错。 */
+#define ACE_Q4K_BLK_BYTES 144
+#define ACE_Q5K_BLK_BYTES 176
 #define ACE_KQ_BLK_VALS 256     /* 形状类约束：原始块格式都是 256 个值一个块 */
 
 /* 一个 32 值子块的片上形态：8 个 dword 的码（每字节一个 0..15 的码）+ 三个标量。
@@ -1396,6 +1410,65 @@ __device__ __forceinline__ void ace_q4k_stage32(
     mn = -ace_f16bits_to_f32((unsigned short)(h0 >> 16)) * mn;
 }
 
+/* Q5_K 的同一个子块（176 字节块）。GGUF 的块布局：
+ *   0..3   d(fp16) | dmin(fp16)        —— 与 Q4_K 逐字节相同
+ *   4..15  12 字节 6 位 sc/mn          —— 与 Q4_K 逐字节相同（同一套打包）
+ *   16..47 qh：每个元素一位高位，子块 s 的位号 p1 = 2*(s>>1) + (s&1)，
+ *          字节号就是元素在子块内的下标（32 个字节各出一位）
+ *   48..175 qs：每字节两个 4 位码，排列与 Q4_K 的 qs 一样
+ * 所以解码只多两次 16 字节读与一次位提取，产出的形态（c0/c1 的 int8 码、sc、
+ * base、mn）与 ace_q4k_stage32 完全一致：内层 dp4a 循环与 epilogue 不用改，
+ * 格式切换只在 stage 粒度（每 64 个 K 值一次）选一个解码原语。 */
+__device__ __forceinline__ void ace_q5k_stage32(
+    const unsigned char* blk, int ib, uint4& c0, uint4& c1,
+    int& sc, float& base, float& mn) {
+    const int pp = (ib & 1) ? 4 : 0;
+    const int p1 = 2 * (ib >> 1) + (ib & 1);
+    const uint4* const q = (const uint4*)(blk + 48 + ((ib >> 1) << 5));
+    const uint4* const h = (const uint4*)(blk + 16);
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const uint4 v = q[k];
+        const uint4 hb = h[k];
+        uint4 o;
+        o.x = ((v.x >> pp) & 0x0F0F0F0Fu) | (((hb.x >> p1) & 0x01010101u) << 4);
+        o.y = ((v.y >> pp) & 0x0F0F0F0Fu) | (((hb.y >> p1) & 0x01010101u) << 4);
+        o.z = ((v.z >> pp) & 0x0F0F0F0Fu) | (((hb.z >> p1) & 0x01010101u) << 4);
+        o.w = ((v.w >> pp) & 0x0F0F0F0Fu) | (((hb.w >> p1) & 0x01010101u) << 4);
+        if (k == 0) c0 = o; else c1 = o;
+    }
+    const unsigned int h0 = *(const unsigned int*)blk;          /* d | dmin << 16 */
+    const unsigned int h1 = *(const unsigned int*)(blk + 4);    /* 6 位缩放的字节 0..3 */
+    const unsigned int h2 = *(const unsigned int*)(blk + 8);    /* 字节 4..7 */
+    const unsigned int h3 = *(const unsigned int*)(blk + 12);   /* 字节 8..11 */
+    const int j = ib & 3;                                       /* 字节在 dword 内的位置 */
+    int s;
+    if (ib < 4) {
+        s = (int)((h1 >> (8 * j)) & 63u);
+        mn = (float)((h2 >> (8 * j)) & 63u);
+    } else {
+        const int s_hi = (int)((h1 >> (8 * j)) & 255u);         /* sb(ib - 4) */
+        const int s_md = (int)((h2 >> (8 * j)) & 255u);         /* sb(ib)     */
+        const int s_lo = (int)((h3 >> (8 * j)) & 255u);         /* sb(ib + 4) */
+        s = (s_lo & 15) | ((s_hi >> 6) << 4);
+        mn = (float)((s_lo >> 4) | ((s_md >> 6) << 4));
+    }
+    sc = s;
+    base = ace_f16bits_to_f32((unsigned short)(h0 & 0xFFFFu));
+    mn = -ace_f16bits_to_f32((unsigned short)(h0 >> 16)) * mn;
+}
+
+/* stage 粒度的格式分派：两个解码原语的签名与产出形态相同，tile 循环只在这里
+ * 产生一次分支（每 64 个 K 值一次，整块线程同向，无 lane 分歧）。 */
+__device__ __forceinline__ void ace_kq_stage32(
+    int kfmt, const unsigned char* blk, int ib, uint4& c0, uint4& c1,
+    int& sc, float& base, float& mn) {
+    if (kfmt == (int)ACE_DTYPE_Q5_K)
+        ace_q5k_stage32(blk, ib, c0, c1, sc, base, mn);
+    else
+        ace_q4k_stage32(blk, ib, c0, c1, sc, base, mn);
+}
+
 /* Q4_K 表项下 v1（128 行 tile）的 LDS：sw 2*128*20、权重记录 2*(2*128*4)、
  * sa 2*128*20、激活缩放 2*2*128、激活码和 2*2*128 = 13312 dword = 53248 B
  * （Strata 的 i8b_kernel 是 53776 B：它多一份解码表与源行表）。 */
@@ -1411,7 +1484,7 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
     const signed char* xq, const float* xsc,
     const unsigned int* gw, const float* gsc,
     const unsigned int* uw, const float* usc,
-    signed char* hq, float* hsc, int wblk_bytes) {
+    signed char* hq, float* hsc, int wblk_bytes, int kfmt) {
     (void)E; (void)cap;
     extern __shared__ __align__(16) unsigned int ace_gu_lds[];
     /* LDS 分块：权重码 | 权重侧标量（Q8 = 每 32 值一个 float；Q4_K = 16 B 一条记录）|
@@ -1489,12 +1562,13 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
             wraw1 = p[1];
             wsc = srow[st * 2 + wp];
         } else {
-            /* Q4_K：本 stage 的 64 个值 = 一个块内相邻的两个 32 值子块
-             * （ib = 2*(st&3) + wp），两块共用同一份 32 字节码载荷。 */
+            /* 原始块：本 stage 的 64 个值 = 一个块内相邻的两个 32 值子块
+             * （ib = 2*(st&3) + wp），两块共用同一份 32 字节码载荷。
+             * 块格式只在 stage 粒度分派（ace_kq_stage32），tile 循环共享。 */
             const int k0 = st * ACE_GU_KS;
             const int ib = ((k0 & 255) >> 5) + wp;
-            ace_q4k_stage32(wrow4 + (size_t)(k0 / ACE_KQ_BLK_VALS) * (size_t)wblk_bytes,
-                            ib, wraw0, wraw1, wsc_i, wbase, wmin);
+            ace_kq_stage32(kfmt, wrow4 + (size_t)(k0 / ACE_KQ_BLK_VALS) * (size_t)wblk_bytes,
+                           ib, wraw0, wraw1, wsc_i, wbase, wmin);
         }
         if (ast) {
             /* 激活是 int8 行主序：偏移按字节算（st*64 个值 + ba 的 32 个值） */
@@ -1658,16 +1732,17 @@ __device__ __forceinline__ void ace_moe_gemm_gu_body(
  *
  * 与 gate/up 主体的差别只有两处：权重行是 down 的 128 个输出特征（没有 gate/up
  * 配对），epilogue 把 16 个 entry 的结果按 [entry, n] 直接写出（没有 SwiGLU）。
- * 形状要求：K % 256 == 0（Q4_K 块整块）或 K % 64 == 0（Q8_PACKED）、N % 128 == 0、
+ * 形状要求：K % 256 == 0（原始块整块）或 K % 64 == 0（Q8_PACKED）、N % 128 == 0、
  * TM <= 128（一个 block 的 entry 上限）。
- * ============================================================================ */
+ * 原始块的种类（Q4_K 144 B / Q5_K 176 B）是运行期参数 kfmt，解码原语在 stage
+ * 粒度分派（ace_kq_stage32），tile 循环与 epilogue 共享。 */
 template <typename T, int FMT = 1>
 __device__ __forceinline__ void ace_moe_gemm_dn_body(
     int E, int N, int K, int TM, int cap,
     const int* tile_expert, const int* tile_row0, const int* offsets,
     const int* num_tiles,
     const signed char* xq, const float* xsc,
-    const unsigned int* w, const float* sc, T* y) {
+    const unsigned int* w, const float* sc, T* y, int kfmt) {
     (void)E; (void)cap;
     extern __shared__ __align__(16) unsigned int ace_dn_lds[];
     const int o_r = 2 * ACE_GU_BM * ACE_GU_LD;
@@ -1703,7 +1778,10 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
 
     const int kw = (K + 3) >> 2;
     const int scw = (K + 31) >> 5;
-    const int rowb = (K / ACE_KQ_BLK_VALS) * ACE_Q4K_BLK_BYTES;
+    /* 原始块的行宽 = (K/256) * 块字节数。块字节数按格式取常量（这里的 ABI 里
+     * 没有 wblk_bytes；host 在路由前用唯一表核对过，见 ACE_Q4K_BLK_BYTES）。 */
+    const int wblk = (kfmt == (int)ACE_DTYPE_Q5_K) ? ACE_Q5K_BLK_BYTES : ACE_Q4K_BLK_BYTES;
+    const int rowb = (FMT == 0) ? 0 : (K / ACE_KQ_BLK_VALS) * wblk;
 
     /* 权重：线程 (wr = tid>>1, wp = tid&1) —— 128 行 x stage 的两个 32 值子块 */
     const int wr = tid >> 1, wp = tid & 1;
@@ -1737,8 +1815,8 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
         } else {
             const int k0 = st * ACE_GU_KS;
             const int ib = ((k0 & 255) >> 5) + wp;
-            ace_q4k_stage32(wrow4 + (size_t)(k0 / ACE_KQ_BLK_VALS) * ACE_Q4K_BLK_BYTES,
-                            ib, wraw0, wraw1, wsc_i, wbase, wmin);
+            ace_kq_stage32(kfmt, wrow4 + (size_t)(k0 / ACE_KQ_BLK_VALS) * (size_t)wblk,
+                           ib, wraw0, wraw1, wsc_i, wbase, wmin);
         }
         if (ast) {
             const int ao = st * ACE_GU_KS + ba * 32;

@@ -3252,12 +3252,24 @@ ace_error_t hip_builtin_gemm_launch(void* dev, ace_dtype_t dtype,
 /* 原始块格式的"仿射解码面"：gate/up 的 builtin_moe_gu_sw_aff_* 与 down 的
  * builtin_moe_gemm_t128_* 两个符号族当前实现了哪些 dtype。这是设计稿 §3.2 第 3 条
  * "各后端的能力表加一条"在 HIP 上的落点：加一种格式只改这里一处（并在符号里加
- * 同一个解码 case），路由本身按块值数与对齐从唯一表派生，不看格式名。 */
-static int hip_moe_aff_covered(int fmt) {
+ * 同一个解码 case），路由本身按块值数与对齐从唯一表派生，不看格式名。
+ *
+ * 第二列是块字节数：内核的行宽按它算（moe_device.h 的 ACE_Q4K/Q5K_BLK_BYTES），
+ * 这里与唯一表核对一次，表若漂移就返回 NOT_SUPPORTED 而不是按错的步长静默读错。
+ * v1.47.0：加 Q5_K（176 B）：Q4_K 的块首 16 字节与 6 位缩放打包原样，多一个
+ * 32 字节的 qh 位面，解码原语见 moe_device.h 的 ace_q5k_stage32。 */
+static int hip_moe_aff_blk_bytes(int fmt) {
     switch ((ace_dtype_t)fmt) {
-        case ACE_DTYPE_Q4_K: return 1;
+        case ACE_DTYPE_Q4_K: return 144;
+        case ACE_DTYPE_Q5_K: return 176;
         default: return 0;
     }
+}
+
+static int hip_moe_aff_covered(int fmt) {
+    const int blk = hip_moe_aff_blk_bytes(fmt);
+    if (blk <= 0) return 0;
+    return (int)ace_dtype_pack_info((ace_dtype_t)fmt).bytes == blk;
 }
 
 ace_error_t hip_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
