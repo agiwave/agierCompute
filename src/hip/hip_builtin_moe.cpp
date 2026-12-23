@@ -212,6 +212,25 @@ ACE_MOE_DEC_KQ_ENTRIES(float, q6k_f32, AceQ6KFastDec)
 ACE_MOE_DEC_KQ_ENTRIES(__half, q6k_f16, AceQ6KFastDec)
 ACE_MOE_DEC_KQ_ENTRIES(ace_bf16_t, q6k_bf16, AceQ6KFastDec)
 
+/* v1.41.0：融合 gate/up + SwiGLU + H 量化的分组 GEMM（形态借鉴 Strata-gfx906
+ * 的 i8b_kernel，见 moe_device.h 的注释）。256 线程、动态 LDS 45056 B。 */
+#define ACE_MOE_GU_SW_ENTRIES(DT, SFX) \
+extern "C" __global__ void __launch_bounds__(256) \
+builtin_moe_gu_sw_##SFX(int E, int N, int K, int TM, int cap, \
+                        const int* tile_expert, const int* tile_row0, \
+                        const int* offsets, const int* num_tiles, \
+                        const signed char* xq, const float* xsc, \
+                        const unsigned int* gw, const float* gsc, \
+                        const unsigned int* uw, const float* usc, \
+                        signed char* hq, float* hsc) { \
+    ace_moe_gemm_gu_body<DT>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
+                             num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc); \
+}
+
+ACE_MOE_GU_SW_ENTRIES(float, f32)
+ACE_MOE_GU_SW_ENTRIES(__half, f16)
+ACE_MOE_GU_SW_ENTRIES(ace_bf16_t, bf16)
+
 /* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
 extern "C" __global__ void __launch_bounds__(256)
 ace_llm_moe_down8_f16(int Ktop, int H, int I, const __half* act, const int* idx,

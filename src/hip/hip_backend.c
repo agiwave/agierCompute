@@ -72,6 +72,8 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("HIP", "builtin_moe_combine", hip_builtin_moe_combine_launch);
     ace_builtin_register("HIP", "builtin_gemm", hip_builtin_gemm_launch);
     ace_builtin_register("HIP", "builtin_moe_gemm", hip_builtin_moe_gemm_launch);
+    /* v1.41.0：prefill 专家 gate/up 融合（SwiGLU + H 量化在 epilogue） */
+    ace_builtin_register("HIP", "builtin_moe_gu_sw", hip_builtin_moe_gu_sw_launch);
 }
 
 #else

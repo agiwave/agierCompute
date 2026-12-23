@@ -11,6 +11,7 @@ add_library(ace_core SHARED
     engine_runtime.c
     engine_cpu.c
     engine_cpu_ops.c
+    engine_moe.c
 )
 
 target_include_directories(ace_core
@@ -20,6 +21,11 @@ target_include_directories(ace_core
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
 )
+
+# engine_moe.c 调用 include/ace_llm.h 里的算子封装（该头是 C++ 头：ACE_KERNEL
+# 用到了 C++ 写法），因此按 C++ 编译；对外的声明仍是 C（internal 头里有
+# extern "C"）。
+set_source_files_properties(engine_moe.c PROPERTIES LANGUAGE CXX)
 
 target_compile_definitions(ace_core PRIVATE
     ACE_CORE_EXPORTS

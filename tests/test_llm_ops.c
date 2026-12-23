@@ -16,6 +16,7 @@
 #include <string.h>
 #include "ace.h"
 #include "ace_llm.h"
+#include "../src/core/engine_moe_internal.h"   /* 内部分段入口（不对外） */
 #include "ace_test.h"
 
 typedef struct {
@@ -373,6 +374,132 @@ static int run_basic_ops(ace_device_t dev, void* user_data) {
         ace_buffer_free(bx); ace_buffer_free(bxq); ace_buffer_free(bxsc);
         ace_buffer_free(bw); ace_buffer_free(bsc); ace_buffer_free(by);
         free(hx); free(hxq); free(hxsc); free(hw); free(hsc); free(hy);
+    }
+
+    /* 融合的 gate/up + SwiGLU + H 量化（builtin_moe_gu_sw，v1.41.0）：
+     * 与"gate 分组 GEMM + up 分组 GEMM + swiglu + quantize_q8"四段链路对拍。
+     * 形状按内核要求取 K % 64 == 0、N % 64 == 0；两个专家行数不整除 tile（40/24），
+     * 覆盖 tile 尾部按 offsets[e+1] 截断的情况。 */
+    {
+        const int E = 2, TK = 64, K = 192, N = 128, TM = 128, cap = 8;
+        int scw = (K + 31) / 32, kw = (K + 3) / 4, nq = N / 32;
+        unsigned char* hx = (unsigned char*)calloc((size_t)TK * K, 1);
+        float* hxsc = (float*)calloc((size_t)TK * scw, sizeof(float));
+        unsigned int* hgw = (unsigned int*)calloc((size_t)E * N * kw, sizeof(unsigned int));
+        float* hgsc = (float*)calloc((size_t)E * N * scw, sizeof(float));
+        unsigned int* huw = (unsigned int*)calloc((size_t)E * N * kw, sizeof(unsigned int));
+        float* husc = (float*)calloc((size_t)E * N * scw, sizeof(float));
+        int hoff[E + 1];
+        signed char* hsq = (signed char*)calloc((size_t)TK * N, 1);
+        float* hssc = (float*)calloc((size_t)TK * nq, sizeof(float));
+        signed char* hfq = (signed char*)calloc((size_t)TK * N, 1);
+        float* hfsc = (float*)calloc((size_t)TK * nq, sizeof(float));
+        if (!hx || !hxsc || !hgw || !hgsc || !huw || !husc || !hsq || !hssc || !hfq || !hfsc) {
+            free(hx); free(hxsc); free(hgw); free(hgsc); free(huw); free(husc);
+            free(hsq); free(hssc); free(hfq); free(hfsc);
+            return ACE_TEST_FAIL;
+        }
+        hoff[0] = 0; hoff[1] = 40; hoff[2] = TK;
+        for (int i = 0; i < TK * K; i++) hx[i] = (signed char)((int)(rng_next() % 255u) - 127);
+        for (int r = 0; r < TK; r++)
+            for (int b = 0; b < scw; b++)
+                hxsc[(size_t)r * scw + b] = 0.004f + 0.001f * (float)(b & 3);
+        for (int e = 0; e < E; e++) {
+            for (int n = 0; n < N; n++) {
+                for (int b = 0; b < scw; b++) {
+                    hgsc[(size_t)(e * N + n) * scw + b] = 0.02f + 0.005f * (float)(b & 1);
+                    husc[(size_t)(e * N + n) * scw + b] = 0.02f + 0.005f * (float)((b + 1) & 1);
+                }
+                for (int k = 0; k < K; k++) {
+                    int qg = (int)(rng_next() % 9u) - 4;
+                    int qu = (int)(rng_next() % 9u) - 4;
+                    hgw[(size_t)(e * N + n) * kw + (k >> 2)] |= ((unsigned int)(qg & 0xFF)) << ((k & 3) * 8);
+                    huw[(size_t)(e * N + n) * kw + (k >> 2)] |= ((unsigned int)(qu & 0xFF)) << ((k & 3) * 8);
+                }
+            }
+        }
+
+        ace_buffer_t bxq = NULL, bxsc = NULL, bgw = NULL, bgsc = NULL, buw = NULL, busc = NULL;
+        ace_buffer_t boff = NULL, bte = NULL, btr = NULL, bnt = NULL;
+        ace_buffer_t bsg = NULL, bsu = NULL, bsa = NULL, bsq = NULL, bssc = NULL;
+        ace_buffer_t bfq = NULL, bfsc = NULL;
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)TK * K, &bxq) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)TK * scw * sizeof(float), &bxsc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * N * kw * sizeof(unsigned int), &bgw) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * N * scw * sizeof(float), &bgsc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * N * kw * sizeof(unsigned int), &buw) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * N * scw * sizeof(float), &busc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)(E + 1) * sizeof(int), &boff) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)cap * sizeof(int), &bte) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)cap * sizeof(int), &btr) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(int), &bnt) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)TK * N * es, &bsg) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)TK * N * es, &bsu) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)TK * N * es, &bsa) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)TK * N, &bsq) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)TK * nq * sizeof(float), &bssc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)TK * N, &bfq) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)TK * nq * sizeof(float), &bfsc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bxq, hx, (size_t)TK * K) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bxsc, hxsc, (size_t)TK * scw * sizeof(float)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bgw, hgw, (size_t)E * N * kw * sizeof(unsigned int)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bgsc, hgsc, (size_t)E * N * scw * sizeof(float)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(buw, huw, (size_t)E * N * kw * sizeof(unsigned int)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(busc, husc, (size_t)E * N * scw * sizeof(float)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(boff, hoff, (size_t)(E + 1) * sizeof(int)) == ACE_OK);
+        ACE_TEST_CHECK(ace_builtin_moe_tile_alloc(dev, E, TM, boff, bte, btr, bnt) == ACE_OK);
+
+        /* 参考：老的四段链路 */
+        ACE_TEST_CHECK(ace_builtin_moe_gemm(dev, dt->dtype, ACE_DTYPE_Q8_PACKED,
+                                            ACE_ACT_FMT_INT8, E, N, K, TM, cap,
+                                            bte, btr, boff, bnt, bxq, bxsc,
+                                            bgw, bgsc, bsg) == ACE_OK);
+        ACE_TEST_CHECK(ace_builtin_moe_gemm(dev, dt->dtype, ACE_DTYPE_Q8_PACKED,
+                                            ACE_ACT_FMT_INT8, E, N, K, TM, cap,
+                                            bte, btr, boff, bnt, bxq, bxsc,
+                                            buw, busc, bsu) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_swiglu(dev, dt->dtype, TK * N, bsg, bsu, bsa) == ACE_OK);
+        ACE_TEST_CHECK(ace_llm_quantize_q8(dev, dt->dtype, TK, N, bsa, bsq, bssc) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bsq, hsq, (size_t)TK * N) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bssc, hssc, (size_t)TK * nq * sizeof(float)) == ACE_OK);
+
+        int used_fused = 0;
+        ace_error_t frc = ace_moe_gu_stage(dev, dt->dtype, TK, E, N, K, TM, cap,
+                                           bte, btr, boff, bnt, bxq, bxsc,
+                                           bgw, bgsc, buw, busc, bfq, bfsc,
+                                           &used_fused);
+        int gu_skip = (frc == ACE_ERROR_NOT_SUPPORTED || frc == ACE_ERROR_BACKEND ||
+                       frc == ACE_ERROR_NOT_FOUND);
+        if (!gu_skip) {
+            ACE_TEST_CHECK(frc == ACE_OK);
+            ACE_TEST_CHECK(ace_buffer_read(bfq, hfq, (size_t)TK * N) == ACE_OK);
+            ACE_TEST_CHECK(ace_buffer_read(bfsc, hfsc, (size_t)TK * nq * sizeof(float)) == ACE_OK);
+            for (int r = 0; r < TK && !failed; r++) {
+                for (int n = 0; n < N && !failed; n++) {
+                    int b = n >> 5;
+                    float sR = hssc[(size_t)r * nq + b];
+                    float sF = hfsc[(size_t)r * nq + b];
+                    float vR = (float)hsq[(size_t)r * N + n] * sR;
+                    float vF = (float)hfq[(size_t)r * N + n] * sF;
+                    /* 两条路径各自量化一次（±0.5 个量化步）且参考链路中间落过
+                     * 一次 T 精度，因此容差取 1.5 个量化步 + 1% 相对。 */
+                    float tol = 0.01f * fabsf(vR) + 1.5f * sR + dt->atol;
+                    if (!(fabsf(vF - vR) <= tol)) {
+                        ace_test_failf(__FILE__, __LINE__,
+                                       "moe_gu_sw %s [%d,%d]: fused %g ref %g scale %g",
+                                       dt->name, r, n, vF, vR, sR);
+                        failed = 1;
+                    }
+                }
+            }
+        }
+        ace_buffer_free(bxq); ace_buffer_free(bxsc); ace_buffer_free(bgw); ace_buffer_free(bgsc);
+        ace_buffer_free(buw); ace_buffer_free(busc); ace_buffer_free(boff); ace_buffer_free(bte);
+        ace_buffer_free(btr); ace_buffer_free(bnt); ace_buffer_free(bsg); ace_buffer_free(bsu);
+        ace_buffer_free(bsa); ace_buffer_free(bsq); ace_buffer_free(bssc);
+        ace_buffer_free(bfq); ace_buffer_free(bfsc);
+        free(hx); free(hxsc); free(hgw); free(hgsc); free(huw); free(husc);
+        free(hsq); free(hssc); free(hfq); free(hfsc);
     }
 
     /* kv_quantize: N=3, H=2, D=16 */

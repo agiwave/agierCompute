@@ -34,7 +34,10 @@
  * 环境变量：
  *   QWEN4_PREFILL_AFMT=int8|t  激活格式（默认 int8：GEMM 走 dp4a/sdot4，
  *                              需要每次先做一次激活量化；t = 直接吃 F16 激活）
- *   QWEN4_PREFILL_TM=N         MoE 分组 GEMM 的每 tile 行数（默认 16）
+ *   QWEN4_PREFILL_TM=N         MoE 分组 GEMM 的每 tile 行数（默认 16；走融合
+ *                              GU 路径时默认 128，与内核的 tile 形态一致）
+ *   QWEN4_PREFILL_GU=0         专家 gate/up 回退到"gate/up GEMM + swiglu + 量化 H"
+ *                              的四段链路（默认 1 = 走 builtin_moe_gu_sw 融合内核）
  *   QWEN4_PREFILL_PROFILE=1    逐阶段打印（每次调用前后同步，仅供定位量级）
  *   QWEN4_PREFILL_ABLATE=1     逐阶段关掉后重跑整次前向，差值即该阶段代价
  *   QWEN4_PREFILL_SKIP=a,b     手动关掉指定阶段（actq/proj/gdn/attn/ropekv/...）
@@ -47,6 +50,7 @@
 
 #include "ace.h"
 #include "ace_llm.h"
+#include "../src/core/engine_moe_internal.h"   /* 内部分段入口（不对外） */
 #include "ace_runtime.h"
 #include "lib/ace_bench.h"
 
@@ -103,6 +107,8 @@ typedef struct {
     int TM;         /* MoE tile 行数 */
     int cap;        /* tile 容量 */
     int int8_act;   /* 1 = GEMM 吃 int8 激活；0 = 吃 F16 激活 */
+    int gu_fused;   /* 1 = gate/up 段走库内部分段入口；0 = 逐段发射（A/B 对照） */
+    int gu_fused_kind;  /* 库内实际选择：1 = 一次融合发射，0 = 四段链路 */
     int prof;
     double t0;
     double ms[S_N];
@@ -291,6 +297,18 @@ static int pf_init(pf_t* q, ace_device_t dev, ace_dtype_t dt, int M) {
         const char* e = getenv("QWEN4_PREFILL_AFMT");
         if (e && (strcmp(e, "t") == 0 || strcmp(e, "T") == 0 || strcmp(e, "f16") == 0))
             q->int8_act = 0;
+    }
+    /* v1.41.0：专家 gate/up 走融合内核（gate/up + SwiGLU + H 量化一个内核，tile
+     * 128 行 —— 形态借鉴 Strata-gfx906 的 i8b_kernel）。QWEN4_PREFILL_GU=0 回退到
+     * "gate GEMM + up GEMM + swiglu + 量化 H" 的四段链路做 A/B；后端没有这条路径
+     * 时调用返回 NOT_SUPPORTED，随后自动回退并永久记住。 */
+    q->gu_fused = 0;
+    {
+        /* 默认走逐段发射的公开链路；QWEN4_PREFILL_GU=1 改走库内部分段入口
+         * （ace_moe_gu_stage），用于对拍融合内核的 A/B（它本身还需
+         * ACE_MOE_GU_FUSED=1 才启用融合）。 */
+        const char* e = getenv("QWEN4_PREFILL_GU");
+        if (e && e[0] != '0') q->gu_fused = 1;
     }
     {
         int TK = M * KTOP;
@@ -515,14 +533,40 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
         ST(q, S_MOEGU, ace_llm_quantize_q8(dev, dt, TK, NW, q->m_sx, q->m_sxq, q->m_sxsc),
            "actq sorted x");
     }
-    ST(q, S_MOEGU, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
-                               q->ex_gw, q->ex_gsc, q->m_sg), "moe gate");
-    ST(q, S_MOEGU, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
-                               q->ex_uw, q->ex_usc, q->m_su), "moe up");
-    ST(q, S_MOEGU, ace_llm_swiglu(dev, dt, TK * IFF, q->m_sg, q->m_su, q->m_sa), "swiglu");
-    if (q->int8_act) {
-        ST(q, S_MOED, ace_llm_quantize_q8(dev, dt, TK, IFF, q->m_sa, q->m_sq, q->m_ssc),
-           "actq sorted act");
+    /* gate/up 段：走库内部分段入口（它自己按形状与后端能力决定用一次融合发射
+     * 还是四段链路，见 src/core/engine_moe.c）。QWEN4_PREFILL_GU=0 时退回逐段
+     * 发射的公开 builtin 链路，作为 A/B 对照。 */
+    int gu_done = 0;
+    if (q->gu_fused) {
+        ace_error_t rc = ACE_OK;
+        const int prof = q->prof;
+        if (prof) { ace_finish(dev); q->t0 = ace_bench_ms(); }
+        rc = ace_moe_gu_stage(dev, dt, TK, NEXP, IFF, NW, q->TM, q->cap,
+                              q->m_te, q->m_tr, q->m_off, q->m_nt,
+                              q->m_sxq, q->m_sxsc,
+                              q->ex_gw, q->ex_gsc, q->ex_uw, q->ex_usc,
+                              q->m_sq, q->m_ssc, &q->gu_fused_kind);
+        if (prof && rc == ACE_OK) {
+            ace_finish(dev);
+            q->ms[S_MOEGU] += ace_bench_ms() - q->t0;
+        }
+        if (rc == ACE_OK) {
+            gu_done = 1;
+        } else {
+            printf("[PREFILL] moe gate/up 段失败：%s\n", ace_error_string(rc));
+            return -1;
+        }
+    }
+    if (!gu_done) {
+        ST(q, S_MOEGU, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
+                                   q->ex_gw, q->ex_gsc, q->m_sg), "moe gate");
+        ST(q, S_MOEGU, pf_moe_gemm(q, IFF, NW, q->m_sx, q->m_sxq, q->m_sxsc,
+                                   q->ex_uw, q->ex_usc, q->m_su), "moe up");
+        ST(q, S_MOEGU, ace_llm_swiglu(dev, dt, TK * IFF, q->m_sg, q->m_su, q->m_sa), "swiglu");
+        if (q->int8_act) {
+            ST(q, S_MOED, ace_llm_quantize_q8(dev, dt, TK, IFF, q->m_sa, q->m_sq, q->m_ssc),
+               "actq sorted act");
+        }
     }
     ST(q, S_MOED, pf_moe_gemm(q, NW, IFF, q->m_sa, q->m_sq, q->m_ssc,
                               q->ex_dw, q->ex_dsc, q->m_sy), "moe down");
@@ -648,8 +692,11 @@ int main(int argc, char** argv) {
                dn, (double)q.weight_bytes / 1e9,
                (double)q.weight_bytes / 1e9 / (ms / 1000.0));
         printf("  %-7s 投影权重 F16 稠密（gemm），MoE 专家 Q8_PACKED（分组 gemm，afmt=%s），"
-               "TM=%d（cap=%d tiles）\n",
-               dn, q.int8_act ? "INT8" : "T", q.TM, q.cap);
+               "TM=%d（cap=%d tiles），专家 GU=%s\n",
+               dn, q.int8_act ? "INT8" : "T", q.TM, q.cap,
+               q.gu_fused_kind ? "融合（gate/up+SwiGLU+H 量化，内部判定）"
+                               : (q.gu_fused ? "四段（内部判定：后端/形状不满足融合）"
+                                             : "四段（QWEN4_PREFILL_GU=0 对照）"));
         if (ablate) {
             printf("  -- 消融（关掉一类阶段后重跑整次前向，差值=该阶段实际代价）--\n");
             printf("     %-10s %10s %8s %12s\n", "阶段", "ms", "占比", "去掉后 tok/s");
