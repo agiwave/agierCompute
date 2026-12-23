@@ -2036,7 +2036,7 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
         for (int i = 0; i < 4; i++) acc[j][i] = 0.0f;
 
     const int ns = K / ACE_GU_KS;
-    const int ebase = 16 * wave;
+    /* E3：行到 wave 组交织（ej = j*8 + wave），8 个软件组都分到行。 */
 
     load_stage(0);
     store_stage(0);
@@ -2066,7 +2066,7 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
             }
             #pragma unroll
             for (int j = 0; j < 16; j++) {
-                const int ej = ebase + j;
+                const int ej = j * 8 + wave;
                 if (ej < nv) {
                     const float ax = Da[blk * ACE_GU_BM + ej];
                     float as = 0.0f;
@@ -2104,7 +2104,7 @@ __device__ __forceinline__ void ace_moe_gemm_dn_body(
     const int n0 = nb * ACE_GU_BM + lane;
     #pragma unroll
     for (int j = 0; j < 16; j++) {
-        const int ej = ebase + j;
+                const int ej = j * 8 + wave;
         if (ej < nv) {
             T* const o = y + (size_t)(row0 + ej) * (size_t)N + (size_t)n0;
             #pragma unroll

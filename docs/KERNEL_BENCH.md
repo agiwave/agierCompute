@@ -1596,3 +1596,23 @@ prefill M=1044 **598.2 ms / 33.7 GB/s**、VGPR 192、scratch 0。
 
 **注意**：down 段（`ace_moe_gemm_dn_body`）这次没动，仍是 4.77 ms/launch——现在它比 gu
 还大，是下一个自然的同款改法。
+
+### 9.23 E3 用到 down：两内核合计 −51%、prefill 598.2 → 316.3 ms（2026-12-24，MI50）
+
+同一改法、单变量：`ace_moe_gemm_dn_body` 的两处 `ej = ebase + j` → `ej = j*8 + wave`，
+staging 布局、tile 高度、预取深度都不动。
+
+| 量 | 基准（gu 已 E3、down 未改） | down 也 E3 | 变化 |
+| --- | --- | --- | --- |
+| `MOE_DUMP_OUT` md5 / 指纹 | e66474e4… / 54b027c9… | **相同** | 逐字节 |
+| down VGPR / scratch | 192 / 0 | 184 / **0** | −8 |
+| **down 每 launch** | 4.768 ms | **2.545 ms** | **−46.6%** |
+| gu 每 launch | 4.514 ms | 4.511 ms | 不变（未动） |
+| 两内核合计/层 | 9.282 ms | **7.056 ms** | −24.0%；对最初 14.41 ms 是 **2.04×** |
+| prefill M=1044 | 404.6 ms / 49.8 GB/s | **316.3 ms / 63.7 GB/s** | −21.8%；对最初 **1.89×** |
+| down `TCC_EA_RDREQ` | 2.144 M | **2.14 M** | 不变 |
+| down `SQ_LDS_BANK_CONFLICT` | 3.842 M | **3.842 M** | 一位没变 |
+| decode T=1 每位置 | 12.937 ms / 48.7 GB/s | **12.937 ms / 48.7 GB/s** | **不变** |
+
+decode 没变差：nv=1 时交织只让 wave 0 有活，与旧映射（`16*wave+j` 也只有 wave 0 有活）
+等价——两种映射在 nv=1 时都是"一个组一行活"，所以不需要为 decode 保留旧映射。
