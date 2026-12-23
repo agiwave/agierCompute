@@ -75,6 +75,108 @@ static int moe_gu_err_is_missing(ace_error_t rc) {
            rc == ACE_ERROR_NOT_FOUND;
 }
 
+/* ============================================================================
+ * v1.49.0：T=1 decode 的"K 按 lane 分摊、一个 warp 出一行"路径（内部选路）
+ *
+ * 判据只有形状：调用方给的行数 <= ACE_MOE_DEC_ROW_MAXROWS（T=1、top-8 的
+ * 8 个 slot 行）。prefill（行数上百）一律走原路，一个字节都不变。
+ *
+ * 回退开关（内部，不进 include/ace.h）：环境变量 ACE_MOE_DEC_ROW
+ *   - 未设或非 0：启用（缺省）；
+ *   - = 0：关闭，两段都回到 prefill 形状的 128 行 tile 内核。
+ * 后端没注册这条路径（名字不存在）时按"能力缺失"回退，不是错误。
+ * ============================================================================ */
+#define ACE_MOE_DEC_ROW_MAXROWS 8
+
+static int moe_dec_row_enabled(void) {
+    const char* e = getenv("ACE_MOE_DEC_ROW");
+    return (!e || atoi(e) != 0) ? 1 : 0;
+}
+
+/* 形状与格式判据（与后端入口 hip_builtin_moe_dec_*_launch 的判定同源）：
+ * 原始块 = 唯一表的块值数 256（块字节数还要与表核对），其余只认 Q8_PACKED；
+ * K 必须是 32 的整数倍（32 值子块完整），原始块还要是 256 的整数倍（块整块），
+ * N 必须是 32 的整数倍（h 的激活缩放按 32 个特征一块）。 */
+static int moe_dec_row_shape_ok(ace_dtype_t fmt, int N, int K) {
+    const ace_dtype_pack_t wp = ace_dtype_pack_info(fmt);
+    const int packed = (fmt == ACE_DTYPE_Q8_PACKED);
+    const int kqv = 256;    /* 原始块格式都是 256 个值一块（moe_device.h 的 ACE_KQ_BLK_VALS） */
+    if (!packed && wp.elems != kqv) return 0;
+    if (wp.bytes == 0 || (K & 31) != 0 || (N & 31) != 0) return 0;
+    if (!packed && (K % kqv) != 0) return 0;
+    return 1;
+}
+
+/* h 暂存（gu 段的 float/半精度输出，量化前）。每设备一份、够用就复用：一次
+ * gu 段是 rows x N 个 T（Qwen4 的 T=1 是 8 x 512 x 2 B = 8 KB）。不做每层
+ * 分配/释放（那会变成每层一次 hipMalloc）。 */
+#define ACE_MOE_DEC_H_MAX_DEV 8
+static struct {
+    ace_device_t dev;
+    ace_buffer_t buf;
+    size_t bytes;
+} g_moe_dec_h[ACE_MOE_DEC_H_MAX_DEV];
+static int g_moe_dec_h_n = 0;
+
+static ace_buffer_t moe_dec_h_get(ace_device_t dev, size_t bytes) {
+    for (int i = 0; i < g_moe_dec_h_n; i++) {
+        if (g_moe_dec_h[i].dev != dev) continue;
+        if (g_moe_dec_h[i].bytes >= bytes) return g_moe_dec_h[i].buf;
+        ace_buffer_free(g_moe_dec_h[i].buf);
+        g_moe_dec_h[i].buf = NULL;
+        g_moe_dec_h[i].bytes = 0;
+        if (ace_buffer_alloc(dev, bytes, &g_moe_dec_h[i].buf) != ACE_OK) return NULL;
+        g_moe_dec_h[i].bytes = bytes;
+        return g_moe_dec_h[i].buf;
+    }
+    if (g_moe_dec_h_n >= ACE_MOE_DEC_H_MAX_DEV) return NULL;
+    ace_buffer_t b = NULL;
+    if (ace_buffer_alloc(dev, bytes, &b) != ACE_OK) return NULL;
+    g_moe_dec_h[g_moe_dec_h_n].dev = dev;
+    g_moe_dec_h[g_moe_dec_h_n].buf = b;
+    g_moe_dec_h[g_moe_dec_h_n].bytes = bytes;
+    g_moe_dec_h_n++;
+    return b;
+}
+
+/* gu 段：一次发射（h 是 dtype T）+ 一次 h 量化（每 32 个特征一个缩放）。
+ * h 的量化不放进 gu 内核：一个 warp 只出一行输出（一个特征），而缩放的块是
+ * 32 个特征——凑齐要跨 warp（LDS 或屏障），而这条路径的前提就是"没有 LDS、
+ * 没有屏障"（见 src/moe_device.h 的注释）。 */
+static ace_error_t moe_dec_gu_invoke(ace_device_t dev, ace_dtype_t dtype, ace_dtype_t fmt,
+                                     int rows, int E, int N, int K,
+                                     ace_buffer_t offsets, ace_buffer_t xq, ace_buffer_t xsc,
+                                     ace_buffer_t gw, ace_buffer_t gsc,
+                                     ace_buffer_t uw, ace_buffer_t usc,
+                                     ace_buffer_t hq, ace_buffer_t hsc) {
+    const int wblk = (fmt == ACE_DTYPE_Q8_PACKED) ? 0 : (int)ace_dtype_pack_info(fmt).bytes;
+    const size_t es = (dtype == ACE_DTYPE_FLOAT32) ? 4u : 2u;
+    ace_buffer_t h = moe_dec_h_get(dev, (size_t)rows * (size_t)N * es);
+    if (!h) return ACE_ERROR_MEM;
+    int arows = rows, aE = E, aN = N, aK = K, aFmt = (int)fmt, aWblk = wblk;
+    void* args[] = {&arows, &aE, &aN, &aK, &aFmt, &aWblk,
+                    offsets, xq, xsc, gw, gsc, uw, usc, h};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   sizeof(int), 0, 0, 0, 0, 0, 0, 0, 0};
+    ace_error_t rc = ace_kernel_invoke(dev, ace_builtin_kernel("builtin_moe_dec_gu"), dtype,
+                                       (size_t)rows, args, sizes, 14);
+    if (rc != ACE_OK) return rc;
+    return ace_llm_quantize_q8(dev, dtype, rows, N, h, hq, hsc);
+}
+
+static ace_error_t moe_dec_dn_invoke(ace_device_t dev, ace_dtype_t dtype, ace_dtype_t fmt,
+                                     int rows, int E, int N, int K,
+                                     ace_buffer_t offsets, ace_buffer_t xq, ace_buffer_t xsc,
+                                     ace_buffer_t w, ace_buffer_t sc, ace_buffer_t y) {
+    const int wblk = (fmt == ACE_DTYPE_Q8_PACKED) ? 0 : (int)ace_dtype_pack_info(fmt).bytes;
+    int arows = rows, aE = E, aN = N, aK = K, aFmt = (int)fmt, aWblk = wblk;
+    void* args[] = {&arows, &aE, &aN, &aK, &aFmt, &aWblk, offsets, xq, xsc, w, sc, y};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   sizeof(int), 0, 0, 0, 0, 0, 0};
+    return ace_kernel_invoke(dev, ace_builtin_kernel("builtin_moe_dec_dn"), dtype,
+                             (size_t)rows, args, sizes, 12);
+}
+
 /* 专家 gate/up 段只有一条实现、一个注册名：移植自 Strata i8b_kernel 的 128 行
  * 双缓冲融合内核 builtin_moe_gu_sw。Q8_PACKED 与 GGUF 原始块都是它的参数
  * （fmt + 块字节数），名字里不出现数据格式（docs/BACKEND_CONTRACT.md §4）。
@@ -141,6 +243,20 @@ ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
     {
         ace_error_t caprc = moe_tiles_cap_check(E, rows, TM, cap, num_tiles);
         if (caprc != ACE_OK) return caprc;
+    }
+
+    /* v1.49.0：T=1 的小形状走 decode 专用的"一行一 warp"两段（0 B LDS、
+     * 0 个 __syncthreads），先出 float 的 h 再量化一次；后端没这条路径
+     * （名字没注册）时回落到下面的 tile 内核，其它错误照常上抛。 */
+    if (rows <= ACE_MOE_DEC_ROW_MAXROWS && moe_dec_row_enabled() &&
+        moe_dec_row_shape_ok(fmt, N, K)) {
+        ace_error_t drc = moe_dec_gu_invoke(dev, dtype, fmt, rows, E, N, K, offsets,
+                                            xq, xsc, gw, gsc, uw, usc, hq, hsc);
+        if (drc == ACE_OK) {
+            if (used_fused) *used_fused = 2;   /* 2 = decode 的一行一 warp 路径 */
+            return ACE_OK;
+        }
+        if (!moe_gu_err_is_missing(drc)) return drc;
     }
 
     /* 数据格式只经唯一表判定：块值数 256 的格式走原始块数据面（块字节数还要
@@ -231,6 +347,15 @@ ACE_API ace_error_t ace_moe_down_stage(ace_device_t dev, ace_dtype_t dtype,
     {
         ace_error_t caprc = moe_tiles_cap_check(E, rows, TM, cap, num_tiles);
         if (caprc != ACE_OK) return caprc;
+    }
+    /* v1.49.0：与 gu 段同一条 decode 判据（见 moe_dec_row_* 的注释）。放在 tile
+     * 重排之前：这条路径不用 tile 列表，行 -> 专家由 offsets 二分得到。 */
+    if (rows <= ACE_MOE_DEC_ROW_MAXROWS && moe_dec_row_enabled() &&
+        moe_dec_row_shape_ok(fmt, N, K)) {
+        ace_error_t drc = moe_dec_dn_invoke(dev, dtype, fmt, rows, E, N, K, offsets,
+                                            xq, xsc, w, sc, y);
+        if (drc == ACE_OK) return ACE_OK;
+        if (!moe_gu_err_is_missing(drc)) return drc;
     }
     /* 原始块格式（每 256 个值一块）的 down 段按 128 个 entry 一个 block（Strata 的
      * i8b_kernel<·,false>）；这是形状决定，由唯一表的块值数判定，不看格式名。

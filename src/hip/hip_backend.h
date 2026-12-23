@@ -212,6 +212,14 @@ ace_error_t hip_builtin_moe_gu_sw_launch(void* dev, ace_dtype_t dtype,
                                     const ace_launch_config_t* cfg,
                                     void** args, int* sizes, int nargs,
                                     void* stream);
+ace_error_t hip_builtin_moe_dec_gu_launch(void* dev, ace_dtype_t dtype,
+                                    const ace_launch_config_t* cfg,
+                                    void** args, int* sizes, int nargs,
+                                    void* stream);
+ace_error_t hip_builtin_moe_dec_dn_launch(void* dev, ace_dtype_t dtype,
+                                    const ace_launch_config_t* cfg,
+                                    void** args, int* sizes, int nargs,
+                                    void* stream);
 ace_error_t hip_kernel_launch_async(void* dev, ace_kernel_def_t* kernel_def,
                                     ace_launch_config_t* cfg, void** args,
                                     size_t* sizes, int n, void* stream);

@@ -89,6 +89,8 @@ registry HIP builtin_gemv
 registry HIP builtin_gemv_batch
 registry HIP builtin_gemv_topk
 registry HIP builtin_moe_combine
+registry HIP builtin_moe_dec_dn
+registry HIP builtin_moe_dec_gu
 registry HIP builtin_moe_gather
 registry HIP builtin_moe_gemm
 registry HIP builtin_moe_gu_sw
@@ -140,6 +142,8 @@ registry core builtin_gemv
 registry core builtin_gemv_batch
 registry core builtin_gemv_topk
 registry core builtin_moe_combine
+registry core builtin_moe_dec_dn
+registry core builtin_moe_dec_gu
 registry core builtin_moe_gather
 registry core builtin_moe_gemm
 registry core builtin_moe_gu_sw

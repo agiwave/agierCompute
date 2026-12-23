@@ -557,12 +557,57 @@ __device__ __forceinline__ void ace_topk_softmax_p2_body(
  *   对每个专家 e，n_e = offsets[e+1]-offsets[e]，占用 ceil(n_e / TM) 个 tile；
  *   按专家顺序写出每个 tile 的专家号与分组缓冲区的起始行；
  *   num_tiles[0] = 总 tile 数（输出容量由调用方保证 >= E + (T*K)/TM）。
- * 单线程执行（E 很小，串行即可；结果与 CPU/OpenCL/Vulkan 完全一致）。
+ *
+ * v1.49.0：改成块内并行（原来是"只让 threadIdx.x == 0 做全部专家"）。prefill 下
+ * 每层只算一次、56 us 被上百毫秒摊平，T=1 decode 下它是每层 54 us 的固定开销
+ * （MI50 实测 54.3 us/层，占 decode 墙钟 28%）：单个线程查 256 次
+ * offsets[e]/offsets[e+1] 是一串依赖的全局读，每次等满内存延迟。
+ *   1) 线程 e（按 bdim 跨步）读自己那一段的行数，算 nt_e 写进共享内存；
+ *   2) lid 0 在共享内存里做 E 项累加得到每个专家的 tile 起点（无访存依赖）；
+ *   3) 线程 e 按自己的起点写 nt_e 个 tile。
+ * 输出与串行版逐字节相同（同一 tile 顺序、同一内容、num_tiles 同一值）；E 超过
+ * 共享内存容量（ACE_MOE_TILE_SH）时退回串行路径，任何 E 都有实现。
  * ============================================================================ */
+#define ACE_MOE_TILE_SH 1024
+
 __device__ __forceinline__ void ace_moe_tile_alloc_body(
     int E, int TM, const int* offsets,
     int* tile_expert, int* tile_row0, int* num_tiles) {
-    if ((int)threadIdx.x != 0) return;
+    const int lid = (int)threadIdx.x;
+    const int bdim = (int)blockDim.x;
+    if (E <= 0 || TM <= 0) {
+        if (lid == 0) num_tiles[0] = 0;
+        return;
+    }
+    if (bdim >= 32 && E <= ACE_MOE_TILE_SH) {
+        __shared__ int sh_nt[ACE_MOE_TILE_SH];   /* 每个专家的 tile 数 */
+        __shared__ int sh_t0[ACE_MOE_TILE_SH];   /* 每个专家的 tile 起点 */
+        for (int e = lid; e < E; e += bdim) {
+            const int n = offsets[e + 1] - offsets[e];
+            sh_nt[e] = (n > 0) ? ((n + TM - 1) / TM) : 0;
+        }
+        __syncthreads();
+        if (lid == 0) {
+            int acc = 0;
+            for (int e = 0; e < E; e++) {
+                sh_t0[e] = acc;
+                acc += sh_nt[e];
+            }
+            num_tiles[0] = acc;
+        }
+        __syncthreads();
+        for (int e = lid; e < E; e += bdim) {
+            const int row0 = offsets[e];
+            int t = sh_t0[e];
+            for (int j = 0; j < sh_nt[e]; j++) {
+                tile_expert[t] = e;
+                tile_row0[t] = row0 + j * TM;
+                t++;
+            }
+        }
+        return;
+    }
+    if (lid != 0) return;
     int t = 0;
     for (int e = 0; e < E; e++) {
         int row0 = offsets[e];
@@ -3227,6 +3272,228 @@ __device__ __forceinline__ void ace_moe_dec_down_kq_body(
             for (int i = 0; i < RQ; i++) ace_store_f32(&out[ha + i], acc[i]);
         }
     }
+}
+
+/* ============================================================================
+ * v1.49.0：T=1 decode 的"K 按 lane 分摊、一个 warp 出一行"路径（阶段 ABI 内）
+ *
+ * 为什么另写一条：v1.46 的 gu/dn 是 **prefill 形状**（128 行 tile、K 按 64 值
+ * 双缓冲、激活共享在 LDS 里、每 stage 两次块内屏障）。T=1 时一个 tile 只有 1
+ * 行有效，内层 16 个"32 lane 组"里只有 1 组在产出，其余 15 组只是把 LDS 填满；
+ * 每 block 32 个 stage 就是 64 次 __syncthreads()。MI50 真实路由实测 decode
+ * 12.94 ms/位置 / 48.7 GB/s（docs/KERNEL_BENCH.md §9.14）。
+ *
+ * 这一条的几何（与 prefill 那些内核完全分开：prefill 的内核体一个字节不改）：
+ *   - **LPC 个 lane 分摊一行输出的 K**：lane 一次取一个 32 值子块，
+ *     `k = li; k < K/32; k += LPC`，行内蝶形归约后由 li == 0 写出；
+ *   - 一个 warp 出 32/LPC 行，8 个 warp 一个 block（256 线程）；
+ *   - **0 B LDS、0 个 __syncthreads()**：唯一的跨 lane 依赖是行内归约与写出。
+ *     这也是选这个几何的原因：块内没有共享数据，就不需要屏障，也就不受
+ *     gfx906 "部分线程提前返回 + 屏障"那条限制（见 ace_moe_gemm_i8_body）。
+ *   - 权重行按"行主序连续"流式读：一行 K 个值在 warp 内被 32 个 lane 一次取完
+ *     （每 lane 32 字节），是同一条 1 KB 左右的连续读。
+ *   - 数据格式仍是运行期参数：原始块格式只经 ace_kq_stage32 分派（Q4_K / Q5_K /
+ *     Q6_K / IQ4_XS 四个原语全部编进来，不按格式开宏），打包 int8 走它自己的
+ *     码面；两条数据面的差别只有"解码四行"。
+ *
+ * gu 段（gate/up + SwiGLU）与 dn 段共用这套几何，差别只有"读几个权重张量"。
+ * gu 的 h 量化**不在本内核里**：h 的 int8 缩放是每 32 个特征一个，而一个 warp
+ * 只出一行输出（1 个特征），凑齐 32 个特征要跨 warp（= LDS 或屏障）。IFF=512
+ * 时"一个 warp 管 32 个特征"只剩 8 个 tile 行 x 16 个特征块 = 128 个 warp，
+ * 60 个 CU 分不到 3 个 warp/CU（实测这一档只有 ~65 GB/s 的在飞字节数），所以
+ * 这里选择"一个 warp 一行 + 单独一次量化"，量化用现成的 ace_llm_quantize_q8。
+ * ============================================================================ */
+
+/* 行 -> 专家：offsets[0..E] 是 route 内核写的前缀和（单调不减），二分找到最后
+ * 一个 offsets[e] <= row 的 e。row 是分组缓冲里的行号（T*K 行），block 内一致。
+ * 越界或前缀和被破坏时返回 -1（调用方整块返回，不产出半截结果）。 */
+__device__ __forceinline__ int ace_moe_row_expert(const int* offsets, int E, int row) {
+    if (!offsets || E <= 0 || row < 0) return -1;
+    if (row >= offsets[E]) return -1;
+    int lo = 0, hi = E;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (offsets[mid] <= row) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+/* 一个 uint4（16 个 int8）的点积。与 tile 内核内层的两条 dp4a 链逐条相同。 */
+__device__ __forceinline__ int ace_dec_dot4(const uint4& w, const uint4& a) {
+    int s = ace_dp4a_i8((int)w.x, (int)a.x, 0);
+    s = ace_dp4a_i8((int)w.y, (int)a.y, s);
+    s = ace_dp4a_i8((int)w.z, (int)a.z, s);
+    s = ace_dp4a_i8((int)w.w, (int)a.w, s);
+    return s;
+}
+
+/* 激活子块的码和（Σ a）：Q4_K/Q5_K 的 min 项要与它相乘，见文件头的
+ * 「Σ w x = d·sc·Σ q a + (−dmin·m)·Σ a」。 */
+__device__ __forceinline__ int ace_dec_asum(const uint4& a0, const uint4& a1) {
+    int s = ace_dp4a_i8((int)a0.x, 0x01010101, 0);
+    s = ace_dp4a_i8((int)a0.y, 0x01010101, s);
+    s = ace_dp4a_i8((int)a0.z, 0x01010101, s);
+    s = ace_dp4a_i8((int)a0.w, 0x01010101, s);
+    s = ace_dp4a_i8((int)a1.x, 0x01010101, s);
+    s = ace_dp4a_i8((int)a1.y, 0x01010101, s);
+    s = ace_dp4a_i8((int)a1.z, 0x01010101, s);
+    s = ace_dp4a_i8((int)a1.w, 0x01010101, s);
+    return s;
+}
+
+/* 行内归约：LPC 个 lane 蝶形相加（warp 内各行的 lane 组互不交叉）。 */
+template <int LPC>
+__device__ __forceinline__ void ace_dec_row_reduce(float& a, float& b) {
+    #pragma unroll
+    for (int off = LPC >> 1; off > 0; off >>= 1) {
+        a += ACE_SHFL_XOR_W(a, off, LPC);
+        b += ACE_SHFL_XOR_W(b, off, LPC);
+    }
+}
+
+template <int LPC>
+__device__ __forceinline__ void ace_dec_row_reduce1(float& a) {
+    #pragma unroll
+    for (int off = LPC >> 1; off > 0; off >>= 1) a += ACE_SHFL_XOR_W(a, off, LPC);
+}
+
+template <typename T, int LPC>
+__device__ __forceinline__ void ace_moe_dec_row_gu_body(
+    int rows, int E, int N, int K, int kfmt, int wblk,
+    const int* offsets,
+    const signed char* xq, const float* xsc,
+    const unsigned int* gw, const float* gsc,
+    const unsigned int* uw, const float* usc,
+    T* h) {
+    const int lane = (int)threadIdx.x & 31;
+    const int warp = (int)threadIdx.x >> 5;
+    const int nw = (int)blockDim.x >> 5;
+    const int NFW = 32 / LPC;              /* 一个 warp 出几行输出 */
+    const int fi = lane / LPC;             /* 本 lane 负责 warp 内第几行 */
+    const int li = lane - fi * LPC;        /* 行内 lane 号 = 首个 32 值子块 */
+    const int row = (int)blockIdx.x;
+    if (row >= rows) return;
+    const int e = ace_moe_row_expert(offsets, E, row);
+    if (e < 0) return;
+
+    /* 越界列只跳过写回，读用第 0 列（同 warp 内另一半仍在归约里，不能提前返回）。 */
+    const int col = ((int)blockIdx.y * nw + warp) * NFW + fi;
+    const int colv = (col < N) ? col : 0;
+    const int packed = (kfmt == (int)ACE_DTYPE_Q8_PACKED);
+    const int hmin = (kfmt == (int)ACE_DTYPE_Q4_K) || (kfmt == (int)ACE_DTYPE_Q5_K);
+    const int kq = K >> 5;                          /* 32 值子块数 */
+    const int rowb = (K / ACE_KQ_BLK_VALS) * wblk;  /* 原始块每行字节数 */
+    const size_t roww = (size_t)e * (size_t)N + (size_t)colv;
+    const unsigned int* const gp = gw + roww * (size_t)(K >> 2);
+    const unsigned int* const up = uw + roww * (size_t)(K >> 2);
+    const unsigned char* const gb = (const unsigned char*)gw + roww * (size_t)rowb;
+    const unsigned char* const ub = (const unsigned char*)uw + roww * (size_t)rowb;
+    const float* const gs = gsc ? (gsc + roww * (size_t)kq) : gsc;
+    const float* const us = usc ? (usc + roww * (size_t)kq) : usc;
+    const signed char* const arow = xq + (size_t)row * (size_t)K;
+    const float* const asrow = xsc + (size_t)row * (size_t)kq;
+
+    float accg = 0.0f, accu = 0.0f;
+    for (int kk = li; kk < kq; kk += LPC) {
+        const signed char* const ap = arow + (kk << 5);
+        const uint4 a0 = *(const uint4*)ap;
+        const uint4 a1 = *(const uint4*)(ap + 16);
+        const float ax = asrow[kk];
+        if (packed) {
+            const uint4 gw0 = *(const uint4*)(gp + (kk << 3));
+            const uint4 gw1 = *(const uint4*)(gp + (kk << 3) + 4);
+            const uint4 uw0 = *(const uint4*)(up + (kk << 3));
+            const uint4 uw1 = *(const uint4*)(up + (kk << 3) + 4);
+            const int tg = ace_dec_dot4(gw0, a0) + ace_dec_dot4(gw1, a1);
+            const int tu = ace_dec_dot4(uw0, a0) + ace_dec_dot4(uw1, a1);
+            accg = fmaf((float)tg, gs[kk] * ax, accg);
+            accu = fmaf((float)tu, us[kk] * ax, accu);
+        } else {
+            uint4 gw0, gw1, uw0, uw1;
+            int gsc_i, gsc_i2, usc_i, usc_i2;
+            float gbase, gmn, ubase, umn;
+            const size_t bo = (size_t)(kk >> 3) * (size_t)wblk;
+            ace_kq_stage32(kfmt, gb + bo, kk & 7, gw0, gw1, gsc_i, gsc_i2, gbase, gmn);
+            ace_kq_stage32(kfmt, ub + bo, kk & 7, uw0, uw1, usc_i, usc_i2, ubase, umn);
+            const int tg = __mul24(ace_dec_dot4(gw0, a0), gsc_i) +
+                           __mul24(ace_dec_dot4(gw1, a1), gsc_i2);
+            const int tu = __mul24(ace_dec_dot4(uw0, a0), usc_i) +
+                           __mul24(ace_dec_dot4(uw1, a1), usc_i2);
+            accg = fmaf((float)tg, gbase * ax, accg);
+            accu = fmaf((float)tu, ubase * ax, accu);
+            if (hmin) {
+                const float axa = ax * (float)ace_dec_asum(a0, a1);
+                accg = fmaf(gmn, axa, accg);
+                accu = fmaf(umn, axa, accu);
+            }
+        }
+    }
+    ace_dec_row_reduce<LPC>(accg, accu);
+    if (li == 0 && col < N) {
+        const float g = accg;
+        ace_store_f32(&h[(size_t)row * (size_t)N + (size_t)col],
+                      (g / (1.0f + expf(-g))) * accu);
+    }
+}
+
+/* down 段：同一几何，一个权重张量、不融合 SwiGLU（combine 仍由调用方的 combine
+ * 内核做，阶段语义与 prefill 那条一致：输出按行分组，不在这里乘路由权重）。 */
+template <typename T, int LPC>
+__device__ __forceinline__ void ace_moe_dec_row_dn_body(
+    int rows, int E, int N, int K, int kfmt, int wblk,
+    const int* offsets,
+    const signed char* xq, const float* xsc,
+    const unsigned int* w, const float* sc,
+    T* y) {
+    const int lane = (int)threadIdx.x & 31;
+    const int warp = (int)threadIdx.x >> 5;
+    const int nw = (int)blockDim.x >> 5;
+    const int NFW = 32 / LPC;
+    const int fi = lane / LPC;
+    const int li = lane - fi * LPC;
+    const int row = (int)blockIdx.x;
+    if (row >= rows) return;
+    const int e = ace_moe_row_expert(offsets, E, row);
+    if (e < 0) return;
+
+    const int col = ((int)blockIdx.y * nw + warp) * NFW + fi;
+    const int colv = (col < N) ? col : 0;
+    const int packed = (kfmt == (int)ACE_DTYPE_Q8_PACKED);
+    const int hmin = (kfmt == (int)ACE_DTYPE_Q4_K) || (kfmt == (int)ACE_DTYPE_Q5_K);
+    const int kq = K >> 5;
+    const int rowb = (K / ACE_KQ_BLK_VALS) * wblk;
+    const size_t roww = (size_t)e * (size_t)N + (size_t)colv;
+    const unsigned int* const wp = w + roww * (size_t)(K >> 2);
+    const unsigned char* const wb = (const unsigned char*)w + roww * (size_t)rowb;
+    const float* const wsp = sc ? (sc + roww * (size_t)kq) : sc;
+    const signed char* const arow = xq + (size_t)row * (size_t)K;
+    const float* const asrow = xsc + (size_t)row * (size_t)kq;
+
+    float acc = 0.0f;
+    for (int kk = li; kk < kq; kk += LPC) {
+        const signed char* const ap = arow + (kk << 5);
+        const uint4 a0 = *(const uint4*)ap;
+        const uint4 a1 = *(const uint4*)(ap + 16);
+        const float ax = asrow[kk];
+        if (packed) {
+            const uint4 w0 = *(const uint4*)(wp + (kk << 3));
+            const uint4 w1 = *(const uint4*)(wp + (kk << 3) + 4);
+            const int t = ace_dec_dot4(w0, a0) + ace_dec_dot4(w1, a1);
+            acc = fmaf((float)t, wsp[kk] * ax, acc);
+        } else {
+            uint4 w0, w1;
+            int sc_i, sc_i2;
+            float base, mn;
+            ace_kq_stage32(kfmt, wb + (size_t)(kk >> 3) * (size_t)wblk, kk & 7,
+                           w0, w1, sc_i, sc_i2, base, mn);
+            const int t = __mul24(ace_dec_dot4(w0, a0), sc_i) +
+                          __mul24(ace_dec_dot4(w1, a1), sc_i2);
+            acc = fmaf((float)t, base * ax, acc);
+            if (hmin) acc = fmaf(mn, ax * (float)ace_dec_asum(a0, a1), acc);
+        }
+    }
+    ace_dec_row_reduce1<LPC>(acc);
+    if (li == 0 && col < N) ace_store_f32(&y[(size_t)row * (size_t)N + (size_t)col], acc);
 }
 
 #endif /* ACE_MOE_DEVICE_H */

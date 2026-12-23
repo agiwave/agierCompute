@@ -476,14 +476,14 @@ static ace_error_t moe_layer(moe_t* q, ace_device_t dev, ace_dtype_t dt, int lay
                           q->w[layer][1], NULL, q->sq, q->ssc, &fused);
     if (rc != ACE_OK) return rc;
     q->gu_fused_kind = fused;
-    if (q->f[layer][2] == ACE_DTYPE_Q4_K) {
-        rc = ace_moe_down_stage(dev, dt, q->f[layer][2], TK, NEXP, NW, IFF, q->TM, q->cap, q->te,
-                                q->tr, q->off, q->nt, q->sq, q->ssc, q->w[layer][2], NULL, q->sy);
-    } else {
-        rc = ace_builtin_moe_gemm(dev, dt, q->f[layer][2], ACE_ACT_FMT_INT8, NEXP, NW, IFF,
-                                  q->TM, q->cap, q->te, q->tr, q->off, q->nt, q->sq, q->ssc,
-                                  q->w[layer][2], NULL, q->sy);
-    }
+    /* down 段一律经 ace_moe_down_stage：它对 256 值一块的格式（Q4_K/Q5_K/Q6_K/
+     * IQ4_XS）按 128 行一个 block 重建 tile 列表，对打包 int8 直接转发给
+     * builtin_moe_gemm。测具以前只对 Q4_K 走这一段、其余格式直接调分组 GEMM，
+     * 于是 Q5_K/Q6_K 的 down 绕过了阶段层（v1.49.0 的 decode 快路径就在阶段层里，
+     * 绕过去就测不到）。这与"引擎按阶段调用"的集成形态一致。 */
+    rc = ace_moe_down_stage(dev, dt, q->f[layer][2], TK, NEXP, NW, IFF, q->TM, q->cap,
+                            q->te, q->tr, q->off, q->nt, q->sq, q->ssc, q->w[layer][2],
+                            NULL, q->sy);
     if (rc != ACE_OK) return rc;
     return ace_builtin_moe_combine(dev, dt, M, KTOP, NW, q->sy, q->slot, q->wt, q->out);
 }

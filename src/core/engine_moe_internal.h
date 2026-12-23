@@ -28,8 +28,13 @@ extern "C" {
  * tile_expert/tile_row0/offsets/num_tiles 来自 builtin_moe_tile_alloc。
  *
  * 内部按形状与后端能力选择：能融合时一次发射（builtin_moe_gu_sw，tile 128 行、
- * 权重每个 tile 只读一次、H 不落浮点中间 buffer），否则回退四段链路。
- * *used_fused 只用于报告实际走了哪条（基准/日志），不参与选择。 */
+ * 权重每个 tile 只读一次、H 不落浮点中间 buffer）；行数很少（T=1 decode，见
+ * ACE_MOE_DEC_ROW_MAXROWS）时走 decode 专用的一行一 warp 内核（builtin_moe_dec_gu，
+ * 0 B LDS、0 个屏障，H 先落 dtype T 再量化一次），否则回退四段链路。
+ * *used_fused 只用于报告实际走了哪条（基准/日志），不参与选择：
+ *   0 = 四段链路，1 = prefill 形状的融合 tile 内核，2 = decode 的一行一 warp 内核。
+ * 回退开关是环境变量 ACE_MOE_DEC_ROW（内部，不进 include/ace.h）：= 0 关闭
+ * decode 路径，缺省启用。 */
 ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
                              ace_dtype_t fmt,
                              int rows, int E, int N, int K, int TM, int cap,

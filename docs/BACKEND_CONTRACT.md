@@ -162,6 +162,7 @@ gate-up 融合 128 行 tile / Strata `i8b_kernel` 移植的融合策略。**数�
 | `builtin_moe_gemm_kq`（hsaco 符号，未注册） | 数据 | 是 | 否 | 是 | v1.46.0 已按几何改名 `builtin_moe_gemm_t128_*` |
 | `ace_llm_moe_gu_kq` / `ace_llm_moe_down_kq` | 数据 | 是 | 是（公开函数名） | 是 | 单列，涉及公开头改名 |
 | `builtin_moe_gu_kq5` / `_kq6` / `_kqi` | 数据 | 是 | 是 | 是 | 禁止 |
+| `builtin_moe_dec_gu` / `builtin_moe_dec_dn` | 形状（T=1 decode）+ 策略（K 按 lane 分摊、一个 warp 出行） | 否 | 半公开 | 否 | v1.49.0 新增：四个块格式 + Q8_PACKED 都是这两个内核的参数；行数判据在库内（`ACE_MOE_DEC_ROW`，见 KERNEL_BENCH §9.26） |
 
 检查手段两条，缺一不可：
 

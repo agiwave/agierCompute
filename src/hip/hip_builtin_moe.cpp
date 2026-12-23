@@ -303,6 +303,39 @@ ACE_MOE_GEMM_T128_EXT_ENTRIES(float, f32)
 ACE_MOE_GEMM_T128_EXT_ENTRIES(__half, f16)
 ACE_MOE_GEMM_T128_EXT_ENTRIES(ace_bf16_t, bf16)
 
+/* v1.49.0：T=1 decode 的"K 按 lane 分摊、一个 warp 出一行"两段（见 moe_device.h
+ * 的注释）。符号名只表达形状：
+ *   builtin_moe_dec_gu_w1  —— gate/up + SwiGLU，**一个 warp 出一行**（32 lane 分摊 K），
+ *                             8 个 warp 一个 block，0 B LDS、0 个屏障；
+ *   builtin_moe_dec_dn_w2  —— down 段同一几何，**一个 warp 出两行**（16 lane 一行）：
+ *                             down 的 K 是 MoE 中间维（Qwen4 是 512 = 16 个 32 值
+ *                             子块），32 lane 一行会有一半 lane 空转。
+ * 数据格式是运行期参数 fmt（原始块只经 ace_kq_stage32 分派，四种块格式都在里面），
+ * 块字节数由 host 从唯一表下发（与 prefill 那两个符号族同一套约定）。
+ * 只是 HIP 后端的表项：CUDA 侧没有注册这两个名字，路由会回退到 prefill 形状的内核。 */
+#define ACE_MOE_DEC_ROW_ENTRIES(DT, SFX) \
+extern "C" __global__ void __launch_bounds__(256) \
+builtin_moe_dec_gu_w1_##SFX(int rows, int E, int N, int K, int fmt, int wblk, \
+                            const int* offsets, const signed char* xq, \
+                            const float* xsc, const unsigned int* gw, \
+                            const float* gsc, const unsigned int* uw, \
+                            const float* usc, DT* h) { \
+    ace_moe_dec_row_gu_body<DT, 32>(rows, E, N, K, fmt, wblk, offsets, xq, xsc, \
+                                    gw, gsc, uw, usc, h); \
+} \
+extern "C" __global__ void __launch_bounds__(256) \
+builtin_moe_dec_dn_w2_##SFX(int rows, int E, int N, int K, int fmt, int wblk, \
+                            const int* offsets, const signed char* xq, \
+                            const float* xsc, const unsigned int* w, \
+                            const float* sc, DT* y) { \
+    ace_moe_dec_row_dn_body<DT, 16>(rows, E, N, K, fmt, wblk, offsets, xq, xsc, \
+                                    w, sc, y); \
+}
+
+ACE_MOE_DEC_ROW_ENTRIES(float, f32)
+ACE_MOE_DEC_ROW_ENTRIES(__half, f16)
+ACE_MOE_DEC_ROW_ENTRIES(ace_bf16_t, bf16)
+
 /* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
 extern "C" __global__ void __launch_bounds__(256)
 ace_llm_moe_down8_f16(int Ktop, int H, int I, const __half* act, const int* idx,

@@ -1712,3 +1712,146 @@ gfx9 的 `DS_READ2` 只有 B32 / B64（外加 ST64 变体，偏移以 256 B 为�
 要么把权重的 global→寄存器→LDS→寄存器 这一趟绕路去掉——权重在 LDS 里是一次
 换手（装的是 `wr = tid>>1` 的行、算的是 `lane + 32*i` 的行），去掉它就得让每个 lane
 自己解码 4 行 × 32 B = 4 倍解码量，那是设计改动，不是"合并读"。按约定不在宽度上继续凑。
+
+### 9.26 T=1 decode 专用路径：K 按 lane 分摊、一个 warp 出一行（2026-12-24，MI50，v1.49.0）
+
+**问题**：§9.13 的真实路由 decode 是 12.94 ms/位置 / 48.7 GB/s，走的是 prefill 那条
+分组 GEMM（128 行 tile、K 按 64 值双缓冲、激活共享在 LDS 里）。T=1 时一个 tile 只有
+1 行有效，内层 16 个"32 lane 组"只有 1 组在产出，另外 15 组只是把 LDS 填满；每个
+block 32 个 stage = 64 次 `__syncthreads()`。形状不对，靠调 tile 高度补不回来。
+
+**形状（本轮定下的那条）**：
+
+- **LPC 个 lane 分摊一行输出的 K**：lane 一次取一个 32 值子块，
+  `k = lane; k < K/32; k += LPC`，行内蝶形归约后由行内 0 号 lane 写出；
+- 一个 warp 出 `32/LPC` 行，8 个 warp 一个 block（256 线程）；
+- **0 B 动态 LDS、0 个 `__syncthreads()`**：唯一的跨 lane 依赖是行内归约与单点写出；
+- 数据格式仍是运行期参数，原始块格式只经 `ace_kq_stage32` 一处 stage 级分派
+  （Q4_K / Q5_K / Q6_K / IQ4_XS 四个解码原语都编进同一条内核，没有按格式开宏），
+  打包 int8（Q8_PACKED）走它自己的码面，两条数据面的差别只有"解码四行"；
+- 权重行按行主序连续读：一行 K 个值在 warp 内一次取完（每 lane 32 B），是同一条
+  1 KB 量级的连续读。
+
+两段的分工（`src/moe_device.h`、`src/hip/hip_builtin_moe.cpp`）：
+
+| 段 | 符号 | 几何 | 产出的 h / y |
+| --- | --- | --- | --- |
+| gu | `builtin_moe_dec_gu_w1_<dt>` | 一个 warp 一行（LPC = 32），gate 行与 up 行同一个 warp，warp 内做 SwiGLU | h 先落 dtype T（`ace_llm_quantize_q8` 再量化一次） |
+| down | `builtin_moe_dec_dn_w2_<dt>` | 一个 warp 两行（LPC = 16）：down 的 K 是 MoE 中间维（本模型 512 = 16 个 32 值子块），32 lane 一行会有一半 lane 空转 | 每行分组输出（combine 仍由调用方的 combine 内核做） |
+
+**为什么 h 的量化不在 gu 内核里**：h 的 int8 缩放是"每 32 个特征一个"，而一个 warp
+只出一行（1 个特征），凑齐 32 个特征要跨 warp = LDS 或屏障。也量过"一个 warp 管 32 个
+特征"（这样能在一个 warp 内凑齐缩放块）：IFF=512 时它只剩 8 个 tile 行 × 16 个特征块
+= **128 个 warp**，60 个 CU 分不到 3 个 warp/CU，在飞字节数只够 ~65 GB/s，方向不对。
+所以取"一个 warp 一行 + 单独一次量化"，量化复用现成的 `ace_llm_quantize_q8`。
+
+**判据（用户改过的两套，分开算）**：
+
+1. prefill 的 tile 路径不动 → 指纹 `54b027c97b52480a` 逐字节不变，`MOE_DUMP_OUT`
+   md5 不变；其余格式的指纹同理不变（tile 内核体一个字节没改）。
+2. decode 新路径**不与旧的 12.94 ms 路径逐位比较**（求和树不同）→ 与 CPU 反量化参考
+   按容差对拍（下面写了容差依据），并且**一条变异核对必须变红**。
+3. 0 spill 并报 VGPR；decode 报墙钟、GB/s、折算 tok/s。
+
+**开关**（内部，不进 `include/ace.h`）：环境变量 **`ACE_MOE_DEC_ROW`**
+
+- 缺省（未设或非 0）= 启用；`ACE_MOE_DEC_ROW=0` = 关闭，两段都回到 prefill 形状的
+  128 行 tile 内核。
+- 选路判据只有形状：行数 `<= ACE_MOE_DEC_ROW_MAXROWS`（8 = T=1、top-8 的 8 个 slot 行）
+  + 格式/形状合格（K 是 32 的倍数；原始块还要求 K 是 256 的倍数；N 是 32 的倍数）。
+  prefill（行数上百）一律走原路。
+- 后端没注册这两个名字时按"能力缺失"回退（CUDA / Vulkan / CPU 都没有这条：CUDA 侧
+  只加了共享头，没有加符号）。`ace_moe_gu_stage` 的 `*used_fused` 会报 **2**（0 = 四段
+  链路，1 = prefill 的融合 tile 内核），基准与测试都用它确认真的走了新路径。
+
+**结果**（MI50 gfx906，真实 GGUF `trunk40-UD-Q4_K_M.gguf`，真实路由 68 个位置，
+每次 sweep 40 层、每层 8 个专家；字节口径 = 8 个专家 × gate/up/down 三个矩阵整份
+= 0.6297 GB/位置）：
+
+| 量 | 改前（同一份测具、同一份构建，`ACE_MOE_DEC_ROW=0`） | 改后 | 判定 |
+| --- | --- | --- | --- |
+| decode 每位置 | 12.937 ms / 48.7 GB/s（§9.13 原值）；本构建 10.825 ms / 58.2 GB/s | **4.013 ms（中位 4.014；两次运行 4.013~4.021） / 156.9 GB/s / 249.2 tok/s 折算** | **≤ 4.2 ms、≥ 150 GB/s 达成** |
+| 自校验 | 两次 sweep 逐位相同 | 两次 sweep 逐位相同 | 通过 |
+| gu（`dec_gu_w1`） | — | 31.87 µs/层（约 9.9 MB/层 → 约 309 GB/s） | — |
+| down（`dec_dn_w2`） | 71.9 µs/层（tile 内核 `builtin_moe_gemm_t128_f16`） | 23.02 µs/层（约 6.0 MB/层 → 约 260 GB/s） | −68% |
+| gu VGPR / SGPR / scratch / 静态 LDS | — | **104 / 48 / 0 / 0 B** | 0 spill、0 LDS |
+| down VGPR / SGPR / scratch / 静态 LDS | 184 / 64 / 0 / 53248 B | **76 / 32 / 0 / 0 B** | 0 spill、0 LDS |
+| prefill M=1044 | 316.3 ms / 63.7 GB/s | 312.6~312.8 ms / 64.4~64.5 GB/s | 指纹与 md5 逐字节不变 |
+| `MOE_DUMP_OUT` md5（4 276 224 B） | e66474e4… | **相同** | 逐字节 |
+| prefill 输出指纹 | 54b027c9… | **相同** | 正确 |
+
+**decode 每层的时间账**（profiler 下每层均值，68 个位置 × 40 层 × 3 个 sweep）：
+
+| 内核 | 每层 | 说明 |
+| --- | --- | --- |
+| `builtin_moe_dec_gu_w1_f16` | 31.87 µs | 新路径，0 B LDS |
+| `builtin_moe_dec_dn_w2_f16` | 23.02 µs | 新路径，0 B LDS |
+| `ace_llm_quantize_q8`（×2：激活 + h） | 11.22 µs | 新路径多了一次 h 量化发射（每层 5.6 µs，主要是发射延迟） |
+| `builtin_moe_gather_f16` | 9.22 µs | 未动 |
+| `builtin_moe_tile_alloc` | 6.37 µs | 本轮从 54.3 µs 降下来（见下） |
+| `builtin_moe_combine_f16` | 5.91 µs | 未动 |
+| `builtin_moe_route_cnt` + `route_map` | 11.40 µs | 未动 |
+| 合计 | **99.0 µs/层 → 3.96 ms/位置** | 与 4.01 ms 的差是发射间隙 |
+
+两段的带宽离这台卡的 roofline 还有距离（gu 309、down 260 GB/s），但**目标已经达成**，
+本轮不再往上顶；剩下的空间在辅助内核（38 µs/层 = 1.5 ms/位置，全是几 KB 数据 +
+发射延迟）和 gu/down 的在飞字节数上。
+
+**同一轮里为了达成目标必须一起动的两处**（都不是 decode 内核体本身）：
+
+1. `builtin_moe_tile_alloc` 原来是"只让 `threadIdx.x == 0` 做全部专家"，E=256 时是
+   256 次**依赖**的 `offsets[e]/offsets[e+1]` 全局读：prefill 下每层只算一次、被上百
+   毫秒摊平，T=1 下是**每层 54.3 µs 的固定开销**（占改前 decode 墙钟的 28%）。改成
+   块内并行（线程 e 读自己那一段 → lid 0 在共享内存里累加起点 → 线程 e 写自己的
+   tile），输出逐字节相同（同一 tile 顺序、同一内容、`num_tiles` 同一值），RTC 回退
+   与其它后端仍走单线程那条。E > 1024 时退回串行，任何 E 都有实现。
+2. 测具 `tests/bench_moe_gguf.c` 的 down 段原来**只对 Q4_K 走 `ace_moe_down_stage`**，
+   Q5_K / Q6_K 直接调 `ace_builtin_moe_gemm`——而本模型的 down 正是 Q5_K（前 32 层）
+   与 Q6_K（后 8 层），于是阶段层的新路径根本没被测到。改成一律走 `ace_moe_down_stage`
+   （这与"引擎按阶段调用"的集成形态一致；该阶段对 256 值一块的格式本来就直接转发给
+   分组 GEMM，只多了按 128 行重建 tile 列表，而测具固定 TM=128、cap 也相同，所以输出
+   不变）。
+
+**正确性（新增用例 `moe decode 一行一 warp …`，`tests/test_moe_ops.c`）**：
+
+- 形状 rows = 8、E = 4、hidden 512、中间维 256，五个格式（Q4_K / Q5_K / Q6_K / IQ4_XS /
+  Q8_PACKED）× 两种 dtype（F32 / F16）各跑一遍；用例先核对 `used_fused == 2`，
+  否则判失败（防止"测的不是新路径"）。
+- 参考 = "反量化到 float 的权重 × 同一份 int8 激活"的 CPU 点积：
+  gu 是 `g = Σ_k xq·xsc·w`、`h = silu(g)·u`，down 是 `y = Σ_k hq·hsc·w`。
+- 容差依据：gu 的容差 = **0.5·hsc**（每 32 个特征一次对称 int8 量化的半步，是这条
+  路径必然引入的量化误差）+ 4e-3·|h|（两侧累加顺序不同 + dtype 是 F16 时 h 先被
+  舍成半精度）+ 1e-3 绝对；down 两侧用同一份 hq/hsc，只差累加顺序，容差 1e-3 相对
+  + 2e-3 绝对。
+- **变异核对**：把参考里每个 32 值子块的两半对调（c0/c1 接反，一个真实的实现 bug
+  形态），同一容差必须报失败。实测五个格式的 gu 都变红（每 32 个特征一块里 201~249
+  个值超出容差，最坏 26~249 倍容差），down 同样变红。
+- 五个格式在 HIP 上 10/10 通过；其它后端返回 SKIP（它们没有这条路径）。
+
+**已知限制**：
+
+- 只在 HIP 上注册（CUDA / Vulkan / CPU 回退到 tile 内核）。
+- 只在 rows ≤ 8 时启用；prefill 与 T>1 的形状行为一个字节都没变。
+- h 多一次量化发射（每层 5.6 µs）。要省掉它得让 gu 的一个 warp 覆盖 32 个特征，
+  而 IFF=512 时那会掉到 128 个 warp（见上），所以本轮保留这次发射。
+
+**可重跑**：
+
+```sh
+# decode（新路径；加 ACE_MOE_DEC_ROW=0 即回到 prefill 形状的 tile 内核）
+ACE_BACKEND_DIR=$PWD/build/lib MOE_GGUF=/home/bing/文档/Strata/Models/qwen4-35b-a3b/trunk40-UD-Q4_K_M.gguf \
+  MOE_ROUTING=bench/results/2026-12-24-mi50-moe-ab/routing_positions.txt \
+  tests/run_l0.sh build/bin/bench_moe_gguf HIP decode
+# 每层内核时间（profiler 下测具的自校验会失败，只取内核名/时长/VGPR）
+rocprofv3 --kernel-trace -f csv -o /tmp/p2/k -- \
+  tests/run_l0.sh build/bin/bench_moe_gguf HIP decode
+# prefill 指纹（应与上表一致）
+ACE_BACKEND_DIR=$PWD/build/lib MOE_GGUF=/home/bing/文档/Strata/Models/qwen4-35b-a3b/trunk40-UD-Q4_K_M.gguf \
+  MOE_ROUTING=bench/results/2026-12-24-mi50-moe-ab/routing_positions.txt \
+  MOE_DUMP_OUT=/tmp/x.bin MOE_ITERS=1 tests/run_l0.sh build/bin/bench_moe_gguf HIP prefill 1044
+# 新用例（含变异核对）
+ctest --test-dir build -R MoE --output-on-failure
+```
+
+**结论：达成判据，保留**。decode 12.94 → 4.01 ms/位置（3.2 倍）、48.7 → 156.9 GB/s，
+prefill 指纹与 md5 逐字节不变（tile 内核体未改），新内核 0 spill、0 B LDS、0 个屏障。

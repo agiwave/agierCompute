@@ -76,6 +76,10 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("HIP", "builtin_moe_gu_sw", hip_builtin_moe_gu_sw_launch);
     /* v1.46.0：gate/up 只有这一个注册名，Q4_K 与 Q8_PACKED 都是它的参数
      * （down 走 builtin_moe_gemm 的 fmt 分派）。 */
+    /* v1.49.0：T=1 decode 的两段（K 按 lane 分摊、一个 warp 出一行，0 B LDS、
+     * 0 个屏障）。形状/策略名，数据格式是参数。 */
+    ace_builtin_register("HIP", "builtin_moe_dec_gu", hip_builtin_moe_dec_gu_launch);
+    ace_builtin_register("HIP", "builtin_moe_dec_dn", hip_builtin_moe_dec_dn_launch);
 }
 
 #else

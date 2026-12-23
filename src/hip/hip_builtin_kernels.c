@@ -2450,6 +2450,8 @@ typedef struct {
                                         （0 = 打包 int8 的块外缩放，1 = 块内仿射） */
     hipFunction_t moe_gemm_t128[3];  /* v1.46.0 原始块的分组 GEMM（down，128 行 tile） */
     hipFunction_t moe_gemm_t128_ext[3]; /* v1.46.0 同上形状，缩放外置（打包 int8） */
+    hipFunction_t moe_dec_gu_w1[3];  /* v1.49.0 T=1 decode：gate/up + SwiGLU，一 warp 一行 */
+    hipFunction_t moe_dec_dn_w2[3];  /* v1.49.0 T=1 decode：down，一 warp 两行 */
     hipFunction_t topk_p1;           /* v1.21.0 大词表两段式 top-K 的第一段 */
     hipFunction_t topk_p2;           /* v1.21.0 归并段 */
     hipFunction_t topk_w;            /* v1.21.0 一个 wave 一个 token（小 E） */
@@ -2528,6 +2530,12 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_gemm_t128_ext[0], e->module, "builtin_moe_gemm_t128_ext_f32");
     hipModuleGetFunction(&e->moe_gemm_t128_ext[1], e->module, "builtin_moe_gemm_t128_ext_f16");
     hipModuleGetFunction(&e->moe_gemm_t128_ext[2], e->module, "builtin_moe_gemm_t128_ext_bf16");
+    hipModuleGetFunction(&e->moe_dec_gu_w1[0], e->module, "builtin_moe_dec_gu_w1_f32");
+    hipModuleGetFunction(&e->moe_dec_gu_w1[1], e->module, "builtin_moe_dec_gu_w1_f16");
+    hipModuleGetFunction(&e->moe_dec_gu_w1[2], e->module, "builtin_moe_dec_gu_w1_bf16");
+    hipModuleGetFunction(&e->moe_dec_dn_w2[0], e->module, "builtin_moe_dec_dn_w2_f32");
+    hipModuleGetFunction(&e->moe_dec_dn_w2[1], e->module, "builtin_moe_dec_dn_w2_f16");
+    hipModuleGetFunction(&e->moe_dec_dn_w2[2], e->module, "builtin_moe_dec_dn_w2_bf16");
     {
         static const char* kq_fmt[3] = {"q4k", "q5k", "q6k"};
         static const char* kq_dt[3] = {"f32", "f16", "bf16"};
@@ -2942,7 +2950,9 @@ ace_error_t hip_builtin_moe_tile_alloc_launch(void* dev, ace_dtype_t dtype,
 #ifdef ACE_HIP_STATIC_BUILTIN
     hip_static_moe_t* me = hip_static_moe_entry(dev, d);
     if (me && me->tile_alloc) {
-        return hip_static_launch_moe(me->tile_alloc, 1, 1, 1, args, sizes, nargs,
+        /* v1.49.0：静态符号走块内并行版（256 线程），单线程那版是 RTC 回退与
+         * 其它后端用的；两者输出逐字节相同（见 moe_device.h 的注释）。 */
+        return hip_static_launch_moe(me->tile_alloc, 1, 1, 256, args, sizes, nargs,
                                      stream, "moe_tile_alloc", 0);
     }
 #endif
@@ -3475,6 +3485,104 @@ ace_error_t hip_builtin_moe_gu_sw_launch(void* dev, ace_dtype_t dtype,
         return hip_static_launch_moe(me->moe_gu_sw[packed ? 0 : 1][slot], (unsigned)cap,
                                      (unsigned)(N / 64), 256, args, sizes, nargs,
                                      stream, "moe_gu_sw", 53248u);
+    }
+#endif
+    return ACE_ERROR_NOT_SUPPORTED;
+}
+
+/* v1.49.0：T=1 decode 的"K 按 lane 分摊、一个 warp 出一行"两段（见 moe_device.h）。
+ *
+ * 与 prefill 的两族内核（builtin_moe_gu_sw* / builtin_moe_gemm_t128*）完全分开：
+ * 0 B 动态 LDS、block 只有 256 个线程、没有 tile 列表参数（行 -> 专家由 offsets
+ * 二分得到，行就是分组缓冲的行号）。
+ *   builtin_moe_dec_gu：gate/up + SwiGLU，一个 warp 一行（32 lane 分摊 K）；
+ *   builtin_moe_dec_dn：down，一个 warp 两行（16 lane 一行，down 的 K 是 MoE 中间维）。
+ * 形状与格式判据与 prefill 那两个入口同源：块值数 256 = 原始块数据面（块字节数
+ * 还要与唯一表核对），Q8_PACKED = 打包 int8（缩放块外）。两者都要求 K 是 32 的
+ * 整数倍（子块完整），原始块额外要求 K 是 256 的整数倍（块整块）。 */
+static int hip_moe_dec_fmt_ok(int fmt, int wblk, int K) {
+    if ((K & 31) != 0) return 0;
+    if (fmt == (int)ACE_DTYPE_Q8_PACKED) return wblk == 0;
+    if (!hip_moe_aff_covered(fmt)) return 0;
+    if ((int)ace_dtype_pack_info((ace_dtype_t)fmt).bytes != wblk) return 0;
+    return (K % 256) == 0;
+}
+
+static int hip_moe_dec_ptr_ok(void* arg, int fmt) {
+    size_t align = 1;
+    ace_dtype_align((ace_dtype_t)fmt, &align);
+    if (arg && align <= 1) return 1;
+    const hip_buffer_t* b = (const hip_buffer_t*)arg;
+    return (b && b->ptr && ((size_t)b->ptr & (align - 1)) == 0);
+}
+
+ace_error_t hip_builtin_moe_dec_gu_launch(void* dev, ace_dtype_t dtype,
+                                          const ace_launch_config_t* cfg,
+                                          void** args, int* sizes, int nargs,
+                                          void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 14 || !args || !sizes) return ACE_ERROR_INVALID;
+    int rows = *(const int*)args[0];
+    int E = *(const int*)args[1];
+    int N = *(const int*)args[2];
+    int K = *(const int*)args[3];
+    int fmt = *(const int*)args[4];
+    int wblk = *(const int*)args[5];
+    if (rows <= 0 || E <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    if ((N & 31) != 0) return ACE_ERROR_NOT_SUPPORTED;   /* h 的缩放按 32 个特征一块 */
+    if (!hip_moe_dec_fmt_ok(fmt, wblk, K)) return ACE_ERROR_NOT_SUPPORTED;
+    if (!hip_moe_dec_ptr_ok(args[9], fmt) || !hip_moe_dec_ptr_ok(args[11], fmt))
+        return ACE_ERROR_INVALID;
+    for (int i = 6; i < 14; i++) {
+        if (i == 10 || i == 12) continue;   /* gsc/usc：原始块没有块外缩放 */
+        if (!args[i]) return ACE_ERROR_INVALID;
+    }
+    int slot = hip_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_INVALID;
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (me && me->moe_dec_gu_w1[slot]) {
+        /* 一个 warp 一行、8 个 warp 一个 block：block 覆盖 8 行输出 */
+        return hip_static_launch_moe(me->moe_dec_gu_w1[slot], (unsigned)rows,
+                                     (unsigned)((N + 7) / 8), 256, args, sizes, nargs,
+                                     stream, "moe_dec_gu_w1", 0);
+    }
+#endif
+    return ACE_ERROR_NOT_SUPPORTED;
+}
+
+ace_error_t hip_builtin_moe_dec_dn_launch(void* dev, ace_dtype_t dtype,
+                                          const ace_launch_config_t* cfg,
+                                          void** args, int* sizes, int nargs,
+                                          void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 12 || !args || !sizes) return ACE_ERROR_INVALID;
+    int rows = *(const int*)args[0];
+    int E = *(const int*)args[1];
+    int N = *(const int*)args[2];
+    int K = *(const int*)args[3];
+    int fmt = *(const int*)args[4];
+    int wblk = *(const int*)args[5];
+    if (rows <= 0 || E <= 0 || N <= 0 || K <= 0) return ACE_ERROR_INVALID;
+    if (!hip_moe_dec_fmt_ok(fmt, wblk, K)) return ACE_ERROR_NOT_SUPPORTED;
+    if (!hip_moe_dec_ptr_ok(args[9], fmt)) return ACE_ERROR_INVALID;
+    for (int i = 6; i < 12; i++) {
+        if (i == 10) continue;              /* sc：原始块没有块外缩放 */
+        if (!args[i]) return ACE_ERROR_INVALID;
+    }
+    int slot = hip_dtype_slot(dtype);
+    if (slot < 0) return ACE_ERROR_INVALID;
+    hip_device_t* d = (hip_device_t*)dev;
+    hipSetDevice(d->device_id);
+#ifdef ACE_HIP_STATIC_BUILTIN
+    hip_static_moe_t* me = hip_static_moe_entry(dev, d);
+    if (me && me->moe_dec_dn_w2[slot]) {
+        /* 一个 warp 两行（16 lane 一行）、8 个 warp 一个 block：block 覆盖 16 行 */
+        return hip_static_launch_moe(me->moe_dec_dn_w2[slot], (unsigned)rows,
+                                     (unsigned)((N + 15) / 16), 256, args, sizes, nargs,
+                                     stream, "moe_dec_dn_w2", 0);
     }
 #endif
     return ACE_ERROR_NOT_SUPPORTED;

@@ -1941,9 +1941,387 @@ static int run_moe_gemm_blockfmt_rc(ace_device_t dev, void* ud) {
     return rc_ret;
 }
 
+/* ============================================================================
+ * v1.49.0：T=1 decode 的"K 按 lane 分摊、一个 warp 出一行"两段（阶段 ABI）
+ *
+ * 形状取真实 decode 的那一档：rows = T*K_top = 8、E = 4（每专家 2 行）、
+ * hidden（gu 的 K）= 512、中间维（gu 的 N，也就是 down 的 K）= 256。
+ * 判据是**两条互相独立的核对**：
+ *
+ *  1) 与 CPU 反量化参考按容差对拍。参考 = "反量化到 float 的权重 × 同一份 int8
+ *     激活"（gu: g = Σ_k xq·xsc·w，h = silu(g)·u；down: y = Σ_k hq·hsc·w）。
+ *     gu 的容差 = 0.5·hsc（每 32 个特征一次对称 int8 量化的半步，这是这条路径
+ *     必然引入的量化误差） + 4e-3·|h| + 1e-3（两侧的累加顺序不同 + dtype 是
+ *     F16 时 h 先被舍成半精度）。down 两侧用的是同一份 hq/hsc，只差累加顺序，
+ *     容差 1e-3 相对 + 2e-3 绝对。
+ *  2) **变异核对（必须变红）**：把参考里每个 32 值子块的两半对调（c0/c1 接反，
+ *     一个真实的实现 bug 形态），同一容差必须报失败。不红就说明容差松到"怎么
+ *     错都过"，这条用例没有护栏作用。变异后 gu 与 down 都要红。
+ *
+ * 五个格式都跑：Q4_K / Q5_K / Q6_K / IQ4_XS 走原始块数据面（ace_kq_stage32 的
+ * 四个解码原语），Q8_PACKED 走打包 int8 数据面；dtype 两种（F32/F16）各跑一遍。
+ * 用例还核对 ace_moe_gu_stage 报告的路径号必须是 2（decode 的一行一 warp），
+ * 否则这条用例测的就不是新路径。
+ * ============================================================================ */
+typedef struct {
+    ace_dtype_t fmt;
+    ace_dtype_t dt;
+} dec_row_case_t;
+
+static const int g_dec_counts[4] = {2, 2, 2, 2};
+
+/* 一行的权重矩阵（[nrow, K]），两种数据面共用同一份"反量化到 float"的取法。 */
+typedef struct {
+    ace_dtype_t fmt;
+    int blk;              /* 原始块字节数（Q8_PACKED 时 0） */
+    int K;
+    int nrow;
+    unsigned char* raw;   /* 原始块：nrow * (K/256) * blk */
+    unsigned int* pack;   /* 打包 int8：nrow * (K/4) dwords */
+    float* psc;           /* 打包 int8：nrow * (K/32) float */
+} dec_wmat_t;
+
+static int dec_wmat_alloc(dec_wmat_t* m, ace_dtype_t fmt, int nrow, int K) {
+    memset(m, 0, sizeof(*m));
+    m->fmt = fmt;
+    m->K = K;
+    m->nrow = nrow;
+    m->blk = (fmt == ACE_DTYPE_Q8_PACKED) ? 0 : (int)ace_dtype_pack_info(fmt).bytes;
+    if (m->blk > 0) {
+        const int nb = K / 256;
+        m->raw = (unsigned char*)malloc((size_t)nrow * (size_t)nb * (size_t)m->blk);
+        return m->raw ? 0 : -1;
+    }
+    m->pack = (unsigned int*)malloc((size_t)nrow * (size_t)(K / 4) * sizeof(unsigned int));
+    m->psc = (float*)malloc((size_t)nrow * (size_t)(K / 32) * sizeof(float));
+    return (m->pack && m->psc) ? 0 : -1;
+}
+
+static void dec_wmat_fill(dec_wmat_t* m, unsigned int seed) {
+    unsigned int r = seed;
+    if (m->blk > 0) {
+        const int nb = m->K / 256;
+        for (size_t b = 0; b < (size_t)m->nrow * (size_t)nb; b++)
+            h_make_kq_block(m->fmt, m->raw + b * (size_t)m->blk, &r);
+        return;
+    }
+    for (size_t i = 0; i < (size_t)m->nrow * (size_t)(m->K / 4); i++) {
+        unsigned int w = 0;
+        for (int j = 0; j < 4; j++) {
+            r = r * 1664525u + 1013904223u;
+            const int q = (int)((r >> 16) % 255u) - 127;
+            w |= (unsigned int)(q & 0xFF) << (8 * j);
+        }
+        m->pack[i] = w;
+    }
+    for (size_t i = 0; i < (size_t)m->nrow * (size_t)(m->K / 32); i++)
+        m->psc[i] = 0.02f + 0.004f * (float)(i & 3u);
+}
+
+static void dec_wmat_free(dec_wmat_t* m) {
+    free(m->raw);
+    free(m->pack);
+    free(m->psc);
+}
+
+/* 一行反量化到 float。mut != 0 时做变异：每个 32 值子块的两半对调。 */
+static void dec_wrow(const dec_wmat_t* m, int row, int mut, float* out) {
+    if (m->fmt == ACE_DTYPE_Q8_PACKED) {
+        const unsigned int* p = m->pack + (size_t)row * (size_t)(m->K / 4);
+        const float* s = m->psc + (size_t)row * (size_t)(m->K / 32);
+        for (int k = 0; k < m->K; k++)
+            out[k] = (float)(int)(signed char)((p[k >> 2] >> ((k & 3) * 8)) & 0xFFu) * s[k >> 5];
+    } else {
+        const int nb = m->K / 256;
+        const unsigned char* b = m->raw + (size_t)row * (size_t)nb * (size_t)m->blk;
+        for (int kb = 0; kb < nb; kb++)
+            h_kq_dequant(m->fmt, b + (size_t)kb * (size_t)m->blk, out + kb * 256);
+    }
+    if (mut) {
+        for (int k = 0; k + 31 < m->K; k += 32)
+            for (int j = 0; j < 16; j++) {
+                const float t = out[k + j];
+                out[k + j] = out[k + j + 16];
+                out[k + j + 16] = t;
+            }
+    }
+}
+
+/* gu 的 CPU 参考：h[r][c] = silu(g)·u。 */
+static void dec_gu_ref(const dec_wmat_t* gw, const dec_wmat_t* uw, const signed char* xq,
+                       const float* xsc, const int* hoff, int rows, int N, int K,
+                       int mut, float* h) {
+    float* gdec = (float*)malloc((size_t)K * sizeof(float));
+    float* udec = (float*)malloc((size_t)K * sizeof(float));
+    for (int r = 0; r < rows; r++) {
+        int e = 0;
+        while (e + 1 < gw->nrow / N && hoff[e + 1] <= r) e++;
+        for (int c = 0; c < N; c++) {
+            dec_wrow(gw, e * N + c, mut, gdec);
+            dec_wrow(uw, e * N + c, mut, udec);
+            double g = 0.0, u = 0.0;
+            for (int k = 0; k < K; k++) {
+                const double a = (double)xq[(size_t)r * K + k] * (double)xsc[(size_t)r * (K / 32) + (k >> 5)];
+                g += a * (double)gdec[k];
+                u += a * (double)udec[k];
+            }
+            const double gg = g, uu = u;
+            h[(size_t)r * N + c] = (float)((gg / (1.0 + exp(-gg))) * uu);
+        }
+    }
+    free(gdec);
+    free(udec);
+}
+
+/* down 的 CPU 参考：y[r][c] = Σ_k hq·hsc·w（用的是设备给出的 hq/hsc）。 */
+static void dec_dn_ref(const dec_wmat_t* w, const signed char* hq, const float* hsc,
+                       const int* hoff, int rows, int N, int K, int mut, float* y) {
+    float* wdec = (float*)malloc((size_t)K * sizeof(float));
+    for (int r = 0; r < rows; r++) {
+        int e = 0;
+        while (e + 1 < w->nrow / N && hoff[e + 1] <= r) e++;
+        for (int c = 0; c < N; c++) {
+            dec_wrow(w, e * N + c, mut, wdec);
+            double acc = 0.0;
+            for (int k = 0; k < K; k++)
+                acc += (double)wdec[k] * (double)hq[(size_t)r * K + k] *
+                       (double)hsc[(size_t)r * (K / 32) + (k >> 5)];
+            y[(size_t)r * N + c] = (float)acc;
+        }
+    }
+    free(wdec);
+}
+
+static int run_moe_dec_row(ace_device_t dev, void* ud) {
+    const dec_row_case_t* c = (const dec_row_case_t*)ud;
+    /* 这条用例测的是 HIP 后端注册的 decode 专用内核（builtin_moe_dec_gu / _dn）；
+     * 其它后端没有这项能力、按设计回退到 tile 内核，这里 SKIP（不是失败）。 */
+    ace_device_props_t props;
+    if (ace_device_props(dev, &props) != ACE_OK || props.type != ACE_DEVICE_HIP)
+        return ACE_TEST_SKIP;
+    const int E = 4, rows = 8, KH = 512, NI = 256;   /* gu: N=NI,K=KH；down: N=KH,K=NI */
+    const int TM = 8, cap = 8;
+    const int scw = KH / 32, nq = NI / 32;
+
+    int hoff[E + 1];
+    hoff[0] = 0;
+    for (int e = 0; e < E; e++) hoff[e + 1] = hoff[e] + g_dec_counts[e];
+    int hte[8], htr[8], nt = 0;
+    for (int e = 0; e < E; e++)
+        for (int r0 = hoff[e]; r0 < hoff[e + 1]; r0 += TM) {
+            hte[nt] = e;
+            htr[nt] = r0;
+            nt++;
+        }
+
+    dec_wmat_t gw, uw, dw;
+    if (dec_wmat_alloc(&gw, c->fmt, E * NI, KH) != 0 ||
+        dec_wmat_alloc(&uw, c->fmt, E * NI, KH) != 0 ||
+        dec_wmat_alloc(&dw, c->fmt, E * KH, NI) != 0) {
+        ace_test_failf(__FILE__, __LINE__, "权重缓冲分配失败");
+        return ACE_TEST_FAIL;
+    }
+    dec_wmat_fill(&gw, 0x51ed270bu);
+    dec_wmat_fill(&uw, 0x2f13a7c9u);
+    dec_wmat_fill(&dw, 0x7ae1c35fu);
+
+    signed char* hxq = (signed char*)malloc((size_t)rows * KH);
+    float* hxsc = (float*)malloc((size_t)rows * scw * sizeof(float));
+    signed char* hhq = (signed char*)malloc((size_t)rows * NI);
+    float* hhsc = (float*)malloc((size_t)rows * nq * sizeof(float));
+    float* hy = (float*)malloc((size_t)rows * KH * sizeof(float));
+    float* href = (float*)malloc((size_t)rows * NI * sizeof(float));
+    int fail = 0;
+    if (!hxq || !hxsc || !hhq || !hhsc || !hy || !href) {
+        ace_test_failf(__FILE__, __LINE__, "激活/输出缓冲分配失败");
+        dec_wmat_free(&gw); dec_wmat_free(&uw); dec_wmat_free(&dw);
+        return ACE_TEST_FAIL;
+    }
+    for (size_t i = 0; i < (size_t)rows * KH; i++)
+        hxq[i] = (signed char)((int)((i * 2654435761u) % 17u) - 8);
+    /* 激活缩放取 1e-3 量级：权重块生成器给的 d≈0.005、6 位缩放满量程，K=512 的
+     * 点积把 h 落在 1 附近，down 的 256 项点积把 y 落在 1e2 附近——f16 放得下
+     * （上限 65504），gu 的容差（0.5·hsc）相对 |h| 仍是 1e-3 量级，判别力不变。 */
+    for (size_t i = 0; i < (size_t)rows * scw; i++)
+        hxsc[i] = 1.5e-3f + 1e-4f * (float)(i & 7u);
+
+    const size_t es = (c->dt == ACE_DTYPE_FLOAT32) ? 4u : 2u;
+    ace_buffer_t boff = NULL, bte = NULL, btr = NULL, bnt = NULL;
+    ace_buffer_t bxq = NULL, bxsc = NULL, bgw = NULL, buw = NULL, bdw = NULL;
+    ace_buffer_t bgs = NULL, bus = NULL, bds = NULL;
+    ace_buffer_t bhq = NULL, bhsc = NULL, by = NULL, bh = NULL;
+    #define DEC_ALLOC(b, sz) ACE_TEST_CHECK(ace_buffer_alloc(dev, (sz), &(b)) == ACE_OK)
+    DEC_ALLOC(boff, sizeof(hoff));
+    DEC_ALLOC(bte, (size_t)nt * sizeof(int));
+    DEC_ALLOC(btr, (size_t)nt * sizeof(int));
+    DEC_ALLOC(bnt, sizeof(int));
+    DEC_ALLOC(bxq, (size_t)rows * KH);
+    DEC_ALLOC(bxsc, (size_t)rows * scw * sizeof(float));
+    DEC_ALLOC(bgw, (size_t)gw.nrow * (gw.blk > 0 ? (size_t)(KH / 256) * (size_t)gw.blk
+                                                 : (size_t)(KH / 4) * sizeof(unsigned int)));
+    DEC_ALLOC(buw, (size_t)gw.nrow * (gw.blk > 0 ? (size_t)(KH / 256) * (size_t)gw.blk
+                                                 : (size_t)(KH / 4) * sizeof(unsigned int)));
+    DEC_ALLOC(bdw, (size_t)dw.nrow * (dw.blk > 0 ? (size_t)(NI / 256) * (size_t)dw.blk
+                                                 : (size_t)(NI / 4) * sizeof(unsigned int)));
+    DEC_ALLOC(bhq, (size_t)rows * NI);
+    DEC_ALLOC(bhsc, (size_t)rows * nq * sizeof(float));
+    DEC_ALLOC(by, (size_t)rows * KH * es);
+    DEC_ALLOC(bh, (size_t)rows * NI * es);
+    ACE_TEST_CHECK(ace_buffer_write(boff, hoff, sizeof(hoff)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bte, hte, (size_t)nt * sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(btr, htr, (size_t)nt * sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bnt, &nt, sizeof(nt)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bxq, hxq, (size_t)rows * KH) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bxsc, hxsc, (size_t)rows * scw * sizeof(float)) == ACE_OK);
+    if (gw.blk > 0) {
+        ACE_TEST_CHECK(ace_buffer_write(bgw, gw.raw, (size_t)gw.nrow * (size_t)(KH / 256) *
+                                                      (size_t)gw.blk) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(buw, uw.raw, (size_t)uw.nrow * (size_t)(KH / 256) *
+                                                      (size_t)uw.blk) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bdw, dw.raw, (size_t)dw.nrow * (size_t)(NI / 256) *
+                                                      (size_t)dw.blk) == ACE_OK);
+    } else {
+        /* 打包数据面：码与缩放是两张表，缩放数组跟着权重一起给 */
+        ACE_TEST_CHECK(ace_buffer_write(bgw, gw.pack, (size_t)gw.nrow * (size_t)(KH / 4) *
+                                                      sizeof(unsigned int)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(buw, uw.pack, (size_t)uw.nrow * (size_t)(KH / 4) *
+                                                      sizeof(unsigned int)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bdw, dw.pack, (size_t)dw.nrow * (size_t)(NI / 4) *
+                                                      sizeof(unsigned int)) == ACE_OK);
+        DEC_ALLOC(bgs, (size_t)gw.nrow * (size_t)(KH / 32) * sizeof(float));
+        DEC_ALLOC(bus, (size_t)uw.nrow * (size_t)(KH / 32) * sizeof(float));
+        DEC_ALLOC(bds, (size_t)dw.nrow * (size_t)(NI / 32) * sizeof(float));
+        ACE_TEST_CHECK(ace_buffer_write(bgs, gw.psc, (size_t)gw.nrow * (size_t)(KH / 32) *
+                                                     sizeof(float)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bus, uw.psc, (size_t)uw.nrow * (size_t)(KH / 32) *
+                                                     sizeof(float)) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_write(bds, dw.psc, (size_t)dw.nrow * (size_t)(NI / 32) *
+                                                     sizeof(float)) == ACE_OK);
+    }
+    #undef DEC_ALLOC
+    int used = -1;
+    ace_error_t rc = ace_moe_gu_stage(dev, c->dt, c->fmt, rows, E, NI, KH, TM, cap,
+                                      bte, btr, boff, bnt, bxq, bxsc, bgw, bgs,
+                                      buw, bus, bhq, bhsc, &used);
+    if (rc != ACE_OK) {
+        ace_test_failf(__FILE__, __LINE__, "decode gu %s %s 返回 %d",
+                       ace_dtype_name(c->fmt), ace_dtype_name(c->dt), (int)rc);
+        fail = 1;
+    }
+    if (!fail && used != 2) {
+        ace_test_failf(__FILE__, __LINE__,
+                       "decode gu %s %s 报告的路径号是 %d，不是 2（一行一 warp）："
+                       "这条用例测的就不是新路径", ace_dtype_name(c->fmt),
+                       ace_dtype_name(c->dt), used);
+        fail = 1;
+    }
+    if (!fail && ace_finish(dev) == ACE_OK &&
+        ace_buffer_read(bhq, hhq, (size_t)rows * NI) == ACE_OK &&
+        ace_buffer_read(bhsc, hhsc, (size_t)rows * nq * sizeof(float)) == ACE_OK) {
+        rc = ace_moe_down_stage(dev, c->dt, c->fmt, rows, E, KH, NI, TM, cap,
+                                bte, btr, boff, bnt, bhq, bhsc, bdw, bds, by);
+        if (rc != ACE_OK) {
+            ace_test_failf(__FILE__, __LINE__, "decode down %s %s 返回 %d",
+                           ace_dtype_name(c->fmt), ace_dtype_name(c->dt), (int)rc);
+            fail = 1;
+        } else if (ace_finish(dev) != ACE_OK ||
+                   ace_buffer_read(by, hy, (size_t)rows * KH * es) != ACE_OK) {
+            fail = 1;
+        }
+    } else if (!fail) {
+        fail = 1;
+    }
+
+    /* ---- 1) gu 与 CPU 参考 ---- */
+    dec_gu_ref(&gw, &uw, hxq, hxsc, hoff, rows, NI, KH, 0, href);
+    for (int r = 0; r < rows && !fail; r++) {
+        for (int n = 0; n < NI; n++) {
+            const float got = (float)hhq[(size_t)r * NI + n] * hhsc[(size_t)r * nq + (n >> 5)];
+            const float tol = 0.5f * hhsc[(size_t)r * nq + (n >> 5)] +
+                              4e-3f * fabsf(href[(size_t)r * NI + n]) + 1e-3f;
+            if (!(fabsf(got - href[(size_t)r * NI + n]) <= tol)) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "decode gu %s %s [%d,%d]: got %g expect %g tol %g",
+                               ace_dtype_name(c->fmt), ace_dtype_name(c->dt), r, n,
+                               got, href[(size_t)r * NI + n], tol);
+                fail = 1;
+                break;
+            }
+        }
+    }
+    /* ---- 2) down 与 CPU 参考（用设备给出的 hq/hsc） ---- */
+    if (!fail) {
+        float* y = (float*)malloc((size_t)rows * KH * sizeof(float));
+        dec_dn_ref(&dw, hhq, hhsc, hoff, rows, KH, NI, 0, y);
+        for (size_t i = 0; i < (size_t)rows * KH && !fail; i++) {
+            float got = 0.0f;
+            if (c->dt == ACE_DTYPE_FLOAT32) got = hy[i];
+            else got = h_half_to_float(*(unsigned short*)&((unsigned char*)hy)[i * 2]);
+            const float tol = 2e-3f + 1e-3f * fabsf(y[i]);
+            if (!(fabsf(got - y[i]) <= tol)) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "decode down %s %s [%zu]: got %g expect %g",
+                               ace_dtype_name(c->fmt), ace_dtype_name(c->dt), i, got, y[i]);
+                fail = 1;
+            }
+        }
+        free(y);
+    }
+    /* ---- 3) 变异核对：参考故意错解码（子块两半对调），同一容差必须变红 ---- */
+    if (!fail) {
+        int red_gu = 0;
+        dec_gu_ref(&gw, &uw, hxq, hxsc, hoff, rows, NI, KH, 1, href);
+        for (int r = 0; r < rows && !red_gu; r++) {
+            for (int n = 0; n < NI; n++) {
+                const float got = (float)hhq[(size_t)r * NI + n] * hhsc[(size_t)r * nq + (n >> 5)];
+                const float tol = 0.5f * hhsc[(size_t)r * nq + (n >> 5)] +
+                                  4e-3f * fabsf(href[(size_t)r * NI + n]) + 1e-3f;
+                if (!(fabsf(got - href[(size_t)r * NI + n]) <= tol)) red_gu++;
+            }
+        }
+        if (!red_gu) {
+            ace_test_failf(__FILE__, __LINE__,
+                           "变异核对没变红（gu %s %s）：参考把每个 32 值子块的两半对调"
+                           "之后仍然全部落在容差内，说明容差松到没有护栏作用",
+                           ace_dtype_name(c->fmt), ace_dtype_name(c->dt));
+            fail = 1;
+        }
+    }
+    if (!fail) {
+        int red_dn = 0;
+        float* y = (float*)malloc((size_t)rows * KH * sizeof(float));
+        dec_dn_ref(&dw, hhq, hhsc, hoff, rows, KH, NI, 1, y);
+        for (size_t i = 0; i < (size_t)rows * KH; i++) {
+            float got = 0.0f;
+            if (c->dt == ACE_DTYPE_FLOAT32) got = hy[i];
+            else got = h_half_to_float(*(unsigned short*)&((unsigned char*)hy)[i * 2]);
+            const float tol = 2e-3f + 1e-3f * fabsf(y[i]);
+            if (!(fabsf(got - y[i]) <= tol)) red_dn++;
+        }
+        free(y);
+        if (!red_dn) {
+            ace_test_failf(__FILE__, __LINE__,
+                           "变异核对没变红（down %s %s）：同上的理由",
+                           ace_dtype_name(c->fmt), ace_dtype_name(c->dt));
+            fail = 1;
+        }
+    }
+
+    ace_buffer_free(boff); ace_buffer_free(bte); ace_buffer_free(btr);
+    ace_buffer_free(bnt); ace_buffer_free(bxq); ace_buffer_free(bxsc);
+    ace_buffer_free(bgw); ace_buffer_free(buw); ace_buffer_free(bdw);
+    ace_buffer_free(bgs); ace_buffer_free(bus); ace_buffer_free(bds);
+    ace_buffer_free(bhq); ace_buffer_free(bhsc); ace_buffer_free(by);
+    ace_buffer_free(bh);
+    dec_wmat_free(&gw); dec_wmat_free(&uw); dec_wmat_free(&dw);
+    free(hxq); free(hxsc); free(hhq); free(hhsc); free(hy); free(href);
+    return fail ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
 int main(void) {
-    ace_test_case_t cases[64];
-    static char names[64][80];
+    ace_test_case_t cases[160];
+    static char names[160][96];
+
     size_t n = 0;
 
     for (size_t i = 0; i < sizeof(g_route_cases) / sizeof(g_route_cases[0]); i++) {
@@ -2030,6 +2408,26 @@ int main(void) {
     cases[n].run = run_moe_kq_mirror;
     cases[n].user_data = NULL;
     n++;
+    {
+        static const ace_dtype_t fmts[5] = {ACE_DTYPE_Q4_K, ACE_DTYPE_Q5_K, ACE_DTYPE_Q6_K,
+                                            ACE_DTYPE_IQ4_XS, ACE_DTYPE_Q8_PACKED};
+        static const ace_dtype_t dts[2] = {ACE_DTYPE_FLOAT32, ACE_DTYPE_FLOAT16};
+        static dec_row_case_t dec_cases[10];
+        int nd = 0;
+        for (int f = 0; f < 5; f++)
+            for (int d = 0; d < 2; d++) {
+                dec_cases[nd].fmt = fmts[f];
+                dec_cases[nd].dt = dts[d];
+                snprintf(names[n], sizeof(names[n]),
+                         "moe decode 一行一 warp %s %s（rows=8，含变异核对）",
+                         ace_dtype_name(fmts[f]), ace_dtype_name(dts[d]));
+                cases[n].name = names[n];
+                cases[n].run = run_moe_dec_row;
+                cases[n].user_data = &dec_cases[nd];
+                nd++;
+                n++;
+            }
+    }
 
     return ace_test_run_devices("MoE Ops & INT8 GEMM Tests", cases, n);
 }
