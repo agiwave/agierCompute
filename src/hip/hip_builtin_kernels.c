@@ -567,6 +567,7 @@ typedef struct {
     hipFunction_t bq8[3];      /* v1.25.0：Q8_PACKED 的 small-M batch（带缩放） */
     hipFunction_t bq8s[3];    /* v1.26.0：同上，SLAB=1024（小 N 用） */
     hipFunction_t bq80[3];    /* v1.36.0：Q8_0 的 small-M batch（LDS 激活分块） */
+    hipFunction_t qtopk[3];   /* v1.39.0：Q8_PACKED 单列 GEMV + top-K 融合 */
     hipFunction_t kfmt[3][3];  /* [1..2][dtype]：Q5_K / Q6_K 单列专用入口 */
 } hip_static_gemv_t;
 
@@ -583,7 +584,7 @@ static int hip_dtype_slot(ace_dtype_t dtype) {
 
 /* group：0 = 主入口（含 Q4_K/Q8 系列），1 = Q5_K 专用入口，2 = Q6_K 专用入口，
  * 3 = Q8_PACKED small-M batch（v1.25.0），4 = 同上 SLAB=1024（v1.26.0），
- * 5 = Q8_0 small-M batch（v1.36.0） */
+ * 5 = Q8_0 small-M batch（v1.36.0），6 = Q8_PACKED 单列 GEMV + top-K 融合（v1.39.0） */
 static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
                                           ace_dtype_t dtype, int batch, int group) {
     int slot = hip_dtype_slot(dtype);
@@ -616,6 +617,9 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
         hipModuleGetFunction(&e->bq80[0], e->module, "builtin_gemv_batch_q80_f32");
         hipModuleGetFunction(&e->bq80[1], e->module, "builtin_gemv_batch_q80_f16");
         hipModuleGetFunction(&e->bq80[2], e->module, "builtin_gemv_batch_q80_bf16");
+        hipModuleGetFunction(&e->qtopk[0], e->module, "builtin_gemv_q8_topk_f32");
+        hipModuleGetFunction(&e->qtopk[1], e->module, "builtin_gemv_q8_topk_f16");
+        hipModuleGetFunction(&e->qtopk[2], e->module, "builtin_gemv_q8_topk_bf16");
         hipModuleGetFunction(&e->kfmt[0][0], e->module, "builtin_gemv_q5k_f32");
         hipModuleGetFunction(&e->kfmt[0][1], e->module, "builtin_gemv_q5k_f16");
         hipModuleGetFunction(&e->kfmt[0][2], e->module, "builtin_gemv_q5k_bf16");
@@ -625,6 +629,7 @@ static hipFunction_t hip_static_gemv_func(void* dev, hip_device_t* d,
         e->dev = dev;
         g_hip_static_gemv_count++;
     }
+    if (group == 6) return e->qtopk[slot];
     if (group == 5) return e->bq80[slot];
     if (group == 4) return e->bq8s[slot];
     if (group == 3) return e->bq8[slot];
@@ -908,6 +913,107 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
         0
     };
     return hip_builtin_submit(dev, &def, &c, a7, s7, n7, stream);
+}
+
+/* ----------------------------------------------------------------------------
+ * 内置「量化 GEMV + top-K softmax」融合入口（builtin_gemv_topk，v1.39.0）
+ *
+ * MoE 路由是每层一次 "2048 -> 256 的 Q8_PACKED 单列 GEMV" 紧跟 "256 个 logit
+ * 的 top-8 softmax"。图内重放实测 3.4 / 6.68 us，而两者的空内核地板就有
+ * 1.3 / 2.5 us——topk 真正的工作只有 ~4 us，其余是再发一次内核的代价（整条
+ * decode 链路里每次发射 2.5~3 us，48 层就是 0.3 ms 量级）。
+ *
+ * 静态入口 builtin_gemv_q8_topk_* 让最后一个块顺手做 topk（见 hip_builtin_gemv.cpp
+ * 与 moe_device.h）。这里负责：
+ *   - 每个设备一个 4 字节计数器（初值 0，收尾块写回 0，之后恒为 0）；
+ *   - 只在「Q8_PACKED + K%16==0 + 16B 对齐 + ktop <= N」时走融合内核，
+ *     其余形状退回 builtin_gemv + builtin_topk_softmax 两次调用（语义相同）。
+ *
+ * 注意：融合路径依赖"同一个流上一次只有一个该内核在跑"，所以只能在单流里用；
+ * 多流并发时计数器会互相踩（回退路径没有这个限制）。
+ * args 布局（10 项）：
+ *   x, w, sc, y, N, K, ktop, normalize, idx, wt
+ * ---------------------------------------------------------------------------- */
+#define MAX_HIP_GEMV_TOPK_DEVS 16
+typedef struct {
+    void* dev;
+    int* ctr;
+} hip_gemv_topk_ctr_t;
+static hip_gemv_topk_ctr_t g_hip_gemv_topk_ctr[MAX_HIP_GEMV_TOPK_DEVS];
+static int g_hip_gemv_topk_ctr_count = 0;
+
+static int* hip_gemv_topk_counter(void* dev, hip_device_t* d) {
+    for (int i = 0; i < g_hip_gemv_topk_ctr_count; i++) {
+        if (g_hip_gemv_topk_ctr[i].dev == dev) return g_hip_gemv_topk_ctr[i].ctr;
+    }
+    if (g_hip_gemv_topk_ctr_count >= MAX_HIP_GEMV_TOPK_DEVS) return NULL;
+    hipSetDevice(d->device_id);
+    int* p = NULL;
+    if (hipMalloc((void**)&p, sizeof(int)) != hipSuccess || !p) return NULL;
+    if (hipMemset(p, 0, sizeof(int)) != hipSuccess) {
+        (void)hipFree(p);
+        return NULL;
+    }
+    hip_gemv_topk_ctr_t* e = &g_hip_gemv_topk_ctr[g_hip_gemv_topk_ctr_count++];
+    e->dev = dev;
+    e->ctr = p;
+    return p;
+}
+
+ace_error_t hip_builtin_gemv_topk_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs,
+                                         void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 10 || !args || !sizes) return ACE_ERROR_INVALID;
+    int N = *(const int*)args[4];
+    int K = *(const int*)args[5];
+    int ktop = *(const int*)args[6];
+    int normalize = *(const int*)args[7];
+    if (N <= 0 || K <= 0 || ktop <= 0 || ktop > N) return ACE_ERROR_INVALID;
+
+    hip_device_t* d = (hip_device_t*)dev;
+    int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+    int cu = (d->compute_units > 0) ? d->compute_units : 60;
+    hipSetDevice(d->device_id);
+
+#ifdef ACE_HIP_STATIC_BUILTIN
+    {
+        hipFunction_t fn = hip_static_gemv_func(dev, d, dtype, 0, 6);
+        int* ctr = fn ? hip_gemv_topk_counter(dev, d) : NULL;
+        const hip_buffer_t* xb = (const hip_buffer_t*)args[0];
+        const hip_buffer_t* wb = (const hip_buffer_t*)args[1];
+        if (fn && ctr && xb && wb && xb->ptr && wb->ptr &&
+            ((((size_t)xb->ptr) & 15u) == 0u) && ((((size_t)wb->ptr) & 15u) == 0u) &&
+            ((K & 15) == 0)) {
+            void* a11[11];
+            int s11[11];
+            for (int i = 0; i < 8; i++) { a11[i] = args[i]; s11[i] = sizes[i]; }
+            a11[8] = &ctr;  s11[8] = (int)sizeof(int*);
+            a11[9] = args[8];  s11[9] = sizes[8];
+            a11[10] = args[9]; s11[10] = sizes[9];
+            ace_error_t rc = hip_static_launch_gemv(fn, N, K, (int)ACE_DTYPE_Q8_PACKED,
+                                                    ws, cu, a11, s11, 11, stream, 0);
+            if (rc == ACE_OK) return rc;
+        }
+    }
+#endif
+
+    /* 回退：GEMV + topk 两次调用（与融合路径语义相同）。 */
+    {
+        int fmt = (int)ACE_DTYPE_Q8_PACKED;
+        void* g[7] = {args[0], args[1], args[2], args[3], args[4], args[5], &fmt};
+        int gs[7] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int)};
+        ace_error_t rc = hip_builtin_gemv_launch(dev, dtype, NULL, g, gs, 7, stream);
+        if (rc != ACE_OK) return rc;
+    }
+    {
+        int T = 1;
+        void* t[7] = {&T, args[4], &ktop, &normalize, args[3], args[8], args[9]};
+        int ts[7] = {(int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
+                     (int)sizeof(int), 0, 0, 0};
+        return hip_builtin_topk_softmax_launch(dev, dtype, NULL, t, ts, 7, stream);
+    }
 }
 
 /* ----------------------------------------------------------------------------

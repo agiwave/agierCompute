@@ -125,6 +125,7 @@ typedef struct {
     size_t token_bytes;    /* 每 token 合计（上面三类按层数展开） */
     /* 逐阶段 profiling（QWEN4_PROFILE=1） */
     int prof;
+    int fuse_topk;   /* v1.39.0：router GEMV 与 top-K 融合成一次发射（QWEN4_FUSE=0 关） */
     double st_t0;
     double st_ms[9];
 } q4_t;
@@ -172,6 +173,43 @@ static ace_error_t make_fill(ace_device_t dev, size_t bytes, int seed,
     return rc;
 }
 
+/* 有限值填充（F16 / F32）：随机**字节**填充的激活/权重会含 NaN 与 Inf，
+ * rmsnorm 之后整条链路都是 NaN，router 的 logits 也全是 NaN——topk 的 NaN
+ * 兜底会把 logits 压成同一个值、选出的专家退化成 0..7，MoE 于是只读到一个
+ * 专家矩阵，计时就不再代表真实的 top-8 负载。这里按 dtype 写有限值，
+ * 字节数与访存模式完全不变。 */
+static ace_error_t make_fill_f16(ace_device_t dev, int nelem, int seed,
+                                 ace_buffer_t* out) {
+    ace_error_t rc = ace_buffer_alloc(dev, (size_t)nelem * 2, out);
+    if (rc != ACE_OK) return rc;
+    unsigned short* h = (unsigned short*)malloc((size_t)nelem * 2);
+    if (!h) return ACE_ERROR_MEM;
+    unsigned int r = 0x9e3779b9u ^ (unsigned int)seed;
+    for (int i = 0; i < nelem; i++) {
+        r = r * 1664525u + 1013904223u;
+        h[i] = (unsigned short)(0x3800u + ((r >> 16) & 0x3FFu));   /* 0.5 ~ 1.5 */
+    }
+    rc = ace_buffer_write(*out, h, (size_t)nelem * 2);
+    free(h);
+    return rc;
+}
+
+static ace_error_t make_fill_f32(ace_device_t dev, int nelem, int seed,
+                                 ace_buffer_t* out) {
+    ace_error_t rc = ace_buffer_alloc(dev, (size_t)nelem * 4, out);
+    if (rc != ACE_OK) return rc;
+    float* h = (float*)malloc((size_t)nelem * 4);
+    if (!h) return ACE_ERROR_MEM;
+    unsigned int r = 0x9e3779b9u ^ (unsigned int)seed;
+    for (int i = 0; i < nelem; i++) {
+        r = r * 1664525u + 1013904223u;
+        h[i] = 0.5f + (float)((r >> 16) & 0x3FFu) / 1024.0f;       /* 0.5 ~ 1.5 */
+    }
+    rc = ace_buffer_write(*out, h, (size_t)nelem * 4);
+    free(h);
+    return rc;
+}
+
 /* Q8_PACKED 权重：w[N][K] int8 打包成 unsigned int，缩放 float[N][K/32]。 */
 static ace_error_t make_q8p(ace_device_t dev, int N, int K, int seed,
                             ace_buffer_t* w, ace_buffer_t* sc, size_t* pbytes) {
@@ -203,13 +241,13 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
     size_t tb = 0;
 
     /* 激活 */
-    CK(make_fill(dev, NW * es, 1, &q->x, NULL) == ACE_OK, "激活 x");
-    CK(make_fill(dev, NW * es, 2, &q->x2, NULL) == ACE_OK, "激活 x2");
-    CK(make_fill(dev, NW * es, 3, &q->xn, NULL) == ACE_OK, "激活 xn");
-    CK(make_fill(dev, NW * es, 4, &q->attn_out, NULL) == ACE_OK, "attn_out");
-    CK(make_fill(dev, NW * es, 5, &q->moe_out, NULL) == ACE_OK, "moe_out");
-    CK(make_fill(dev, NW * es, 7, &q->shared_out, NULL) == ACE_OK, "shared_out");
-    CK(make_fill(dev, NW * es, 8, &q->norm_w, NULL) == ACE_OK, "norm_w");
+    CK(make_fill_f16(dev, NW, 1, &q->x) == ACE_OK, "激活 x");
+    CK(make_fill_f16(dev, NW, 2, &q->x2) == ACE_OK, "激活 x2");
+    CK(make_fill_f16(dev, NW, 3, &q->xn) == ACE_OK, "激活 xn");
+    CK(make_fill_f16(dev, NW, 4, &q->attn_out) == ACE_OK, "attn_out");
+    CK(make_fill_f16(dev, NW, 5, &q->moe_out) == ACE_OK, "moe_out");
+    CK(make_fill_f16(dev, NW, 7, &q->shared_out) == ACE_OK, "shared_out");
+    CK(make_fill_f16(dev, NW, 8, &q->norm_w) == ACE_OK, "norm_w");
 
     /* GDN 投影。真实 checkpoint 的 qkv 就是一个 2048->8192 的权重张量，
      * 输出门控与 decay/beta 也常常拼在一起；这里把 [q; k; v; z; ab] 拼成一个
@@ -238,10 +276,9 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
     }
     CK(make_q8p(dev, NW, HV * GDN_S, 15, &q->g_wout, &q->g_sout, &tb) == ACE_OK, "g wout");
     q->gdn_bytes += tb;
-    CK(make_fill(dev, (size_t)HV * sizeof(float), 26, &q->g_gate, NULL) == ACE_OK, "g gate");
-    CK(make_fill(dev, (size_t)HV * sizeof(float), 27, &q->g_beta, NULL) == ACE_OK, "g beta");
-    CK(make_fill(dev, (size_t)GDN_S * HV * GDN_S * sizeof(float), 28, &q->g_state, NULL) == ACE_OK,
-       "g state");
+    CK(make_fill_f32(dev, HV, 26, &q->g_gate) == ACE_OK, "g gate");
+    CK(make_fill_f32(dev, HV, 27, &q->g_beta) == ACE_OK, "g beta");
+    CK(make_fill_f32(dev, GDN_S * HV * GDN_S, 28, &q->g_state) == ACE_OK, "g state");
     CK(make_fill(dev, (size_t)HV * GDN_S * es, 29, &q->g_o, NULL) == ACE_OK, "g o");
 
     /* QSA 投影：同样是 q/k/v 一个张量 */
@@ -269,12 +306,12 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
     CK(make_q8p(dev, NW, QSA_Q, 34, &q->q_wout, &q->q_sout, &tb) == ACE_OK, "q wout");
     q->qsa_bytes += tb;
     CK(make_fill(dev, (size_t)QSA_Q * es, 44, &q->q_o, NULL) == ACE_OK, "q o buf");
-    CK(make_fill(dev, (size_t)(QD / 2) * sizeof(float), 45, &q->q_cos, NULL) == ACE_OK, "cos");
-    CK(make_fill(dev, (size_t)(QD / 2) * sizeof(float), 46, &q->q_sin, NULL) == ACE_OK, "sin");
+    CK(make_fill_f32(dev, QD / 2, 45, &q->q_cos) == ACE_OK, "cos");
+    CK(make_fill_f32(dev, QD / 2, 46, &q->q_sin) == ACE_OK, "sin");
     CK(make_fill(dev, (size_t)CTX * QKVH * QD, 51, &q->kv_kq, NULL) == ACE_OK, "kv kq");
     CK(make_fill(dev, (size_t)CTX * QKVH * QD, 52, &q->kv_vq, NULL) == ACE_OK, "kv vq");
-    CK(make_fill(dev, (size_t)CTX * QKVH * sizeof(float), 53, &q->kv_ksc, NULL) == ACE_OK, "kv ksc");
-    CK(make_fill(dev, (size_t)CTX * QKVH * sizeof(float), 54, &q->kv_vsc, NULL) == ACE_OK, "kv vsc");
+    CK(make_fill_f32(dev, (int)(CTX * QKVH), 53, &q->kv_ksc) == ACE_OK, "kv ksc");
+    CK(make_fill_f32(dev, (int)(CTX * QKVH), 54, &q->kv_vsc) == ACE_OK, "kv vsc");
 
     /* MoE 路由与专家 */
     CK(make_q8p(dev, NEXP, NW, 61, &q->r_w, &q->r_s, &tb) == ACE_OK, "router");
@@ -336,6 +373,10 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
                      (size_t)NQSA_LAYER * q->qsa_bytes +
                      (size_t)NLAYER * q->moe_bytes + q->head_bytes;
     q->prof = (getenv("QWEN4_PROFILE") != NULL);
+    {
+        const char* e = getenv("QWEN4_FUSE");
+        q->fuse_topk = (e && atoi(e) == 0) ? 0 : 1;
+    }
     return 0;
 }
 
@@ -386,11 +427,18 @@ static int q4_layer(q4_t* q, int layer, int norm_ready) {
 
     /* MoE FFN：router -> 256 专家 top8 + 共享专家（第 NEXP 个槽，权重 1）。
      * gate/up 一次内核算 9 个专家（8 路由 + 共享），down 仍按 8 个路由专家
-     * 累加（KTOP=8 有专门的展开入口），共享专家的 down 是一次单列 GEMV。 */
-    ST(q, ST_ROUTER, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->r_w, q->r_s,
-                                      q->r_logits, NEXP, NW), "router");
-    ST(q, ST_MOE, ace_builtin_topk_softmax(dev, 1, NEXP, KTOP, 1, q->r_logits, q->r_idx,
-                                           q->r_wt), "topk");
+     * 累加（KTOP=8 有专门的展开入口），共享专家的 down 是一次单列 GEMV。
+     * v1.39.0：router 的 GEMV 与 top-K softmax 合成一次发射
+     * （builtin_gemv_topk；QWEN4_FUSE=0 退回两次调用做同日 A/B）。 */
+    if (q->fuse_topk) {
+        ST(q, ST_ROUTER, ace_builtin_gemv_topk(dev, dt, q->xn, q->r_w, q->r_s,
+                                               q->r_logits, NEXP, NW, KTOP, 1,
+                                               q->r_idx, q->r_wt), "router+topk");
+    } else {        ST(q, ST_ROUTER, ace_builtin_gemv(dev, dt, ACE_DTYPE_Q8_PACKED, q->xn, q->r_w,
+                                          q->r_s, q->r_logits, NEXP, NW), "router");
+        ST(q, ST_MOE, ace_builtin_topk_softmax(dev, 1, NEXP, KTOP, 1, q->r_logits,
+                                               q->r_idx, q->r_wt), "topk");
+    }
     {
         int ak = KTOP + 1, ah = NW, ai = IFF;
         void* args[] = {&ak, &ah, &ai, q->xn, q->r_idx, q->ex_gw, q->ex_gsc,

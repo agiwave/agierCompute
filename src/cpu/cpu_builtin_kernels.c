@@ -593,6 +593,25 @@ static ace_error_t cpu_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     return ACE_OK;
 }
 
+/* GEMV + top-K softmax 融合（v1.39.0）：CPU 端以等价的两步实现，
+ * args: (x, w, sc, y, N, K, ktop, normalize, idx, wt)，w 为 Q8_PACKED。 */
+static ace_error_t cpu_builtin_gemv_topk_launch(void* dev, ace_dtype_t dtype,
+                                                const ace_launch_config_t* cfg,
+                                                void** args, int* sizes, int nargs,
+                                                void* stream) {
+    if (!args || nargs != 10) return ACE_ERROR_INVALID;
+    int fmt = (int)ACE_DTYPE_Q8_PACKED;
+    void* g[7] = {args[0], args[1], args[2], args[3], args[4], args[5], &fmt};
+    int gs[7] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int)};
+    ace_error_t rc = cpu_builtin_gemv_launch(dev, dtype, cfg, g, gs, 7, stream);
+    if (rc != ACE_OK) return rc;
+    int T = 1;
+    void* t[7] = {&T, args[4], args[6], args[7], args[3], args[8], args[9]};
+    int ts[7] = {(int)sizeof(int), (int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
+                 0, 0, 0};
+    return cpu_builtin_topk_softmax_launch(dev, dtype, cfg, t, ts, 7, stream);
+}
+
 /* MoE 路由重排：idx[T*K] -> offsets[E+1] + slot_map[T*K]（组内按 (t,k) 顺序）。 */
 static ace_error_t cpu_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
                                                 const ace_launch_config_t* cfg,
@@ -1063,6 +1082,7 @@ void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gdn_scan", cpu_builtin_gdn_scan_launch);
     ace_builtin_register("CPU", "builtin_gemv", cpu_builtin_gemv_launch);
     ace_builtin_register("CPU", "builtin_gemv_batch", cpu_builtin_gemv_batch_launch);
+    ace_builtin_register("CPU", "builtin_gemv_topk", cpu_builtin_gemv_topk_launch);
     ace_builtin_register("CPU", "builtin_attention", cpu_builtin_attention_launch);
     ace_builtin_register("CPU", "builtin_attention_sel", cpu_builtin_attention_sel_launch);
     ace_builtin_register("CPU", "builtin_qsa_block_score", cpu_builtin_qsa_block_score_launch);

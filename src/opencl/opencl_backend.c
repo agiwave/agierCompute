@@ -38,6 +38,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("OpenCL", "builtin_gdn_scan", ocl_builtin_gdn_scan_launch);
     ace_builtin_register("OpenCL", "builtin_gemv", ocl_builtin_gemv_launch);
     ace_builtin_register("OpenCL", "builtin_gemv_batch", ocl_builtin_gemv_batch_launch);
+    ace_builtin_register("OpenCL", "builtin_gemv_topk", ocl_builtin_gemv_topk_launch);
     ace_builtin_register("OpenCL", "builtin_attention", ocl_builtin_attention_launch);
     ace_builtin_register("OpenCL", "builtin_attention_sel", ocl_builtin_attention_sel_launch);
     ace_builtin_register("OpenCL", "builtin_qsa_block_score", ocl_builtin_qsa_block_score_launch);

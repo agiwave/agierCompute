@@ -37,6 +37,7 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("Vulkan", "builtin_gdn_scan", vk_builtin_gdn_scan_launch);
     ace_builtin_register("Vulkan", "builtin_gemv", vk_builtin_gemv_launch);
     ace_builtin_register("Vulkan", "builtin_gemv_batch", vk_builtin_gemv_batch_launch);
+    ace_builtin_register("Vulkan", "builtin_gemv_topk", vk_builtin_gemv_topk_launch);
     ace_builtin_register("Vulkan", "builtin_attention", vk_builtin_attention_launch);
     ace_builtin_register("Vulkan", "builtin_attention_sel", vk_builtin_attention_sel_launch);
     ace_builtin_register("Vulkan", "builtin_qsa_block_score", vk_builtin_qsa_block_score_launch);

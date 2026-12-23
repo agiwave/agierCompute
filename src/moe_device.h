@@ -236,25 +236,30 @@ __device__ __forceinline__ void ace_moe_route_body(
  * RC > 0 时每 lane 先把 E <= ws*RC 个 logit 读进 RC 个寄存器（E 不足的部分填
  * -FLT_MAX），K 轮只在寄存器里比较——每一轮省掉 E/ws 次全局读，而 MoE 路由
  * 的 E=256 恰好是 ws=64 的 4 个/ lane、ws=32 的 8 个/ lane。RC == 0 是通用的
- * 全局读版本（E 任意）。 */
-template <int RC>
-__device__ __forceinline__ void ace_topk_softmax_wave_body(
-    int T, int E, int K, int normalize,
-    const float* logits, int* idx, float* weights) {
-    const int t = (int)blockIdx.x;
-    if (t >= T) return;
-    const int lane = (int)threadIdx.x;
-    const int ws = (int)warpSize;
-    const float* row = logits + (size_t)t * (size_t)E;
-    int* irow = idx + (size_t)t * (size_t)K;
-    float* wrow = weights + (size_t)t * (size_t)K;
+ * 全局读版本（E 任意）。
+ *
+ * 主体（ace_topk_softmax_wave_lane）按 lane 显式参数化，供两处共用：
+ *   - 独立内核 builtin_topk_softmax_w（block = 一个 wave，t = blockIdx.x）；
+ *   - GEMV 融合内核 builtin_gemv_topk 的收尾段（只有 block 里的第 0 个 wave
+ *     执行，别的 wave 已返回，所以**全程不能用 __syncthreads**）。 */
+/* NaN 兜底：logit 为 NaN 时所有比较都为 false，会让 K 轮选不出候选、下标停在
+ * INT_MAX，调用方（MoE 的 gu/down 用它取专家行）就会越界。这里把 NaN 当成
+ * -inf，正常输入（有限值）的结果逐位不变。 */
+__device__ __forceinline__ float ace_topk_sane(float v) {
+    return (v == v) ? v : -3.402823466e+38f;
+}
+
+template <int RC, typename TL>
+__device__ __forceinline__ void ace_topk_softmax_wave_lane(
+    int E, int K, int normalize, const TL* row, int lane, int ws,
+    int* irow, float* wrow) {
     float xr[(RC > 0) ? RC : 1];
 
     if (RC > 0) {
         #pragma unroll
         for (int r = 0; r < RC; r++) {
             int e = lane + r * ws;
-            xr[r] = (e < E) ? row[e] : -3.402823466e+38f;
+            xr[r] = (e < E) ? ace_topk_sane(ace_to_f32(row[e])) : -3.402823466e+38f;
         }
     }
 
@@ -265,7 +270,7 @@ __device__ __forceinline__ void ace_topk_softmax_wave_body(
         for (int r = 0; r < RC; r++) if (xr[r] > lmax) lmax = xr[r];
     } else {
         for (int e = lane; e < E; e += ws) {
-            float v = row[e];
+            float v = ace_topk_sane(ace_to_f32(row[e]));
             if (v > lmax) lmax = v;
         }
     }
@@ -281,7 +286,7 @@ __device__ __forceinline__ void ace_topk_softmax_wave_body(
         #pragma unroll
         for (int r = 0; r < RC; r++) lsum += expf(xr[r] - gmax);
     } else {
-        for (int e = lane; e < E; e += ws) lsum += expf(row[e] - gmax);
+        for (int e = lane; e < E; e += ws) lsum += expf(ace_topk_sane(ace_to_f32(row[e])) - gmax);
     }
     for (int off = ws >> 1; off > 0; off >>= 1) lsum += ACE_SHDX(lsum, off);
     const float inv_den = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
@@ -321,7 +326,7 @@ __device__ __forceinline__ void ace_topk_softmax_wave_body(
             }
         } else {
             for (int e = lane; e < E; e += ws) {
-                float v = row[e];
+                float v = ace_topk_sane(ace_to_f32(row[e]));
                 int avail = (v < prev_v) || (v == prev_v && e > prev_e);
                 if (!avail) continue;
                 if (v > bv || (v == bv && e < be)) { bv = v; be = e; }
@@ -342,13 +347,29 @@ __device__ __forceinline__ void ace_topk_softmax_wave_body(
         }
     }
 
-    /* 4) 可选重新归一化（lane 0 已在 K 轮里累加；一次屏障保证 weights 可见） */
+    /* 4) 可选重新归一化（lane 0 已在 K 轮里累加；由 lane 0 广播并整体重算，
+     * 这样全程没有块内屏障——GEMV 融合内核里只剩一个 wave 在跑，屏障会挂住）。 */
     if (normalize) {
         float s = ACE_SHDB(wsum, 0);
         float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
-        __syncthreads();
-        for (int k = lane; k < K; k += ws) wrow[k] *= inv;
+        if (lane == 0) {
+            for (int k = 0; k < K; k++) wrow[k] *= inv;
+        }
     }
+}
+
+/* 独立内核入口用的薄封装：一个 wave 一个 token。 */
+template <int RC>
+__device__ __forceinline__ void ace_topk_softmax_wave_body(
+    int T, int E, int K, int normalize,
+    const float* logits, int* idx, float* weights) {
+    const int t = (int)blockIdx.x;
+    if (t >= T) return;
+    const int lane = (int)threadIdx.x;
+    const int ws = (int)warpSize;
+    ace_topk_softmax_wave_lane<RC, float>(E, K, normalize, logits + (size_t)t * (size_t)E,
+                                          lane, ws, idx + (size_t)t * (size_t)K,
+                                          weights + (size_t)t * (size_t)K);
 }
 
 #define ACE_TOPK_SH 256   /* 两段的 block 上界（共享内存树归约） */

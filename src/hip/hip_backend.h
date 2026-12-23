@@ -143,6 +143,11 @@ ace_error_t hip_builtin_gemv_batch_launch(void* dev, ace_dtype_t dtype,
                                           const ace_launch_config_t* cfg,
                                           void** args, int* sizes, int nargs,
                                           void* stream);
+/* v1.39.0：Q8_PACKED 单列 GEMV + top-K softmax 融合（不可用时内部回退两次调用） */
+ace_error_t hip_builtin_gemv_topk_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs,
+                                         void* stream);
 ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                          const ace_launch_config_t* cfg,
                                          void** args, int* sizes, int nargs,

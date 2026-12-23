@@ -376,6 +376,24 @@ ace_error_t vk_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
     return vk_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
 }
 
+/* GEMV + top-K softmax 融合（v1.39.0）：Vulkan 端以等价的两步实现。 */
+ace_error_t vk_builtin_gemv_topk_launch(void* dev, ace_dtype_t dtype,
+                                        const ace_launch_config_t* cfg,
+                                        void** args, int* sizes, int nargs,
+                                        void* stream) {
+    if (!dev || nargs != 10 || !args || !sizes) return ACE_ERROR_INVALID;
+    int fmt = (int)ACE_DTYPE_Q8_PACKED;
+    void* g[7] = {args[0], args[1], args[2], args[3], args[4], args[5], &fmt};
+    int gs[7] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int)};
+    ace_error_t rc = vk_builtin_gemv_launch(dev, dtype, cfg, g, gs, 7, stream);
+    if (rc != ACE_OK) return rc;
+    int T = 1;
+    void* t[7] = {&T, args[4], args[6], args[7], args[3], args[8], args[9]};
+    int ts[7] = {(int)sizeof(int), (int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
+                 0, 0, 0};
+    return vk_builtin_topk_softmax_launch(dev, dtype, cfg, t, ts, 7, stream);
+}
+
 /* ----------------------------------------------------------------------------
  * 内置 MoE 路由重排 / 专家 tile 分配 / gather / combine 与 INT8 GEMM
  *

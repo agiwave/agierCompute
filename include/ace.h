@@ -1044,6 +1044,28 @@ static inline ace_error_t ace_builtin_gemv_batch(ace_device_t dev, ace_dtype_t d
                              (size_t)N * (size_t)M, args, sizes, 8);
 }
 
+/* 内置内核：量化 GEMV + top-K softmax 融合（MoE 路由的 decode 热路径）。
+ *   y[N] = gemv(x, w)，随后对 y 的 N 个 logit 做 top-k softmax：
+ *   idx[N?] —— 实际是 idx[ktop]、weights[ktop]，语义与 builtin_topk_softmax 的
+ *   T=1、E=N 完全相同（normalize != 0 时在 top-k 内重新归一化）。
+ * w 为 Q8_PACKED 布局（sc 必填）；y 的类型与激活 dtype 一致。
+ * 后端可以在同一个内核里完成（HIP 静态内核：最后一个块收尾），也可以用两次
+ * 调用模拟，调用方不区分。融合路径要求单一流（内部有跨块计数器）。
+ * 收益：省掉一次内核发射（decode 每层一次）。 */
+#define _ace_get_builtin_gemv_topk() ace_builtin_kernel("builtin_gemv_topk")
+
+static inline ace_error_t ace_builtin_gemv_topk(ace_device_t dev, ace_dtype_t dtype,
+                                                ace_buffer_t x, ace_buffer_t w,
+                                                ace_buffer_t sc, ace_buffer_t y,
+                                                int N, int K, int ktop, int normalize,
+                                                ace_buffer_t idx, ace_buffer_t wt) {
+    int aN = N, aK = K, aKtop = ktop, aNorm = normalize;
+    void* args[] = {x, w, sc, y, &aN, &aK, &aKtop, &aNorm, idx, wt};
+    int sizes[] = {0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0};
+    return ace_kernel_invoke(dev, _ace_get_builtin_gemv_topk(), dtype,
+                             (size_t)ktop, args, sizes, 10);
+}
+
 /* 内置内核：GQA + int8 KV cache 注意力（decode / prefill 共用，Qwen4 热点）。
  *   Q/O 形状 (M, H, D)（dtype = T），Kq/Vq 形状 (N, Hkv, D)（signed char），
  *   Ksc/Vsc 形状 (N, Hkv)（float，逐 (token, head) 缩放）。

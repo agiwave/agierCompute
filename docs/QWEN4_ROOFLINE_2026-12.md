@@ -748,6 +748,42 @@ head 248320×2048 是 757.5。48 次（36 + 12）合计 453 MB ≈ 1.06 ms，
 结论：这条形状要提速只能改几何（例如同一 wave 连续吃两行、把行组按
 DRAM 连续段切给 block），不是开关级调参；留作单独评估。
 
+### 5b.8 router GEMV 与 top-K 融合（v1.39.0，已实施）
+
+§5b.2 的第一条结论是「每内核发射 2.5~3 us，减少内核数是主要杠杆」，最直接
+的一处是 MoE 路由：每层一次 `2048 -> 256` 的 Q8_PACKED 单列 GEMV（图内
+3.4 us）紧跟 256 个 logit 的 top-8 softmax（图内 6.68 us，其中真正的工作
+只有约 4 us）。融合成一个内核后省掉后面那次发射。
+
+做法（`src/hip/hip_builtin_gemv.cpp` 的 `builtin_gemv_q8_topk_*`、host 在
+`src/hip/hip_builtin_kernels.c`）：GEMV 的每个块结束时 `__threadfence()` +
+`atomicAdd` 计数，抢到最后一个的块做 top-K 收尾并顺手把计数清零（留给下一次，
+所以设备端计数器只需在分配时清一次）。因为收尾时其余块已经返回，收尾段里
+**不能有 `__syncthreads`**：`src/moe_device.h` 的 top-K 主体因此改成按 lane
+显式参数化、归一化段由 lane 0 一次算完（原来是「屏障 + 每 lane 各乘一个」，
+数值逐位不变）。
+
+- `include/ace.h` 新增 `ace_builtin_gemv_topk`（Q8_PACKED 权重、logits 类型
+  与激活一致）。CPU/OpenCL/Vulkan/CUDA 以「GEMV + topk」两步等价实现，
+  只有 HIP 走融合内核（形状不满足时 HIP 也自动退回两步）。
+- 实测（MI50 gfx906，`bench_qwen4_decode HIP`，同一可执行文件、`QWEN4_FUSE`
+  开关交替三轮，每次 3 token）：
+  **9.440 / 9.440 / 9.430 → 9.325 / 9.336 / 9.330 ms**（105.9 → 107.2 tok/s，
+  −0.105 ms，即每次融合省约 2.2 us）。
+- 顺带修掉一个真实的健壮性缺陷：logit 为 NaN 时所有比较都为 false，K 轮选
+  不出候选，下标停在 `INT_MAX`，调用方（MoE 的 gu/down 用它取专家行）直接
+  越界。现在加载 logit 时把 NaN 当 `-inf`（`ace_topk_sane`），有限输入的
+  结果逐位不变。这个问题是 `bench_qwen4_decode` 用随机字节填充激活时暴露的
+  （rmsnorm 之后整条链路都是 NaN）。
+- 同一轮把 bench 的激活/缩放/状态类缓冲改成有限值填充（字节数与访存完全
+  不变）：随机字节填充会让 router 的 logits 全变 NaN，MoE 于是只读到一个
+  专家矩阵，top-8 的字节数就失真了。改前改后基线都是 9.43~9.44 ms，说明
+  只影响数据、不影响计时。
+- 验证：`ctest` 24 项里 22 通过，`LLM_Ops_Test` 46 passed / 1 failed
+  （`moe decode ffn FLOAT32 [CPU]`，改动前同样失败）、`LLM_Kernel_Test` 300 s
+  超时（同样预存在）。未测：CUDA/OpenCL/Vulkan 的融合入口（这三个后端走
+  两步等价实现，语义同原有路径）。
+
 ## 6. 局限说明
 
 - §1~§3 的单核数字来自 `bench_strata`/`bench_moe_gemm`；**端到端已有实测**
