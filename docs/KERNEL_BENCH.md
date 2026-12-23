@@ -155,3 +155,64 @@ tile 的选择规则（源码）：`tm = (avg >= 96 && b_ok) ? 8 : clamp(2, 4, (
    是合成权重 + 合成路由（活跃专家 256/256，1K 时单专家最多 536 行，分布比真实
    路由更偏）。跨口径只作量级参照，结论以"同口径的 kernel 级分段"为准——那一条
    在 4K 上是：专家段仍落后（见 §7），非专家段领先。两者同时成立，不矛盾。
+
+## 7. Strata 侧逐内核行（同一脚本抓取）
+
+抓取方式（与 §2 同一脚本、同一聚合器）：
+
+```sh
+STRATA_CMD='/tmp/strata_pf.sh /tmp/tok_@M@.txt' tests/bench_kernel_table.sh STRATA 1 /tmp/kts.tsv
+```
+
+- 脚本对每个 M 跑 `rocprofv3 --kernel-trace`，再交给 `tests/kernel_table.py` 聚合，
+  `--forward-div 1`（Strata 的一次 generate 只有一个 prefill 前向；trace 里另含
+  1 个 decode token）。
+- Strata 的 harness 不在本仓库（在 `Strata-gfx906` 里，且需要它自己的 pack、权重
+  与 token 文件），所以命令模板由外部传入并写进结果表；这与"同一脚本"的要求
+  不冲突：抓取与聚合是同一条命令、同一口径。
+- **M = 1 / 128：未取得。** Strata 的单次 generate 没有这两个口径，不用推算值填空。
+
+### 7.1 外部停顿的剔除（唯一允许的剔除）
+
+同一内核名在本次 trace 里出现 ≥5 次、且某一次派发耗时 > 该内核名派发中位数的
+10 倍 → 该次派发视为外部停顿，从求和里剔除并单独报出。本次实际剔除：
+
+| M | 被剔派发 | 该次耗时 | 同内核其它派发 | 不剔除时该 M 的内核总时间 |
+|---|---|---|---|---|
+| 1024 | `i8_kernel<14,false,3>`（Q6_K down） | 3295.6 ms | 0.24~0.34 ms（8 次） | 4170.9 ms |
+| 4096 | `widen_rows_f16_fast` | 0.4 ms | 同量级 | 2756.9 ms |
+| 16384 | `i8b_kernel<13,false>` | 10410.7 ms | 8~30 ms（656 次） | 30601.6 ms |
+| 16384 | `gdn_rec_quad_pp_kernel` | 9071.4 ms | 约 100 ms 量级（59 次） | （同上） |
+
+剔除后：**816.5 / 2756.6 / 11061.5 ms**，与 17:51 那批独立 trace
+（868.2 / 2814.6 / 11127.4 ms）一致到 0.5~6%，说明剔除规则没有削掉真实工作量。
+
+### 7.2 逐内核行（ms/前向，括号里是运行条件）
+
+LDS 一列：trace 里给出的是**静态** LDS；`i8b_kernel` / `i8_kernel` 是动态申请
+（trace 记为 0），括号里的值按源码 `I8BSmem<T>::bytes` / `I8Smem<T,TM>::bytes` 算。
+
+| 段 | 内核 | M=1024 | M=4096 | M=16384 | 运行条件 |
+|---|---|---|---|---|---|
+| 专家 GU | `i8b_kernel<12,true>` | 42.8（48 次） | 250.4（168 次） | 948.8（445 次） | wg 256、LDS 0(动态 53792)、VGPR 180、grid (tiles,8) |
+| 专家 GU | `i8b_kernel<23,true>`（IQ4_XS） | 16.5（53 次） | 95.3（78 次） | 359.8（213 次） | wg 256、动态 53792、VGPR 172、grid (tiles,8) |
+| 专家 GU | `i8_kernel<12,true,4>` | 23.6（44 次） | 14.8（27 次） | 14.6（26 次） | wg 256、动态 51216、VGPR 120、grid (tiles,16) |
+| 专家 GU | `i8_kernel<12,true,3>` | 13.1（31 次） | — | — | wg 256、动态 45584、VGPR 116、grid (tiles,16) |
+| 专家 GU | `i8_kernel<12,true,2>` | 17.8（67 次） | — | — | wg 256、动态 39952、VGPR 84、grid (tiles,16) |
+| 专家 DOWN | `i8b_kernel<13,false>` | 25.4（52 次） | 244.6（246 次） | 1082.3（657 次） | wg 256、动态 53792、VGPR 188、grid (tiles,16) |
+| 专家 DOWN | `i8b_kernel<14,false>`（Q6_K） | — | 67.7（51 次） | 276.6（172 次） | wg 256、动态 53792、VGPR 188、grid (tiles,16) |
+| 专家 DOWN | `i8_kernel<13,false,2/3/4>` | 12.8/18.8/20.3 | 14.7（tile4） | — | wg 256、39952/45584/51216、VGPR 96/124/128、grid (tiles,32) |
+| 专家 DOWN（融合了 gate/up 的另一半） | `i8b_kernel<13,true>` | 15.3（17 次） | 84.4（51 次） | 337.3（172 次） | wg 256、动态 53792、VGPR 188、grid (tiles,8) |
+| 注意力 | `attn_chunk_kernel<1,…>` | 39.5（330 次） | 384.8（1290 次） | 1966.6（5130 次） | wg 256、**静态 LDS 10752**、VGPR 44、grid (8448,2) |
+| 注意力 | `attn_merge_kernel` | 14.9（330 次） | 59.8（1290 次） | 243.9（5130 次） | wg 256、LDS 0、VGPR 12 |
+| 路由/QSA 选择 | `block_scores_kernel` | <10（未入前 40） | 15.5（160 次） | 225.5（640 次） | wg 256、LDS 0、VGPR 24、grid 16~64 种 |
+| 路由/QSA 选择 | `block_topk_kernel` | <10 | <10 | 89.3（640 次） | wg 256、静态 LDS 3584、VGPR 32 |
+| 路由/norm | `gr_write_norm_rs_kernel` | 10.7（78 次） | 39.7（78 次） | 157.1（156 次） | wg 256、静态 LDS 8704、VGPR 36 |
+| 路由/norm | `gr_mix_r_kernel` | <10 | 36.2（80 次） | 143.8（160 次） | wg 256、LDS 0、VGPR 28 |
+| 路由/MoE 合并 | `moe_combine4_kernel` | <10 | 18.4（40 次） | 75.4（80 次） | wg 256、LDS 0、VGPR 48 |
+| norm/rope | `rms_rope_rows_kernel` | <10 | <10 | 24.0（60 次） | wg 256、静态 LDS 1536、VGPR 20 |
+
+分段合计（同一批 trace，剔除停顿后）：`proj` 319.3 / 987.9 / 3709.7，
+`moe_gu` 192.6 / 480.8 / 1682.1，`moe_dn` 75.8 / 335.2 / 1378.9，
+`attn` 56.8 / 453.8 / 2246.8，`gdn` 65.4 / 248.5 / 974.6 ms。
+"<10（未入前 40）"是本次抓取没有进入前 40 行的条目，未取得精确值，不用推算值替代。

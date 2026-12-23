@@ -21,6 +21,39 @@ REP=${2:-3}
 OUT=${3:-$ROOT/build/kernel_table_$(date +%Y%m%d-%H%M).tsv}
 SHAPES="1 128 1024 4096 16384"
 
+# 模式二：Strata 侧（参照实现）的逐内核行。它有自己的 harness，所以用命令模板
+# 传进来，@M@ 会被替换成 shape：
+#   STRATA_CMD='/tmp/strata_pf.sh /tmp/tok_@M@.txt' tests/bench_kernel_table.sh STRATA
+# 只覆盖 M >= 1024 的 prefill prompt（Strata 的单次 generate 需要一份 token 文件）；
+# M = 1 / 128 在 Strata 侧没有对应口径，结果表里写"未取得"，不用推算值填空。
+if [ "$BE" = "STRATA" ]; then
+    : "${STRATA_CMD:?模式 STRATA 需要 STRATA_CMD，例如 '/tmp/strata_pf.sh /tmp/tok_@M@.txt'}"
+    : > "$OUT"
+    printf 'shape\tkernel_ms_per_fwd\tcapture\n' >> "$OUT"
+    for M in $SHAPES; do
+        if [ "$M" -lt 1024 ]; then
+            printf '%s\t未取得\tStrata 单次 generate 无 M<%s 的口径\n' "$M" 1024 | tee -a "$OUT"
+            continue
+        fi
+        TR=/tmp/kts_${M}_$$
+        CMD=${STRATA_CMD//@M@/$M}
+        rocprofv3 --kernel-trace -f csv -o "$TR" -- sh -c "$CMD" >/dev/null 2>&1 || true
+        if [ -f "${TR}_kernel_trace.csv" ]; then
+            kms=$(python3 "$ROOT/tests/kernel_table.py" "${TR}_kernel_trace.csv" "Strata M=$M" --forward-div 1 \
+                  | sed -n 's/.*内核总时间 \([0-9.]*\) ms.*/\1/p' | head -1)
+            echo "== Strata M=$M（$CMD）" >&2
+            python3 "$ROOT/tests/kernel_table.py" "${TR}_kernel_trace.csv" "Strata M=$M" --forward-div 1 --per-kernel 24 >&2
+            printf '%s\t%s\trocprofv3 --kernel-trace, %s\n' "$M" "${kms:-未取得}" "$CMD" | tee -a "$OUT"
+            cp "${TR}_kernel_trace.csv" "$ROOT/build/strata_kt_${M}.csv" 2>/dev/null || true
+            rm -f "${TR}"_*.csv
+        else
+            printf '%s\t未取得\t抓取失败：%s\n' "$M" "$CMD" | tee -a "$OUT"
+        fi
+    done
+    echo "# 结果已写入 $OUT" >&2
+    exit 0
+fi
+
 PRE=$ROOT/build/bin/bench_qwen4_prefill
 DEC=$ROOT/build/bin/bench_qwen4_decode
 for b in "$PRE" "$DEC"; do
