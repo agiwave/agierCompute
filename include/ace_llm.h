@@ -534,6 +534,7 @@ ACE_KERNEL(ace_llm_moe_gu,
             int slot = row / I;
             int r = row - slot * I;
             int e = idx ? idx[slot] : 0;
+            if (e < 0) return;   /* 被抽掉的 slot：GPU 内置版本同样跳过 */
             int scw = (H + 31) / 32;
             int wrow = e * I + r;
             signed char* gw = gate_w + wrow * H;
@@ -570,6 +571,7 @@ ACE_KERNEL(ace_llm_moe_down,
             float acc = 0.0f;
             for (int s = 0; s < Ktop; s++) {
                 int e = idx ? idx[s] : 0;
+                if (e < 0) continue;   /* 被抽掉的 slot：GPU 内置版本同样跳过 */
                 int wrow = e * H + h;
                 signed char* dw = down_w + wrow * I;
                 float* dsc = down_sc + wrow * scw;

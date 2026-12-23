@@ -331,6 +331,133 @@ cleanup:
     return rc;
 }
 
+/* ------------------------------------------------------------------ */
+/* T=1 专家 FFN 两段（ace_llm_moe_gu / ace_llm_moe_down）的定向计时。      */
+/*                                                                    */
+/* 为什么单独一档：Qwen4 decode 一层 MoE 的专家权重是 8 个专家 x         */
+/* (gate+up+down)，全部只读一遍，所以这一档就是纯权重带宽；gu 与 down     */
+/* 的几何完全不同（gu 每行读一段 H 的 gate+up、down 每行读 K_top 段 I），  */
+/* 必须分开量才能看出是哪一段拖后腿。                                    */
+/* ------------------------------------------------------------------ */
+static int bench_moe_decode(ace_device_t dev, const char* dev_name,
+                            const dt_cfg_t* dt, int Ktop, int H, int I,
+                            int warm_ms) {
+    size_t es = dt->es;
+    int kwH = (H + 3) / 4, scwH = (H + 31) / 32;
+    int kwI = (I + 3) / 4, scwI = (I + 31) / 32;
+    int E = 64;
+    size_t gw_bytes = (size_t)E * I * kwH * sizeof(unsigned int);
+    size_t gs_bytes = (size_t)E * I * scwH * sizeof(float);
+    size_t dw_bytes = (size_t)E * H * kwI * sizeof(unsigned int);
+    size_t ds_bytes = (size_t)E * H * scwI * sizeof(float);
+    double gu_b = 0.0, dn_b = 0.0;
+
+    unsigned char* hx = (unsigned char*)malloc((size_t)H * es);
+    unsigned char* hact = (unsigned char*)malloc((size_t)Ktop * I * es);
+    int* hidx = (int*)malloc((size_t)Ktop * sizeof(int));
+    float* hwt = (float*)malloc((size_t)Ktop * sizeof(float));
+    unsigned char* hgw = (unsigned char*)malloc(gw_bytes);
+    unsigned char* hgs = (unsigned char*)malloc(gs_bytes);
+    unsigned char* huw = (unsigned char*)malloc(gw_bytes);
+    unsigned char* hus = (unsigned char*)malloc(gs_bytes);
+    unsigned char* hdw = (unsigned char*)malloc(dw_bytes);
+    unsigned char* hds = (unsigned char*)malloc(ds_bytes);
+    ace_buffer_t bx = NULL, bact = NULL, bidx = NULL, bwt = NULL;
+    ace_buffer_t bgw = NULL, bgs = NULL, buw = NULL, bus = NULL;
+    ace_buffer_t bdw = NULL, bds = NULL, bout = NULL;
+    ace_stream_t st = NULL;
+    int rc = 1;
+    if (!hx || !hact || !hidx || !hwt || !hgw || !hgs || !huw || !hus || !hdw || !hds)
+        goto cleanup;
+    for (int i = 0; i < H; i++) {
+        if (es == 4) { float v = 0.1f * ((float)(i % 5) - 2); memcpy(hx + (size_t)i * 4, &v, 4); }
+        else { uint16_t h = dt->t == ACE_DTYPE_FLOAT16 ? float_to_float16(0.1f)
+                                                       : float_to_bfloat16(0.1f);
+               memcpy(hx + (size_t)i * 2, &h, 2); }
+    }
+    for (int i = 0; i < Ktop * I; i++) {
+        if (es == 4) { float v = 0.05f * ((float)(i % 7) - 3); memcpy(hact + (size_t)i * 4, &v, 4); }
+        else { uint16_t h = dt->t == ACE_DTYPE_FLOAT16 ? float_to_float16(0.05f)
+                                                       : float_to_bfloat16(0.05f);
+               memcpy(hact + (size_t)i * 2, &h, 2); }
+    }
+    for (int s = 0; s < Ktop; s++) { hidx[s] = (s * 7 + 3) % E; hwt[s] = 0.125f * (float)(s + 1); }
+    for (size_t i = 0; i < gw_bytes; i++) { hgw[i] = (unsigned char)(i * 31 + 7); huw[i] = (unsigned char)(i * 17 + 3); }
+    for (size_t i = 0; i < gs_bytes / sizeof(float); i++) { ((float*)hgs)[i] = 0.03125f; ((float*)hus)[i] = 0.03125f; }
+    for (size_t i = 0; i < dw_bytes; i++) hdw[i] = (unsigned char)(i * 13 + 5);
+    for (size_t i = 0; i < ds_bytes / sizeof(float); i++) ((float*)hds)[i] = 0.0625f;
+
+    if (ace_stream_create(dev, &st) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)H * es, &bx) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)Ktop * I * es, &bact) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)Ktop * sizeof(int), &bidx) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)Ktop * sizeof(float), &bwt) != ACE_OK ||
+        ace_buffer_alloc(dev, gw_bytes, &bgw) != ACE_OK ||
+        ace_buffer_alloc(dev, gs_bytes, &bgs) != ACE_OK ||
+        ace_buffer_alloc(dev, gw_bytes, &buw) != ACE_OK ||
+        ace_buffer_alloc(dev, gs_bytes, &bus) != ACE_OK ||
+        ace_buffer_alloc(dev, dw_bytes, &bdw) != ACE_OK ||
+        ace_buffer_alloc(dev, ds_bytes, &bds) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)H * es, &bout) != ACE_OK)
+        goto cleanup;
+    ace_buffer_write(bx, hx, (size_t)H * es);
+    ace_buffer_write(bact, hact, (size_t)Ktop * I * es);
+    ace_buffer_write(bidx, hidx, (size_t)Ktop * sizeof(int));
+    ace_buffer_write(bwt, hwt, (size_t)Ktop * sizeof(float));
+    ace_buffer_write(bgw, hgw, gw_bytes); ace_buffer_write(bgs, hgs, gs_bytes);
+    ace_buffer_write(buw, huw, gw_bytes); ace_buffer_write(bus, hus, gs_bytes);
+    ace_buffer_write(bdw, hdw, dw_bytes); ace_buffer_write(bds, hds, ds_bytes);
+
+    /* 每段读的权重字节：gu = K_top 段 I 行的 gate 和 up 两份（int8 + 每 32 一个
+     * float 缩放）；down = K_top 段 H 行的 I（同上）。 */
+    gu_b = 2.0 * (double)Ktop * I * (H + scwH * 4);
+    dn_b = (double)Ktop * H * (I + scwI * 4);
+
+    for (int which = 0; which < 2; which++) {
+        const int is_down = (which == 1);
+        const double bytes = is_down ? dn_b : gu_b;
+        const size_t n = is_down ? (size_t)H : (size_t)Ktop * (size_t)I;
+        double t0 = 0.0, elapsed = 0.0;
+        int iters = 0;
+        for (int i = 0; i < 20; i++) {
+            if (is_down)
+                ACE_INVOKE_ASYNC(dev, ace_llm_moe_down, dt->t, n, st, Ktop, H, I,
+                                 bact, bidx, bwt, bdw, bds, bout);
+            else
+                ACE_INVOKE_ASYNC(dev, ace_llm_moe_gu, dt->t, n, st, Ktop, H, I,
+                                 bx, bidx, bgw, bgs, buw, bus, bact);
+        }
+        ace_stream_sync(st);
+        t0 = ace_bench_ms();
+        do {
+            for (int i = 0; i < 20; i++) {
+                if (is_down)
+                    ACE_INVOKE_ASYNC(dev, ace_llm_moe_down, dt->t, n, st, Ktop, H, I,
+                                     bact, bidx, bwt, bdw, bds, bout);
+                else
+                    ACE_INVOKE_ASYNC(dev, ace_llm_moe_gu, dt->t, n, st, Ktop, H, I,
+                                     bx, bidx, bgw, bgs, buw, bus, bact);
+            }
+            ace_stream_sync(st);
+            iters += 20;
+        } while (ace_bench_ms() - t0 < (double)warm_ms);
+        elapsed = (ace_bench_ms() - t0) / (double)iters;
+        printf("  %-8s %-8s %-4s Ktop=%d H=%-5d I=%-4d  %7.3f us  %6.1f GB/s\n",
+               dev_name, dt->n, is_down ? "down" : "gu", Ktop, H, I,
+               elapsed * 1000.0, bytes / (elapsed / 1000.0) / 1e9);
+    }
+    rc = 0;
+
+cleanup:
+    if (st) ace_stream_destroy(st);
+    ace_buffer_free(bx); ace_buffer_free(bact); ace_buffer_free(bidx); ace_buffer_free(bwt);
+    ace_buffer_free(bgw); ace_buffer_free(bgs); ace_buffer_free(buw); ace_buffer_free(bus);
+    ace_buffer_free(bdw); ace_buffer_free(bds); ace_buffer_free(bout);
+    free(hx); free(hact); free(hidx); free(hwt);
+    free(hgw); free(hgs); free(huw); free(hus); free(hdw); free(hds);
+    return rc;
+}
+
 int main(int argc, char** argv) {
     const char* filter = (argc > 1) ? argv[1] : NULL;
     int count = 0;
@@ -363,6 +490,10 @@ int main(int argc, char** argv) {
                                  64, 2048, 768, 512 * 4, 8, 200);
             bench_moe_ffn(dev, dn, &dts[d], 8, 64, 4, 2048, 768, 8, 200);
             bench_moe_ffn(dev, dn, &dts[d], 512, 64, 4, 2048, 768, 8, 200);
+            /* Qwen4 decode 的真实形状：E=256、top-8、H=2048、I=512。
+             * 引擎里 gu 带共享专家（9 个 slot），down 只有 8 个，两档都量。 */
+            bench_moe_decode(dev, dn, &dts[d], 9, 2048, 512, 200);
+            bench_moe_decode(dev, dn, &dts[d], 8, 2048, 512, 200);
         }
         ace_device_release(dev);
     }

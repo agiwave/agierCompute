@@ -1997,5 +1997,85 @@ __device__ __forceinline__ void ace_moe_dec_down16_body(
     }
 }
 
+/* v1.37.0：down 的"每 lane 2 行"版（每个 wavefront 4 行，I % 16 == 0、Ktop 固定 8）。
+ *
+ * 为什么：dn16 每个 (行, 专家) 都要把 16 个元素的激活读一遍，I=512 时一行权重
+ * 正好 512 B、一行激活也是 512 个元素，两个流字节数 1:1 地争同一个 LSU 端口；
+ * 而且相邻两行在权重里是连续的（每专家每行 512 B），一个 wavefront 只覆盖
+ * 2 行时每专家的连续段只有 1 KB。这里让半个 wavefront（32 lane）承担 2 行：
+ * 激活只读一次被两行复用，每个专家的连续段变成 2 KB。
+ * 每行的累加顺序与 dn16 完全相同（同一个 16 元素/lane、同一个缩放块），
+ * 输出逐位一致。 */
+template <typename T, int KFIX = 0>
+__device__ __forceinline__ void ace_moe_dec_down16x2_body(
+    int Ktop, int H, int I, const T* act, const int* idx, const float* wt,
+    const unsigned int* down_w, const float* down_sc, T* out) {
+    const int ws = (int)warpSize;
+    const int lane = (int)threadIdx.x % ws;
+    const int wid = (int)threadIdx.x / ws;
+    const int nw = (int)blockDim.x / ws;
+    const int kw = (I + 3) >> 2;
+    const int scw = (I + 31) >> 5;
+    const int ks = (KFIX > 0) ? KFIX : Ktop;
+    const int half = (lane >= 32) ? 1 : 0;   /* 每个 wavefront 4 行：half * 2 + {0,1} */
+    const int lid32 = lane & 31;
+    const int nlp = I / (32 * 16);
+    const int hstep = (int)gridDim.x * nw * 4;
+
+    for (int h0 = (int)blockIdx.x * nw * 4 + wid * 4; h0 < H; h0 += hstep) {
+        const int ha = h0 + half * 2;
+        if (ha >= H) continue;
+        const bool has_b = (ha + 1 < H);
+        float dsum_a = 0.0f, dsum_b = 0.0f;
+        for (int s = 0; s < ks; s++) {
+            const int e = idx ? idx[s] : 0;
+            if (e < 0) continue;
+            const size_t wrow = (size_t)e * H + ha;
+            const unsigned int* pa = down_w + wrow * kw;
+            const unsigned int* pb = has_b ? (pa + kw) : pa;
+            const float* sca = down_sc + wrow * scw;
+            const float* scb = has_b ? (sca + scw) : sca;
+            const T* av = act + s * I;
+            const float w = wt ? wt[s] : 1.0f;
+            float da = 0.0f, db = 0.0f;
+            for (int it = 0; it < nlp; it++) {
+                const int k0 = (it * 32 + lid32) << 4;
+                const uint4 wa = *(const uint4*)(pa + (k0 >> 2));
+                const uint4 wb = *(const uint4*)(pb + (k0 >> 2));
+                float xv[16];
+                AceXLoader<T>::load_aligned(av, k0, xv);
+                AceXLoader<T>::load_aligned(av, k0 + 8, xv + 8);
+                float dda = 0.0f, ddb = 0.0f;
+                for (int j = 0; j < 4; j++) {
+                    const int sl = 24 - (j << 3);
+                    const float x0 = xv[j], x1 = xv[4 + j];
+                    const float x2 = xv[8 + j], x3 = xv[12 + j];
+                    dda += x0 * (float)(((int)(wa.x << sl)) >> 24) +
+                           x1 * (float)(((int)(wa.y << sl)) >> 24);
+                    dda += x2 * (float)(((int)(wa.z << sl)) >> 24) +
+                           x3 * (float)(((int)(wa.w << sl)) >> 24);
+                    ddb += x0 * (float)(((int)(wb.x << sl)) >> 24) +
+                           x1 * (float)(((int)(wb.y << sl)) >> 24);
+                    ddb += x2 * (float)(((int)(wb.z << sl)) >> 24) +
+                           x3 * (float)(((int)(wb.w << sl)) >> 24);
+                }
+                const int bt = k0 >> 5;
+                da += dda * sca[bt];
+                db += ddb * scb[bt];
+            }
+            dsum_a += w * da;
+            dsum_b += w * db;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dsum_a += ACE_SHDN(dsum_a, off);
+            dsum_b += ACE_SHDN(dsum_b, off);
+        }
+        if (lid32 == 0) {
+            ace_store_f32(&out[ha], dsum_a);
+            if (has_b) ace_store_f32(&out[ha + 1], dsum_b);
+        }
+    }
+}
+
 
 #endif /* ACE_MOE_DEVICE_H */

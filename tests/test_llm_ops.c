@@ -471,8 +471,33 @@ static void host_matvec_q8(int N, int K, const unsigned int* w, const float* sc,
     }
 }
 
-static void host_topk_softmax(int T, int E, int K, int normalize,
-                              const float* logits, int* idx, float* weights) {
+/* int8 权重 x float 激活的点积（Q8_PACKED 的语义，与 ace_llm_moe_gu /
+ * ace_llm_moe_down 的内核一致：每个 32 元素块先做整数点积，再乘该块的
+ * float 缩放；激活不做量化）。 */
+static void host_matvec_i8f(int N, int K, const unsigned int* w, const float* sc,
+                            const float* x, float* y) {
+    int kw = (K + 3) / 4;
+    int scw = (K + 31) / 32;
+    for (int n = 0; n < N; n++) {
+        float acc = 0.0f;
+        for (int kb = 0; kb < scw; kb++) {
+            int k0 = kb << 5;
+            int k1 = k0 + 32;
+            if (k1 > K) k1 = K;
+            float isum = 0.0f;
+            for (int k = k0; k < k1; k++) {
+                unsigned int word = w[(size_t)n * kw + (k >> 2)];
+                int q = (int)((word >> ((k & 3) * 8)) & 0xFFu);
+                if (q >= 128) q -= 256;
+                isum += (float)q * x[k];
+            }
+            acc += isum * sc[(size_t)n * scw + kb];
+        }
+        y[n] = acc;
+    }
+}
+
+static void host_topk_softmax(int T, int E, int K, int normalize,                              const float* logits, int* idx, float* weights) {
     for (int t = 0; t < T; t++) {
         const float* row = logits + (size_t)t * E;
         float maxv = row[0];
@@ -645,9 +670,206 @@ static int run_moe_ffn(ace_device_t dev, void* user_data) {
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
+/* T=1 专家 FFN 的两段（引擎 decode 的 MoE 主路径）：ace_llm_moe_gu 算
+ * gate/up + SwiGLU，ace_llm_moe_down 算 down + combine。
+ *
+ * 为什么要单独测：这两段是 Qwen4 decode 里最重的一格（48 层 x 8~9 个专家），
+ * 几何是"按专家行取权重"，与 builtin_gemv / moe_gemm 都不同，之前只有基准
+ * 没有正确性用例。一个形状一个函数，覆盖：
+ *   - I = 512：主机选 16 元素/lane 的 dn16（F32 走每 lane 2 行的 dn16x2）；
+ *   - I = 768、H = 320：I 不是 512 的倍数、H 不是 wave*8 的倍数，走 8 元素/
+ *     lane 的通用入口；
+ *   - idx 里有一个 -1（被抽掉的 slot），两段都必须跳过它。 */
+static int moe_decode_one(ace_device_t dev, const dt_cfg_t* dt, int H, int I) {
+    const size_t es = dt->elem_size;
+    const int E = 4, Ktop = 8;
+    const int kwH = (H + 3) / 4, scwH = (H + 31) / 32;
+    const int kwI = (I + 3) / 4, scwI = (I + 31) / 32;
+    int rc = ACE_TEST_PASS;
+    unsigned char* hx = (unsigned char*)malloc((size_t)H * es);
+    int* hidx = (int*)malloc((size_t)Ktop * sizeof(int));
+    float* hwt = (float*)malloc((size_t)Ktop * sizeof(float));
+    unsigned char* hgw = (unsigned char*)malloc((size_t)E * I * kwH * sizeof(unsigned int));
+    unsigned char* huw = (unsigned char*)malloc((size_t)E * I * kwH * sizeof(unsigned int));
+    unsigned char* hdw = (unsigned char*)malloc((size_t)E * H * kwI * sizeof(unsigned int));
+    float* hgs = (float*)malloc((size_t)E * I * scwH * sizeof(float));
+    float* hus = (float*)malloc((size_t)E * I * scwH * sizeof(float));
+    float* hds = (float*)malloc((size_t)E * H * scwI * sizeof(float));
+    unsigned char* hact = (unsigned char*)malloc((size_t)Ktop * I * es);
+    unsigned char* hout = (unsigned char*)malloc((size_t)H * es);
+    float* xrow = (float*)malloc((size_t)H * sizeof(float));
+    float* gref = (float*)malloc((size_t)I * sizeof(float));
+    float* uref = (float*)malloc((size_t)I * sizeof(float));
+    float* aref = (float*)malloc((size_t)Ktop * I * sizeof(float));
+    float* dref = (float*)malloc((size_t)H * sizeof(float));
+    float* one = (float*)malloc((size_t)H * sizeof(float));
+    ace_buffer_t bx = NULL, bidx = NULL, bwt = NULL, bact = NULL, bout = NULL;
+    ace_buffer_t bgw = NULL, buw = NULL, bdw = NULL, bgs = NULL, bus = NULL, bds = NULL;
+    if (!hx || !hidx || !hwt || !hgw || !huw || !hdw || !hgs || !hus || !hds ||
+        !hact || !hout || !xrow || !gref || !uref || !aref || !dref || !one) {
+        rc = ACE_TEST_FAIL;
+        goto done;
+    }
+    for (int i = 0; i < H; i++) host_write(hx, (size_t)i, dt, rng_uniform(-1.0f, 1.0f));
+    for (int s = 0; s < Ktop; s++) {
+        hidx[s] = (s == 5) ? -1 : (s * 3 + 1) % E;
+        hwt[s] = 0.05f + 0.1f * (float)s;
+    }
+    for (size_t i = 0; i < (size_t)E * I * kwH; i++) {
+        unsigned int gv = 0, uv = 0;
+        for (int b = 0; b < 4; b++) {
+            gv |= ((unsigned int)(rng_next() & 0xFFu)) << (b * 8);
+            uv |= ((unsigned int)(rng_next() & 0xFFu)) << (b * 8);
+        }
+        ((unsigned int*)hgw)[i] = gv;
+        ((unsigned int*)huw)[i] = uv;
+    }
+    for (size_t i = 0; i < (size_t)E * H * kwI; i++) {
+        unsigned int v = 0;
+        for (int b = 0; b < 4; b++) v |= ((unsigned int)(rng_next() & 0xFFu)) << (b * 8);
+        ((unsigned int*)hdw)[i] = v;
+    }
+    for (size_t i = 0; i < (size_t)E * I * scwH; i++) {
+        hgs[i] = 0.001f + 0.002f * (float)(rng_next() % 7);
+        hus[i] = 0.001f + 0.002f * (float)(rng_next() % 5);
+    }
+    for (size_t i = 0; i < (size_t)E * H * scwI; i++)
+        hds[i] = 0.001f + 0.002f * (float)(rng_next() % 3);
+
+    /* 主机参考：act[s*I+i] = silu(gate) * up；out[h] = sum_s wt[s] * down[e,h] . act[s] */
+    for (int i = 0; i < H; i++) xrow[i] = host_read(hx, (size_t)i, dt);
+    for (int s = 0; s < Ktop; s++) {
+        const int e = hidx[s];
+        if (e < 0) {
+            for (int i = 0; i < I; i++) aref[(size_t)s * I + i] = 0.0f;
+            continue;
+        }
+        host_matvec_i8f(I, H, (const unsigned int*)hgw + (size_t)e * I * kwH,
+                        hgs + (size_t)e * I * scwH, xrow, gref);
+        host_matvec_i8f(I, H, (const unsigned int*)huw + (size_t)e * I * kwH,
+                        hus + (size_t)e * I * scwH, xrow, uref);
+        for (int i = 0; i < I; i++)
+            aref[(size_t)s * I + i] = (gref[i] / (1.0f + expf(-gref[i]))) * uref[i];
+    }
+
+    if (ace_buffer_alloc(dev, (size_t)H * es, &bx) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)Ktop * sizeof(int), &bidx) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)Ktop * sizeof(float), &bwt) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)Ktop * I * es, &bact) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)H * es, &bout) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * I * kwH * sizeof(unsigned int), &bgw) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * I * kwH * sizeof(unsigned int), &buw) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * H * kwI * sizeof(unsigned int), &bdw) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * I * scwH * sizeof(float), &bgs) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * I * scwH * sizeof(float), &bus) != ACE_OK ||
+        ace_buffer_alloc(dev, (size_t)E * H * scwI * sizeof(float), &bds) != ACE_OK) {
+        rc = ACE_TEST_FAIL;
+        goto done;
+    }
+    ace_buffer_write(bx, hx, (size_t)H * es);
+    ace_buffer_write(bidx, hidx, (size_t)Ktop * sizeof(int));
+    ace_buffer_write(bwt, hwt, (size_t)Ktop * sizeof(float));
+    ace_buffer_write(bgw, hgw, (size_t)E * I * kwH * sizeof(unsigned int));
+    ace_buffer_write(buw, huw, (size_t)E * I * kwH * sizeof(unsigned int));
+    ace_buffer_write(bdw, hdw, (size_t)E * H * kwI * sizeof(unsigned int));
+    ace_buffer_write(bgs, hgs, (size_t)E * I * scwH * sizeof(float));
+    ace_buffer_write(bus, hus, (size_t)E * I * scwH * sizeof(float));
+    ace_buffer_write(bds, hds, (size_t)E * H * scwI * sizeof(float));
+
+    {
+        int aK = Ktop, aH = H, aI = I;
+        void* gargs[] = {&aK, &aH, &aI, bx, bidx, bgw, bgs, buw, bus, bact};
+        int gsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0};
+        const ace_error_t grc = ace_kernel_invoke(dev, _ace_get_ace_llm_moe_gu(), dt->dtype,
+                                                 (size_t)Ktop * I, gargs, gsizes, 10);
+        if (grc != ACE_OK) {
+            /* 这个头文件内核不是 builtin：没有实现的设备（Vulkan）直接跳过，
+             * 不算失败——与 test_gemm_int8 等用例的处理一致。 */
+            rc = ACE_TEST_SKIP;
+            goto done;
+        }
+        void* dargs[] = {&aK, &aH, &aI, bact, bidx, bwt, bdw, bds, bout};
+        int dsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+        const ace_error_t drc = ace_kernel_invoke(dev, _ace_get_ace_llm_moe_down(), dt->dtype,
+                                                 (size_t)H, dargs, dsizes, 9);
+        if (drc != ACE_OK) {
+            rc = ACE_TEST_SKIP;
+            goto done;
+        }
+    }
+    if (ace_buffer_read(bact, hact, (size_t)Ktop * I * es) != ACE_OK ||
+        ace_buffer_read(bout, hout, (size_t)H * es) != ACE_OK) {
+        rc = ACE_TEST_FAIL;
+        goto done;
+    }
+
+    /* down 的参考用设备回读的 act：F16/BF16 下设备侧的 act 已经按 T 舍入过一次，
+     * 参考再用 float 的 act 会把两次舍入都算到 down 头上。 */
+    for (int s = 0; s < Ktop; s++)
+        for (int i = 0; i < I; i++)
+            aref[(size_t)s * I + i] = (hidx[s] < 0) ? 0.0f
+                                                    : host_read(hact, (size_t)s * I + i, dt);
+    for (int h = 0; h < H; h++) dref[h] = 0.0f;
+    for (int s = 0; s < Ktop; s++) {
+        const int e = hidx[s];
+        if (e < 0) continue;
+        host_matvec_i8f(H, I, (const unsigned int*)hdw + (size_t)e * H * kwI,
+                        hds + (size_t)e * H * scwI, aref + (size_t)s * I, one);
+        for (int h = 0; h < H; h++) dref[h] += hwt[s] * one[h];
+    }
+
+    for (int s = 0; s < Ktop && rc == ACE_TEST_PASS; s++) {
+        if (hidx[s] < 0) continue;   /* 被抽掉的 slot 内核不写，读回来是旧值 */
+        for (int i = 0; i < I; i++) {
+            const float exp = aref[(size_t)s * I + i];
+            const float got = host_read(hact, (size_t)s * I + i, dt);
+            const float tol = dt->atol + dt->rtol * fabsf(exp);
+            if (!(fabsf(got - exp) <= tol)) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "moe_dec gu %s H=%d I=%d [s=%d,i=%d]: got %g expect %g",
+                               dt->name, H, I, s, i, got, exp);
+                rc = ACE_TEST_FAIL;
+                break;
+            }
+        }
+    }
+    for (int h = 0; h < H && rc == ACE_TEST_PASS; h++) {
+        const float exp = dref[h];
+        const float got = host_read(hout, (size_t)h, dt);
+        const float tol = dt->atol + dt->rtol * fabsf(exp);
+        if (!(fabsf(got - exp) <= tol)) {
+            ace_test_failf(__FILE__, __LINE__,
+                           "moe_dec down %s H=%d I=%d [h=%d]: got %g expect %g",
+                           dt->name, H, I, h, got, exp);
+            rc = ACE_TEST_FAIL;
+            break;
+        }
+    }
+
+done:
+    ace_buffer_free(bx); ace_buffer_free(bidx); ace_buffer_free(bwt);
+    ace_buffer_free(bact); ace_buffer_free(bout);
+    ace_buffer_free(bgw); ace_buffer_free(buw); ace_buffer_free(bdw);
+    ace_buffer_free(bgs); ace_buffer_free(bus); ace_buffer_free(bds);
+    free(hx); free(hidx); free(hwt); free(hgw); free(huw); free(hdw);
+    free(hgs); free(hus); free(hds); free(hact); free(hout);
+    free(xrow); free(gref); free(uref); free(aref); free(dref); free(one);
+    return rc;
+}
+
+static int run_moe_decode_ffn(ace_device_t dev, void* user_data) {
+    const dt_cfg_t* dt = &g_dts[(int)(intptr_t)user_data];
+    const int shapes[2][2] = {{512, 512}, {320, 768}};   /* {H, I} */
+    for (int i = 0; i < 2; i++) {
+        const int rc = moe_decode_one(dev, dt, shapes[i][0], shapes[i][1]);
+        if (rc != ACE_TEST_PASS) return rc;   /* FAIL 与 SKIP 都如实往上报 */
+    }
+    return ACE_TEST_PASS;
+}
+
 int main(void) {
-    ace_test_case_t cases[16];
-    static char names[16][80];
+    ace_test_case_t cases[24];
+    static char names[24][80];
     size_t n = 0;
 
     for (int i = 0; i < 3; i++) {
@@ -661,6 +883,13 @@ int main(void) {
         snprintf(names[n], sizeof(names[n]), "moe ffn i8 e2e %s", g_dts[i].name);
         cases[n].name = names[n];
         cases[n].run = run_moe_ffn;
+        cases[n].user_data = (void*)(intptr_t)i;
+        n++;
+    }
+    for (int i = 0; i < 3; i++) {
+        snprintf(names[n], sizeof(names[n]), "moe decode ffn %s", g_dts[i].name);
+        cases[n].name = names[n];
+        cases[n].run = run_moe_decode_ffn;
         cases[n].user_data = (void*)(intptr_t)i;
         n++;
     }

@@ -222,6 +222,43 @@ fatbin 里的新函数入口，API 与参数表不变），`fmt=Q8_0 && K%32==0 
 - decode 投影：60.7 ms → 3.06 ms（+1983%）
 - prefill MoE：148 ms → 10.35 ms（+1430%）
 
+### T=1 专家 FFN 两段（decode 的 MoE 主路径，v1.37.0）
+
+引擎 decode 的 MoE 不走 `builtin_moe_gemm`，而是 `ace_llm_moe_gu`（gate/up +
+SwiGLU）+ `ace_llm_moe_down`（down + combine）两段：Qwen4 一层是 8 个路由专家
+加共享专家，全部权重只读一遍，所以这两段就是纯权重带宽。
+
+**口径**（`bench_moe_gemm HIP`，新增 `gu`/`down` 两行；MI50/gfx906，F16 与
+F32 各一份，权重 int8 + 每 32 元素一个 float 缩放，Ktop=8 与 9 两档）：
+
+| 段 | 形状 | v1.37.0 前 | 现测 |
+|----|------|-----------|------|
+| down | Ktop=8 H=2048 I=512 **F32** | 36.13 us / 261.2 GB/s | **25.68 us / 367.5 GB/s** |
+| down | Ktop=8 H=2048 I=512 F16 | 21.53 us / 438.3 GB/s | 21.54 us / 438.1 GB/s（不变） |
+| gu | Ktop=8 H=2048 I=512 F32 / F16 | 35.2 / 33.2 us | 35.1 / 33.4 us（不变） |
+| gu | Ktop=9（含共享专家）F16 | 37.8 us | 37.8 us / 561.9 GB/s |
+
+- **down 的 F32 快路径**（`ace_moe_dec_down16x2_body`）：原来 dn16 每个
+  (行, 专家) 都把 16 个元素的激活读一遍，I=512 时激活字节与权重字节 1:1 争
+  同一个 LSU 端口；改成半个 wavefront（32 lane）承担 2 行后激活只读一次被
+  两行复用、每专家的连续段从 1 KB 变 2 KB。累加顺序与 dn16 相同，输出逐位
+  一致。F16 的激活只有一半字节，dn16 反而快 6%，所以 F16 不换
+  （`ACE_MOE_DOWN_X2=0` 可回退做同日对照）。
+- **顺手修掉一个会算错形状的判据**：dn16 / dn16x2 内层只有 `I/512` 轮、
+  没有尾部补齐，而 launcher 原来只要求 `I%16==0`——`I=768`（Qwen3.6 的
+  n_ff）会被误选，算出来的整行都是错的。现在要求 `I%512==0`，其它 I 走
+  8 元素/lane 的通用入口（有尾部循环）。
+- **gu 已接近带宽上限**：F16 565 GB/s、F32 538 GB/s（同机 Q8_PACKED 单列
+  GEMV 2048→8192 为 27.7 us / 682 GB/s）。试过把整行激活搬进 LDS
+  （v1.17.0 给单列 GEMV 做的同一件事）：F16 33.2 → 35.1 us，**更慢**，
+  已回退——激活本来就在 L1，LDS 版多付了一次屏障和共享内存读。
+- **正确性**：新增 `test_llm_ops` 的 `moe decode ffn`（三档 dtype × 两个形状
+  × 全部后端，含 `idx=-1` 的空 slot）。CPU 与 HIP 全绿；Vulkan 跳过——这个
+  头文件内核的可移植源码仍不能被 shaderc 编译（`main:190: boolean expression
+  expected`，本次之前没有用例覆盖到它）。
+- 同时补上 CPU 可移植内核的 `e < 0` 跳过（GPU 内置版本一直有，CPU 版读取
+  越界，属实测发现的缺陷）。
+
 ### 对标 Strata Qwen4 q4_lite
 
 - **decode 投影**：大中形状已接近 Strata 同形状（2048→8192 ~438 vs ~453 GB/s，
@@ -655,7 +692,27 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.36.0 (最新)
+### v1.37.0 (最新)
+- ✅ **T=1 专家 FFN 的 down 段换「每 lane 2 行」几何：F32 激活 36.1 → 25.7 us
+  （261 → 368 GB/s，1.41×）**。新内核 `ace_moe_dec_down16x2_body`
+  （`src/moe_device.h`）：半个 wavefront（32 lane）承担 2 行，激活读一次被
+  两行复用，每专家的连续段从 1 KB 变 2 KB；累加顺序与 dn16 相同，输出逐位
+  一致。F16 的激活字节只有一半，dn16 仍快 6%，所以 F16 保留 dn16
+  （`ACE_MOE_DOWN_X2=0` 回退对照）。
+- ✅ **修掉 dn16 的形状判据**：内层只有 `I/512` 轮且无尾部补齐，而 launcher
+  只检查 `I%16==0`，`I=768` 会被误选、整行结果全错。现在要求 `I%512==0`，
+  其余走有尾部循环的 8 元素/lane 通用入口（新增用例覆盖 H=320/I=768）。
+- ✅ `bench_moe_gemm` 增加 `gu` / `down` 两行（`ace_llm_moe_gu` /
+  `ace_llm_moe_down` 分开计时、按真实权重字节算 GB/s）；gu 的 GB/s 原来只
+  按一份矩阵算，少算了一半。
+- ✅ 新增 `test_llm_ops` 的 `moe decode ffn`（三档 dtype × 两个形状 × 全部
+  后端，含 `idx=-1` 空 slot）；同时补上 CPU 可移植内核的 `e < 0` 跳过
+  （GPU 内置版本一直有，CPU 版会越界读）。
+- ❌ 试过把 gu 的整行激活搬进 LDS（v1.17.0 给单列 GEMV 做的同一件事）：
+  F16 33.2 → 35.1 us、更慢，已回退。gu 现在 F16 565 GB/s / F32 538 GB/s，
+  同机 Q8_PACKED 单列 GEMV 2048→8192 是 682 GB/s。
+
+### v1.36.0
 - ✅ **Q8_0 的 small-M batch（多列）换成「LDS 激活分块 + lane 协作读权重」：
   2048→8192 的 6 列 256.8 → 118.6 us（2.2×），M=1 最多 3.0×**。旧路径每 wave
   只解 2 行权重、其余列把整行激活重读一遍（M=6、K=2048 时激活流量是权重的

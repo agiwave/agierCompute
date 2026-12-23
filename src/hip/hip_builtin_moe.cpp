@@ -162,6 +162,16 @@ ace_llm_moe_down16_f32(int Ktop, int H, int I, const float* act, const int* idx,
     ace_moe_dec_down16_body<float, 8>(Ktop, H, I, act, idx, wt, dw, dsc, out);
 }
 
+/* v1.37.0：down 的 2 行/lane 版（每个 wavefront 4 行，见 ace_moe_dec_down16x2_body）。
+ * 只有 F32 激活用它：MI50 实测 Ktop=8、H=2048、I=512 时 367 GB/s，dn16 同形状
+ * 261 GB/s；F16 则是 414 对 439（略慢），所以 F16 仍走 dn16。 */
+extern "C" __global__ void __launch_bounds__(256)
+ace_llm_moe_down16x2_f32(int Ktop, int H, int I, const float* act, const int* idx,
+                         const float* wt, const unsigned int* dw, const float* dsc,
+                         float* out) {
+    ace_moe_dec_down16x2_body<float, 8>(Ktop, H, I, act, idx, wt, dw, dsc, out);
+}
+
 /* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
 extern "C" __global__ void __launch_bounds__(256)
 ace_llm_moe_down8_f16(int Ktop, int H, int I, const __half* act, const int* idx,
