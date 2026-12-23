@@ -612,7 +612,40 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.34.0 (最新)
+### v1.35.0 (最新)
+- ✅ **QSA 块打分（`builtin_qsa_block_score`）：增加「多 query × 同一块」的
+  寄存器分块版，prefill 32k 7.45 → 1.43 ms（5.2×）**。原版一个 wave 算一个
+  (m, b)：K[b] 被 4 个 head 组各读一遍、每个 (m, b) 还要重读一次，prefill 32k
+  的全局流量 8.6 GB、实测 1.16 TB/s（贴着 MI50 的带宽），所以只有 577 GFLOPS。
+  新入口 `builtin_qsa_block_score_tile`（同一 hsaco/fatbin 里的第二个函数，
+  launcher 在 Hq=4、D=128、M≥32 时选它）让 **4 个 lane 一组持一条 query**：
+  每个 lane 4 个 head × 32 维，K 的一块 32 维读一次给 4 个 head 共用（4 次乘加
+  / 一个 float），Q 的 4×32 个 float 常驻寄存器，一个 workgroup 的 32 组同时
+  挂在 32 条 query 上。grid = (块分片, ceil(M/32))、block = 128。
+  实测（MI50 gfx906，`bin/bench_attention HIP`，每层，Hq=4 D=128 块 4 预算
+  2048，FLOAT32，score 一栏）：
+
+  | 形状 | 块数 | v1.34.0 | v1.35.0 |
+  |---|---|---|---|
+  | prefill M=512 N=32768 | 8192 | 7.445 ms（577 GFLOPS） | 1.428 ms（3008 GFLOPS） |
+  | prefill M=512 N=8192 | 2048 | 1.889 ms | 0.403 ms |
+  | decode M=1 N=32768（走原版） | 8192 | 0.040 ms | 0.041 ms |
+  | decode M=1 N=131072（走原版） | 32768 | 0.127 ms | 0.127 ms |
+
+  indexer 合计（score+topk）：prefill 32k 8.14 → 2.13 ms、prefill 8k 2.03 →
+  0.55 ms；一层长上下文 attention（indexer + 稀疏，H=16）26.1 → 20.1 ms。
+- 同一轮试过但没接的两条（都已回退）：
+  - **归约组缩到 4 lanes、每 lane 2 个 head**：归约 12 → 5 次，但每 lane 只有
+    64 次乘加、K 的读翻倍（1 float 供 2 次乘加），prefill 32k 实测 2.72 ms。
+  - **`__launch_bounds__(128, 3)` 强塞 3 个 workgroup**：171 → 170 VGPR 就要
+    溢出 scratch，实测 9.20 ms。
+  - 每轮算两个块（8 条独立累加链压归约延迟）有收益：8-lane 版 1.58 → 1.42 ms；
+    最终版再用「每 head 4 条累加链」拿到 1.437 → 1.425 ms。
+  - 归约是剩下的墙：同一份代码把 8 次 shuffle 归约去掉后 prefill 32k 是
+    0.83 ms（5172 GFLOPS），gfx906 上一次 `ds_bpermute` 约等于 5 次乘加的发射
+    时间。
+
+### v1.34.0
 - ✅ **QSA 块选择（`builtin_qsa_block_topk`）：把块内串行段并行化，decode 换
   1024 线程（模板参数 `NT`）**。上一版测出「固定开销 ≈0.09 ms」并把原因归给
   「一行只有一个 workgroup」，实际拆开看，固定开销的大头是**每行都用线程 0

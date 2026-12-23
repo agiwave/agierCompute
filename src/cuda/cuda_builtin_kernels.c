@@ -1090,7 +1090,7 @@ ace_error_t cuda_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
 typedef struct {
     void* dev;
     CUmodule module;
-    CUfunction score, topk, topk_wide, topk_c8, topk_c16;
+    CUfunction score, score_tile, topk, topk_wide, topk_c8, topk_c16;
 } cuda_static_qsa_t;
 
 #define MAX_CUDA_STATIC_QSA_DEVS 16
@@ -1109,6 +1109,7 @@ static cuda_static_qsa_t* cuda_static_qsa_entry(void* dev) {
         return NULL;
     }
     cuModuleGetFunction(&e->score, e->module, "builtin_qsa_block_score");
+    cuModuleGetFunction(&e->score_tile, e->module, "builtin_qsa_block_score_tile");
     cuModuleGetFunction(&e->topk, e->module, "builtin_qsa_block_topk");
     cuModuleGetFunction(&e->topk_wide, e->module, "builtin_qsa_block_topk_wide");
     cuModuleGetFunction(&e->topk_c8, e->module, "builtin_qsa_block_topk_c8");
@@ -1153,9 +1154,31 @@ ace_error_t cuda_builtin_qsa_block_score_launch(void* dev, ace_dtype_t dtype,
 #ifdef ACE_CUDA_STATIC_BUILTIN
     cuda_static_qsa_t* e = cuda_static_qsa_entry(dev);
     if (e && e->score) {
+        /* 与 HIP 同一规则：Hq=4、D=128 且 M>=32 走分块版（一个 workgroup 同时
+         * 挂 32 条 query，K[b] 一次读下来给 4 个 head 共用）。 */
         CUdeviceptr pQ = ((cuda_buffer_t*)args[4]) ? ((cuda_buffer_t*)args[4])->ptr : 0;
         CUdeviceptr pK = ((cuda_buffer_t*)args[5]) ? ((cuda_buffer_t*)args[5])->ptr : 0;
         CUdeviceptr pS = ((cuda_buffer_t*)args[6]) ? ((cuda_buffer_t*)args[6])->ptr : 0;
+        if (e->score_tile && Hq == 4 && D == 128 && M >= 32 && pQ && pK && pS) {
+            int ny = (M + 31) / 32;
+            int nc = (480 + ny - 1) / ny;
+            if (nc < 1) nc = 1;
+            int mx = nblk / 8;
+            if (mx < 1) mx = 1;
+            if (nc > mx) nc = mx;
+            int fM = M, fN = nblk, fHq = Hq, fD = D, fSt = sstride;
+            void* fargs[8] = {&fM, &fN, &fHq, &fD, &pQ, &pK, &pS, &fSt};
+            CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
+            CUresult r = cuLaunchKernel(e->score_tile,
+                (unsigned)nc, (unsigned)ny, 1,
+                128u, 1, 1, 0, s, fargs, NULL);
+            if (r == CUDA_SUCCESS) {
+                return stream ? ACE_OK
+                              : (cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK
+                                                                    : ACE_ERROR_LAUNCH);
+            }
+            printf("[CUDA] builtin qsa score tile launch failed: %d\n", (int)r);
+        }
         if (pQ && pK && pS) {
             const unsigned nw = 4;        /* 一个 block 4 个 warp */
             int fM = M, fN = nblk, fHq = Hq, fD = D, fSt = sstride;

@@ -19,6 +19,18 @@ builtin_qsa_block_score(int M, int nblk, int Hq, int D,
     ace_qsa_block_score_body(M, nblk, Hq, D, Q, K, S, sstride);
 }
 
+/* 多 query × 同一块的分块打分（Hq=4、D=128）：4 个 lane 一组持一条 query
+ * （每个 lane 4 个 head × 32 维，Q 常驻寄存器）。grid = (块分片, ceil(M/32))，
+ * 128 线程 = 32 组。 */
+extern "C" __global__ void __launch_bounds__(128)
+builtin_qsa_block_score_tile(int M, int nblk, int Hq, int D,
+                             const float* Q, const float* K,
+                             float* S, int sstride) {
+    (void)Hq;
+    (void)D;
+    ace_qsa_block_score_tile_body<128>(M, nblk, Q, K, S, sstride);
+}
+
 /* 一行一个 block，grid = M。decode（M 很小）时整个 topk 只有一个 workgroup，
  * 用 1024 线程把单行的访存并行度拉满；prefill 一行一个 workgroup 已经填满
  * GPU，用 256 线程保持占用率。两个实例编进同一个 hsaco，由 launcher 按 M 选。 */

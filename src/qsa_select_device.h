@@ -111,6 +111,101 @@ __device__ __forceinline__ void ace_qsa_block_score_body(
     }
 }
 
+/* 多 query × 同一块的寄存器分块打分（Hq=4、D=128 专用）。
+ *
+ * 上面那个版本一个 wave 算一个 (m, b)：K[b] 被 4 个 head 组各读一遍，而且每个
+ * (m, b) 都要重新读一次 K[b]。prefill（M=512、32k 上下文）时的全局流量是
+ * 8.6 GB，实测 1.16 TB/s（接近 MI50 的带宽），算力只有 577 GFLOPS、约峰值的
+ * 4%，瓶颈在访存而不是乘加（docs/QWEN4_ROOFLINE_2026-12.md §3.5e）。
+ *
+ * 这里把「一个 lane 的活」换成：一条 query 的 4 个 head + D/4 = 32 维。
+ *   - 一块 32 维的 K 只读一次，4 个 head 共用（4 次乘加 / 一个 float）；
+ *   - Q 的 4×32 个 float 常驻寄存器，整条 query 只读一次；
+ *   - 一个 workgroup 的 NT/4 组 lane 同时挂在很多条 query 上，K[b] 的读在
+ *     组间被合并成一次（同一 wave 的组读同一块，L1 里也留得住）。
+ * 每个 lane 每块：8 次 float4 读 + 128 次乘加 + 8 次 shuffle。
+ *
+ * 为什么是 4 个 lane、32 维：归约走 gfx906 的 ds_bpermute（DS 单元），实测
+ * 一次约等于 5 次乘加的发射时间，是这里最贵的一步（把归约去掉后同一份
+ * 代码 1.58 → 0.78 ms）。8 个 lane 一组时要 3 步归约 × 4 个 head = 12 次，
+ * 摊到 64 次乘加上；4 个 lane 一组只要 2 步 × 4 = 8 次，摊到 128 次乘加上，
+ * 密度降到 1/16（另一条路「每 lane 2 个 head + 32 维」把归约降到 5 次，但
+ * 每 lane 只有 64 次乘加、K 的读翻倍，实测反而慢到 2.72 ms）。
+ *
+ * 归约：lane = c + 4*g，同组 4 个 lane 下标连续，xor 1/2 落在组内；每组
+ * 拿到的是 4 个 head 各自完整的点积，先 relu 再按 h 升序相加。每个 head 的
+ * 32 维分 4 条链再合并，所以与参考实现的差别只在最后几位的结合顺序上
+ * （测试用整数数据，逐位相同）。组内 lane 0 写一个 float。
+ * grid = (块分片, ceil(M / (NT/4)))。 */
+template <int NT>
+__device__ __forceinline__ void ace_qsa_block_score_tile_body(
+    int M, int nblk, const float* __restrict__ Q, const float* __restrict__ K,
+    float* __restrict__ S, int sstride) {
+    const int Hq = 4, D = 128, LA = 4, NC = 32;
+    const int tid = (int)(threadIdx.x);
+    const int c = tid & (LA - 1);          /* 本 lane 负责的 32 维 */
+    const int gi = tid >> 2;               /* 组号 = 本 workgroup 里的 query 号 */
+    const int m = (int)(blockIdx.y) * (NT / LA) + gi;
+    if (m >= M) return;                    /* 下面没有块内屏障，可以提前退出 */
+
+    float q[Hq][NC];
+    {
+        const float* qb = Q + ((size_t)m * (size_t)Hq) * (size_t)D + c * NC;
+        #pragma unroll
+        for (int h = 0; h < Hq; h++) {
+            const float4* v = (const float4*)(qb + h * D);
+            #pragma unroll
+            for (int i = 0; i < NC / 4; i++) {
+                const float4 t = v[i];
+                q[h][i * 4 + 0] = t.x;
+                q[h][i * 4 + 1] = t.y;
+                q[h][i * 4 + 2] = t.z;
+                q[h][i * 4 + 3] = t.w;
+            }
+        }
+    }
+
+    const int per = (nblk + (int)gridDim.x - 1) / (int)gridDim.x;
+    int b0 = (int)(blockIdx.x) * per;
+    int b1 = b0 + per;
+    if (b1 > nblk) b1 = nblk;
+    if (b0 > nblk) b0 = nblk;
+    float* srow = S + (size_t)m * (size_t)sstride;
+
+    for (int b = b0; b < b1; b++) {
+        const float4* kv4 = (const float4*)(K + (size_t)b * (size_t)D + c * NC);
+        float4 vv[NC / 4];
+        #pragma unroll
+        for (int i = 0; i < NC / 4; i++) vv[i] = kv4[i];
+        /* 每个 head 四条累加链（每 8 维一条）：16 条独立链，乘加的延迟不用等 */
+        float a[Hq][4];
+        #pragma unroll
+        for (int h = 0; h < Hq; h++)
+            #pragma unroll
+            for (int q4 = 0; q4 < 4; q4++) a[h][q4] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < NC / 4; i++) {
+            const float kv[4] = {vv[i].x, vv[i].y, vv[i].z, vv[i].w};
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float x = kv[j];
+                const int o = i * 4 + j;
+                #pragma unroll
+                for (int h = 0; h < Hq; h++) a[h][i >> 1] += q[h][o] * x;
+            }
+        }
+        float tot = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < Hq; h++) {
+            float v = (a[h][0] + a[h][1]) + (a[h][2] + a[h][3]);
+            #pragma unroll
+            for (int off = 1; off < LA; off <<= 1) v += ACE_QSA_SHFL_XOR(v, off);
+            tot += fmaxf(v, 0.0f);
+        }
+        if (c == 0) srow[b] = tot;
+    }
+}
+
 /* f32 -> 全序 uint 键（与 Strata 的 order_key 相同）：+0.0f 把 -0.0 折成 +0.0，
  * NaN 排到最小（永不被选中）。分数由 relu 求和而来，实际只会走非负分支。 */
 __device__ __forceinline__ unsigned int ace_qsa_order_key(float s) {

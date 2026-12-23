@@ -1641,6 +1641,13 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_qsa_index(dev, 1, 4100, 4, 2048, 1, 32, 2);
     if (rc != ACE_TEST_PASS) return rc;
+    /* M>=32 且 Hq=4、D=128 走分块打分版（一个 workgroup 同时挂 32 条 query）。
+     * 这两组只覆盖「选路」与「末尾组不满」，形状故意压小：软件 Vulkan 后端
+     * 跑 QSA 很慢，整轮测试要留在 ctest 的 300 s 以内。 */
+    rc = run_qsa_index(dev, 64, 1100, 4, 2048, 4, 128, 0);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 33, 260, 4, 64, 4, 128, 2);   /* 末组只有 1 条 query */
+    if (rc != ACE_TEST_PASS) return rc;
     /* decode 长上下文：块数超过 16384 走「每行多 workgroup」的 6 段提交
      * （hist×4 → count → emit），两行 n_kv 差 1，覆盖边界块与尾块。 */
     rc = run_qsa_index(dev, 2, 65540, 4, 2048, 4, 128, 0);

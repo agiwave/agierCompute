@@ -370,32 +370,33 @@ top_k=2048，FLOAT32；`score` 与 `topk` 是两个独立内核）：
 
 | 形状 | 块数 | score | topk | 合计 |
 |---|---|---|---|---|
-| prefill M=512 N=32768 | 8192 | 7.45 ms（577 GFLOPS） | 0.70 ms | 8.14 ms |
-| prefill M=512 N=8192 | 2048 | 1.88 ms | 0.15 ms | 2.03 ms |
-| decode M=1 N=32768 | 8192 | 0.040 ms | 0.038 ms | 0.078 ms |
+| prefill M=512 N=32768 | 8192 | 1.43 ms（3008 GFLOPS） | 0.70 ms | 2.13 ms |
+| prefill M=512 N=8192 | 2048 | 0.40 ms | 0.15 ms | 0.55 ms |
+| decode M=1 N=32768 | 8192 | 0.041 ms | 0.038 ms | 0.079 ms |
 | decode M=1 N=131072 | 32768 | 0.127 ms | 0.064 ms | 0.191 ms |
 
-（v1.34.0 的读数；v1.32.0 的对应值是 0.76 / 0.30 / 0.180 / 0.451 ms。）
+（v1.35.0 的读数；v1.34.0 的 score 是 7.45 / 1.88 ms，v1.32.0 的 topk 是
+0.76 / 0.30 / 0.180 / 0.451 ms。）
 
 把它加回稀疏注意力，才是「一层长上下文 attention 的真实成本」：
 
 | 形状 | dense | indexer + 稀疏 | 相对 dense |
 |---|---|---|---|
-| prefill M=512 N=32768（H=16 Hkv=2 D=256） | 256.5 ms | 8.14 + 18.0 = 26.1 ms | 9.8× |
-| prefill M=512 N=32768（H=24 Hkv=2 D=256） | —（无同形快路径） | 8.14 + 27.9 = 36.0 ms | — |
+| prefill M=512 N=32768（H=16 Hkv=2 D=256） | 256.5 ms | 2.13 + 18.0 = 20.1 ms | 12.8× |
+| prefill M=512 N=32768（H=24 Hkv=2 D=256） | —（无同形快路径） | 2.13 + 27.9 = 30.0 ms | — |
 | decode M=1 N=131072（H=16 Hkv=2 D=256） | 1.425 ms | 0.191 + 0.106 = 0.30 ms | 4.8× |
 | decode M=1 N=131072（H=24 Hkv=2 D=256） | — | 0.191 + 0.128 = 0.32 ms | — |
 
 两点读数：
 
-1. **prefill 上 indexer 只占一层成本的 1/3**（8.14 vs 18.0），端到端 14.2× 的
-   加速降到 9.8×，仍然是数量级收益；indexer 的分数与 H 无关（indexer 只有
-   Hq=4 个 head），所以 H=24 时它占比更低（8.14/36.0）。
-2. **decode 上 indexer 仍是偏大的一头，但差距从 4× 缩到 2.8×**（0.191 vs 0.106）。
-   原因没变：decode 每层 attention 只需要 2048 个位置 × H 个 head，而 indexer
-   必须给**所有** n_kv/4 个块打分（128k 时 32768 个块），稀疏省下来的工作量
-   它没有享受到。Strata 侧同样要为每个 query 做满这一遍（它的 tile 版把 w+1
-   条 query 合起来摊薄），所以在 M=1 时也贵。
+1. **prefill 上 indexer 已经不再是主项**（2.13 vs 18.0），端到端 12.8×；indexer
+   的分数与 H 无关（indexer 只有 Hq=4 个 head），所以 H=24 时它占比更低
+   （2.13/30.0）。v1.34.0 时这个比值还是 8.14 vs 18.0。
+2. **decode 上 indexer 仍是偏大的一头**（0.191 vs 0.106），原因没变：decode 每层
+   attention 只需要 2048 个位置 × H 个 head，而 indexer 必须给**所有** n_kv/4 个
+   块打分（128k 时 32768 个块），稀疏省下来的工作量它没有享受到。Strata 侧同样
+   要为每个 query 做满这一遍（它的 tile 版把 w+1 条 query 合起来摊薄），所以在
+   M=1 时也贵。分块打分版目前只接 M≥32（prefill），decode 走原版。
 
 已经测过的优化与结论：
 
@@ -407,6 +408,25 @@ top_k=2048，FLOAT32；`score` 与 `topk` 是两个独立内核）：
   （3.5×）、prefill 8k 0.303 → 0.146 ms、prefill 32k 0.761 → 0.701 ms。主体
   另外改成 `NT` 模板（256 / 1024 两个实例），decode 用 1024 线程把单行访存
   并行度拉满、prefill 保持 256 线程占用率，展开从 4 路加到 8 路。
+- ✅ **score 改成「多 query × 同一块」的寄存器分块（v1.35.0 实测）**：原版一个
+  wave 算一个 (m, b)，K[b] 被 4 个 head 组各读一遍、每个 (m, b) 还要重读一次，
+  prefill 32k 的全局流量 8.6 GB、实测 1.16 TB/s（已经贴着 MI50 的带宽），所以
+  只有 577 GFLOPS（峰值的 4%）。新入口 `builtin_qsa_block_score_tile` 让
+  **4 个 lane 一组持一条 query**（每个 lane 4 个 head × 32 维，K 的一块 32 维
+  读一次给 4 个 head 共用 = 4 次乘加/float，Q 的 4×32 个 float 常驻寄存器，
+  一条 query 只读一次），一个 workgroup 的 32 组同时挂在 32 条 query 上，
+  K[b] 的读在组间被合并、L1 里留得住：**prefill 32k 7.45 → 1.43 ms（5.2×，
+  3015 GFLOPS）、prefill 8k 1.88 → 0.40 ms（4.7×）**，indexer 合计 8.14 →
+  2.13 ms；decode（M<32）仍走原版，读数不变。launcher 只按 Hq=4、D=128、M≥32
+  选路，其他形状（含全部单测的小形状）走原版。
+- ❌ **归约组放到 16 lane、每 lane 2 个 head（32 维）**：归约从 12 次降到 5 次，
+  但每 lane 只有 64 次乘加、K 的读翻倍（1 float 供 2 次乘加），实测 prefill 32k
+  **2.72 ms**，比 8-lane 版还慢，已回退。
+- ✅ **每轮算两个块（v1.35.0 实测）**：8-lane 版每 lane 每块只有 64 次乘加、8 条
+  累加链，归约的延迟直接暴露在后面。改成 2 块 × 4 head = 16 条链之后 1.58 →
+  1.42 ms；最终版（4-lane、128 维/4）用 4 条链 1.437 → 1.425 ms。
+- ❌ **`__launch_bounds__(128, 3)` 强塞 3 个 workgroup**：171 → 170 VGPR 就要
+  溢出，实测 prefill 32k **9.20 ms**（scratch 换入换出），已回退。
 - ❌ 换映射：从「一个 wave 一个 (query, 块)、逐 head 各做一遍 6 步归约」改成
   「一个 wave 一条 query、按 head 切成 Hq 组并行算，一次归约出整块分数」，
   prefill 32k 的 score 从 10.1 → 7.44 ms（424 → 577 GFLOPS），decode 32k
@@ -444,10 +464,18 @@ top_k=2048，FLOAT32；`score` 与 `topk` 是两个独立内核）：
    与排空。两条可选路线：(a) 11 位基数（2048 桶）把 4 级压成 3 级，少一次提交；
    (b) 32 段时所有 workgroup 都在卡上驻留，可以用一次「原子栅栏」把 6 段合成
    一个内核（cooperative launch），但要先确认驻留与死锁边界，不冒进。
-2. **score 的 LDS tiling**：现在每个 (query, 块) 读 K[b] 的 512B，K 靠 L2 复用；
-   按 16 query × 16 块的小 tile 进 LDS 可以再省一半以上的全局流量，预期 1.5~2×
-   （prefill 32k 的 score 7.45 ms 是一层 26.1 ms 里最大的一块）。
-3. indexer 的投影（`q_proj`/`k_proj`、RMSNorm、RoPE、4-token 池化）目前由调用
+2. **score 剩下的墙是归约（DS 单元）**：同一份分块打分代码把 8 次 shuffle 归约
+   去掉后 prefill 32k 是 0.83 ms（5172 GFLOPS），带上就是 1.43 ms——归约在
+   gfx906 上落到 ds_bpermute，实测一次约等于 5 次乘加的发射时间。要再去掉它只能
+   换写法：让一个 lane 独占一个 (query, 块) 的全部 128 维（4 个 head 共 16 个
+   累加器、Q/K tile 进 LDS、完全不跨 lane 归约），按 LDS 带宽估比例 2~3.2、
+   上限约 0.6~0.8 ms，还没实现、没测量。现在的 4-lane 写法另一个代价是
+   Q 占 128 个 VGPR（整核 171 个），一个 CU 只驻留 2 个 workgroup（5 个 wave），
+   换成不占寄存器的 LDS 版也顺便把这部分占用率拿回来。
+3. **decode 的 score 还是原版**（32k 0.041 / 128k 0.127 ms，128k 时 K 要读 16 MB）。
+   分块打分版按 32 条 query 分组，M=1 只有一组、31 组空转，所以没接；要接就得
+   把组按块分（每组一个块、同一 wave 里 32 个块同时在飞），值得单独测。
+4. indexer 的投影（`q_proj`/`k_proj`、RMSNorm、RoPE、4-token 池化）目前由调用
    方用 `builtin_gemm` / `builtin_norm` 组合出来，还没有合成一个 fused 内核；
    这部分没有测量。
 

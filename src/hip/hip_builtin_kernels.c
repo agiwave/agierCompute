@@ -1716,7 +1716,7 @@ ace_error_t hip_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
 typedef struct {
     void* dev;
     hipModule_t module;
-    hipFunction_t score, topk, topk_wide, topk_c8, topk_c16;
+    hipFunction_t score, score_tile, topk, topk_wide, topk_c8, topk_c16;
     hipFunction_t pw_hist, pw_count, pw_emit;   /* 每行多 workgroup（decode 长上下文） */
     void* scratch;                              /* 分片直方图 + 状态 + 计数 */
     size_t scratch_bytes;
@@ -1739,6 +1739,7 @@ static hip_static_qsa_t* hip_static_qsa_entry(void* dev, hip_device_t* d) {
         return NULL;
     }
     hipModuleGetFunction(&e->score, e->module, "builtin_qsa_block_score");
+    hipModuleGetFunction(&e->score_tile, e->module, "builtin_qsa_block_score_tile");
     hipModuleGetFunction(&e->topk, e->module, "builtin_qsa_block_topk");
     hipModuleGetFunction(&e->topk_wide, e->module, "builtin_qsa_block_topk_wide");
     hipModuleGetFunction(&e->topk_c8, e->module, "builtin_qsa_block_topk_c8");
@@ -1786,6 +1787,35 @@ ace_error_t hip_builtin_qsa_block_score_launch(void* dev, ace_dtype_t dtype,
 #ifdef ACE_HIP_STATIC_BUILTIN
     hip_static_qsa_t* e = hip_static_qsa_entry(dev, d);
     if (e && e->score) {
+        /* Hq=4、D=128 且 M 够大时走分块版：一条 query 占一个 8-lane 组，
+         * 一个 workgroup 同时挂 32 条 query，K[b] 一次读下来给 4 个 head 共用
+         * （见 src/qsa_select_device.h）。M<32 时组填不满，留给原版。 */
+        if (e->score_tile && Hq == 4 && D == 128 && M >= 32) {
+            int ny = (M + 31) / 32;            /* 一个 workgroup 32 条 query */
+            int nc = (480 + ny - 1) / ny;      /* 目标约 480 个 workgroup */
+            if (nc < 1) nc = 1;
+            int mx = nblk / 8;
+            if (mx < 1) mx = 1;
+            if (nc > mx) nc = mx;
+            void* pQ = (hip_buffer_t*)args[4] ? ((hip_buffer_t*)args[4])->ptr : NULL;
+            void* pK = (hip_buffer_t*)args[5] ? ((hip_buffer_t*)args[5])->ptr : NULL;
+            void* pS = (hip_buffer_t*)args[6] ? ((hip_buffer_t*)args[6])->ptr : NULL;
+            if (pQ && pK && pS) {
+                int fM = M, fN = nblk, fHq = Hq, fD = D, fSt = sstride;
+                void* fargs[8] = {&fM, &fN, &fHq, &fD, &pQ, &pK, &pS, &fSt};
+                hipStream_t s = stream ? (hipStream_t)stream : 0;
+                hipError_t r = hipModuleLaunchKernel(e->score_tile,
+                    (unsigned)nc, (unsigned)ny, 1,
+                    128u, 1, 1, 0, s, fargs, NULL);
+                if (r == hipSuccess) {
+                    return stream ? ACE_OK
+                                  : (hipDeviceSynchronize() == hipSuccess ? ACE_OK
+                                                                          : ACE_ERROR_LAUNCH);
+                }
+                printf("[HIP] static builtin qsa score tile launch failed: %s\n",
+                       hipGetErrorString(r));
+            }
+        }
         int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
         int nw = 4;                       /* 一个 block 4 个 wave */
         int bdim = ws * nw;
