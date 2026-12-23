@@ -846,9 +846,81 @@ prefill 在 ace 侧还没有端到端口径的数字（见下面的开口项）�
   CUDA 只差入口与注册；Q6_K 的块布局是本仓的「缩放前置」变体，直接喂 GGUF 原始
   Q6_K 张量前需要 repack，IQ4_XS 还没有解码器（16/121 个专家张量）。
 
-**开口项**：ace 侧还没有端到端的 prefill 基准（`bench_qwen4_decode` 只跑 1 token
-前向）。要给出与 1132/1458/1513 tok/s 可比的口径，需要一个把 M 行激活走
-`builtin_gemm`/`moe_gemm` 的 prefill 版本。
+**开口项（已补，见 §5d）**：ace 侧原先没有端到端的 prefill 基准
+（`bench_qwen4_decode` 只跑 1 token 前向）。`tests/bench_qwen4_prefill.c` 补上了
+这一项，以及它与 Strata 的可比性核对。
+
+## 5d. 2026-12-23：ace 侧的端到端 prefill 口径（v1.41.0）
+
+`tests/bench_qwen4_prefill.c`（`bench_qwen4_prefill HIP <M> <iters>`）把一次
+**M 行前向**按真实数据流串起来，与 `bench_qwen4_decode` 同一套几何、同一份合成
+权重约定（只对时间 / 字节 / FLOPs 负责）：
+
+- 投影与共享专家走稠密 GEMM（`builtin_gemm`，M 行一次发射），路由专家走分组
+  GEMM 链路（route -> tile_alloc -> gather -> gate/up -> swiglu -> down -> combine，
+  每层各一次发射），注意力走 `builtin_attention` 的 M 查询 causal 路径；
+- GDN 用 `builtin_gdn_scan` 一次推进 M 个 token；
+- LM head 只算**最后一个位置**（真实 prefill 只需要一个 next token 的 logits）。
+
+**与 Strata 读数的可比性核对**（同日同机 MI50、UD-Q4_K_M、KV int8）：
+
+| Strata 读数 | 来源 | 与本口径的差异 |
+|---|---|---|
+| 1132 / 1458 / 1513 tok/s @1K/4K/16K | 2026-12-23 本机 `bench/prefill_ab.py` | 同一模型几何与量化；它含 tokenize/首 token 等端到端开销（对 tok/s 是减分项），权重是 4 位 K-quant 解表到 F16 |
+| 1331 / 1330 / 1311 tok/s @3.9K，1417 @8.4K | `bench/results/2026-12-17-cross-backend-split.md`（单卡 MI50 列） | 同上，另加 `--spec 6` 等 decode 专用开关（不影响 prompt_ms）；**这一列与 1458 属于同一量级，取 1330~1458 作为 4K 门槛** |
+| 179-183 MB/session、split 1.15x | 同上 | 跨后端交接，与单卡 prefill 不可比 |
+
+Strata 的 4K prefill 墙钟 ≈ 2.9 s，按本 bench 的 FLOPs 口径（`pf_flops`：
+投影 12.0 + 专家 9.9 + 注意力 1.65 + GDN 0.46 TFLOP ≈ 24 TFLOP）折算端到端
+**≈8.3 TFLOPS**。
+
+**ace 现状**（`QWEN4_PREFILL_TM=8`，2 次平均）：
+
+| M | 墙钟 | tok/s | 有效 TFLOPS | Strata 同日 | 差距 |
+|---|---|---|---|---|---|
+| 1024 | 1.51 s | **680** | 3.99 | 1132 | 1.66× |
+| 4096 | **6.62 s** | **619** | **3.81** | 1458 | 2.35× |
+| 16384 | 44.3 s | **370** | 2.73 | 1513 | 4.1× |
+
+三个长度都跑同一套内核，M 越大差距越大，原因就是下面两条根因里的第二条：
+注意力的 FLOPs 随 M² 增长，而它在 D=256 上没有 flash 路径。16K 时注意力一项
+≈28 s（占 44.3 s 的 63%），MoE ≈3.6 s。
+
+**4K 的逐阶段代价**（`QWEN4_PREFILL_ABLATE=1`，关掉一类阶段重跑，差值即代价）：
+
+| 阶段 | ms | 占比 | 该阶段的 TFLOPS |
+|---|---|---|---|
+| MoE 路由专家（分组 GEMM 全链） | 3557 | 53.8% | 2.8 |
+| 注意力（12 × QSA，causal 4K） | 1774 | 26.8% | 0.93 |
+| 投影（含 router） | 836 | 12.6% | 14.4 |
+| GDN 扫描 | 238 | 3.6% | 1.9 |
+| 共享专家 | 96 | 1.4% | 12.9 |
+| 其余（norm/rope/kv/head/采样） | ≈20 | 0.3% | — |
+
+两条根因（都有读数）：
+
+1. **稠密 `builtin_gemm` 的 Q8_PACKED 内核只有 0.14 TFLOPS**。首版把投影也挂在
+   Q8_PACKED 上（与 decode 一致），M=256 的 GDN 投影一次 92 ms，整次前向
+   18.0 s；换成「权重解表成 F16 + 稠密 GEMM」（真实引擎与 Strata 在 prefill 前
+   都是这么做的，见其 `STRATA_HIP_PROMPT_F16`）后同一形状 1.9 ms，整次前向
+   472 ms。根因在 `src/moe_device.h` 的 `ace_gemm_i8_body` / `ace_gemm_i8_a8_body`：
+   一个线程管 4 行输出，权重逐字节解包、激活逐字节取出，纯粹是标量循环——
+   **prefill 的 Q8_PACKED 稠密 GEMM 目前没有可用实现，P1 的 rocBLAS 互操作要补的
+   就是它**。
+2. **注意力在 D=256 上不走 flash**。`hip_builtin_kernels.c` 的 flash 选路条件
+   是 `D <= 128 && M >= 16`，Qwen4 的 QSA 是 D=256，于是 4K prefill 落到
+   GEMM 式路径（物化 score、KV 分片），每层 148 ms、0.93 TFLOPS，占端到端 27%。
+   §3.4b 的 flash 数字（M=128/N=2048/D=128）在这条链路上拿不到。
+
+**下一步（按可省时间排序）**：
+1. **flash 注意力支持 D=256**：16K 上可省 ≈25 s、4K 上 ≈1.5 s。Qwen4 的 QSA 就是
+   D=256，这条限制让长 prompt 直接退到物化 score 的路径，是当前最大的一项。
+2. **MoE 分组 GEMM 从 2.8 提到 ≥8 TFLOPS**（4K ≈2.4 s，16K ≈2.7 s）—— 两个窄形状
+   （N=512 的 gate/up、K=512 的 down）与 tile 几何要重做。
+3. **prefill 形状的 Q8_PACKED 稠密 GEMM**（P1 的 rocBLAS 互操作）：现在靠"解表成
+   F16"绕过，已经到 14.4 TFLOPS，不是瓶颈；但权重 4 位时解表要多读一倍字节，
+   长 prompt 的带宽项要复核。
+4. 三项都做到位后 4K 约 2.7~2.9 s ≈ 1450~1500 tok/s，才谈得上与 Strata 打平。
 
 ## 6. 局限说明
 - §1~§3 的单核数字来自 `bench_strata`/`bench_moe_gemm`；**端到端已有实测**
