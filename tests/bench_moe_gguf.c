@@ -491,6 +491,14 @@ static size_t moe_bytes_for(const moe_t* q, int active) {
 
 /* 输出指纹：把 out（M x NW，F16）读回来做 FNV-1a 64。改了内核路径之后逐字节
  * 比对这一个数就够了（输入是固定种子，路由固定，权重是真实字节）。 */
+static int snap_out(moe_t* q, int M, unsigned char* dst) {
+    return (ace_buffer_read(q->out, dst, (size_t)M * NW * 2) == ACE_OK) ? 0 : -1;
+}
+
+static int bitwise_same(const unsigned char* a, const unsigned char* b, size_t n) {
+    return memcmp(a, b, n) == 0;
+}
+
 static unsigned long long moe_out_hash(moe_t* q, int M) {
     const size_t bytes = (size_t)M * NW * 2;
     unsigned char* h = (unsigned char*)malloc(bytes);
@@ -516,6 +524,59 @@ static unsigned long long moe_out_hash(moe_t* q, int M) {
     free(h);
     return x;
 }
+
+/* 一整个 prefill 前向（40 层），不含同步与计时 */
+static int prefill_pass(moe_t* q, ace_device_t dev, ace_dtype_t dt, int M) {
+    for (int l = 0; l < NLAYER; l++) {
+        ace_error_t rc = moe_layer(q, dev, dt, l, q->idx, M);
+        if (rc != ACE_OK) {
+            printf("[MOE] prefill 第 %d 层失败：%s\n", l, ace_error_string(rc));
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* 一次 decode sweep：逐位置、逐层按 trace。snap 非空时顺便把每个位置的 out
+ * （M=1 行）拍下来，供自校验逐位比对。 */
+static int decode_sweep(moe_t* q, ace_device_t dev, ace_dtype_t dt, double* ms_out,
+                        unsigned char* snap) {
+    const size_t row = (size_t)NW * 2;
+    for (int p = 0; p < g_npos; p++) {
+        if (ace_buffer_write(q->idxpos, g_route[p], (size_t)NLAYER * KTOP * sizeof(int)) != ACE_OK) {
+            printf("[MOE] 上传位置 %d 的路由失败\n", p);
+            return -1;
+        }
+        ace_finish(dev);
+        const double t0 = ace_bench_ms();
+        for (int l = 0; l < NLAYER; l++) {
+            ace_buffer_t idx = NULL;
+            ace_error_t rc =
+                ace_buffer_slice(q->idxpos, (size_t)l * KTOP * sizeof(int),
+                                 (size_t)KTOP * sizeof(int), &idx);
+            if (rc == ACE_OK) rc = moe_layer(q, dev, dt, l, idx, 1);
+            if (rc != ACE_OK) {
+                printf("[MOE] decode 位置 %d 第 %d 层失败：%s\n", p, l, ace_error_string(rc));
+                return -1;
+            }
+        }
+        ace_finish(dev);
+        const double t = ace_bench_ms() - t0;
+        if (ms_out) ms_out[p] = t;
+        if (snap && snap_out(q, 1, snap + (size_t)p * row) != 0) return -1;
+    }
+    return 0;
+}
+
+/* 常设护栏：会印性能数字的测具，跑之前先同构建连跑两次，输出必须逐位相同。
+ * 不同就报错退出、一个数字都不印（`bench` 静默 repack、测具 tile 几何不一致
+ * 这两类问题都是靠“先比输出”才暴露的）。 */
+#define MOE_SELFCHECK_FAIL()                                                     \
+    do {                                                                         \
+        printf("[MOE] 自校验失败：同构建两次运行输出不逐位相同，拒绝印任何性能数字。\n"); \
+        printf("[MOE] 先查测具的 tile 几何/工作区是否自洽，不要把这次的数当结论。\n");   \
+        return -1;                                                               \
+    } while (0)
 
 /* prefill：均匀扫描（每层 256 个专家各 M*KTOP/NEXP 行），与真实路由同字节同形状。 */
 static int run_prefill(moe_t* q, ace_device_t dev, ace_dtype_t dt, int iters) {
@@ -556,19 +617,36 @@ static int run_prefill(moe_t* q, ace_device_t dev, ace_dtype_t dt, int iters) {
                mn, sum / NEXP, mx, TK, NEXP, (mx + 127) / 128);
     }
 
+    /* 自校验：同构建连跑两次，输出逐位相同才允许印数 */
+    {
+        const size_t nb = (size_t)M * NW * 2;
+        unsigned char* a = (unsigned char*)malloc(nb);
+        unsigned char* b = (unsigned char*)malloc(nb);
+        if (!a || !b) {
+            free(a);
+            free(b);
+            return -1;
+        }
+        if (prefill_pass(q, dev, dt, M) != 0 || snap_out(q, M, a) != 0 ||
+            prefill_pass(q, dev, dt, M) != 0 || snap_out(q, M, b) != 0) {
+            free(a);
+            free(b);
+            return -1;
+        }
+        const int same = bitwise_same(a, b, nb);
+        free(a);
+        free(b);
+        if (!same) MOE_SELFCHECK_FAIL();
+        printf("           自校验：两次前向输出逐位相同（%zu 字节）\n", nb);
+    }
+
     /* 预热一次，再计时；报中位 */
     double best[16];
     double ms_best = 1e30;
     for (int it = 0; it < iters + 1; it++) {
         ace_finish(dev);
         const double t0 = ace_bench_ms();
-        for (int l = 0; l < NLAYER; l++) {
-            ace_error_t rc = moe_layer(q, dev, dt, l, q->idx, M);
-            if (rc != ACE_OK) {
-                printf("[MOE] prefill 第 %d 层失败：%s\n", l, ace_error_string(rc));
-                return -1;
-            }
-        }
+        if (prefill_pass(q, dev, dt, M) != 0) return -1;
         ace_finish(dev);
         const double ms = ace_bench_ms() - t0;
         if (it > 0) {
@@ -634,39 +712,45 @@ static int run_decode(moe_t* q, ace_device_t dev, ace_dtype_t dt, int iters) {
     printf("           字节口径 = 8 个专家 x gate/up/down 三个矩阵整份（算 512/2048 个输出行\n"
            "           必须读完整份权重，与 token 数无关）\n");
     printf("           %4s %10s %10s %10s\n", "位置", "ms", "GB", "GB/s");
-    double total = 0.0;
-    for (int p = 0; p < g_npos; p++) {
-        /* 40 层的路由一次上传；计时里只有 40 层的内核调用 */
-        if (ace_buffer_write(q->idxpos, g_route[p], (size_t)NLAYER * KTOP * sizeof(int)) !=
-            ACE_OK) {
-            printf("[MOE] 上传位置 %d 的路由失败\n", p);
+    /* 自校验：两次 sweep 的输出逐位相同才允许印数 */
+    {
+        const size_t row = (size_t)NW * 2, nb = row * (size_t)g_npos;
+        unsigned char* a = (unsigned char*)malloc(nb);
+        unsigned char* b = (unsigned char*)malloc(nb);
+        if (!a || !b) {
+            free(a);
+            free(b);
             free(ms);
             return -1;
         }
-        double best_ms = 1e30;
-        for (int it = 0; it < iters; it++) {
-            ace_finish(dev);
-            const double t0 = ace_bench_ms();
-            for (int l = 0; l < NLAYER; l++) {
-                ace_buffer_t idx = NULL;
-                ace_error_t rc = ace_buffer_slice(
-                    q->idxpos, (size_t)l * KTOP * sizeof(int), (size_t)KTOP * sizeof(int), &idx);
-                if (rc == ACE_OK) rc = moe_layer(q, dev, dt, l, idx, 1);
-                if (rc != ACE_OK) {
-                    printf("[MOE] decode 位置 %d 第 %d 层失败：%s\n", p, l, ace_error_string(rc));
-                    free(ms);
-                    return -1;
-                }
-            }
-            ace_finish(dev);
-            const double t = ace_bench_ms() - t0;
-            if (t < best_ms) best_ms = t;
+        if (decode_sweep(q, dev, dt, NULL, a) != 0 || decode_sweep(q, dev, dt, NULL, b) != 0) {
+            free(a);
+            free(b);
+            free(ms);
+            return -1;
         }
-        ms[p] = best_ms;
-        total += best_ms;
+        const int same = bitwise_same(a, b, nb);
+        free(a);
+        free(b);
+        if (!same) {
+            free(ms);
+            MOE_SELFCHECK_FAIL();
+        }
+        printf("           自校验：两次 sweep 输出逐位相同（%zu 字节/位置，%d 个位置）\n", row,
+               g_npos);
+    }
+    (void)iters;
+
+    double total = 0.0;
+    if (decode_sweep(q, dev, dt, ms, NULL) != 0) {
+        free(ms);
+        return -1;
+    }
+    for (int p = 0; p < g_npos; p++) {
+        total += ms[p];
         if (p < 8 || p == g_npos - 1) {
-            printf("           %4d %10.3f %10.4f %10.1f\n", p, best_ms, (double)bytes / 1e9,
-                   (double)bytes / 1e9 / (best_ms / 1000.0));
+            printf("           %4d %10.3f %10.4f %10.1f\n", p, ms[p], (double)bytes / 1e9,
+                   (double)bytes / 1e9 / (ms[p] / 1000.0));
         } else if (p == 8) {
             printf("           ...（其余略）\n");
         }

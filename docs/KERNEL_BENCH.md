@@ -1079,3 +1079,14 @@ build/bin/bench_moe_gguf HIP decode              # 另需 MOE_ROUTING=…/routin
 - 分布核对：prefill 段我们的路由是均匀扫描（Strata 不导 prompt 段路由），实测每专家
   min 32 / 均值 32.6 / max 33 行，按 128 行重排后每专家恰好 1 个 tile；真实偏斜只能
   从 decode trace 看出来——每层每专家均值 2.12 个 token（0.6–5.5）。
+
+#### 9.14.5 护栏：测具必须先自校验再印数
+
+`bench_moe_gguf` 现在跑任何数字之前先同构建连跑两次、逐字节比输出（prefill 比两次
+前向的 `M x NW` F16，decode 比两次 sweep 的每个位置），**不同就报错退出、一个性能
+数字都不印**。理由：§9.14.2 那个缺陷与早先"bench 静默 repack"是同一类问题——数字
+看起来正常、其实是错的，只有先比输出才会暴露。
+
+`tests/bench_qwen4_prefill.c` 还没接这个护栏；另外**静态阅读**发现它的非 Q4_K down
+段与 §9.14.2 同构（`ace_moe_gu_stage` 会把 tile 列表按 128 行重排，而 down 段仍按
+`q->TM` 理解同一份列表），**未实测确认**，下一轮先核实再接护栏。
