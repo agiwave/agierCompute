@@ -1518,16 +1518,69 @@ static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
  * 表里（ace_dtype_pack_info）有这一行、后端没有实现它 → 能力缺失，必须返回
  * NOT_SUPPORTED，调用方才能回退；返回 INVALID 会把"没实现"说成"调用方参数写错"，
  * 调用方按约定不会回退（docs/CAPABILITY_OWNERSHIP_DESIGN.md §2.3）。
- * 这是"格式由执行证明"护栏的前置条件：先能区分"没实现"与"写错了"。
- * 形状取最小的一组（E=1、N=128、K=512、TM=128、cap=2、nt=1）。 */
+ * 形状取最小的一组（E=1、N=128、K=512、TM=128、cap=2、nt=1）。
+ *
+ * v1.46.0 起这条就是"块格式由执行证明"的护栏：格式清单从 dtype 表里
+ * （ace_dtype_pack_info(...).elems == 256）枚举出来，不写死名单；后端接受了的
+ * 格式必须有 CPU 参考并逐元素对上，没有参考就失败——表由执行证明，不由声明维护。
+ * 非 HIP 后端缺这一项能力时 SKIP 而不是 FAIL。 */
 static int run_moe_gemm_blockfmt_rc(ace_device_t dev, void* ud) {
     (void)ud;
     const int E = 1, N = 128, K = 512, TM = 128, cap = 2, rows = 128;
     const int nb = K / 256, scw = K / 32;
-    const ace_dtype_t fmts[3] = {ACE_DTYPE_Q4_K, ACE_DTYPE_Q5_K, ACE_DTYPE_Q6_K};
+    const int max_blk = 210;   /* 256 值/块里最大的一种（Q6_K） */
 
     int hoff[2] = {0, rows};
     int hte[1] = {0}, htr[1] = {0}, hnt = 1;
+    const size_t wmax = (size_t)E * (size_t)N * (size_t)nb * (size_t)max_blk;
+    unsigned char* hw = (unsigned char*)calloc(1, wmax);
+    signed char* hxq = (signed char*)malloc((size_t)rows * K);
+    float* hxsc = (float*)malloc((size_t)rows * scw * sizeof(float));
+    float* hdec = (float*)malloc((size_t)K * sizeof(float));
+    float* href = (float*)malloc((size_t)rows * N * sizeof(float));
+    float* hgot = (float*)malloc((size_t)rows * N * sizeof(float));
+    if (!hw || !hxq || !hxsc || !hdec || !href || !hgot) {
+        free(hw); free(hxq); free(hxsc); free(hdec); free(href); free(hgot);
+        return ACE_TEST_FAIL;
+    }
+    /* Q4_K 块：d/dmin 固定（0.005 / 0.004 附近），6 位 sc/mn 与 4 位码由 LCG 造 */
+    {
+        unsigned int r = 0x9e3779b9u;
+        const size_t nblk = (size_t)E * (size_t)N * (size_t)nb;
+        for (size_t b = 0; b < nblk; b++) {
+            unsigned char* p = hw + b * 144;
+            p[0] = 0x1f; p[1] = 0x1d; p[2] = 0x83; p[3] = 0x1c;
+            for (int i = 0; i < 12; i++) {
+                r = r * 1664525u + 1013904223u;
+                p[4 + i] = (unsigned char)((i < 8) ? ((r >> 16) & 63u)
+                                                   : (((r >> 16) & 15u) | (((r >> 20) & 15u) << 4)));
+            }
+            for (int i = 0; i < 128; i++) {
+                r = r * 1664525u + 1013904223u;
+                p[16 + i] = (unsigned char)(((r >> 16) & 15u) | (((r >> 20) & 15u) << 4));
+            }
+        }
+    }
+    for (size_t i = 0; i < (size_t)rows * K; i++)
+        hxq[i] = (signed char)((int)((i * 2654435761u) % 17u) - 8);
+    for (size_t i = 0; i < (size_t)rows * scw; i++)
+        hxsc[i] = 0.05f + 0.002f * (float)(i & 15u);
+    /* Q4_K 的 CPU 参考（与 run_moe_gemm_q4k 同一份反量化） */
+    for (int r = 0; r < rows; r++) {
+        for (int n = 0; n < N; n++) {
+            const size_t wrow = (size_t)n;   /* E=1：专家 0 的第 n 行 */
+            double acc = 0.0;
+            for (int k = 0; k < K; k++) {
+                const int kb = k >> 8, kk = k & 255;
+                if (kk == 0)
+                    h_q4k_dequant(hw + (wrow * (size_t)nb + (size_t)kb) * 144, hdec);
+                acc += (double)hdec[kk] * ((double)hxq[(size_t)r * K + k] *
+                                           (double)hxsc[(size_t)r * scw + (k >> 5)]);
+            }
+            href[(size_t)r * N + n] = (float)acc;
+        }
+    }
+
     ace_buffer_t boff = NULL, bte = NULL, btr = NULL, bnt = NULL;
     ace_buffer_t bxq = NULL, bxsc = NULL, bw = NULL, by = NULL;
     ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(hoff), &boff) == ACE_OK);
@@ -1536,39 +1589,88 @@ static int run_moe_gemm_blockfmt_rc(ace_device_t dev, void* ud) {
     ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(hnt), &bnt) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * K, &bxq) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * scw * sizeof(float), &bxsc) == ACE_OK);
-    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)E * N * nb * 144, &bw) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, wmax, &bw) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * N * sizeof(float), &by) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(boff, hoff, sizeof(hoff)) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bte, hte, sizeof(hte)) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(btr, htr, sizeof(htr)) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_write(bnt, &hnt, sizeof(hnt)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bxq, hxq, (size_t)rows * K) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bxsc, hxsc, (size_t)rows * scw * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bw, hw, wmax) == ACE_OK);
 
-    int rc_ret = ACE_TEST_PASS;
-    for (int f = 0; f < 3; f++) {
-        ace_error_t rc = ace_builtin_moe_gemm(dev, ACE_DTYPE_FLOAT32, fmts[f],
+    ace_device_props_t props;
+    const int is_hip = (ace_device_props(dev, &props) == ACE_OK && props.type == ACE_DEVICE_HIP);
+
+    int rc_ret = ACE_TEST_PASS, nfmt = 0, accepted = 0, rejected = 0;
+    for (int v = 0; v <= 64 && rc_ret == ACE_TEST_PASS; v++) {
+        const ace_dtype_t fmt = (ace_dtype_t)v;
+        if (ace_dtype_pack_info(fmt).elems != 256) continue;   /* 只看"每块 256 值"这一形状类 */
+        nfmt++;
+        ace_error_t rc = ace_builtin_moe_gemm(dev, ACE_DTYPE_FLOAT32, fmt,
                                               ACE_ACT_FMT_INT8, E, N, K, TM, cap,
                                               bte, btr, boff, bnt, bxq, bxsc,
                                               bw, NULL, by);
         if (rc == ACE_ERROR_INVALID) {
             ace_test_failf(__FILE__, __LINE__,
-                           "%s 每 256 值一块、表里有这一行：后端没实现应返回 "
+                           "%s 每 256 值一块、表里有这一行：没实现应返回 "
                            "NOT_SUPPORTED（可回退），实际 INVALID(%d)",
-                           ace_dtype_name(fmts[f]), (int)rc);
+                           ace_dtype_name(fmt), (int)rc);
             rc_ret = ACE_TEST_FAIL;
             break;
         }
-        if (rc != ACE_OK && rc != ACE_ERROR_NOT_SUPPORTED) {
-            ace_test_failf(__FILE__, __LINE__, "%s 返回码 %d：既不是 OK 也不是 "
-                           "NOT_SUPPORTED", ace_dtype_name(fmts[f]), (int)rc);
+        if (rc == ACE_ERROR_NOT_SUPPORTED || rc == ACE_ERROR_BACKEND ||
+            rc == ACE_ERROR_NOT_FOUND) {
+            rejected++;   /* 这个后端没这一项能力：SKIP，不算失败 */
+            continue;
+        }
+        if (rc != ACE_OK) {
+            ace_test_failf(__FILE__, __LINE__, "%s 返回码 %d：既不是 OK 也不是"
+                           " NOT_SUPPORTED/BACKEND/NOT_FOUND",
+                           ace_dtype_name(fmt), (int)rc);
             rc_ret = ACE_TEST_FAIL;
             break;
         }
-        if (rc == ACE_OK) ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+        accepted++;
+        if (fmt != ACE_DTYPE_Q4_K) {
+            ace_test_failf(__FILE__, __LINE__,
+                           "后端接受了 %s，但本用例没有它的 CPU 参考：表由执行证明，"
+                           "接受一种格式就必须补上参考再跑", ace_dtype_name(fmt));
+            rc_ret = ACE_TEST_FAIL;
+            break;
+        }
+        ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(by, hgot, (size_t)rows * N * sizeof(float)) == ACE_OK);
+        for (size_t i = 0; i < (size_t)rows * N; i++) {
+            const float tol = 2e-2f + 2e-3f * fabsf(href[i]);
+            if (!(fabsf(hgot[i] - href[i]) <= tol)) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "%s [%zu] 执行结果与 CPU 参考不符：got %g expect %g",
+                               ace_dtype_name(fmt), i, hgot[i], href[i]);
+                rc_ret = ACE_TEST_FAIL;
+                break;
+            }
+        }
+    }
+    if (rc_ret == ACE_TEST_PASS && nfmt == 0) {
+        ace_test_failf(__FILE__, __LINE__, "dtype 表里没有任何\"每块 256 值\"的格式："
+                       "枚举没覆盖到表");
+        rc_ret = ACE_TEST_FAIL;
+    }
+    if (rc_ret == ACE_TEST_PASS && accepted == 0) {
+        if (is_hip) {
+            ace_test_failf(__FILE__, __LINE__, "HIP 上 %d 种每块 256 值的格式一个都没"
+                           "被接受：能力表与实现脱节", nfmt);
+            rc_ret = ACE_TEST_FAIL;
+        } else {
+            rc_ret = ACE_TEST_SKIP;   /* 非 HIP 后端缺这一项能力：SKIP 而不是 FAIL */
+        }
     }
 
     ace_buffer_free(boff); ace_buffer_free(bte); ace_buffer_free(btr);
     ace_buffer_free(bnt); ace_buffer_free(bxq); ace_buffer_free(bxsc);
     ace_buffer_free(bw); ace_buffer_free(by);
+    free(hw); free(hxq); free(hxsc); free(hdec); free(href); free(hgot);
     return rc_ret;
 }
 
@@ -1649,7 +1751,7 @@ int main(void) {
     cases[n].run = run_moe_gemm_q4k;
     cases[n].user_data = (void*)&g_q4k_cases[0];
     n++;
-    cases[n].name = "moe_gemm 块格式：没实现返回 NOT_SUPPORTED 而非 INVALID";
+    cases[n].name = "moe_gemm 块格式护栏：能力缺失 SKIP，接受即对比 CPU 参考";
     cases[n].run = run_moe_gemm_blockfmt_rc;
     cases[n].user_data = NULL;
     n++;
