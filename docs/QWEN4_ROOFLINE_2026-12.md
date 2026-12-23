@@ -957,6 +957,46 @@ Strata 的 4K prefill 墙钟 ≈ 2.9 s，按本 bench 的 FLOPs 口径（`pf_flo
 注意力 ≈1.5 s、投影 ≈0.84 s、GDN ≈0.24 s、其余 ≈0.3 s。也就是说 §5d 的两条主线
 （分组 GEMM、D=256 的注意力）就是剩下的全部。
 
+### 5d.2 D=256 的 prefill 注意力改走分块的 GEMM 式路径
+
+**根因不在算子，在选路**：`hip_builtin_kernels.c` 里 gqa 系列（`gqm2`）排在
+flash 与 GEMM 式路径之前，只要它能启动就直接返回。`gqm2` 是给投机验证那种小 M
+设计的（2 token 一个 block），Qwen4 的 QSA（D=256）在 prefill 上却一律落到它：
+M=1024 时每层 10.8 ms、0.8 TFLOPS。而 GEMM 式路径（S=Q·Kᵀ → softmax → O=P·V，
+gq 个 q head 共享一份 K/V）本来就支持 D≤256，却因为**一次物化全部 M 行的 S/P**
+（gq·M·N 个 float，4K 就要 6.1 GB、16K 24 GB）被 `need <= 1 GB` 的守卫挡掉，
+在 prefill 规模上永远走不到。
+
+两处改动（`src/hip/hip_builtin_kernels.c`）：
+
+1. **选路**：`gemm_first = D>128 && M>=64` 时跳过 gqa 系列，交给 GEMM 式路径。
+   D≤128 保持原顺序（flash 在 GEMM 之前，M=128/N=2048 实测 flash 更快）。
+2. **M 方向分块**：按内存预算（起点 512 行，按实际 `need` 折半，上限 768 MB）
+   逐块算行区间 `[m0, m0+mc)`，第 c 块只看到 `Nv = N - M + m0 + mc` 个 KV 位置
+   ——softmax 里的 `cur = Nv - mc + m` 正是整块一次算完的 `N - M + m0 + m`，
+   causal 语义逐位不变。K/V 只反量化一次（Kh 按 `[hk][n][d]` 排布，第 c 块要的
+   `0..Nv-1` 是它的连续前缀），Q 每块转一次。
+   非 causal（window）不分块：那种形状每行看得到全部 N，`cur` 只用来定左边界，
+   分块会改掉它。
+
+同机同日、`QWEN4_PREFILL_TM=8`、2 次平均：
+
+| M | 改前 | 改后 | attention 单项 | Strata 同日 | 差距 |
+|---|---|---|---|---|---|
+| 1024 | 1.09 s / 938 tok/s | **0.986 s / 1038 tok/s** | 129.9 → **28.8 ms**（4.5×） | 1132 | 1.09× |
+| 4096 | 4.99 s / 820 tok/s | **3.44 s / 1192 tok/s** | 1778.6 → **221.9 ms**（8.0×） | 1458 | 1.22× |
+| 16384 | 37.72 s / 434 tok/s | **15.58 s / 1052 tok/s** | 27.9 s → **3.05 s**（9.1×） | 1513 | 1.44× |
+
+折算的注意力算力：4K 的 12 层 QSA 从 0.93 TFLOPS 提到 **7.4 TFLOPS**
+（causal 有效 FLOPs 1.65 TFLOP / 0.222 s），与 flash 在 D=128 上的 9.1 TFLOPS
+同一量级；16K 是 6.6 TFLOPS。分块形状：4K 每块 512 行（8 块）、16K 每块 128 行
+（128 块），每块三次稠密 GEMM × Hkv(=2) 次发射，S 的 GEMM 形状是
+`(gq·mc) × Nv × D`。
+
+正确性：`test_llm_kernels` 新增三条 D=256 用例（M=64 单块、M=520 两块 causal、
+M=520 两块非 causal window），与 host 参考逐元素一致；`ctest` 24/24、
+`test_moe_ops` / `test_llm_ops` 全绿。
+
 ## 6. 局限说明
 - §1~§3 的单核数字来自 `bench_strata`/`bench_moe_gemm`；**端到端已有实测**
   （v1.18.0 起 `tests/bench_qwen4_decode.c`：48 层 + LM head + 采样按真实数据流

@@ -1340,6 +1340,19 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
     hip_static_attn_t* e = (slot >= 0) ? hip_static_attn_entry(dev, d) : NULL;
     if (e && e->fn[slot]) {
         hipStream_t s = stream ? (hipStream_t)stream : 0;
+        /* 下方两条路径的公共判定（v1.42.0 提到 gqa 之前）：
+         * gemm_first = D>128 的大 M（prefill）让 GEMM 式路径优先，gqa 系列让路。
+         * gqm2 是给投机验证的小 M 设计的：Qwen4 QSA（D=256）的 1024 行前向里
+         * attention 129.7 ms（0.8 TFLOPS），GEMM 式 30.9 ms（3.4 TFLOPS），整次
+         * 前向 1092 -> 987 ms。D<=128 保持原顺序（flash 在 GEMM 之前，更快）。 */
+        const char* leg = getenv("ACE_ATTN_LEGACY");
+        int wide = (slot == 0 || slot == 2);   /* f32 / bf16：全 float 变体 */
+        int have_gemm = (slot == 1)
+                            ? (e->cvtq && e->deqk && e->deqv && e->softmax && e->unpack)
+                            : (wide && e->cvtq_w[slot == 2 ? 1 : 0] && e->deqk &&
+                               e->deqv_f && e->softmax_f && e->unpack_w[slot == 2 ? 1 : 0]);
+        int gemm_first = (slot >= 0 && have_gemm && D > 128 && D <= 256 && M >= 64 &&
+                          !(leg && leg[0] == '1'));
         /* ---- decode GQA 合并快路径（v1.11.0）----
          * M*H 很小时老的 split 路径让 gq 个 q head 各读一遍同一份 KV；
          * 这里改成 block = (KV head, KV 分片)，block 内一个 wave 一个 (m, h)，
@@ -1391,7 +1404,7 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
          * gq=12、wave64）给出 768 线程，超过 512 的声明，启动直接失败并返回
          * LAUNCH，dense 在 Qwen4 形状上整条快路径不可用。 */
         long blim = gqm ? 1024 : 512;
-        if (gq_on && gsel && gq >= 2 && (D % 16) == 0 &&
+        if (gq_on && !gemm_first && gsel && gq >= 2 && (D % 16) == 0 &&
             bsel >= 128 && bsel <= blim) {
             void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
             void* pKq = (hip_buffer_t*)args[9] ? ((hip_buffer_t*)args[9])->ptr : NULL;
@@ -1530,13 +1543,13 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
          * v1.16.0：D 上限从 128 放宽到 256。这套分解里只有稠密 GEMM 关心 head_dim
          * （它就是 K 维，K 方向按 32 分块，任意值都成立）；cvtq/deqk/deqv/softmax/
          * unpack 都是按 D 元素寻址的，与 D 无关。MI50 实测 prefill
-         * M=128 N=4096 H=16 Hkv=2 D=256：28.0 -> 1.37 ms（6.3 TFLOPS）。 */
-        const char* leg = getenv("ACE_ATTN_LEGACY");
-        int wide = (slot == 0 || slot == 2);   /* f32 / bf16：全 float 变体 */
-        int have_gemm = (slot == 1)
-                            ? (e->cvtq && e->deqk && e->deqv && e->softmax && e->unpack)
-                            : (wide && e->cvtq_w[slot == 2 ? 1 : 0] && e->deqk &&
-                               e->deqv_f && e->softmax_f && e->unpack_w[slot == 2 ? 1 : 0]);
+         * M=128 N=4096 H=16 Hkv=2 D=256：28.0 -> 1.37 ms（6.3 TFLOPS）。
+         * v1.42.0：M 方向分块。原实现一次物化全部 M 行的 S/P（gq*M*N），4K 就要
+         * 6.1 GB，被 `need <= 1GB` 的守卫直接挡掉、退回 gqm2（0.8 TFLOPS）；16K
+         * 更不可能。现在按内存预算选每块行数 mc，逐块算行区间 [m0, m0+mc)，第 c
+         * 块只看到 Nv = N - M + m0 + mc 个 KV 位置——causal 语义与整块一次算完
+         * 相同（softmax 里的 cur = Nv - mc + m 正是整块的 N - M + m0 + m）。K/V
+         * 只反量化一次：Kh 按 [hk][n][d] 排布，第 c 块要的 0..Nv-1 是它的连续前缀。 */
         if (slot >= 0 && have_gemm && D <= 256 && M >= 16 &&
             !(leg && leg[0] == '1')) {
             void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
@@ -1546,15 +1559,31 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
             void* pVs = (hip_buffer_t*)args[12] ? ((hip_buffer_t*)args[12])->ptr : NULL;
             void* pO = (hip_buffer_t*)args[13] ? ((hip_buffer_t*)args[13])->ptr : NULL;
             if (pQ && pKq && pVq && pKs && pVs && pO) {
+                const char* s16e0 = getenv("ACE_ATTN_S16");
+                int s16 = (!wide && !(s16e0 && s16e0[0] == '0') && e->cvtq_h &&
+                           e->deqk_h && e->softmax_h);
                 long gq = (H % Hkv == 0) ? (H / Hkv) : 1;
-                size_t nq = (size_t)H * M * D;      /* Qf  float */
-                size_t nk = (size_t)Hkv * N * D;    /* Kf  float，Vh half 复用大小 */
-                size_t nS = (size_t)(gq * M) * N;   /* S float / P half：整个 KV head 组 */
-                /* 布局：Qf/Kf/Sf(float) + Vh/Ph/Oh(half) + Vf/Pf/Of(float)
-                 * f16 只用前两段，宽精度（f32/bf16）用后两段，按总上界申请。 */
-                size_t need = (nq + nk + nS) * sizeof(float) +
-                              (nk + nS + nq) * 2u +
-                              (nk + nS + nq) * sizeof(float);
+                size_t nk = (size_t)Hkv * (size_t)N * D;   /* Kf float / Vh half 复用 */
+                int kcausal0 = *(const int*)args[6];
+                /* 每块行数：从 512 起按实际 need 折半，直到 S/P/Q 的总量进预算。
+                 * 16K（N=16384, gq=8）落在 128 行，4K 落在 512 行。
+                 * 布局：Qf/Kf/Sf(float) + Vh/Ph/Oh(half) + Vf/Pf/Of(float)，
+                 * f16 只用前两段、宽精度用后两段，仍按三段总上界申请（原式）。
+                 * 非 causal 不分块：那样每行都看得到全部 N 个位置，softmax 的 cur
+                 * 只用来定 window 左边界、不再等于 Nv - mc + m（分块会改掉它）。
+                 * prefill 都是 causal，这条只影响非 causal 的 window 形状。 */
+                int mc = (M < 512) ? M : 512;
+                if (!kcausal0) mc = M;
+                size_t nq, nS, need;
+                for (;;) {
+                    nq = (size_t)H * (size_t)mc * D;
+                    nS = (size_t)(gq * mc) * N;
+                    need = (nq + nk + nS) * sizeof(float) +
+                           (nk + nS + nq) * 2u +
+                           (nk + nS + nq) * sizeof(float);
+                    if (need <= (size_t)768 * 1024 * 1024 || mc <= 16) break;
+                    mc /= 2;
+                }
                 if (need <= (size_t)1024 * 1024 * 1024) {
                     if (e->gs_bytes < need) {
                         if (e->gs) hipFree(e->gs);
@@ -1594,19 +1623,8 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                         float sc = *(const float*)args[5];
                         int kcausal = *(const int*)args[6];
                         int kwinsz = *(const int*)args[7];
-                        int aM = M, aN = N, aH = H, aHkv = Hkv, aD = D;
-                        void* cq[5] = {&Qf, &pQ, &aM, &aH, &aD};
-                        void* ck[6] = {&Kf, &pKq, &pKs, &aN, &aHkv, &aD};
-                        void* cv[6] = {&pV, &pVq, &pVs, &aN, &aHkv, &aD};
-                        int g1 = (int)((nq + 255) / 256);
+                        int aH = H, aHkv = Hkv, aD = D, aN0 = N;
                         int g2 = (int)((nk + 255) / 256);
-                        int g3 = (int)(((size_t)M * H * D + 255) / 256);
-                        const char* s16e = getenv("ACE_ATTN_S16");
-                        int s16 = (!wide && !(s16e && s16e[0] == '0') && e->cvtq_h &&
-                                   e->deqk_h && e->softmax_h);
-                        void* pQc = s16 ? (void*)Qf : (void*)Qf;   /* 下面的 half 视图 */
-                        void* pKc = (void*)Kf;
-                        void* pSc = (void*)Sf;
                         hipFunction_t fq = s16 ? e->cvtq_h
                                               : (wide ? e->cvtq_w[slot == 2 ? 1 : 0] : e->cvtq);
                         hipFunction_t fv = wide ? e->deqv_f : e->deqv;
@@ -1614,95 +1632,123 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                               : (wide ? e->softmax_f : e->softmax);
                         hipFunction_t fk = s16 ? e->deqk_h : e->deqk;
                         ace_dtype_t sc_dt = s16 ? ACE_DTYPE_FLOAT16 : ACE_DTYPE_FLOAT32;
-                        (void)pQc; (void)pKc; (void)pSc;
                         hipFunction_t fu = wide ? e->unpack_w[slot == 2 ? 1 : 0] : e->unpack;
                         ace_dtype_t pv_dt = wide ? ACE_DTYPE_FLOAT32 : ACE_DTYPE_FLOAT16;
-                        int fused_prep = 0;
-                        if (s16 && e->prep_h) {
-                            void* pQh = (void*)Qf;
-                            void* pKh = (void*)Kf;
-                            int gp = (int)((nq + 2 * nk + 255) / 256);
-                            void* pb2[13] = {&pQh, &pQ, &aM, &aH, &aD,
-                                             &pKh, &pKq, &pKs,
-                                             &pV, &pVq, &pVs, &aN, &aHkv};
-                            hipModuleLaunchKernel(e->prep_h, (unsigned)gp, 1, 1, 256,
-                                                  1, 1, 0, hs, pb2, NULL);
-                            fused_prep = 1;
-                        }
-                        if (!fused_prep && getenv("ACE_ATTN_DBG")) {
-                            hipError_t r1 = hipModuleLaunchKernel(fq, (unsigned)g1, 1, 1, 256, 1, 1, 0, hs, cq, NULL);
-                            printf("[attn] cvtq %d\n", (int)r1);
-                            hipError_t r2 = hipModuleLaunchKernel(fk, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, ck, NULL);
-                            printf("[attn] deqk %d\n", (int)r2);
-                            hipError_t r3 = hipModuleLaunchKernel(fv, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, cv, NULL);
-                            printf("[attn] deqv %d\n", (int)r3);
-                            hipDeviceSynchronize();
-                        } else if (!fused_prep) {
-                        hipModuleLaunchKernel(fq, (unsigned)g1, 1, 1, 256, 1, 1,
-                                              0, hs, cq, NULL);
-                        hipModuleLaunchKernel(fk, (unsigned)g2, 1, 1, 256, 1, 1,
-                                              0, hs, ck, NULL);
-                        hipModuleLaunchKernel(fv, (unsigned)g2, 1, 1, 256, 1, 1,
-                                              0, hs, cv, NULL);
-                        }
-                        int ok = 1;
-                        void* Sarg = (void*)Sf;
-                        /* 一个 KV head 的 gq 个 q head 合成一次 GEMM：A 的行按
-                         * [head][token] 依次排列（Qf 的布局本来就是 h*M+m），
-                         * B 是同一个 K/V，所以 M 方向 4 倍、块数 4 倍。 */
                         /* v1.16.0：A/B 的元素宽度随变体变化（s16 是 half，其他是
                          * float），偏移必须按字节算，否则 hk/h>0 时指到错误位置。 */
                         size_t ab_esz = (s16 && slot == 1) ? 2u : 4u;
-                        for (int hk = 0; hk < Hkv && ok; hk++) {
-                            int h = hk * (int)gq;
-                            /* dense_gemm_launch 要的是 hip_buffer_t*，不是裸指针 */
-                            hip_buffer_t qb, kb, sb, pb, vb, ob;
-                            memset(&qb, 0, sizeof(qb));
-                            memset(&kb, 0, sizeof(kb));
-                            memset(&sb, 0, sizeof(sb));
-                            memset(&pb, 0, sizeof(pb));
-                            memset(&vb, 0, sizeof(vb));
-                            memset(&ob, 0, sizeof(ob));
-                            qb.ptr = (char*)Qf + (size_t)h * M * D * ab_esz;
-                            kb.ptr = (char*)Kf + (size_t)hk * N * D * ab_esz;
-                            sb.ptr = Sf;
-                            pb.ptr = pP;
-                            vb.ptr = (char*)pV + (size_t)hk * N * D * (wide ? 4 : 2);
-                            ob.ptr = (char*)pOscr + (size_t)h * M * D * (wide ? 4 : 2);
-                            int aM2 = (int)(gq * M);       /* 组内行数 */
-                            void* op = ob.ptr;
-                            void* Po = pP;
-                            if (hip_builtin_dense_gemm_launch(dev, sc_dt,
-                                                              aM2, N, D, 1, &qb, &kb,
-                                                              &sb, hs) != ACE_OK) {
+                        /* 输入 Q / 输出 O 的元素宽度由 dtype 决定（f16 与 bf16 都是
+                         * 2 字节，只有 f32 是 4）：分块后要按它算 m0 的字节偏移。 */
+                        size_t dtsz = (slot == 0) ? 4u : 2u;
+                        /* 1) K/V 反量化：整段一次（s16 时与 Q 共用三合一内核，
+                         *    把 Q 的行数传 0 即只做 K/V 两段） */
+                        if (s16 && e->prep_h) {
+                            int aZero = 0;
+                            void* pQh = (void*)Qf;
+                            void* pKh = (void*)Kf;
+                            int gp = (int)((2 * nk + 255) / 256);
+                            void* pb2[13] = {&pQh, &pQ, &aZero, &aH, &aD,
+                                             &pKh, &pKq, &pKs,
+                                             &pV, &pVq, &pVs, &aN0, &aHkv};
+                            hipModuleLaunchKernel(e->prep_h, (unsigned)gp, 1, 1, 256,
+                                                  1, 1, 0, hs, pb2, NULL);
+                        } else {
+                            void* ck[6] = {&Kf, &pKq, &pKs, &aN0, &aHkv, &aD};
+                            void* cv[6] = {&pV, &pVq, &pVs, &aN0, &aHkv, &aD};
+                            hipModuleLaunchKernel(fk, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, ck, NULL);
+                            hipModuleLaunchKernel(fv, (unsigned)g2, 1, 1, 256, 1, 1, 0, hs, cv, NULL);
+                        }
+                        int ok = 1;
+                        void* Sarg = (void*)Sf;
+                        /* 2) 逐块：Q 转换 → S = Q·K^T → softmax → P·V → unpack。
+                         * 一个 KV head 的 gq 个 q head 合成一次 GEMM：A 的行按
+                         * [head][token] 排列（Qf 的布局本来就是 h*M+m），B 是同
+                         * 一份 K/V，所以 M 方向 gq 倍、块数 gq 倍。 */
+                        for (int m0 = 0; m0 < M && ok; m0 += mc) {
+                            int mcur = M - m0;
+                            if (mcur > mc) mcur = mc;
+                            /* 非 causal 时每行都看得到全部 N 个位置，causal 时只看
+                             * 到 Nv（最后一行正好是 N）。 */
+                            int Nv = N - M + m0 + mcur;
+                            if (!kcausal || Nv > N) Nv = N;
+                            if (Nv < 1) Nv = 1;
+                            int aMc = mcur, aNv = Nv;
+                            void* pQc = (char*)pQ + (size_t)m0 * H * D * dtsz;
+                            void* pOc = (char*)pO + (size_t)m0 * H * D * dtsz;
+                            void* cqc[5] = {&Qf, &pQc, &aMc, &aH, &aD};
+                            int g1 = (int)(((size_t)H * (size_t)mcur * D + 255) / 256);
+                            hipError_t rq = hipModuleLaunchKernel(fq, (unsigned)g1, 1, 1, 256, 1, 1,
+                                                                  0, hs, cqc, NULL);
+                            if (rq != hipSuccess) {
+                                printf("[HIP] attn cvtq launch failed (M=%d m0=%d mc=%d Nv=%d): %s\n",
+                                       M, m0, mcur, Nv, hipGetErrorString(rq));
                                 ok = 0;
                                 break;
                             }
-                            void* sa[8] = {&Po, &Sarg, &aM2, &aN, &aM, &sc,
-                                           &kcausal, &kwinsz};
-                            hipError_t rs = hipModuleLaunchKernel(fs, (unsigned)aM2, 1, 1,
-                                                                  256, 1, 1, 0, hs, sa, NULL);
-                            if (rs != hipSuccess) {
-                                printf("[HIP] attn softmax launch failed: %s\n",
-                                       hipGetErrorString(rs));
-                                ok = 0;
-                                break;
+                            int aM2 = (int)(gq * mcur);       /* 组内行数 */
+                            for (int hk = 0; hk < Hkv && ok; hk++) {
+                                int h = hk * (int)gq;
+                                /* dense_gemm_launch 要的是 hip_buffer_t*，不是裸指针 */
+                                hip_buffer_t qb, kb, sb, pb, vb, ob;
+                                memset(&qb, 0, sizeof(qb));
+                                memset(&kb, 0, sizeof(kb));
+                                memset(&sb, 0, sizeof(sb));
+                                memset(&pb, 0, sizeof(pb));
+                                memset(&vb, 0, sizeof(vb));
+                                memset(&ob, 0, sizeof(ob));
+                                qb.ptr = (char*)Qf + (size_t)h * (size_t)mcur * D * ab_esz;
+                                kb.ptr = (char*)Kf + (size_t)hk * N * D * ab_esz;
+                                sb.ptr = Sf;
+                                pb.ptr = pP;
+                                vb.ptr = (char*)pV + (size_t)hk * N * D * (wide ? 4 : 2);
+                                ob.ptr = (char*)pOscr + (size_t)h * (size_t)mcur * D * (wide ? 4 : 2);
+                                void* Po = pP;
+                                if (hip_builtin_dense_gemm_launch(dev, sc_dt,
+                                                                  aM2, Nv, D, 1, &qb, &kb,
+                                                                  &sb, hs) != ACE_OK) {
+                                    ok = 0;
+                                    break;
+                                }
+                                void* sa[8] = {&Po, &Sarg, &aM2, &aNv, &aMc, &sc,
+                                               &kcausal, &kwinsz};
+                                hipError_t rs = hipModuleLaunchKernel(fs, (unsigned)aM2, 1, 1,
+                                                                      256, 1, 1, 0, hs, sa, NULL);
+                                if (rs != hipSuccess) {
+                                    printf("[HIP] attn softmax launch failed: %s\n",
+                                           hipGetErrorString(rs));
+                                    ok = 0;
+                                    break;
+                                }
+                                if (hip_builtin_dense_gemm_launch(dev, pv_dt,
+                                                                  aM2, D, Nv, 0, &pb, &vb,
+                                                                  &ob, hs) != ACE_OK) {
+                                    ok = 0;
+                                    break;
+                                }
                             }
-                            (void)op;
-                            if (hip_builtin_dense_gemm_launch(dev, pv_dt,
-                                                              aM2, D, N, 0, &pb, &vb,
-                                                              &ob, hs) != ACE_OK) {
-                                ok = 0;
-                                break;
+                            if (ok) {
+                                /* v1.16.0：unpack 的 ABI 是 (O, Oh, M, H, D)，原来漏了 D，
+                                 * 第 5 个实参读到的是栈上残留，D 越大错得越明显。 */
+                                void* ua[5] = {&pOc, &pOscr, &aMc, &aH, &aD};
+                                int g3 = (int)(((size_t)H * (size_t)mcur * D + 255) / 256);
+                                hipError_t ru = hipModuleLaunchKernel(fu, (unsigned)g3, 1, 1, 256,
+                                                                      1, 1, 0, hs, ua, NULL);
+                                if (ru != hipSuccess) {
+                                    printf("[HIP] attn unpack launch failed (M=%d m0=%d mc=%d Nv=%d): %s\n",
+                                           M, m0, mcur, Nv, hipGetErrorString(ru));
+                                    ok = 0;
+                                }
                             }
                         }
                         if (ok) {
-                            /* v1.16.0：unpack 的 ABI 是 (O, Oh, M, H, D)，原来漏了 D，
-                             * 第 5 个实参读到的是栈上残留，D 越大错得越明显。 */
-                            void* ua[5] = {&pO, &pOscr, &aM, &aH, &aD};
-                            hipModuleLaunchKernel(fu, (unsigned)g3, 1, 1, 256,
-                                                  1, 1, 0, hs, ua, NULL);
-                            if (own_stream) hipStreamSynchronize(e->st);
+                            if (own_stream) {
+                                hipError_t rsy = hipStreamSynchronize(e->st);
+                                if (rsy != hipSuccess) {
+                                    printf("[HIP] attn prefill stream failed (M=%d N=%d D=%d): %s\n",
+                                           M, N, D, hipGetErrorString(rsy));
+                                    return ACE_ERROR_LAUNCH;
+                                }
+                            }
                             else if (!stream) hipDeviceSynchronize();
                             return ACE_OK;
                         }

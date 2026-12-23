@@ -1614,6 +1614,16 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     if (rc != ACE_TEST_PASS) return rc;
     SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 20, 36, 4, 4, 256, 0, 8, 2);
     if (rc != ACE_TEST_PASS) return rc;
+    /* v1.42.0：M 方向分块的 GEMM 式 prefill（D>128 且 M>=64 走这条）。块上限
+     * 512 行，520 行会分成 512 + 8 两块，每块只看自己那段的 KV 前缀
+     * （Nv = N - M + m0 + mc）——覆盖「块边界、每块各自的 Nv、块内 causal」。
+     * 60 行与 520 行都是真实 prefill 会遇到的 M。 */
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 64, 72, 4, 2, 256, 1, 0, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 520, 560, 4, 2, 256, 1, 0, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    SEG("attention_gqa_i8"); rc = run_attention_gqa_i8(dev, cfg, 520, 560, 4, 2, 256, 0, 96, 2);
+    if (rc != ACE_TEST_PASS) return rc;
 
     /* builtin_attention_sel（v1.30.0，Qwen4 QSA 的稀疏消费端）：
      * 奇数行选择列表、偶数行 dense 混用；纯 dense；纯列表且降序。 */
