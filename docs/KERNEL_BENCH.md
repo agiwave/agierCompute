@@ -1616,3 +1616,52 @@ staging 布局、tile 高度、预取深度都不动。
 
 decode 没变差：nv=1 时交织只让 wave 0 有活，与旧映射（`16*wave+j` 也只有 wave 0 有活）
 等价——两种映射在 nv=1 时都是"一个组一行活"，所以不需要为 decode 保留旧映射。
+
+### 9.24 Q4_K 块头去重（一个 256 值块只读一次块头）：EA 没降，按判据回退（2026-12-24，MI50）
+
+**问题**：一个 Q4_K 块 = 144 B（16 B 块头 + 128 B 4 位载荷），K 方向被切成 4 个
+stage（`ACE_GU_KS` = 64），而 `ace_q4k_stage32` 每被调用一次就重读那 4 个块头
+dword。也就是同一个块头在一个 256 值块里被读 4 次。猜测它进的是 TCC/EA 读请求，
+所以判据定在 `TCC_EA_RDREQ` 上。
+
+**改法（单变量）**：`load_stage` 里缓存 4 个块头 dword（`uint4`，+4 VGPR），只在
+`(st & 3) == 0`（块首）刷新；`ace_kq_stage32` 与 `ace_q4k_stage32` 各加一个
+`const uint4 hdr` 入参，"每格式的块头粒度"由调用点一个整数量表达（Q4_K = 4，
+其余 = 0 即不缓存）。分派仍然只有 `ace_kq_stage32` 一处：Q5_K / Q6_K / IQ4_XS 的
+解码原语照旧从 `blk` 读自己的块头，读法与产出逐位不变。tile 高度、预取深度、
+down 的 staging 布局都没动。（按上一节 §9.22 的规矩，E2 的方向不再试。）
+
+**判据**：`MOE_DUMP_OUT` 逐字节相同 + 指纹不变 + 0 spill + **`TCC_EA_RDREQ` 下降**
++ 墙钟/每 stage 微秒 + bank 冲突不上升。
+
+| 量 | 基准 `b9eb54f` | 块头去重 | 判定 |
+| --- | --- | --- | --- |
+| `MOE_DUMP_OUT` md5（4 276 224 B） | e66474e4… | **相同** | 逐字节 |
+| 输出指纹 | 54b027c9… | **相同** | 正确 |
+| gu VGPR / SGPR / scratch | 184 / 80 / 0 | 188 / 80 / **0** | +4 VGPR，0 spill |
+| down VGPR / SGPR / scratch | 184 / 64 / 0 | 188 / 80 / **0** | +4 VGPR，0 spill |
+| gu 每 launch（profiler 下） | 4.562 ms | 4.471 ms（−2.0%） | 变快 |
+| down 每 launch（profiler 下） | 2.593 ms | 2.592 ms | 不变 |
+| **gu `TCC_EA_RDREQ`** | 3.652 M | **3.647 M（−0.14%）** | **没降（噪声内）** |
+| down `TCC_EA_RDREQ` | 2.138 M | 2.136 M（−0.09%） | 没降 |
+| gu `SQ_LDS_BANK_CONFLICT` | 7.684 M | 7.684 M | 一位没变 |
+| down `SQ_LDS_BANK_CONFLICT` | 3.842 M | 3.842 M | 一位没变 |
+| prefill M=1044（n=3，各 4 个进程） | 316.0~316.2 ms / 63.7 GB/s | 312.3~312.6 ms / 64.5 GB/s | −1.2% |
+
+**结论：负结果，已回退**（`git checkout -- src/moe_device.h`，回退后复测 316.2 ms /
+63.7 GB/s、md5 不变）。本步的验证点是"块头重复读换成 EA 流量"，而实测 EA 一位没降：
+144 B 块首尾相接，16 B 块头与 stage 0 的那份载荷落在同一批 32 B sector 上，块内
+后 3 个 stage 重读块头命中 L1/L2，本来就不进 EA。省下来的是 L1 侧的 3 条 dword
+载入指令/stage（12 条/块），于是墙钟有 −1.2%（gu 段 −2.0%），但按判据"EA 没降
+就不留"，本条只作为负结果记录，代码回到 `b9eb54f`。
+
+**可重跑**：
+
+```sh
+ACE_BACKEND_DIR=$PWD/build/lib MOE_GGUF=/home/bing/文档/Strata/Models/qwen4-35b-a3b/trunk40-UD-Q4_K_M.gguf \
+  MOE_ROUTING=bench/results/2026-12-24-mi50-moe-ab/routing_positions.txt \
+  tests/run_l0.sh build/bin/bench_moe_gguf HIP prefill 1044
+# 计数器（每 dispatch 均值；profiler 下测具的自校验会失败，只取计数器与内核时长）
+MOE_ITERS=1 rocprofv3 --pmc TCC_EA_RDREQ SQ_LDS_BANK_CONFLICT --kernel-trace -f csv -o /tmp/p/x -- \
+  tests/run_l0.sh build/bin/bench_moe_gguf HIP prefill 1044
+```
