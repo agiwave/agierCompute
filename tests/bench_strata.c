@@ -380,6 +380,10 @@ int main(int argc, char** argv) {
         bench_attention(dev, dn, 1, 4096, 16, 2, 256, 5);
         bench_attention(dev, dn, 128, 4096, 16, 2, 128, 10);
         bench_attention(dev, dn, 128, 4096, 16, 2, 256, 5);
+        /* 长上下文 prefill：智能体场景常见的 30k 级输入（上下文窗口常常到 256k） */
+        bench_attention(dev, dn, 128, 16384, 16, 2, 256, 3);
+        bench_attention(dev, dn, 128, 32768, 16, 2, 256, 2);
+        bench_attention(dev, dn, 512, 32768, 16, 2, 256, 2);
 
         ace_device_release(dev);
     }

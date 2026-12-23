@@ -643,3 +643,35 @@ builtin_attn_prep_h(__half* Qh, const __half* Q, int M, int H, int D,
                               Vsc[(size_t)n * Hkv + hk]);
     }
 }
+
+/* v1.28.0：prefill 用——同一位 block 内放 2 个 m（blockDim 1024），block 内
+ * 2 个 m × 8 个 head 共读同一段 KV，KV 读放大从 8 倍摊到 16 倍。 */
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_attention_gqm2_f32(int M, int N, int H, int Hkv, int D, float scale,
+                           int causal, int winsz,
+                           const float* Q, const signed char* Kq, const signed char* Vq,
+                           const float* Ksc, const float* Vsc,
+                           float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<float, 2 * ACE_GQA_NC, 256, 1, 2>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_attention_gqm2_f16(int M, int N, int H, int Hkv, int D, float scale,
+                           int causal, int winsz,
+                           const __half* Q, const signed char* Kq, const signed char* Vq,
+                           const float* Ksc, const float* Vsc,
+                           float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<__half, 2 * ACE_GQA_NC, 256, 1, 2>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+builtin_attention_gqm2_bf16(int M, int N, int H, int Hkv, int D, float scale,
+                            int causal, int winsz,
+                            const ace_bf16_t* Q, const signed char* Kq, const signed char* Vq,
+                            const float* Ksc, const float* Vsc,
+                            float* scratch, int nsplit) {
+    ace_attention_gqa_decode_body<ace_bf16_t, 2 * ACE_GQA_NC, 256, 1, 2>(
+        M, N, H, Hkv, D, scale, causal, winsz, Q, Kq, Vq, Ksc, Vsc, scratch, nsplit);
+}

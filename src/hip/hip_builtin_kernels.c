@@ -878,6 +878,7 @@ typedef struct {
     hipFunction_t gqa2w[3];   /* v1.15.0：decode 第二代（D=256，M=1） */
     hipFunction_t gqam[3];    /* v1.25.0：M>=2，m 在 grid.z（D<=128） */
     hipFunction_t gqam256[3]; /* v1.25.0：同上，D<=256 宽 tile */
+    hipFunction_t gqm2[3];    /* v1.28.0：prefill，每 block 2 个 m（1024 线程） */
     void* scratch;
     size_t scratch_bytes;
     /* prefill 的 GEMM 式路径 */
@@ -944,6 +945,9 @@ static hip_static_attn_t* hip_static_attn_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->gqam256[0], e->module, "builtin_attention_gqam256_f32");
     hipModuleGetFunction(&e->gqam256[1], e->module, "builtin_attention_gqam256_f16");
     hipModuleGetFunction(&e->gqam256[2], e->module, "builtin_attention_gqam256_bf16");
+    hipModuleGetFunction(&e->gqm2[0], e->module, "builtin_attention_gqm2_f32");
+    hipModuleGetFunction(&e->gqm2[1], e->module, "builtin_attention_gqm2_f16");
+    hipModuleGetFunction(&e->gqm2[2], e->module, "builtin_attention_gqm2_bf16");
     hipModuleGetFunction(&e->cvtq, e->module, "builtin_attn_cvtq_f16");
     hipModuleGetFunction(&e->deqk, e->module, "builtin_attn_deqk_f16");
     hipModuleGetFunction(&e->deqv, e->module, "builtin_attn_deqv_f16");
@@ -1050,15 +1054,24 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
          * wave，blockDim 与 M 无关（仍 <= 512），M 只放大 grid。以前 M=2 会因
          * bdim=M*gq*ws 超过 __launch_bounds__(512) 而掉回 legacy 路径。 */
         hipFunction_t gfm = NULL;
+        hipFunction_t gqm = NULL;   /* v1.28.0：prefill 的 2-m block */
+        int mg = 1;
         long bdim_m = (long)gq * (long)ws;
         const char* gqme = getenv("ACE_ATTN_GQAM");
         if (M >= 2 && gq >= 2 && !(gqme && gqme[0] == '0')) {
             if (e->gqam[slot] && D <= 128) gfm = e->gqam[slot];
             else if (e->gqam256[slot] && D <= 256) gfm = e->gqam256[slot];
         }
+        {
+            const char* emg = getenv("ACE_ATTN_MG2");
+            int mg_ok = !(emg && emg[0] == '0');
+            /* D=128 档实测退步 10%（543->486 GFLOPS），只在宽 tile 上启用 */
+            if (mg_ok && M >= 8 && D >= 192 && D <= 256 && bdim_m * 2 <= 1024 && e->gqm2[slot])
+                { gqm = e->gqm2[slot]; mg = 2; }
+        }
         int use_m = (gfm != NULL) ? 1 : 0;
-        hipFunction_t gsel = use_m ? gfm : gfn;
-        long bsel = use_m ? bdim_m : bdim;
+        hipFunction_t gsel = gqm ? gqm : (use_m ? gfm : gfn);
+        long bsel = gqm ? bdim_m * 2 : (use_m ? bdim_m : bdim);
         if (gq_on && gsel && gq >= 2 && (D % 16) == 0 &&
             bsel >= 128 && bsel <= 1024) {
             void* pQ = (hip_buffer_t*)args[8] ? ((hip_buffer_t*)args[8])->ptr : NULL;
@@ -1106,7 +1119,7 @@ ace_error_t hip_builtin_attention_launch(void* dev, ace_dtype_t dtype,
                                        &kcausal, &kwinsz, &pQ, &pKq, &pVq,
                                        &pKs, &pVs, &pScr, &fns};
                     hipError_t r = hipModuleLaunchKernel(gsel,
-                        (unsigned)Hkv, (unsigned)nsplit, (unsigned)(use_m ? M : 1),
+                        (unsigned)Hkv, (unsigned)nsplit, (unsigned)(gqm ? (M + mg - 1) / mg : (use_m ? M : 1)),
                         (unsigned)bsel, 1, 1, 0, s, fargs, NULL);
                     if (r == hipSuccess) {
                         int cM = M, cH = H, cD = D, cns = nsplit;

@@ -402,7 +402,7 @@ __device__ __forceinline__ void ace_gqa_fetch_tile(
  * GQ_IN_GRID=1 时把 m 提到 grid.z，block 内只放 gq 个 wave，blockDim 恒为
  * gq*ws（Qwen4 QSA 是 8*64=512），M 只影响 grid 大小；可见区间也只按本行算。
  * GQ_IN_GRID=0 与旧行为逐位一致（默认路径不变）。 */
-template <typename T, int NC, int DCAP, int GQ_IN_GRID = 0>
+template <typename T, int NC, int DCAP, int GQ_IN_GRID = 0, int MG = 1>
 __device__ __forceinline__ void ace_attention_gqa_decode_body(
     int M, int N, int H, int Hkv, int D, float scale, int causal, int winsz,
     const T* Q, const signed char* Kq, const signed char* Vq,
@@ -416,8 +416,13 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
     const int hk = (int)blockIdx.x;
     const int split = (int)blockIdx.y;
     const int gq = H / Hkv;
-    const int m = GQ_IN_GRID ? (int)blockIdx.z : (wave / gq);
-    const int h = GQ_IN_GRID ? (hk * gq + wave) : (hk * gq + (wave - m * gq));
+    /* v1.28.0：MG = 每个 block 放几个 m。MG=1 时与旧行为逐位一致；MG=2 时
+     * block 内 2 个 m × gq 个 head 共读同一段 KV，prefill（M 大）的 KV 读放大
+     * 从 8 倍摊到 16 倍。blockDim = MG*gq*ws。 */
+    const int mgi = GQ_IN_GRID ? (wave / gq) : 0;
+    const int m = GQ_IN_GRID ? ((int)blockIdx.z * MG + mgi) : (wave / gq);
+    const int h = GQ_IN_GRID ? (hk * gq + (wave - mgi * gq)) : (hk * gq + (wave - m * gq));
+    if (GQ_IN_GRID && m >= M) return;
 
     /* 本 wave 自己那一行的可见区间（M>1 时各行不同） */
     int rlo = 0, rhi = N;
@@ -434,9 +439,24 @@ __device__ __forceinline__ void ace_attention_gqa_decode_body(
     /* 整个 block 覆盖的区间：各行 lo 取最小、hi 取最大（GQ_IN_GRID 下 block
      * 只有一行，直接用该行的区间）。 */
     int lo_min = 0, hi_max = N;
-    if (GQ_IN_GRID) {
+    if (GQ_IN_GRID && MG == 1) {
         lo_min = rlo;
         hi_max = rhi;
+    } else if (GQ_IN_GRID) {
+        /* MG>1：block 内 MG 个 m 共享同一份 LDS KV tile，范围必须取这几个 m
+         * 的并集（各 wave 再用自己的 rlo/rhi 掩码）。只取本 wave 的区间会让
+         * 同 block 的另一个 m 读到错的 tile。 */
+        int mb0 = (int)blockIdx.z * MG;
+        int mb1 = mb0 + MG - 1;
+        if (mb1 > M - 1) mb1 = M - 1;
+        int cur0 = N - M + mb0;
+        int cur1 = N - M + mb1;
+        if (winsz > 0) {
+            lo_min = cur0 - winsz + 1;
+            if (lo_min < 0) lo_min = 0;
+        }
+        if (causal && cur1 + 1 < hi_max) hi_max = cur1 + 1;
+        if (hi_max < lo_min) hi_max = lo_min;
     } else {
         int cur0 = N - M;
         int cur1 = N - 1;
