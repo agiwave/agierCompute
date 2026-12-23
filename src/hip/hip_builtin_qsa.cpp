@@ -1,0 +1,28 @@
+/**
+ * @file hip_builtin_qsa.cpp
+ * @brief HIP 后端内置 QSA indexer 内核（块打分 + 块选择），构建期静态编译为 hsaco
+ *
+ * 与 CUDA 版本共用 src/qsa_select_device.h。两个内核都只处理 FP32：
+ * indexer key 在 Strata 里就是 FP32（拒绝 FP16/INT8，选择边界对舍入敏感），
+ * 所以这里没有 f16/bf16 实例，dtype 参数对内容没有影响。
+ *
+ * 与所有其他内置内核一样，调用方只写一份 ACE_INVOKE / inline 封装，
+ * 由后端按设备与形状选择入口。
+ */
+#include "../qsa_select_device.h"
+
+/* 一个 wave 一个 (m, b)，grid = (ceil(nblk / waves), M)。 */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_qsa_block_score(int M, int nblk, int Hq, int D,
+                        const float* Q, const float* K,
+                        float* S, int sstride) {
+    ace_qsa_block_score_body(M, nblk, Hq, D, Q, K, S, sstride);
+}
+
+/* 一行一个 block（4 个 wave = 256 线程），grid = M。 */
+extern "C" __global__ void __launch_bounds__(256)
+builtin_qsa_block_topk(int M, int N, int block, int top_k, int nblk, int sstride,
+                       const float* S, int* cells, int* ncells, int sel_stride) {
+    ace_qsa_block_topk_body(M, N, block, top_k, nblk, sstride,
+                            S, cells, ncells, sel_stride);
+}

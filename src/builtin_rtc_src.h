@@ -652,4 +652,149 @@
     "    } \n" \
     "} \n"
 
+/* QSA indexer 块打分（v1.32.0，Qwen4 QSA 的选择端第一步）。
+ *
+ * score[m][b] = Σ_h relu(dot(K[b], Q[m,h]))，一个工作项算一个 (m, b)，串行
+ * 遍历 Hq×D 个乘加。这是各后端的等价实现；高性能版本（一个 wave 一个
+ * (m, b)、wave 内 shuffle 归约）在各后端的静态内核里。
+ * 参数 ABI：(int M, int nblk, int Hq, int D, float* Q, float* K,
+ *           float* S, int sstride)。Q 为 [M, Hq, D]，K 为 [nblk, D]，
+ * S 为 [M, sstride]（只写前 nblk 列）。全部 FP32（indexer key 不做量化）。 */
+#define ACE_BUILTIN_QSA_SCORE_SRC \
+    "void builtin_qsa_block_score(int M, int nblk, int Hq, int D, \n" \
+    "                             float* Q, float* K, float* S, int sstride) { \n" \
+    "    int idx = GID; \n" \
+    "    if (idx >= M * nblk) return; \n" \
+    "    int m = idx / nblk; \n" \
+    "    int b = idx - m * nblk; \n" \
+    "    float tot = 0.0f; \n" \
+    "    for (int h = 0; h < Hq; h++) { \n" \
+    "        int qb = (m * Hq + h) * D; \n" \
+    "        int kb = b * D; \n" \
+    "        float acc = 0.0f; \n" \
+    "        for (int d = 0; d < D; d++) acc += Q[qb + d] * K[kb + d]; \n" \
+    "        tot += (acc > 0.0f) ? acc : 0.0f; \n" \
+    "    } \n" \
+    "    S[m * sstride + b] = tot; \n" \
+    "} \n"
+
+/* QSA indexer 块选择（v1.32.0）：宽度 width = min(n_kv, top_k + block - 1)，
+ * 取分数最大的 width 个 cell，同分按下标升序，输出升序绝对位置。
+ *
+ * 一个工作项一行，串行完成：float 二分找第 kb 大的块分数（不把 float 位重解释
+ * 成整数，OpenCL / Vulkan / HIPRTC 共用同一份源码），再按下标升序输出整块、
+ * 边界块前 rem 个 cell、尾部残余 cell（尾部按 source 语义永远入选）。
+ * 这是等价实现；高性能版本（4 级 8 位基数选择 + 块内并行扫描）在各后端的
+ * 静态内核里，输出与这里逐字节相同。
+ *
+ * 写法上不出现「局部指针变量」和「裸指针做条件」：Vulkan 的 RTC 把 buffer
+ * 参数转成 SSBO 数组（#define S d0），局部指针与 if(ptr) 都编译不过，因此
+ * 全部用 base + 下标访问，ncells 也是必填参数。
+ *
+ * 参数 ABI：(int M, int N, int block, int top_k, int nblk, int sstride,
+ *           float* S, int* cells, int* ncells, int sel_stride)。
+ * n_kv = N - M + 1 + row（与 builtin_attention_sel 的 cur+1 同口径）。 */
+#define ACE_BUILTIN_QSA_TOPK_SRC \
+    "void builtin_qsa_block_topk(int M, int N, int block, int top_k, int nblk, \n" \
+    "                            int sstride, float* S, int* cells, int* ncells, \n" \
+    "                            int sel_stride) { \n" \
+    "    int row = GID; \n" \
+    "    if (row >= M) return; \n" \
+    "    int sbase = row * sstride; \n" \
+    "    int cbase = row * sel_stride; \n" \
+    "    int nkv = N - M + 1 + row; \n" \
+    "    if (nkv <= 0) { ncells[row] = 0; return; } \n" \
+    "    int nbid = nkv / block; \n" \
+    "    int tail = nkv - nbid * block; \n" \
+    "    int width = nkv; \n" \
+    "    int wmax = top_k + block - 1; \n" \
+    "    if (width > wmax) width = wmax; \n" \
+    "    if (width > sel_stride) width = sel_stride; \n" \
+    "    int fromb = width - tail; \n" \
+    "    if (fromb < 0) fromb = 0; \n" \
+    "    int kb = fromb / block; \n" \
+    "    int rem = fromb - kb * block; \n" \
+    "    ncells[row] = width; \n" \
+    "    if (kb >= nbid) { \n" \
+    "        for (int i = 0; i < width; i++) cells[cbase + i] = i; \n" \
+    "        return; \n" \
+    "    } \n" \
+    "    float mx = 0.0f; \n" \
+    "    for (int b = 0; b < nbid; b++) if (S[sbase + b] > mx) mx = S[sbase + b]; \n" \
+    "    float thr = 0.0f; \n" \
+    "    if (mx > 0.0f) { \n" \
+    "        int flo = 0; \n" \
+    "        for (int b = 0; b < nbid; b++) if (S[sbase + b] > 0.0f) flo++; \n" \
+    "        if (flo >= kb) { \n" \
+    "            float lo = 0.0f; \n" \
+    "            float hi = mx; \n" \
+    "            for (int it = 0; it < 256; it++) { \n" \
+    "                float mid = 0.5f * (lo + hi); \n" \
+    "                if (!(mid > lo) || !(mid < hi)) break; \n" \
+    "                int f = 0; \n" \
+    "                for (int b = 0; b < nbid; b++) if (S[sbase + b] > mid) f++; \n" \
+    "                if (f >= kb) lo = mid; else hi = mid; \n" \
+    "            } \n" \
+    "            thr = hi; \n" \
+    "        } \n" \
+    "    } \n" \
+    "    int gt = 0; \n" \
+    "    int eqn = 0; \n" \
+    "    for (int b = 0; b < nbid; b++) { \n" \
+    "        float v = S[sbase + b]; \n" \
+    "        if (v > thr) gt++; else if (v == thr) eqn++; \n" \
+    "    } \n" \
+    "    int eq_keep = kb - gt; \n" \
+    "    if (eq_keep < 0) eq_keep = 0; \n" \
+    "    int bnd = -1; \n" \
+    "    if (rem > 0) { \n" \
+    "        if (eq_keep < eqn) { \n" \
+    "            int seen = 0; \n" \
+    "            for (int b = 0; b < nbid; b++) { \n" \
+    "                if (S[sbase + b] != thr) continue; \n" \
+    "                if (seen == eq_keep) { bnd = b; break; } \n" \
+    "                seen++; \n" \
+    "            } \n" \
+    "        } else { \n" \
+    "            float best = -1.0f; \n" \
+    "            for (int b = 0; b < nbid; b++) { \n" \
+    "                float v = S[sbase + b]; \n" \
+    "                if (v < thr && v > best) best = v; \n" \
+    "            } \n" \
+    "            if (best >= 0.0f) { \n" \
+    "                for (int b = 0; b < nbid; b++) { \n" \
+    "                    if (S[sbase + b] == best && S[sbase + b] < thr) { bnd = b; break; } \n" \
+    "                } \n" \
+    "            } \n" \
+    "        } \n" \
+    "    } \n" \
+    "    int gt_seen = 0; \n" \
+    "    int eq_seen = 0; \n" \
+    "    for (int b = 0; b < nbid; b++) { \n" \
+    "        float v = S[sbase + b]; \n" \
+    "        int shift = (rem > 0 && bnd >= 0 && b > bnd) ? rem : 0; \n" \
+    "        if (v > thr) { \n" \
+    "            int ke = (eq_seen < eq_keep) ? eq_seen : eq_keep; \n" \
+    "            int pos = cbase + (gt_seen + ke) * block + shift; \n" \
+    "            for (int j = 0; j < block; j++) cells[pos + j] = b * block + j; \n" \
+    "            gt_seen++; \n" \
+    "        } else if (v == thr) { \n" \
+    "            if (eq_seen < eq_keep) { \n" \
+    "                int pos = cbase + (gt_seen + eq_seen) * block + shift; \n" \
+    "                for (int j = 0; j < block; j++) cells[pos + j] = b * block + j; \n" \
+    "            } else if (b == bnd) { \n" \
+    "                int pos = cbase + (gt_seen + eq_keep) * block; \n" \
+    "                for (int j = 0; j < rem; j++) cells[pos + j] = b * block + j; \n" \
+    "            } \n" \
+    "            eq_seen++; \n" \
+    "        } else if (b == bnd) { \n" \
+    "            int ke = (eq_seen < eq_keep) ? eq_seen : eq_keep; \n" \
+    "            int pos = cbase + (gt_seen + ke) * block; \n" \
+    "            for (int j = 0; j < rem; j++) cells[pos + j] = b * block + j; \n" \
+    "        } \n" \
+    "    } \n" \
+    "    int tpos = cbase + kb * block + rem; \n" \
+    "    for (int i = 0; i < tail; i++) cells[tpos + i] = nbid * block + i; \n" \
+    "} \n"
+
 #endif /* ACE_BUILTIN_RTC_SRC_H */

@@ -267,6 +267,77 @@ ace_error_t ocl_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
 }
 
 /* ----------------------------------------------------------------------------
+ * 内置 QSA indexer（builtin_qsa_block_score / builtin_qsa_block_topk，v1.32.0）
+ *
+ * 自包含源码（与 HIPRTC/Vulkan 共用一份，见 src/builtin_rtc_src.h）：
+ *   score：一工作项算一个 (m, b)，串行 Hq×D 点积；
+ *   topk ：一工作项一行，float 二分找阈值后按下标升序输出 cells。
+ * 全部 FP32（indexer key 在 Strata 里就是 FP32）。参数 ABI：
+ *   score：(int M, int nblk, int Hq, int D, float* Q, float* K, float* S, int sstride)
+ *   topk ：(int M, int N, int block, int top_k, int nblk, int sstride,
+ *           float* S, int* cells, int* ncells, int sel_stride)
+ * ---------------------------------------------------------------------------- */
+
+ace_error_t ocl_builtin_qsa_block_score_launch(void* dev, ace_dtype_t dtype,
+                                               const ace_launch_config_t* cfg,
+                                               void** args, int* sizes, int nargs,
+                                               void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int nblk = *(const int*)args[1];
+    int Hq = *(const int*)args[2];
+    int D = *(const int*)args[3];
+    int sstride = *(const int*)args[7];
+    if (M <= 0 || nblk <= 0 || Hq <= 0 || D <= 0 || sstride < nblk) {
+        return ACE_ERROR_INVALID;
+    }
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2016;
+    def.name = "builtin_qsa_block_score";
+    def.src = ACE_BUILTIN_QSA_SCORE_SRC;
+    def.dtype = (int)ACE_DTYPE_FLOAT32;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)nblk, 64);
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+ace_error_t ocl_builtin_qsa_block_topk_launch(void* dev, ace_dtype_t dtype,
+                                              const ace_launch_config_t* cfg,
+                                              void** args, int* sizes, int nargs,
+                                              void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 10 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int block = *(const int*)args[2];
+    int top_k = *(const int*)args[3];
+    int nblk = *(const int*)args[4];
+    int sstride = *(const int*)args[5];
+    int sel_stride = *(const int*)args[9];
+    if (M <= 0 || N <= 0 || block <= 0 || block > 64 || top_k <= 0 || nblk <= 0) {
+        return ACE_ERROR_INVALID;
+    }
+    /* cells / ncells 必填：RTC 版本（OpenCL / Vulkan）无法接受空 buffer */
+    if (sstride < nblk || sel_stride <= 0) return ACE_ERROR_INVALID;
+    if (!args[7] || !args[8]) return ACE_ERROR_INVALID;
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -2017;
+    def.name = "builtin_qsa_block_topk";
+    def.src = ACE_BUILTIN_QSA_TOPK_SRC;
+    def.dtype = (int)ACE_DTYPE_FLOAT32;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)M, 1);
+    return ocl_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
  * 内置 MoE 路由 top-k softmax（builtin_topk_softmax）
  *
  * 自包含源码：一工作项处理一个 token（串行扫描 E 个专家 + K 轮 argmax）。

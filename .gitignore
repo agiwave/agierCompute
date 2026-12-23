@@ -3,6 +3,7 @@ build/
 build*/
 cmake-build-*/
 out/
+tmp/
 
 # Compiled files
 *.o

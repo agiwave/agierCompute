@@ -186,6 +186,35 @@ if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIBRARY)
         )
         target_sources(ace_be_cuda PRIVATE "${CUDA_ATTN_HEADER}")
 
+        # QSA indexer（builtin_qsa_block_score / builtin_qsa_block_topk）：
+        # 静态编译为 fatbin，单独一个 TU。
+        set(CUDA_QSA_FATBIN "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_qsa.fatbin")
+        set(CUDA_QSA_HEADER "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_qsa_fatbin.h")
+        add_custom_command(
+            OUTPUT "${CUDA_QSA_HEADER}"
+            COMMAND "${NVCC_EXECUTABLE}" -fatbin -std=c++17
+                -gencode arch=compute_75,code=sm_75
+                -gencode arch=compute_80,code=sm_80
+                -gencode arch=compute_86,code=sm_86
+                -gencode arch=compute_89,code=sm_89
+                -gencode arch=compute_90,code=sm_90
+                -gencode arch=compute_86,code=compute_86
+                -o "${CUDA_QSA_FATBIN}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_qsa.cu"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${CUDA_QSA_FATBIN}"
+                "-DOUTPUT=${CUDA_QSA_HEADER}"
+                "-DSYMBOL=g_cuda_builtin_qsa_fatbin"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/cuda_builtin_qsa.cu"
+                "${PROJECT_SOURCE_DIR}/src/qsa_select_device.h"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling CUDA builtin QSA indexer kernel (fatbin)"
+            VERBATIM
+        )
+        target_sources(ace_be_cuda PRIVATE "${CUDA_QSA_HEADER}")
+
         # 内置 MoE 路由 top-k softmax（builtin_topk_softmax）：静态编译为 fatbin。
         set(CUDA_MOE_FATBIN "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_moe.fatbin")
         set(CUDA_MOE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_moe_fatbin.h")

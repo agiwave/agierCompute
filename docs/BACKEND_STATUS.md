@@ -192,6 +192,14 @@ LDS 分块同构——激活按 `SLAB=512` 切片进 LDS、每 wave `R=2` 行、
   v1.30.0 起长上下文有稀疏入口 `builtin_attention_sel`：同一形状（H=16 Hkv=2
   D=256）prefill 32k 每层 256.5 → 18.0 ms、decode 128k 1.425 → 0.146 ms，
   见上面的更新日志。（数字是 2048 个位置已知时的注意力本身，不含 indexer。）
+- **indexer（选择端）**：v1.32.0 起 `builtin_qsa_block_score` +
+  `builtin_qsa_block_topk` 补上「选哪些位置」。同形状（Hq=4 D=128 块 4
+  预算 2048）MI50 每层：prefill 32k 8.2 ms（打分 7.44 + 选择 0.76）、
+  decode 32k 0.22 ms、decode 128k 0.58 ms。所以一层 attention 的实际总时间
+  是 indexer + 稀疏注意力：prefill 32k 为 8.2+18.0 = 26.2 ms（对 dense
+  256.5 ms，9.8×）、decode 128k 为 0.58+0.15 = 0.73 ms（对 dense 1.425 ms，
+  2.0×）。decode 的长上下文里 indexer 已经是主要成本，见
+  docs/QWEN4_ROOFLINE_2026-12.md 的下一步。
 
 ## 数据类型支持矩阵
 
@@ -604,7 +612,50 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.31.0 (最新)
+### v1.32.0 (最新)
+- ✅ **新增内置内核 `builtin_qsa_block_score` + `builtin_qsa_block_topk`（Qwen4
+  QSA 的选择端：选哪些 KV 位置）**。至此 QSA 的两半都在 ace 里：选择端产出
+  `cells/ncells`，消费端 `builtin_attention_sel` 直接吃这份列表。
+  - `ace_builtin_qsa_block_score(dev, M, nblk, Hq, D, Q, K, S, sstride)`：
+    `S[m][b] = Σ_h relu(dot(K[b], Q[m,h]))`（relu 逐 head，求和在后）。
+    Hq 是 2 的幂时一个 wave 按 head 切成 Hq 组并行算，一次 6 步波内归约出整块
+    分数。文献路径（Strata）里 indexer key 是 FP32，所以这条路径没有
+    f16/bf16/量化实例，与 `dtype` 参数无关。
+  - `ace_builtin_qsa_block_topk(dev, M, N, block, top_k, nblk, S, sstride,
+    cells, ncells, sel_stride)`：`n_kv = N - M + 1 + m`（与
+    `builtin_attention_sel` 的 `cur+1` 同口径），宽度
+    `width = min(n_kv, top_k + block - 1)`，取分数最大的 width 个 cell、同分
+    按 cell 下标升序、尾部不足一个块的 cell 永远入选，输出升序绝对位置。
+    GPU 版是 4 级 8 位基数选择 + 块内并行扫描；`cells` 的写位由「更小下标的
+    已保留块数」决定，与设备上原子到达顺序无关，跨后端逐字节一致。
+  - 五个后端全部实现（不做隐式 JIT 回退）：CUDA/HIP 走静态 fatbin/hsaco
+    （`src/qsa_select_device.h`），CPU 为等价参考实现（块排序 + 边界块取前
+    rem 个），OpenCL/Vulkan/HIPRTC/CUDA-RTC 共用
+    `ACE_BUILTIN_QSA_SCORE_SRC` / `ACE_BUILTIN_QSA_TOPK_SRC`（一工作项一行，
+    float 二分找阈值，不依赖 float 位重解释与局部指针，Vulkan 也能编译）。
+  - 实测（MI50 gfx906，`bin/bench_attention HIP`，每层，Hq=4 D=128 块 4
+    预算 2048，FLOAT32）：prefill M=512 N=32768（8192 块）打分 7.44 ms
+    （577 GFLOPS）、选择 0.76 ms；prefill 8k 1.89 + 0.30 ms；decode N=32768
+    0.040 + 0.180 ms、N=131072 0.127 + 0.451 ms。
+  - 与稀疏注意力合起来就是一层长上下文 attention 的真实成本：prefill 32k
+    indexer 8.2 + 稀疏 18.0 = 26.2 ms（对 dense 256.5 ms，9.8×）；decode
+    128k 0.58 + 0.15 = 0.73 ms（对 dense 1.425 ms，2.0×）。
+- ⚠️ **发现的坑：`MAX_BUILTIN_KERNELS` 固定 64 条会被填满**。新增两个内置
+  内核后 (后端, 内核) 条目从 65 涨到 75，表满后**后注册的内核静默失效**
+  （表现为 HIP 的 `builtin_gemm`/MoE 返回 `ACE_ERROR_BACKEND`）。已把上限提到
+  128 并写明「新增内置内核时注意这个上限」。
+- ⚠️ **gfx906 上 `atomicMin`/`atomicMax` 作用在 LDS 上实测无效**（同一 kernel
+  里的 `atomicAdd` 正常）：边界块的选择必须先落成「每线程一个槽 + 线程 0
+  归约」，不能靠共享内存原子。另外共享标量跨 `__syncthreads()` 传值要加
+  `volatile`，否则 hipcc 会把读缓存在寄存器里，值偶尔读不到。
+- ✅ **测试**：`test_llm_kernels` 新增 `builtin_qsa_block_score/topk` 9 组用例
+  （整行为尾部 cell、恒等选择、刚过预算、1025 块超预算、小预算、分数全不同、
+  分数全相同、Hq=2/D=64），数据用 {-1,0,1} 整数向量使 512 项点积在 float 里
+  精确，host 参考按来源的逐 cell 语义（尾部 +1e9）做 lexsort 严格比对；
+  `bench_attention` 新增 QSA indexer 的 score/topk 分步计时（p32k/p8k/d32k/
+  d128k）。ctest 24/24 全绿。
+
+### v1.31.0
 - ✅ **稀疏注意力：一个 wave 管 4 个 head（K/V 只读一次、只转换一次）**。
   原实现是「一个 wave 一个 head」，gq 个 wave 共用 LDS 里的一份 KV tile——全局
   流量省了，但每个 head 仍各付一遍 int8→float 转换。新增

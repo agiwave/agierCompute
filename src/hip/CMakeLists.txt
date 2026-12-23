@@ -246,6 +246,30 @@ if(HIP_INCLUDE_DIR AND HIP_RUNTIME_LIBRARY)
         )
         target_sources(ace_be_hip PRIVATE "${HIP_ATTN_HEADER}")
 
+        # QSA indexer（builtin_qsa_block_score / builtin_qsa_block_topk）：
+        # 静态编译为 hsaco。单独一个 TU，避免与注意力内核的寄存器分配互相影响。
+        set(HIP_QSA_HSACO "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_qsa.hsaco")
+        set(HIP_QSA_HEADER "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_qsa_hsaco.h")
+        add_custom_command(
+            OUTPUT "${HIP_QSA_HEADER}"
+            COMMAND "${HIPCC_EXECUTABLE}" --genco -O3 --std=c++17
+                ${ACE_HIP_ARCH_FLAGS}
+                -o "${HIP_QSA_HSACO}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_qsa.cpp"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT=${HIP_QSA_HSACO}"
+                "-DOUTPUT=${HIP_QSA_HEADER}"
+                "-DSYMBOL=g_hip_builtin_qsa_hsaco"
+                -P "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/hip_builtin_qsa.cpp"
+                "${PROJECT_SOURCE_DIR}/src/qsa_select_device.h"
+                "${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake"
+            COMMENT "Static-compiling HIP builtin QSA indexer kernel (hsaco)"
+            VERBATIM
+        )
+        target_sources(ace_be_hip PRIVATE "${HIP_QSA_HEADER}")
+
         # 内置 MoE 路由 top-k softmax（builtin_topk_softmax）：静态编译为 hsaco。
         set(HIP_MOE_HSACO "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_moe.hsaco")
         set(HIP_MOE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/hip_builtin_moe_hsaco.h")

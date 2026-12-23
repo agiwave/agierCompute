@@ -12,8 +12,11 @@
  * Configuration constants
  * ============================================================================ */
 
+/* 内置内核注册表容量：(后端, 内核名) 条目数。当前 15 个内置内核 × 5 个后端
+ * = 75 条，这里按 128 留出余量；表满时 ace_builtin_register 返回 ACE_ERROR_MEM，
+ * 后注册的内核会静默缺失，所以新增内置内核时要注意这个上限。 */
 #define MAX_INVOKE_ARGS 32
-#define MAX_BUILTIN_KERNELS 64
+#define MAX_BUILTIN_KERNELS 128
 
 /* 后端内置内核注册表：按 (后端名, 内核名) 索引。
  * 内置内核由后端在 ace_backend_init_extra() 中注册；每个内置内核在所有后端

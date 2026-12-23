@@ -259,11 +259,10 @@ HIP`，每层，FLOAT32 与 FLOAT16 一致，dense 走同形状的最快路径�
 int8→float 转换与 6 步归约）。下一步优先级：一个 wave 持多个 head 的 q、
 K/V tile 用 fp16 + `v_dot2_f32_f16`。
 
-**口径与未做的部分**：(1) 2048 个位置是给定的选择结果，indexer（Qwen4 QSA 的
-4×128 维投影 + norm/rope + 池化打分 + top-512 块选择，Strata 侧在
-`split/src/qsa.cuh`）还没实现，端到端收益要扣掉它；(2) bench 里的位置集合是
+**口径与未做的部分**：(1) 2048 个位置是给定的选择结果；(2) bench 里的位置集合是
 "N 等分 512 段、每段取前 4 个"，与真实 top-512 的分布同类（scattered 4-token
 块）但不是同一条轨迹；(3) 36 层或 48 层换算、以及和其它阶段的重叠都还没测。
+indexer 本身已实现在 §3.5d，端到端要把那里的每层数字加上去。
 
 #### 3.5c 多 head 共享 K/V 的实测（v1.31.0）
 
@@ -296,6 +295,77 @@ K/V tile 用 fp16 + `v_dot2_f32_f16`。
 缩到 8~16 lane（12 条 → 3~4 条，代价是每个 lane 要持 16 个维度的 q）。
 按 SASS 估算这两项合起来能把 p32k16 从 18.0 ms 压到 10 ms 量级，但都还没做，
 也没有测量。
+
+#### 3.5d indexer（选择端：`builtin_qsa_block_score` + `builtin_qsa_block_topk`，v1.32.0）
+
+QSA 的另一半是「选哪些 KV 位置」。语义（与 Strata 的 `qsa_index` + `topk_512`
+一致，逐行核对过 `include/strata/kernels/qsa.hpp`、`native_qsa_indexer.hpp`、
+`qsa_select.hpp` 与 `src/kernels/cuda/qsa.cu`）：
+
+- 块分数 `score[b] = Σ_h relu(dot(K[b], Q[h]))`：**逐 head 取 relu 再求和**
+  （不是先和后 relu），Q/K 都是 FP32（Strata 明确拒绝 f16/int8，选择边界对
+  舍入敏感），没有 1/sqrt(d) 缩放。
+- 宽度 `width = min(n_kv, top_k + block - 1)`：`top_k=2048` 个位置、`block=4`，
+  所以长上下文时恰好 2051 个 cell；不足一个块的尾部 cell 永远入选（来源里是
+  `score + 1e9`）。
+- 同分按 cell 下标升序。等价于「块按 (分数降, 下标升) 排序后取前 kb 个整块，
+  再取下一个块的前 rem 个 cell」，输出按绝对位置升序——ace 的 GPU 版就是按这个
+  等价形式实现的（4 级 8 位基数选择 + 块内并行扫描），CPU/RTC 版按逐 cell 语义
+  实现，五端输出逐字节一致。
+
+实测（MI50 gfx906，`bin/bench_attention HIP`，每层，Hq=4 D=128 block=4
+top_k=2048，FLOAT32；`score` 与 `topk` 是两个独立内核）：
+
+| 形状 | 块数 | score | topk | 合计 |
+|---|---|---|---|---|
+| prefill M=512 N=32768 | 8192 | 7.44 ms（577 GFLOPS） | 0.76 ms | 8.20 ms |
+| prefill M=512 N=8192 | 2048 | 1.89 ms | 0.30 ms | 2.19 ms |
+| decode M=1 N=32768 | 8192 | 0.040 ms | 0.180 ms | 0.220 ms |
+| decode M=1 N=131072 | 32768 | 0.127 ms | 0.451 ms | 0.578 ms |
+
+把它加回稀疏注意力，才是「一层长上下文 attention 的真实成本」：
+
+| 形状 | dense | indexer + 稀疏 | 相对 dense |
+|---|---|---|---|
+| prefill M=512 N=32768（H=16 Hkv=2 D=256） | 256.5 ms | 8.2 + 18.0 = 26.2 ms | 9.8× |
+| prefill M=512 N=32768（H=24 Hkv=2 D=256） | —（无同形快路径） | 8.2 + 27.9 = 36.1 ms | — |
+| decode M=1 N=131072（H=16 Hkv=2 D=256） | 1.425 ms | 0.58 + 0.15 = 0.73 ms | 2.0× |
+| decode M=1 N=131072（H=24 Hkv=2 D=256） | — | 0.58 + 0.17 = 0.75 ms | — |
+
+两点读数：
+
+1. **prefill 上 indexer 只占一层成本的 1/3**（8.2 vs 18.0），端到端 14.2× 的
+   加速降到 9.8×，仍然是数量级收益；indexer 的分数与 H 无关（indexer 只有
+   Hq=4 个 head），所以 H=24 时它占比更低（8.2/36.1）。
+2. **decode 上 indexer 已经是主要成本**（0.58 vs 0.15），9.8× 的注意力加速
+   被摊成 2.0×。原因很直接：decode 每层 attention 只需要 2048 个位置 × H 个
+   head，而 indexer 必须给**所有** n_kv/4 个块打分（128k 时 32768 个块），
+   稀疏省下来的工作量它没有享受到。Strata 侧同样要为每个 query 做满这一遍
+   （它的 tile 版把 w+1 条 query 合起来摊薄），所以在 M=1 时也贵。
+
+已经测过的优化与结论：
+
+- ✅ 换映射：从「一个 wave 一个 (query, 块)、逐 head 各做一遍 6 步归约」改成
+  「一个 wave 一条 query、按 head 切成 Hq 组并行算，一次归约出整块分数」，
+  prefill 32k 的 score 从 10.1 → 7.44 ms（424 → 577 GFLOPS），decode 32k
+  0.069 → 0.040 ms。
+- ❌ 把 topk 的 workgroup 从 256 线程加到 512：几乎没变（prefill 0.76 → 0.88、
+  decode 0.45 → 0.41），已回退。topk 的瓶颈不是线程数，而是
+  (a) 每行只有一个 workgroup，串行扫 4 级直方图 + 计数 + 输出共 ~6 遍；
+  (b) 分数分布集中时 256 个桶几乎全撞在同一个地址上，LDS 原子被串行化。
+
+下一步（按预期收益排序，都还没实现、没测量）：
+
+1. **topk 每行多 workgroup**：把直方图和计数拆成 (行, 块段) 的二维 grid，
+   再用第二段 kernel 归约（或 Cooperative Groups），把 decode 的 0.45 ms
+   摊到整个 GPU 上；预期 decode indexer 能到 0.15 ms 量级（与 attention 同量级）。
+2. **score 的 LDS tiling**：现在每个 (query, 块) 读 K[b] 的 512B，K 靠 L2 复用；
+   按 16 query × 16 块的小 tile 进 LDS 可以再省一半以上的全局流量，预期 1.5~2×。
+3. **topk 的 pivot 采样**：先用 1/16 的块估一个阈值，再一遍计数校正，把扫描
+   遍数从 ~6 降到 ~3；同分规则不变，仍可逐字节对齐参考实现。
+4. indexer 的投影（`q_proj`/`k_proj`、RMSNorm、RoPE、4-token 池化）目前由调用
+   方用 `builtin_gemm` / `builtin_norm` 组合出来，还没有合成一个 fused 内核；
+   这部分没有测量。
 
 ### 3.6 其它热点
 

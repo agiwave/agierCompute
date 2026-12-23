@@ -180,6 +180,14 @@ ace_error_t vk_builtin_topk_softmax_launch(void* dev, ace_dtype_t dtype,
                                            const ace_launch_config_t* cfg,
                                            void** args, int* sizes, int nargs,
                                            void* stream);
+ace_error_t vk_builtin_qsa_block_score_launch(void* dev, ace_dtype_t dtype,
+                                              const ace_launch_config_t* cfg,
+                                              void** args, int* sizes, int nargs,
+                                              void* stream);
+ace_error_t vk_builtin_qsa_block_topk_launch(void* dev, ace_dtype_t dtype,
+                                             const ace_launch_config_t* cfg,
+                                             void** args, int* sizes, int nargs,
+                                             void* stream);
 ace_error_t vk_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
                                               const ace_launch_config_t* cfg,
                                               void** args, int* sizes, int nargs,

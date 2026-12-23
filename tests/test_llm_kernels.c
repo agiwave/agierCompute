@@ -911,6 +911,162 @@ static int run_attention_sel(ace_device_t dev, const llm_cfg_t* cfg,
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
+/* QSA indexer：块打分 + 块选择（v1.32.0）。
+ *
+ * 数据用 {-1, 0, 1} 的整数向量，512 项点积在 float 里是精确整数，CPU / HIP /
+ * OpenCL / Vulkan 与 host 参考的分数逐位相同，因此选择结果可以严格比较，
+ * 包括「同分按 cell 下标升序」这条规则。
+ *
+ * mode 0：Q 与 K 都是随机 {-1,0,1}（同分很多，压 tie 规则）；
+ * mode 1：Q 只有第 0 维为 1、K[b][0] = b+1（分数全部不同，压「边界块是同分块
+ *         用尽后分数最大的那个」这条路径）；
+ * mode 2：Q 全 0（分数全相同，选择应恰为下标最小的 width 个 cell）。
+ *
+ * host 参考按 source 的逐 cell 语义实现：cell j 的分数 = 其块分数，尾部残余
+ * cell 加 1e9，然后 lexsort((下标, -分数)) 取前 width 个，再按下标升序。 */
+typedef struct { float s; int j; } qsa_cell_ref_t;
+
+static int qsa_cell_ref_cmp(const void* pa, const void* pb) {
+    const qsa_cell_ref_t* x = (const qsa_cell_ref_t*)pa;
+    const qsa_cell_ref_t* y = (const qsa_cell_ref_t*)pb;
+    if (x->s > y->s) return -1;
+    if (x->s < y->s) return 1;
+    return (x->j < y->j) ? -1 : (x->j > y->j);
+}
+
+static int qsa_int_cmp(const void* pa, const void* pb) {
+    const int x = *(const int*)pa;
+    const int y = *(const int*)pb;
+    return (x < y) ? -1 : (x > y);
+}
+
+static unsigned qsa_rng(unsigned* st) {
+    *st = (*st) * 1103515245u + 12345u;
+    return (*st >> 16) & 0x7fffu;
+}
+
+static int run_qsa_index(ace_device_t dev, int M, int N, int block, int top_k,
+                         int Hq, int D, int mode) {
+    const int nblk = (N + block - 1) / block;
+    const int sstride = nblk;
+    const int sel_stride = top_k + block - 1;
+    const size_t q_elems = (size_t)M * Hq * D;
+    const size_t k_elems = (size_t)nblk * D;
+    const size_t s_elems = (size_t)M * sstride;
+
+    float* hq = (float*)malloc(q_elems * sizeof(float));
+    float* hk = (float*)malloc(k_elems * sizeof(float));
+    float* hs = (float*)malloc(s_elems * sizeof(float));
+    int* hcells = (int*)malloc((size_t)M * sel_stride * sizeof(int));
+    int* hnc = (int*)malloc((size_t)M * sizeof(int));
+    if (!hq || !hk || !hs || !hcells || !hnc) {
+        free(hq); free(hk); free(hs); free(hcells); free(hnc);
+        return ACE_TEST_FAIL;
+    }
+
+    unsigned st = 20261223u + (unsigned)(M * 131 + N * 17 + mode);
+    for (size_t i = 0; i < q_elems; i++) {
+        if (mode == 2) { hq[i] = 0.0f; continue; }
+        if (mode == 1) { hq[i] = (i % (size_t)(Hq * D) == 0) ? 1.0f : 0.0f; continue; }
+        unsigned r = qsa_rng(&st) % 3u;
+        hq[i] = (r == 0) ? -1.0f : ((r == 1) ? 0.0f : 1.0f);
+    }
+    for (size_t i = 0; i < k_elems; i++) {
+        if (mode == 1) {
+            int b = (int)(i / (size_t)D);
+            hk[i] = (i % (size_t)D == 0) ? (float)(b + 1) : 0.0f;
+            continue;
+        }
+        if (mode == 2) { hk[i] = 0.0f; continue; }
+        unsigned r = qsa_rng(&st) % 3u;
+        hk[i] = (r == 0) ? -1.0f : ((r == 1) ? 0.0f : 1.0f);
+    }
+    memset(hs, 0, s_elems * sizeof(float));
+    memset(hcells, 0, (size_t)M * sel_stride * sizeof(int));
+    for (int m = 0; m < M; m++) hnc[m] = -12345;
+
+    ace_buffer_t bq = NULL, bk = NULL, bs = NULL, bcells = NULL, bnc = NULL;
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, q_elems * sizeof(float), hq, &bq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, k_elems * sizeof(float), hk, &bk) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, s_elems * sizeof(float), hs, &bs) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, (size_t)M * sel_stride * sizeof(int),
+                                             hcells, &bcells) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(host_alloc_copy_to_buffer(dev, (size_t)M * sizeof(int), hnc, &bnc) == ACE_TEST_PASS);
+
+    ACE_TEST_CHECK(ace_builtin_qsa_block_score(dev, M, nblk, Hq, D,
+                                               bq, bk, bs, sstride) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_qsa_block_topk(dev, M, N, block, top_k, nblk,
+                                              bs, sstride, bcells, bnc,
+                                              sel_stride) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bs, hs, s_elems * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bcells, hcells,
+                                   (size_t)M * sel_stride * sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bnc, hnc, (size_t)M * sizeof(int)) == ACE_OK);
+
+    /* host 侧块分数（与内核同一表达式，整数数据下逐位相同） */
+    int failed = 0;
+    for (int m = 0; m < M && !failed; m++) {
+        for (int b = 0; b < nblk && !failed; b++) {
+            float tot = 0.0f;
+            for (int h = 0; h < Hq; h++) {
+                float acc = 0.0f;
+                for (int d = 0; d < D; d++)
+                    acc += hq[((size_t)m * Hq + h) * D + d] * hk[(size_t)b * D + d];
+                tot += (acc > 0.0f) ? acc : 0.0f;
+            }
+            float got = hs[(size_t)m * sstride + b];
+            if (got != tot) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "qsa score [%d,%d] mode=%d: %g vs %g", m, b, mode, got, tot);
+                failed = 1;
+            }
+        }
+    }
+
+    for (int m = 0; m < M && !failed; m++) {
+        int nkv = N - M + 1 + m;
+        int width = nkv;
+        if (width > top_k + block - 1) width = top_k + block - 1;
+        if (width > sel_stride) width = sel_stride;
+        int nbid = nkv / block;
+        int tail = nkv - nbid * block;
+        const float* srow = hs + (size_t)m * sstride;
+        qsa_cell_ref_t* ref = (qsa_cell_ref_t*)malloc((size_t)nkv * sizeof(qsa_cell_ref_t));
+        int* expect = (int*)malloc((size_t)width * sizeof(int));
+        if (!ref || !expect) { free(ref); free(expect); failed = 1; break; }
+        for (int j = 0; j < nkv; j++) {
+            int b = j / block;
+            ref[j].j = j;
+            ref[j].s = (j >= nbid * block) ? 1e9f : srow[b];
+        }
+        qsort(ref, (size_t)nkv, sizeof(qsa_cell_ref_t), qsa_cell_ref_cmp);
+        for (int i = 0; i < width; i++) expect[i] = ref[i].j;
+        qsort(expect, (size_t)width, sizeof(int), qsa_int_cmp);
+        if (hnc[m] != width) {
+            ace_test_failf(__FILE__, __LINE__,
+                           "qsa ncells[%d] mode=%d M=%d N=%d block=%d top_k=%d: %d vs %d",
+                           m, mode, M, N, block, top_k, hnc[m], width);
+            failed = 1;
+        }
+        const int* row = hcells + (size_t)m * sel_stride;
+        for (int i = 0; i < width && !failed; i++) {
+            if (row[i] != expect[i]) {
+                ace_test_failf(__FILE__, __LINE__,
+                               "qsa cells[%d][%d] mode=%d M=%d N=%d block=%d top_k=%d: %d vs %d",
+                               m, i, mode, M, N, block, top_k, row[i], expect[i]);
+                failed = 1;
+            }
+        }
+        free(ref);
+        free(expect);
+    }
+
+    ace_buffer_free(bq); ace_buffer_free(bk); ace_buffer_free(bs);
+    ace_buffer_free(bcells); ace_buffer_free(bnc);
+    free(hq); free(hk); free(hs); free(hcells); free(hnc);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
 static int run_rope(ace_device_t dev, const llm_cfg_t* cfg, int mode) {
     const int rows = 3, D = 16, half = D / 2;
     const int total = rows * half;
@@ -1462,6 +1618,28 @@ static int run_llm_kernels(ace_device_t dev, void* user_data) {
     rc = run_attention_sel(dev, cfg, 2, 64, 16, 2, 128, 1, 0, 0);
     if (rc != ACE_TEST_PASS) return rc;
     rc = run_attention_sel(dev, cfg, 17, 300, 16, 2, 256, 1, 0, 0);
+    if (rc != ACE_TEST_PASS) return rc;
+
+    /* builtin_qsa_block_score / builtin_qsa_block_topk（v1.32.0，Qwen4 QSA 的
+     * 选择端）：随机 {-1,0,1}、分数全不同、分数全相同三种数据；短上下文
+     * （恒等选择）、刚过预算、超过预算（边界块只取前 rem 个 cell）三种形状。 */
+    rc = run_qsa_index(dev, 1, 1, 4, 2048, 4, 128, 0);      /* 只有尾部 cell */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 1, 64, 4, 2048, 4, 128, 0);     /* 恒等选择 */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 4, 2060, 4, 2048, 4, 128, 0);   /* 刚过预算、有尾块 */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 3, 4100, 4, 2048, 4, 128, 0);   /* 超过预算：1025 块 */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 2, 300, 4, 64, 4, 128, 0);      /* 小预算 */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 2, 300, 4, 64, 2, 64, 1);       /* 分数全不同 */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 2, 4100, 4, 2048, 4, 128, 1);
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 2, 400, 4, 128, 4, 128, 2);     /* 分数全相同 */
+    if (rc != ACE_TEST_PASS) return rc;
+    rc = run_qsa_index(dev, 1, 4100, 4, 2048, 1, 32, 2);
     if (rc != ACE_TEST_PASS) return rc;
 
     /* RoPE: Qwen interleaved (mode=0) 与 LLaMA half-split (mode=1)。 */

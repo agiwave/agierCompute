@@ -1077,6 +1077,176 @@ ace_error_t cuda_builtin_attention_sel_launch(void* dev, ace_dtype_t dtype,
 }
 
 /* ----------------------------------------------------------------------------
+ * QSA indexer（builtin_qsa_block_score / builtin_qsa_block_topk，v1.32.0，
+ * 与 HIP 同 ABI、同一份设备端模板 src/qsa_select_device.h）
+ *
+ * 两个内核都只处理 FP32（indexer key 在 Strata 里就是 FP32），与 dtype 无关。
+ * 首选构建期 nvcc 静态编译的 fatbin；没有 nvcc 时回退 NVRTC 源码
+ * （ACE_BUILTIN_QSA_SCORE_SRC / ACE_BUILTIN_QSA_TOPK_SRC）。
+ * ---------------------------------------------------------------------------- */
+#ifdef ACE_CUDA_STATIC_BUILTIN
+#include "cuda_builtin_qsa_fatbin.h"
+
+typedef struct {
+    void* dev;
+    CUmodule module;
+    CUfunction score, topk;
+} cuda_static_qsa_t;
+
+#define MAX_CUDA_STATIC_QSA_DEVS 16
+static cuda_static_qsa_t g_cuda_static_qsa[MAX_CUDA_STATIC_QSA_DEVS];
+static int g_cuda_static_qsa_count = 0;
+
+static cuda_static_qsa_t* cuda_static_qsa_entry(void* dev) {
+    for (int i = 0; i < g_cuda_static_qsa_count; i++) {
+        if (g_cuda_static_qsa[i].dev == dev) return &g_cuda_static_qsa[i];
+    }
+    if (g_cuda_static_qsa_count >= MAX_CUDA_STATIC_QSA_DEVS) return NULL;
+    cuda_static_qsa_t* e = &g_cuda_static_qsa[g_cuda_static_qsa_count];
+    memset(e, 0, sizeof(*e));
+    if (cuModuleLoadData(&e->module, g_cuda_builtin_qsa_fatbin) != CUDA_SUCCESS) {
+        printf("[CUDA] static builtin QSA module load failed\n");
+        return NULL;
+    }
+    cuModuleGetFunction(&e->score, e->module, "builtin_qsa_block_score");
+    cuModuleGetFunction(&e->topk, e->module, "builtin_qsa_block_topk");
+    if (!e->score || !e->topk) {
+        printf("[CUDA] static builtin QSA function lookup failed\n");
+        return NULL;
+    }
+    e->dev = dev;
+    g_cuda_static_qsa_count++;
+    return e;
+}
+#endif /* ACE_CUDA_STATIC_BUILTIN */
+
+/* args: (int M, int nblk, int Hq, int D, float* Q, float* K, float* S, int sstride) */
+ace_error_t cuda_builtin_qsa_block_score_launch(void* dev, ace_dtype_t dtype,
+                                                const ace_launch_config_t* cfg,
+                                                void** args, int* sizes, int nargs,
+                                                void* stream) {
+    (void)cfg; (void)dtype;
+    if (!dev || nargs != 8 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int nblk = *(const int*)args[1];
+    int Hq = *(const int*)args[2];
+    int D = *(const int*)args[3];
+    int sstride = *(const int*)args[7];
+    if (M <= 0 || nblk <= 0 || Hq <= 0 || D <= 0 || sstride < nblk) {
+        return ACE_ERROR_INVALID;
+    }
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+    /* 并行度：一条 query 一个 grid.y，grid.x 把 block 范围切开（与 HIP 同一
+     * 规则：至少 240 个 workgroup，每个 workgroup 至少 8 个 block）。 */
+    int nchunk = (240 + M - 1) / M;
+    if (nchunk < 1) nchunk = 1;
+    int maxc = nblk / 8;
+    if (maxc < 1) maxc = 1;
+    if (nchunk > maxc) nchunk = maxc;
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    cuda_static_qsa_t* e = cuda_static_qsa_entry(dev);
+    if (e && e->score) {
+        CUdeviceptr pQ = ((cuda_buffer_t*)args[4]) ? ((cuda_buffer_t*)args[4])->ptr : 0;
+        CUdeviceptr pK = ((cuda_buffer_t*)args[5]) ? ((cuda_buffer_t*)args[5])->ptr : 0;
+        CUdeviceptr pS = ((cuda_buffer_t*)args[6]) ? ((cuda_buffer_t*)args[6])->ptr : 0;
+        if (pQ && pK && pS) {
+            const unsigned nw = 4;        /* 一个 block 4 个 warp */
+            int fM = M, fN = nblk, fHq = Hq, fD = D, fSt = sstride;
+            void* fargs[8] = {&fM, &fN, &fHq, &fD, &pQ, &pK, &pS, &fSt};
+            CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
+            CUresult r = cuLaunchKernel(e->score,
+                (unsigned)nchunk, (unsigned)M, 1,
+                nw * 32u, 1, 1, 0, s, fargs, NULL);
+            if (r != CUDA_SUCCESS) {
+                printf("[CUDA] builtin qsa score launch failed: %d\n", (int)r);
+                return ACE_ERROR_LAUNCH;
+            }
+            return stream ? ACE_OK
+                          : (cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK
+                                                                : ACE_ERROR_LAUNCH);
+        }
+    }
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1016;
+    def.name = "builtin_qsa_block_score";
+    def.src = ACE_BUILTIN_QSA_SCORE_SRC;
+    def.dtype = (int)ACE_DTYPE_FLOAT32;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)M * (size_t)nblk, 256);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* args: (int M, int N, int block, int top_k, int nblk, int sstride,
+ *        float* S, int* cells, int* ncells, int sel_stride) */
+ace_error_t cuda_builtin_qsa_block_topk_launch(void* dev, ace_dtype_t dtype,
+                                               const ace_launch_config_t* cfg,
+                                               void** args, int* sizes, int nargs,
+                                               void* stream) {
+    (void)cfg; (void)dtype;
+    if (!dev || nargs != 10 || !args || !sizes) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int block = *(const int*)args[2];
+    int top_k = *(const int*)args[3];
+    int nblk = *(const int*)args[4];
+    int sstride = *(const int*)args[5];
+    int sel_stride = *(const int*)args[9];
+    if (M <= 0 || N <= 0 || block <= 0 || block > 64 || top_k <= 0 || nblk <= 0) {
+        return ACE_ERROR_INVALID;
+    }
+    /* cells / ncells 必填：RTC 版本（OpenCL / Vulkan）无法接受空 buffer */
+    if (sstride < nblk || sel_stride <= 0) return ACE_ERROR_INVALID;
+    if (!args[7] || !args[8]) return ACE_ERROR_INVALID;
+
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuCtxSetCurrent(d->context);
+
+#ifdef ACE_CUDA_STATIC_BUILTIN
+    cuda_static_qsa_t* e = cuda_static_qsa_entry(dev);
+    if (e && e->topk) {
+        CUdeviceptr pS = ((cuda_buffer_t*)args[6]) ? ((cuda_buffer_t*)args[6])->ptr : 0;
+        CUdeviceptr pC = ((cuda_buffer_t*)args[7]) ? ((cuda_buffer_t*)args[7])->ptr : 0;
+        CUdeviceptr pNc = ((cuda_buffer_t*)args[8]) ? ((cuda_buffer_t*)args[8])->ptr : 0;
+        if (pS && pC) {
+            int fM = M, fN = N, fB = block, fK = top_k, fNb = nblk;
+            int fSt = sstride, fSel = sel_stride;
+            void* fargs[10] = {&fM, &fN, &fB, &fK, &fNb, &fSt,
+                               &pS, &pC, &pNc, &fSel};
+            CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
+            CUresult r = cuLaunchKernel(e->topk,
+                (unsigned)M, 1, 1, 256u, 1, 1, 0, s, fargs, NULL);
+            if (r != CUDA_SUCCESS) {
+                printf("[CUDA] builtin qsa topk launch failed: %d\n", (int)r);
+                return ACE_ERROR_LAUNCH;
+            }
+            return stream ? ACE_OK
+                          : (cuCtxSynchronize() == CUDA_SUCCESS ? ACE_OK
+                                                                : ACE_ERROR_LAUNCH);
+        }
+    }
+#endif
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1017;
+    def.name = "builtin_qsa_block_topk";
+    def.src = ACE_BUILTIN_QSA_TOPK_SRC;
+    def.dtype = (int)ACE_DTYPE_FLOAT32;
+    def.config = NULL;
+
+    ace_launch_config_t c = ace_launch_1d((size_t)M, 1);
+    return cuda_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
+/* ----------------------------------------------------------------------------
  * 内置 MoE 路由 top-k softmax（builtin_topk_softmax）
  *
  * 参数 ABI：(int T, int E, int K, int normalize, float* logits, int* idx, float* weights)

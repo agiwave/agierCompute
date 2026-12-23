@@ -258,6 +258,96 @@ static int run_case(ace_device_t dev, const char* dev_name, ace_dtype_t dtype,
     return 0;
 }
 
+/* QSA indexer（builtin_qsa_block_score + builtin_qsa_block_topk）的耗时。
+ * 形状与 Qwen4 一层解码/预填时相同：Hq=4 个 indexer head、D=128、块大小 4、
+ * 位置预算 top_k=2048。分别打印两步，再给两者之和——它就是要从稀疏
+ * attention 省下来的时间里扣掉的部分。 */
+static void bench_qsa_indexer(ace_device_t dev, const char* dev_name,
+                              const char* shape, int nq, int nkv,
+                              int Hq, int D, int block, int top_k, int iters) {
+    const int nblk = (nkv + block - 1) / block;
+    const int sstride = nblk;
+    const int sel_stride = top_k + block - 1;
+    const size_t q_elems = (size_t)nq * (size_t)Hq * (size_t)D;
+    const size_t k_elems = (size_t)nblk * (size_t)D;
+
+    float* hq = (float*)malloc(q_elems * sizeof(float));
+    float* hk = (float*)malloc(k_elems * sizeof(float));
+    float* hs = (float*)malloc((size_t)nq * (size_t)sstride * sizeof(float));
+    int* hcells = (int*)malloc((size_t)nq * (size_t)sel_stride * sizeof(int));
+    int* hnc = (int*)malloc((size_t)nq * sizeof(int));
+    if (!hq || !hk || !hs || !hcells || !hnc) {
+        free(hq); free(hk); free(hs); free(hcells); free(hnc);
+        return;
+    }
+    for (size_t i = 0; i < q_elems; i++) hq[i] = 0.05f * sinf((float)i * 0.37f);
+    for (size_t i = 0; i < k_elems; i++) hk[i] = 0.04f * cosf((float)i * 0.29f);
+    memset(hs, 0, (size_t)nq * (size_t)sstride * sizeof(float));
+    memset(hcells, 0, (size_t)nq * (size_t)sel_stride * sizeof(int));
+    memset(hnc, 0, (size_t)nq * sizeof(int));
+
+    ace_buffer_t bq = NULL, bk = NULL, bs = NULL, bc = NULL, bn = NULL;
+    int ok = ace_buffer_alloc(dev, q_elems * sizeof(float), &bq) == ACE_OK &&
+             ace_buffer_alloc(dev, k_elems * sizeof(float), &bk) == ACE_OK &&
+             ace_buffer_alloc(dev, (size_t)nq * (size_t)sstride * sizeof(float), &bs) == ACE_OK &&
+             ace_buffer_alloc(dev, (size_t)nq * (size_t)sel_stride * sizeof(int), &bc) == ACE_OK &&
+             ace_buffer_alloc(dev, (size_t)nq * sizeof(int), &bn) == ACE_OK;
+    if (!ok) {
+        printf("  %-8s %-8s QSA_SETUP_FAIL\n", dev_name, shape);
+        free(hq); free(hk); free(hs); free(hcells); free(hnc);
+        return;
+    }
+    ace_buffer_write(bq, hq, q_elems * sizeof(float));
+    ace_buffer_write(bk, hk, k_elems * sizeof(float));
+    ace_buffer_write(bs, hs, (size_t)nq * (size_t)sstride * sizeof(float));
+    ace_buffer_write(bc, hcells, (size_t)nq * (size_t)sel_stride * sizeof(int));
+    ace_buffer_write(bn, hnc, (size_t)nq * sizeof(int));
+
+    double t_score = 0.0, t_topk = 0.0;
+    {   /* 预热：打分对缓存/时钟都敏感，先跑满 100 ms */
+        double w0 = ace_bench_ms();
+        do {
+            for (int i = 0; i < iters; i++)
+                ace_builtin_qsa_block_score(dev, nq, nblk, Hq, D, bq, bk, bs, sstride);
+            ace_finish(dev);
+        } while (ace_bench_ms() - w0 < 100.0);
+    }
+    {
+        double w0 = ace_bench_ms();
+        int done = 0;
+        do {
+            for (int i = 0; i < iters; i++)
+                ace_builtin_qsa_block_score(dev, nq, nblk, Hq, D, bq, bk, bs, sstride);
+            ace_finish(dev);
+            done += iters;
+        } while (ace_bench_ms() - w0 < 300.0);
+        t_score = (ace_bench_ms() - w0) / (double)done;
+    }
+    {
+        double w0 = ace_bench_ms();
+        int done = 0;
+        do {
+            for (int i = 0; i < iters; i++)
+                ace_builtin_qsa_block_topk(dev, nq, nkv, block, top_k, nblk,
+                                           bs, sstride, bc, bn, sel_stride);
+            ace_finish(dev);
+            done += iters;
+        } while (ace_bench_ms() - w0 < 300.0);
+        t_topk = (ace_bench_ms() - w0) / (double)done;
+    }
+
+    /* 打分是 4 个 head 各 D 次乘加再求和：2*nq*nblk*Hq*D FLOP。 */
+    double flops = 2.0 * (double)nq * (double)nblk * (double)Hq * (double)D;
+    printf("  %-8s %-10s nq=%-4d nkv=%-7d nblk=%-6d score %8.3f ms  topk %8.3f ms"
+           "  total %8.3f ms  %7.1f GFLOPS(score)\n",
+           dev_name, shape, nq, nkv, nblk, t_score, t_topk, t_score + t_topk,
+           (flops / 1e9) / (t_score / 1000.0));
+
+    ace_buffer_free(bq); ace_buffer_free(bk); ace_buffer_free(bs);
+    ace_buffer_free(bc); ace_buffer_free(bn);
+    free(hq); free(hk); free(hs); free(hcells); free(hnc);
+}
+
 int main(int argc, char** argv) {
     const char* filter = (argc > 1) ? argv[1] : NULL;
     int count = 0;
@@ -311,6 +401,13 @@ int main(int argc, char** argv) {
             run_case(dev, dn, dts[d].t, dts[d].n, dts[d].sz,
                      "d128k24", 1, 131072, 24, 2, 256, 1, 0, 2, 512, 20);
         }
+        /* QSA indexer（选择端）：Hq=4、D=128、块 4、位置预算 2048。它跑在
+         * 每一层 attention 之前，所以这里的 total 要从稀疏省下的时间里扣。 */
+        printf("\n[%s] QSA indexer (Hq=4 D=128 block=4 top_k=2048)\n", dn);
+        bench_qsa_indexer(dev, dn, "p32k", 512, 32768, 4, 128, 4, 2048, 1);
+        bench_qsa_indexer(dev, dn, "p8k", 512, 8192, 4, 128, 4, 2048, 2);
+        bench_qsa_indexer(dev, dn, "d32k", 1, 32768, 4, 128, 4, 2048, 20);
+        bench_qsa_indexer(dev, dn, "d128k", 1, 131072, 4, 128, 4, 2048, 20);
         ace_device_release(dev);
     }
     return 0;

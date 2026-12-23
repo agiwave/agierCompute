@@ -10,6 +10,7 @@
 #include "../ace_backend_api.h"
 
 #include <math.h>
+#include <stdlib.h>
 
 #ifdef ACE_CPU_USE_OPENMP
 #include <omp.h>
@@ -924,6 +925,139 @@ static ace_error_t cpu_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
     return ACE_OK;
 }
 
+/* QSA indexer 块打分（v1.32.0）：score[m][b] = Σ_h relu(dot(K[b], Q[m,h]))。
+ * 参数 ABI：(int M, int nblk, int Hq, int D, float* Q, float* K,
+ *           float* S, int sstride)。全部 FP32（indexer key 不做量化）。 */
+static ace_error_t cpu_builtin_qsa_block_score_launch(void* dev, ace_dtype_t dtype,
+                                                      const ace_launch_config_t* cfg,
+                                                      void** args, int* sizes, int nargs,
+                                                      void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream; (void)dtype;
+    if (!args || nargs != 8) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int nblk = *(const int*)args[1];
+    int Hq = *(const int*)args[2];
+    int D = *(const int*)args[3];
+    const float* Q = (const float*)args[4];
+    const float* K = (const float*)args[5];
+    float* S = (float*)args[6];
+    int sstride = *(const int*)args[7];
+    if (M <= 0 || nblk <= 0 || Hq <= 0 || D <= 0) return ACE_ERROR_INVALID;
+    if (sstride < nblk || !Q || !K || !S) return ACE_ERROR_INVALID;
+
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int m = 0; m < M; m++) {
+        for (int b = 0; b < nblk; b++) {
+            const float* kp = K + (size_t)b * (size_t)D;
+            float tot = 0.0f;
+            for (int h = 0; h < Hq; h++) {
+                const float* qp = Q + ((size_t)m * (size_t)Hq + (size_t)h) * (size_t)D;
+                float acc = 0.0f;
+                for (int d = 0; d < D; d++) acc += qp[d] * kp[d];
+                tot += (acc > 0.0f) ? acc : 0.0f;
+            }
+            S[(size_t)m * (size_t)sstride + (size_t)b] = tot;
+        }
+    }
+    return ACE_OK;
+}
+
+typedef struct { float v; int b; } cpu_qsa_blk_t;
+
+/* 块分数降序、同分下标升序（与 GPU 版本的无序比较器一致）。 */
+static int cpu_qsa_blk_cmp(const void* pa, const void* pb) {
+    const cpu_qsa_blk_t* x = (const cpu_qsa_blk_t*)pa;
+    const cpu_qsa_blk_t* y = (const cpu_qsa_blk_t*)pb;
+    if (x->v > y->v) return -1;
+    if (x->v < y->v) return 1;
+    if (x->b < y->b) return -1;
+    if (x->b > y->b) return 1;
+    return 0;
+}
+
+static int cpu_qsa_int_cmp(const void* pa, const void* pb) {
+    const int x = *(const int*)pa;
+    const int y = *(const int*)pb;
+    return (x < y) ? -1 : (x > y);
+}
+
+/* QSA indexer 块选择（v1.32.0）。规则与 source 的 qsa_index + topk_512 一致：
+ * 宽度 width = min(n_kv, top_k + block - 1)，取分数最大的 width 个 cell，
+ * 同分按 cell 下标升序，输出升序绝对位置；尾部不足一个块的 cell 永远入选。
+ * 这里按来源的逐 cell 语义实现（块排序 + 边界块取前 rem 个 + 尾部），是最直
+ * 接的参考版本，GPU 版本与它逐字节一致。
+ * 参数 ABI：(int M, int N, int block, int top_k, int nblk, int sstride,
+ *           float* S, int* cells, int* ncells, int sel_stride)。
+ * n_kv = N - M + 1 + row（与 builtin_attention_sel 的 cur+1 同口径）。 */
+static ace_error_t cpu_builtin_qsa_block_topk_launch(void* dev, ace_dtype_t dtype,
+                                                     const ace_launch_config_t* cfg,
+                                                     void** args, int* sizes, int nargs,
+                                                     void* stream) {
+    (void)dev; (void)cfg; (void)sizes; (void)stream; (void)dtype;
+    if (!args || nargs != 10) return ACE_ERROR_INVALID;
+    int M = *(const int*)args[0];
+    int N = *(const int*)args[1];
+    int block = *(const int*)args[2];
+    int top_k = *(const int*)args[3];
+    int nblk = *(const int*)args[4];
+    int sstride = *(const int*)args[5];
+    const float* S = (const float*)args[6];
+    int* cells = (int*)args[7];
+    int* ncells = (int*)args[8];
+    int sel_stride = *(const int*)args[9];
+    if (M <= 0 || N <= 0 || block <= 0 || top_k <= 0 || nblk <= 0) return ACE_ERROR_INVALID;
+    if (sstride < nblk || sel_stride <= 0 || !S || !cells || !ncells) {
+        return ACE_ERROR_INVALID;
+    }
+
+#ifdef ACE_CPU_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int row = 0; row < M; row++) {
+        int nkv = N - M + 1 + row;
+        int* grow = cells + (size_t)row * (size_t)sel_stride;
+        if (nkv <= 0) { if (ncells) ncells[row] = 0; continue; }
+        int nbid = nkv / block;
+        int tail = nkv - nbid * block;
+        int width = nkv;
+        int wmax = top_k + block - 1;
+        if (width > wmax) width = wmax;
+        if (width > sel_stride) width = sel_stride;
+        int fromb = width - tail;
+        if (fromb < 0) fromb = 0;
+        int kb = fromb / block;
+        int rem = fromb - kb * block;
+        const float* srow = S + (size_t)row * (size_t)sstride;
+        if (ncells) ncells[row] = width;
+        if (kb >= nbid) {
+            for (int i = 0; i < width; i++) grow[i] = i;
+            continue;
+        }
+        cpu_qsa_blk_t* ord = (cpu_qsa_blk_t*)malloc((size_t)nbid * sizeof(cpu_qsa_blk_t));
+        if (!ord) {
+            for (int i = 0; i < width; i++) grow[i] = -1;
+            continue;
+        }
+        for (int b = 0; b < nbid; b++) { ord[b].v = srow[b]; ord[b].b = b; }
+        qsort(ord, (size_t)nbid, sizeof(cpu_qsa_blk_t), cpu_qsa_blk_cmp);
+        int pos = 0;
+        for (int i = 0; i < kb; i++) {
+            int base = ord[i].b * block;
+            for (int j = 0; j < block; j++) grow[pos++] = base + j;
+        }
+        if (rem > 0) {
+            int base = ord[kb].b * block;
+            for (int j = 0; j < rem; j++) grow[pos++] = base + j;
+        }
+        for (int i = 0; i < tail; i++) grow[pos++] = nbid * block + i;
+        free(ord);
+        qsort(grow, (size_t)width, sizeof(int), cpu_qsa_int_cmp);
+    }
+    return ACE_OK;
+}
+
 void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gdn_step", cpu_builtin_gdn_step_launch);
     ace_builtin_register("CPU", "builtin_gdn_scan", cpu_builtin_gdn_scan_launch);
@@ -931,6 +1065,8 @@ void cpu_register_builtin_kernels(void) {
     ace_builtin_register("CPU", "builtin_gemv_batch", cpu_builtin_gemv_batch_launch);
     ace_builtin_register("CPU", "builtin_attention", cpu_builtin_attention_launch);
     ace_builtin_register("CPU", "builtin_attention_sel", cpu_builtin_attention_sel_launch);
+    ace_builtin_register("CPU", "builtin_qsa_block_score", cpu_builtin_qsa_block_score_launch);
+    ace_builtin_register("CPU", "builtin_qsa_block_topk", cpu_builtin_qsa_block_topk_launch);
     ace_builtin_register("CPU", "builtin_topk_softmax", cpu_builtin_topk_softmax_launch);
     ace_builtin_register("CPU", "builtin_moe_route", cpu_builtin_moe_route_launch);
     ace_builtin_register("CPU", "builtin_moe_tile_alloc", cpu_builtin_moe_tile_alloc_launch);

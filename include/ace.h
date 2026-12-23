@@ -1100,6 +1100,58 @@ static inline ace_error_t ace_builtin_attention_sel(ace_device_t dev, ace_dtype_
                              (size_t)M * (size_t)H, args, sizes, 17);
 }
 
+/* 内置内核：QSA indexer 的块打分（Qwen4 QSA 的选择端第一步，v1.32.0）。
+ *   Q 形状 (M, Hq, D)（float，已归一化并旋转的 indexer 查询），
+ *   K 形状 (nblk, D)（float，每 block 个 cell 池化成的块 key），
+ *   S 形状 (M, sstride)（float，只写前 nblk 列）：
+ *       S[m][b] = Σ_h relu(dot(K[b], Q[m,h]))
+ *   relu 是逐 head 的，求和在后：relu(Σ_h …) 是另一种读法，数值不同。
+ *   全部 FP32（indexer key 不做量化，选择边界对舍入敏感）。所有后端都有
+ *   实现（CPU/OpenCL/Vulkan 为等价模拟），调用方不区分设备。 */
+#define _ace_get_builtin_qsa_block_score() ace_builtin_kernel("builtin_qsa_block_score")
+
+static inline ace_error_t ace_builtin_qsa_block_score(ace_device_t dev,
+                                                     int M, int nblk, int Hq, int D,
+                                                     ace_buffer_t Q, ace_buffer_t K,
+                                                     ace_buffer_t S, int sstride) {
+    int aM = M, aNblk = nblk, aHq = Hq, aD = D, aSt = sstride;
+    void* args[] = {&aM, &aNblk, &aHq, &aD, Q, K, S, &aSt};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0,
+                   sizeof(int)};
+    return ace_kernel_invoke(dev, _ace_get_builtin_qsa_block_score(),
+                             ACE_DTYPE_FLOAT32, (size_t)M * (size_t)nblk,
+                             args, sizes, 8);
+}
+
+/* 内置内核：QSA indexer 的块选择（v1.32.0，选哪些 KV 位置）。
+ *   输入 S 形状 (M, sstride) 为 builtin_qsa_block_score 的块分数，
+ *   block 是一个池化块的 cell 数（Qwen4 为 4），top_k 是选择预算（2048）。
+ *   第 m 行可见 n_kv = N - M + 1 + m 个 cell（与 builtin_attention_sel 的
+ *   cur+1 同口径），宽度 width = min(n_kv, top_k + block - 1)：
+ *   cells 形状 (M, sel_stride)（int32，升序绝对位置）写 width 个位置，
+ *   ncells 形状 (M)（int32）写 width。规则：取分数最大的 width 个 cell，
+ *   同分按 cell 下标升序；不足一个块的尾部 cell 永远入选。
+ *   与 builtin_attention_sel 直接串联：ncells[m] 即该行的 nc = 选择列表长度，
+ *   短序列（n_kv <= top_k + block - 1）时它等于 n_kv（恒等选择），调用方也可
+ *   跳过本内核、直接给 ncells[m] = -1 走 dense 路径。
+ *   sel_stride 必须 >= top_k + block - 1；所有后端都有实现（CPU/OpenCL/
+ *   Vulkan 为等价模拟），调用方不区分设备。 */
+#define _ace_get_builtin_qsa_block_topk() ace_builtin_kernel("builtin_qsa_block_topk")
+
+static inline ace_error_t ace_builtin_qsa_block_topk(ace_device_t dev,
+                                                    int M, int N, int block, int top_k,
+                                                    int nblk, ace_buffer_t S, int sstride,
+                                                    ace_buffer_t cells, ace_buffer_t ncells,
+                                                    int sel_stride) {
+    int aM = M, aN = N, aB = block, aK = top_k, aNblk = nblk;
+    int aSt = sstride, aSel = sel_stride;
+    void* args[] = {&aM, &aN, &aB, &aK, &aNblk, &aSt, S, cells, ncells, &aSel};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   sizeof(int), 0, 0, 0, sizeof(int)};
+    return ace_kernel_invoke(dev, _ace_get_builtin_qsa_block_topk(),
+                             ACE_DTYPE_FLOAT32, (size_t)M, args, sizes, 10);
+}
+
 /* 内置内核：MoE 路由 top-k softmax（Qwen4 MoE 每 token 选专家热点）。
  *   logits 形状 (T, E)（float），idx 形状 (T, K)（int），weights 形状 (T, K)（float）。
  *   每 token 对 E 个 logits 做数值稳定 softmax 后取 top-K（按 score 降序，
