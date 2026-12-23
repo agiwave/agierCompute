@@ -112,6 +112,9 @@ typedef struct {
     int int8_act;   /* 1 = GEMM 吃 int8 激活；0 = 吃 F16 激活 */
     int gu_fused;   /* 1 = gate/up 段走库内部分段入口；0 = 逐段发射（A/B 对照） */
     int gu_fused_kind;  /* 库内实际选择：1 = 一次融合发射，0 = 四段链路 */
+    long gu_launch;     /* 本趟前向里 gate/up 段的发射次数（= 层数） */
+    long gu_tile;       /* 本趟前向按 128 行切出来的 tile 总数 */
+    long dn_tile;       /* down 段同样口径的 tile 总数 */
     ace_dtype_t wfmt;   /* 专家权重格式：只有 Q4_K 原始块（模型布局，不做展开） */
     int prof;
     double t0;
@@ -592,7 +595,7 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
                                               q->m_nt), "tile alloc");
     /* 路由分布实测（只在逐阶段模式下、且只看首层与中间层）：活跃专家数与各 tile
      * 行数下的 tile 数决定了专家权重被读几遍，是 MoE 段有效带宽的唯一依据。 */
-    if (q->prof && (layer == 0 || layer == NLAYER / 2)) {
+    if (q->prof) {
         int offs[NEXP + 1];
         if (ace_buffer_read(q->m_off, offs, sizeof(offs)) == ACE_OK) {
             int act = 0, mx = 0, t16 = 0, t64 = 0, t128 = 0;
@@ -604,8 +607,14 @@ static int pf_layer(pf_t* q, int layer, int norm_ready) {
                 t64 += (n + 63) / 64;
                 t128 += (n + 127) / 128;
             }
-            printf("      层 %2d 路由：活跃专家 %d/%d，每专家最多 %d 行；tile 数 "
-                   "TM16=%d TM64=%d TM128=%d\n", layer, act, NEXP, mx, t16, t64, t128);
+            /* 每一层都累计（不是采样外推）：归一化要用的是全 40 层的和。 */
+            q->gu_launch += 1;
+            q->gu_tile += t128;
+            q->dn_tile += t128;
+            if (layer == 0 || layer == 20) {
+                printf("      层 %2d 路由：活跃专家 %d/%d，每专家最多 %d 行；tile 数 "
+                       "TM16=%d TM64=%d TM128=%d\n", layer, act, NEXP, mx, t16, t64, t128);
+            }
         }
     }
     ST(q, S_MOEGU, ace_builtin_moe_gather(dev, dt, M, KTOP, NW, q->xn, q->m_slot, q->r_wt,
@@ -820,6 +829,22 @@ int main(int argc, char** argv) {
             printf("  -- 逐阶段（每次调用前后同步，含同步开销，仅供定位）--\n");
             for (int s = 0; s < S_N; s++) {
                 printf("     %-10s %10.1f ms\n", S_NAME[s], q.ms[s]);
+            }
+            if (q.gu_launch > 0) {
+                const long blk = q.gu_tile * (IFF / 64);
+                const double gu = q.ms[S_MOEGU];
+                const double dn_ms = q.ms[S_MOED];
+                printf("  -- 归一（全 %ld 层累计，不采样）--\n", q.gu_launch);
+                printf("     gate/up：发射 %ld 次、tile %ld 个（128 行/tile）、"
+                       "特征 tile %d 个 -> block %ld 个\n",
+                       q.gu_launch, q.gu_tile, IFF / 64, blk);
+                printf("              每发射 %.2f ms、每 tile %.4f ms、每 block %.3f us\n",
+                       gu / (double)q.gu_launch, gu / (double)q.gu_tile,
+                       gu * 1000.0 / (double)blk);
+                printf("     down：tile %ld 个（同一份 tile 列表，128 entry/tile）-> block %ld 个；"
+                       "每 tile %.4f ms、每 block %.3f us\n",
+                       q.dn_tile, q.dn_tile * (NW / 128),
+                       dn_ms / (double)q.dn_tile, dn_ms * 1000.0 / (double)(q.dn_tile * (NW / 128)));
             }
         }
         printf("  说明：M 行一次前向，投影/共享专家走 GEMM、路由专家走分组 GEMM；\n");
