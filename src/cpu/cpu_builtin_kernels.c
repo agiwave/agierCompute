@@ -205,15 +205,15 @@ static float cpu_w_q6k(const unsigned int* wq, int row, int K, int k) {
     int b = k >> 8, kk = k & 255;
     int bb = (row * nb + b) * 210;
     int n = kk >> 7, seg = (kk >> 5) & 3, l = kk & 31;
-    int ql = cpu_byte(wq, bb + 2 + n * 64 + (seg & 1) * 32 + l);
+    int ql = cpu_byte(wq, bb + n * 64 + (seg & 1) * 32 + l);
     int lo = (seg >> 1) ? (ql >> 4) : (ql & 15);
-    int qh = cpu_byte(wq, bb + 130 + n * 32 + l);
+    int qh = cpu_byte(wq, bb + 128 + n * 32 + l);
     int hi = (qh >> (seg * 2)) & 3;
     int q = lo | (hi << 4);
     int si = n * 8 + seg * 2 + (l >> 4);
-    int sb = cpu_byte(wq, bb + 194 + si);
+    int sb = cpu_byte(wq, bb + 192 + si);
     int sc = (sb >= 128) ? (sb - 256) : sb;
-    return cpu_half(wq, bb) * (float)sc * (float)(q - 32);
+    return cpu_half(wq, bb + 208) * (float)sc * (float)(q - 32);
 }
 
 static float cpu_w_q4_0(const unsigned int* wq, int row, int K, int k) {

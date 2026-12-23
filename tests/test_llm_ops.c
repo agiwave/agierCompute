@@ -1054,8 +1054,8 @@ static int run_moe_decode_ffn(ace_device_t dev, void* user_data) {
 /* ---------------------------------------------------------------------------
  * v1.40.0：K-quant（Q4_K/Q5_K/Q6_K）专家 decode（ace_llm_moe_gu_kq/_down_kq）
  *
- * 参考实现是独立的：按 GGUF 块布局逐元素反量化（Q4_K/Q5_K 与 GGUF 完全一致，
- * Q6_K 用 ace 的块首缩放布局，见 src/ace_gemv_dsl.h 的 _acegWeightQ6K），
+ * 参考实现是独立的：按 GGUF 块布局逐元素反量化（三种格式都与 GGUF 逐字节一致，
+ * 见 src/ace_gemv_dsl.h 的 _acegWeightQ6K），
  * 不调用任何库内解码器，因此能守住「块头、6 位缩放、半字节分组」这些错一处
  * 就整体偏移的接线问题。形状用 Qwen4 的真实值 H=2048、I=512。
  * ------------------------------------------------------------------------- */
@@ -1098,15 +1098,15 @@ static float host_kq_elem(int fmt, const unsigned char* b, int kk) {
         }
         return d * (float)scv * (float)qv - dmin * (float)mnv;
     }
-    /* Q6_K：d 在块首，ql@2、qh@130、scales@194 */
-    const float d = host_f16_bits((unsigned)b[0] | ((unsigned)b[1] << 8));
+    /* Q6_K：GGUF 原样，ql@0、qh@128、scales@192、d 在块尾 @208 */
+    const float d = host_f16_bits((unsigned)b[208] | ((unsigned)b[209] << 8));
     const int n = kk >> 7;
     const int seg = (kk >> 5) & 3;
-    const int ql = b[2 + n * 64 + (seg & 1) * 32 + l];
+    const int ql = b[n * 64 + (seg & 1) * 32 + l];
     const int lo = (seg >> 1) ? (ql >> 4) : (ql & 15);
-    const int hi = (b[130 + n * 32 + l] >> (seg * 2)) & 3;
+    const int hi = (b[128 + n * 32 + l] >> (seg * 2)) & 3;
     const int qv = lo | (hi << 4);
-    const int sc = (int)(signed char)b[194 + n * 8 + seg * 2 + (l >> 4)];
+    const int sc = (int)(signed char)b[192 + n * 8 + seg * 2 + (l >> 4)];
     return d * (float)sc * (float)(qv - 32);
 }
 
@@ -1156,9 +1156,14 @@ static int moe_decode_kq_one(ace_device_t dev, const dt_cfg_t* dt, int H, int I,
             for (size_t q = 0; q < nblk; q++, p += blk) {
                 for (int i = 0; i < blk; i++) p[i] = (unsigned char)(rng_next() & 0xFFu);
                 /* d = 2^-13、dmin = 2^-14（fp16 正规数；随机字节会让 d/dmin 变成
-                 * inf/nan，随机缩放又要把 act/out 压在 fp16 的表示范围内） */
-                p[0] = 0x00; p[1] = 0x0A;
-                if (fmt != ACE_DTYPE_Q6_K) { p[2] = 0x00; p[3] = 0x08; }
+                 * inf/nan，随机缩放又要把 act/out 压在 fp16 的表示范围内）。
+                 * Q6_K 按 GGUF 原样，d 在块尾 @208；Q4_K/Q5_K 的 d/dmin 在块首。 */
+                if (fmt == ACE_DTYPE_Q6_K) {
+                    p[208] = 0x00; p[209] = 0x0A;
+                } else {
+                    p[0] = 0x00; p[1] = 0x0A;
+                    p[2] = 0x00; p[3] = 0x08;
+                }
             }
         }
     }

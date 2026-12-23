@@ -401,8 +401,12 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
         CK(tmp != NULL, "kq tmp");
         for (size_t b = 0; b < gsz; b += pk.bytes) {
             for (int i = 0; i < (int)pk.bytes; i++) tmp[b + (size_t)i] = (unsigned char)(b + (size_t)i * 7u);
-            tmp[b] = 0x00; tmp[b + 1] = 0x0A;         /* d = 2^-13 */
-            if (q->ex_fmt != ACE_DTYPE_Q6_K) { tmp[b + 2] = 0x00; tmp[b + 3] = 0x08; }
+            if (q->ex_fmt == ACE_DTYPE_Q6_K) {
+                tmp[b + 208] = 0x00; tmp[b + 209] = 0x0A;   /* d = 2^-13，GGUF 原样在块尾 */
+            } else {
+                tmp[b] = 0x00; tmp[b + 1] = 0x0A;           /* d = 2^-13 */
+                tmp[b + 2] = 0x00; tmp[b + 3] = 0x08;       /* dmin = 2^-14 */
+            }
         }
         CK(ace_buffer_alloc(dev, gsz, &q->ex_gw_kq) == ACE_OK, "ex gw kq");
         CK(ace_buffer_alloc(dev, gsz, &q->ex_uw_kq) == ACE_OK, "ex uw kq");
@@ -410,16 +414,24 @@ static int q4_init(q4_t* q, ace_device_t dev, ace_dtype_t dt) {
         CK(ace_buffer_write(q->ex_uw_kq, tmp, gsz) == ACE_OK, "ex uw kq w");
         for (size_t b = 0; b < dsz; b += pk.bytes) {
             for (int i = 0; i < (int)pk.bytes; i++) tmp[b + (size_t)i] = (unsigned char)(b + (size_t)i * 11u);
-            tmp[b] = 0x00; tmp[b + 1] = 0x0A;
-            if (q->ex_fmt != ACE_DTYPE_Q6_K) { tmp[b + 2] = 0x00; tmp[b + 3] = 0x08; }
+            if (q->ex_fmt == ACE_DTYPE_Q6_K) {
+                tmp[b + 208] = 0x00; tmp[b + 209] = 0x0A;   /* d 在块尾 */
+            } else {
+                tmp[b] = 0x00; tmp[b + 1] = 0x0A;
+                tmp[b + 2] = 0x00; tmp[b + 3] = 0x08;
+            }
         }
         CK(ace_buffer_alloc(dev, dsz, &q->ex_dw_kq) == ACE_OK, "ex dw kq");
         CK(ace_buffer_write(q->ex_dw_kq, tmp, dsz) == ACE_OK, "ex dw kq w");
         /* 共享专家的 down 单独一份（第 NEXP 个槽） */
         for (size_t b = 0; b < dw1; b += pk.bytes) {
             for (int i = 0; i < (int)pk.bytes; i++) tmp[b + (size_t)i] = (unsigned char)(b + (size_t)i * 13u);
-            tmp[b] = 0x00; tmp[b + 1] = 0x0A;
-            if (q->ex_fmt != ACE_DTYPE_Q6_K) { tmp[b + 2] = 0x00; tmp[b + 3] = 0x08; }
+            if (q->ex_fmt == ACE_DTYPE_Q6_K) {
+                tmp[b + 208] = 0x00; tmp[b + 209] = 0x0A;   /* d 在块尾 */
+            } else {
+                tmp[b] = 0x00; tmp[b + 1] = 0x0A;
+                tmp[b + 2] = 0x00; tmp[b + 3] = 0x08;
+            }
         }
         CK(ace_buffer_alloc(dev, dw1, &q->sh_dw_kq) == ACE_OK, "sh dw kq");
         CK(ace_buffer_write(q->sh_dw_kq, tmp, dw1) == ACE_OK, "sh dw kq w");

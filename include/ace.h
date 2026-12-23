@@ -321,7 +321,8 @@ static inline ace_dtype_pack_t ace_dtype_pack_info(ace_dtype_t dtype) {
         case ACE_DTYPE_Q8_0:       return (ace_dtype_pack_t){34, 32};
         /* GGUF Q5_K：d/dmin(4) + scales(12) + qh(32) + qs(128) = 176 字节 / 256 元素 */
         case ACE_DTYPE_Q5_K:       return (ace_dtype_pack_t){176, 256};
-        /* GGUF Q6_K：d(2) + ql(128) + qh(64) + scales(16) = 210 字节 / 256 元素 */
+        /* GGUF Q6_K：ql(128) + qh(64) + scales(16) + d(2) = 210 字节 / 256 元素，
+         * 按 GGUF 原样（d 在块尾 @208） */
         case ACE_DTYPE_Q6_K:       return (ace_dtype_pack_t){210, 256};
         /* GGUF IQ4_XS：d(2) + scales_h(2) + scales_l(4) + qs(128) = 136 字节 / 256 元素
          * （码是 16 项非线性码本的下标，与线性格点无关） */

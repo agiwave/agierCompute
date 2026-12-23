@@ -364,16 +364,16 @@ struct AceFmtQ6K {
         int n = kk >> 7;
         int seg = (kk >> 5) & 3;
         int l0 = kk & 31;
-        int qlo = base + 2 + n * 64 + (seg & 1) * 32 + l0;
-        int qho = base + 130 + n * 32 + l0;
+        int qlo = base + n * 64 + (seg & 1) * 32 + l0;
+        int qho = base + 128 + n * 32 + l0;
         w0 = ace_ldw_unaligned(wq, qlo, last);
         w1 = ace_ldw_unaligned(wq, qlo + 4, last);
         h0 = ace_ldw_unaligned(wq, qho, last);
         h1 = ace_ldw_unaligned(wq, qho + 4, last);
         int si = n * 8 + seg * 2 + (l0 >> 4);
-        int sb = ace_byte_at(wq, base + 194 + si);
+        int sb = ace_byte_at(wq, base + 192 + si);
         int sc = (sb >= 128) ? (sb - 256) : sb;
-        float d = ace_half_at(wq, base);
+        float d = ace_half_at(wq, base + 208);
         A = d * (float)sc;
         C = -32.0f * A;
         p0 = (seg >> 1) * 4;
@@ -395,15 +395,15 @@ struct AceFmtQ6K {
         int n = kk >> 7;
         int seg = (kk >> 5) & 3;
         int l = kk & 31;
-        int ql = ace_byte_at(wq, bb + 2 + n * 64 + (seg & 1) * 32 + l);
+        int ql = ace_byte_at(wq, bb + n * 64 + (seg & 1) * 32 + l);
         int lo = (seg >> 1) ? (ql >> 4) : (ql & 15);
-        int qh = ace_byte_at(wq, bb + 130 + n * 32 + l);
+        int qh = ace_byte_at(wq, bb + 128 + n * 32 + l);
         int hi = (qh >> (seg * 2)) & 3;
         int q = lo | (hi << 4);
         int si = n * 8 + seg * 2 + (l >> 4);
-        int sb = ace_byte_at(wq, bb + 194 + si);
+        int sb = ace_byte_at(wq, bb + 192 + si);
         int sc = (sb >= 128) ? (sb - 256) : sb;
-        return ace_half_at(wq, bb) * (float)sc * (float)(q - 32);
+        return ace_half_at(wq, bb + 208) * (float)sc * (float)(q - 32);
     }
 };
 
@@ -1272,15 +1272,15 @@ struct AceQ6KFastDec {
         int seg = (kk >> 5) & 3;
         p0 = (seg >> 1) * 4;
         p1 = seg * 2;
-        qloff = 2 + 64 * n + 32 * (seg & 1);
-        qhoff = 130 + 32 * n;
-        schalf = 194 + n * 8 + seg * 2;   /* 每 16 元素一个 int8 缩放 */
+        qloff = 64 * n + 32 * (seg & 1);
+        qhoff = 128 + 32 * n;
+        schalf = 192 + n * 8 + seg * 2;   /* 每 16 元素一个 int8 缩放 */
         sbidx = (lane * ELEMS) >> 8;
     }
     __device__ __forceinline__ float row(const unsigned char* sb, const float* xv,
                                         float sx) const {
         float d = ace_f16bits_to_f32(
-            (unsigned short)((unsigned int)sb[0] | ((unsigned int)sb[1] << 8)));
+            (unsigned short)((unsigned int)sb[208] | ((unsigned int)sb[209] << 8)));
         float sc0 = (float)(int)(signed char)sb[schalf];
         float sc1 = (float)(int)(signed char)sb[schalf + 1];
         float sx0 = 0.0f;

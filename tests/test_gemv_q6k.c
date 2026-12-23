@@ -2,8 +2,8 @@
  * @file test_gemv_q6k.c
  * @brief Portability test for built-in GGUF Q6_K GEMV (builtin_gemv)
  *
- * Block layout: 210 bytes / 256 elements
- *   d(2) ql(128) qh(64) scales(16)
+ * Block layout: 210 bytes / 256 elements（GGUF 原样，d 在末尾）
+ *   ql(128) qh(64) scales(16) d(2)
  */
 #include <math.h>
 #include <stdint.h>
@@ -50,15 +50,15 @@ static float host_half(const unsigned char* p) {
 static float host_decode_q6k(const unsigned char* hw, int row, int nb, int k) {
     int b = k >> 8, kk = k & 255;
     const unsigned char* blk = hw + (size_t)(row * nb + b) * 210;
-    float d = host_half(blk);
+    float d = host_half(blk + 208);
     int n = kk >> 7, seg = (kk >> 5) & 3, l = kk & 31;
-    int ql = blk[2 + n * 64 + (seg & 1) * 32 + l];
+    int ql = blk[n * 64 + (seg & 1) * 32 + l];
     int lo = (seg >> 1) ? (ql >> 4) : (ql & 15);
-    int qh = blk[130 + n * 32 + l];
+    int qh = blk[128 + n * 32 + l];
     int hi = (qh >> (seg * 2)) & 3;
     int q = lo | (hi << 4);
     int si = n * 8 + seg * 2 + (l >> 4);
-    int sc = (int)(signed char)blk[194 + si];
+    int sc = (int)(signed char)blk[192 + si];
     return d * (float)sc * (float)(q - 32);
 }
 
@@ -80,13 +80,13 @@ static int run_shape(ace_device_t dev, const gemv_cfg_t* cfg, int N, int K) {
         for (int b = 0; b < nb; b++) {
             unsigned char* blk = hw + (size_t)(n * nb + b) * 210;
             uint16_t d = float_to_float16(0.0001220703125f);
-            blk[0] = (unsigned char)(d & 0xFF);
-            blk[1] = (unsigned char)(d >> 8);
-            for (int i = 0; i < 128; i++) blk[2 + i] = (unsigned char)((n * 11 + b * 5 + i * 13) & 0xFF);
-            for (int i = 0; i < 64; i++) blk[130 + i] = (unsigned char)((n * 7 + b * 3 + i * 17) & 0xFF);
+            blk[208] = (unsigned char)(d & 0xFF);
+            blk[209] = (unsigned char)(d >> 8);
+            for (int i = 0; i < 128; i++) blk[i] = (unsigned char)((n * 11 + b * 5 + i * 13) & 0xFF);
+            for (int i = 0; i < 64; i++) blk[128 + i] = (unsigned char)((n * 7 + b * 3 + i * 17) & 0xFF);
             for (int i = 0; i < 16; i++) {
                 int sc = ((n * 5 + b * 3 + i * 7) % 31) - 15; /* -15..15 */
-                blk[194 + i] = (unsigned char)(signed char)sc;
+                blk[192 + i] = (unsigned char)(signed char)sc;
             }
         }
     }
