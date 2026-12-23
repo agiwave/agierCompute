@@ -56,6 +56,8 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("HIP", "ace_llm_moe_gu_kq", hip_builtin_moe_gu_kq_launch);
     ace_builtin_register("HIP", "ace_llm_moe_down_kq", hip_builtin_moe_down_kq_launch);
     ace_builtin_register("HIP", "ace_llm_kv_quantize", hip_builtin_kvq_launch);
+    /* 同名覆盖激活 int8 量化：DSL 版一工作项一块、标量循环，prefill 只有 19 GB/s */
+    ace_builtin_register("HIP", "ace_llm_quantize_q8", hip_builtin_quantq8_launch);
     ace_builtin_register("HIP", "builtin_gemv", hip_builtin_gemv_launch);
     ace_builtin_register("HIP", "builtin_gemv_batch", hip_builtin_gemv_batch_launch);
     ace_builtin_register("HIP", "builtin_gemv_topk", hip_builtin_gemv_topk_launch);

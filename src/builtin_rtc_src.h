@@ -321,6 +321,130 @@
  * 内存。MI50 实测（rows=1、dim=2048、f16，单块，2000 次×5 轮）
  * 6.63 → **3.46 us**（解码一个 token 有 97 次这样的调用）。其它 dim 仍走原来
  * 的两遍扫描，语义不变。 */
+/* 对称 int8 量化（内置版，同名覆盖 ace_llm_quantize_q8）。
+ *
+ * 为什么需要：DSL 版是"一工作项一个 32 元素块、块内标量循环"，prefill 时一次
+ * 调用要处理 M*K_top 行（Qwen4 在 M=4096 时是 32768 行 × 2048），MI50 实测只有
+ * 19 GB/s：一次调用 10.4 ms，每层两次、48 层合计约 1.0 s，占 4K prefill 的 15%。
+ *
+ * 几何：4 个相邻 lane 管一个 32 元素块（每 lane 8 个元素），块内 amax 用两次
+ * k_shuffle_xor(1/2) 归约——正好落在 wave 内，不需要屏障，也没有 LDS。读是
+ * 每 lane 8 个元素的连续段（对 F16 是一次 16 B 读），写是 8 个 int8。
+ * 一个 block = BSIZE/4 个块，grid 按总量铺开，尾部用 stride 循环收。
+ * 语义与 DSL 版逐位一致（scale = amax/127，q = round(x*127/amax) 截断到 [-127,127]）。 */
+#define ACE_BUILTIN_QUANTQ8_SRC \
+    "void ace_llm_quantize_q8(int rows, int K, T* x, signed char* xq, float* xsc) { \n" \
+    "    int lid = LID; \n" \
+    "    int grp = lid >> 2; \n" \
+    "    int sub = lid & 3; \n" \
+    "    int gstride = BSIZE >> 2; \n" \
+    "    int gsteps = (int)gridDim.x * gstride; \n" \
+    "    int scw = (K + 31) >> 5; \n" \
+    "    int total = rows * scw; \n" \
+    "    int e0 = sub << 3; \n" \
+    "    for (int blk = BID * gstride + grp; blk < total; blk += gsteps) { \n" \
+    "        int row = blk / scw; \n" \
+    "        int kb = blk - row * scw; \n" \
+    "        int k0 = kb << 5; \n" \
+    "        int base = row * K + k0; \n" \
+    "        int cnt = K - k0; \n" \
+    "        if (cnt > 32) cnt = 32; \n" \
+    "        float v[8]; \n" \
+    "        float amax = 0.0f; \n" \
+    "        for (int i = 0; i < 8; i++) { \n" \
+    "            int k = e0 + i; \n" \
+    "            v[i] = (k < cnt) ? k_to_float(x[base + k]) : 0.0f; \n" \
+    "            float a = v[i] < 0.0f ? -v[i] : v[i]; \n" \
+    "            if (a > amax) amax = a; \n" \
+    "        } \n" \
+    "        float t1 = k_shuffle_xor(amax, 1); \n" \
+    "        if (t1 > amax) amax = t1; \n" \
+    "        float t2 = k_shuffle_xor(amax, 2); \n" \
+    "        if (t2 > amax) amax = t2; \n" \
+    "        float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f; \n" \
+    "        float inv = 1.0f / scale; \n" \
+    "        if (sub == 0) xsc[blk] = scale; \n" \
+    "        for (int i = 0; i < 8; i++) { \n" \
+    "            int k = e0 + i; \n" \
+    "            if (k >= cnt) break; \n" \
+    "            float q = v[i] * inv; \n" \
+    "            int qi = (int)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f)); \n" \
+    "            if (qi > 127) qi = 127; \n" \
+    "            if (qi < -127) qi = -127; \n" \
+    "            xq[base + k] = (signed char)qi; \n" \
+    "        } \n" \
+    "    } \n" \
+    "} \n"
+
+/* MoE 路由重排的并行版（同名覆盖 builtin_moe_route，E <= 1024 时启用）。
+ *
+ * 原实现是**单块**：每个线程负责若干专家，对每个专家把 total=T*K 个位置整个
+ * 扫一遍（复杂度 E*total，且只有一个 CU 在跑）。Qwen4 prefill 在 M=1024 时
+ * total=8192、E=256，实测一次 3.9 ms；M=4096 时 7.4 ms，48 层合计约 0.74 s，
+ * 占 4K prefill 的 11%。
+ *
+ * 拆成两个内核：
+ *   _cnt：单块做直方图（LDS 原子加）与前缀和，写 offsets[E+1]。total 个位置由
+ *         256 个线程分摊，复杂度 O(total/256 + E)。
+ *   _map：一个 wave 管一个专家，每个 lane 负责 total/ws 个**连续**位置；先各算
+ *         本段命中数、在块内前缀出本段起点，再写 slot_map。组内顺序仍是
+ *         (t,k) 扫描顺序，与 CPU 参考和原先的单块版本逐位一致
+ *         （靠"连续分段 + 段内顺序写"，不是原子竞争的顺序）。
+ *
+ * E > 1024 时 LDS 放不下直方图，调用方仍走原来的单块实现。 */
+#define ACE_BUILTIN_MOE_ROUTE_CNT_SRC \
+    "void builtin_moe_route_cnt(int ntok, int K, int E, const int* idx, int* offsets, \n" \
+    "                           int* slot_map) { \n" \
+    "    __shared__ int cnt[1024]; \n" \
+    "    int lid = LID; \n" \
+    "    int total = ntok * K; \n" \
+    "    (void)slot_map; \n" \
+    "    for (int e = lid; e < E; e += BSIZE) cnt[e] = 0; \n" \
+    "    BARRIER(); \n" \
+    "    for (int p = lid; p < total; p += BSIZE) { \n" \
+    "        int e = idx[p]; \n" \
+    "        if (e >= 0 && e < E) atomicAdd(&cnt[e], 1); \n" \
+    "    } \n" \
+    "    BARRIER(); \n" \
+    "    if (lid == 0) { \n" \
+    "        int acc = 0; \n" \
+    "        for (int e = 0; e < E; e++) { offsets[e] = acc; acc += cnt[e]; } \n" \
+    "        offsets[E] = acc; \n" \
+    "    } \n" \
+    "} \n"
+
+#define ACE_BUILTIN_MOE_ROUTE_MAP_SRC \
+    "void builtin_moe_route_map(int ntok, int K, int E, const int* idx, const int* offsets, \n" \
+    "                           int* slot_map) { \n" \
+    "    __shared__ int scnt[256]; \n" \
+    "    int ws = k_wave_size(); \n" \
+    "    int lid = LID; \n" \
+    "    int lane = lid & (ws - 1); \n" \
+    "    int wid = lid / ws; \n" \
+    "    int nw = BSIZE / ws; \n" \
+    "    int total = ntok * K; \n" \
+    "    int e = BID * nw + wid; \n" \
+    "    int per = (total + ws - 1) / ws; \n" \
+    "    int lo = lane * per; \n" \
+    "    int hi = lo + per; \n" \
+    "    if (hi > total) hi = total; \n" \
+    "    if (lo > total) lo = total; \n" \
+    "    if (e < E) { \n" \
+    "        int c = 0; \n" \
+    "        for (int p = lo; p < hi; p++) if (idx[p] == e) c++; \n" \
+    "        scnt[lid] = c; \n" \
+    "    } else { \n" \
+    "        scnt[lid] = 0; \n" \
+    "    } \n" \
+    "    BARRIER(); \n" \
+    "    if (e < E) { \n" \
+    "        int base = offsets[e]; \n" \
+    "        int l0 = lid - lane; \n" \
+    "        for (int i = 0; i < lane; i++) base += scnt[l0 + i]; \n" \
+    "        for (int p = lo; p < hi; p++) if (idx[p] == e) slot_map[p] = base++; \n" \
+    "    } \n" \
+    "} \n"
+
 #define ACE_BUILTIN_RMSNORM_SRC \
     "void ace_llm_rmsnorm(int rows, int dim, float eps, T* x, T* weight, T* out) { \n" \
     "    __shared__ float red[32]; \n" \

@@ -922,6 +922,41 @@ Strata 的 4K prefill 墙钟 ≈ 2.9 s，按本 bench 的 FLOPs 口径（`pf_flo
    长 prompt 的带宽项要复核。
 4. 三项都做到位后 4K 约 2.7~2.9 s ≈ 1450~1500 tok/s，才谈得上与 Strata 打平。
 
+### 5d.1 已做的两项：激活量化与 MoE 路由换成并行内置内核
+
+用 rocprofv3 抓 M=1024 一次前向的逐内核时间（`--kernel-trace`，两次前向的合计）
+才发现除了三个分组 GEMM，还有两个"看起来很便宜"的项：
+
+| 内核 | 次数 | 合计 | 单次 |
+|---|---|---|---|
+| `builtin_moe_gemm_f16`（gate/up/down） | 288 | 1.038 s | 3.6 ms |
+| `ace_llm_quantize_q8`（DSL 版） | 192 | 0.505 s | 2.6 ms |
+| `builtin_moe_route`（单块版） | 96 | 0.370 s | 3.9 ms |
+| `builtin_gemm_dense_f16` + rocBLAS（投影） | 528 | 0.623 s | — |
+| `builtin_attention_gqm2_f16`（非 flash） | 24 | 0.245 s | 10.2 ms |
+
+两项的根因都在几何上，和算子语义无关：
+
+- **`ace_llm_quantize_q8` 的 DSL 版**是"一工作项一个 32 元素块、块内标量循环"，
+  在 M*K_top 行上只有 **19 GB/s**（一次 2.6 ms，每层两次、48 层 ≈0.25 s/pass）。
+  换成同名内置内核（4 个相邻 lane 管一个 32 元素块，块内两次 `k_shuffle_xor`
+  归约 amax，无 LDS、无屏障；`ACE_BUILTIN_QUANTQ8_SRC`）。
+- **`builtin_moe_route` 是单块**：每个线程负责若干专家、对每个专家把 total=T*K
+  个位置整个扫一遍（O(E·T·K)，只有一个 CU 在跑）。换成两个内核
+  （`_cnt`：LDS 原子加直方图 + 前缀和；`_map`：一个 wave 管一个专家、每 lane 连续
+  分段 + 段内顺序写），组内顺序仍是 (t,k) 扫描序，与 CPU 参考逐位一致。
+
+结果（同一台机器、同日、`QWEN4_PREFILL_TM=8`）：
+
+| M | 改前 | 改后 | 提升 |
+|---|---|---|---|
+| 1024 | 1.51 s / 680 tok/s | **1.09 s / 938 tok/s** | +38% |
+| 4096 | 6.62 s / 619 tok/s | **4.99 s / 820 tok/s** | +32% |
+
+改后 4K 的剩余构成（按上面那次抓取的同一口径外推）：MoE 分组 GEMM ≈2.1 s、
+注意力 ≈1.5 s、投影 ≈0.84 s、GDN ≈0.24 s、其余 ≈0.3 s。也就是说 §5d 的两条主线
+（分组 GEMM、D=256 的注意力）就是剩下的全部。
+
 ## 6. 局限说明
 - §1~§3 的单核数字来自 `bench_strata`/`bench_moe_gemm`；**端到端已有实测**
   （v1.18.0 起 `tests/bench_qwen4_decode.c`：48 层 + LM head + 采样按真实数据流

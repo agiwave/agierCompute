@@ -449,6 +449,41 @@ ace_error_t hip_builtin_moe_down_kq_launch(void* dev, ace_dtype_t dtype,
     return hip_moe_kq_launch(dev, dtype, 1, args, sizes, nargs, stream);
 }
 
+/* 对称 int8 量化（同名覆盖 DSL 版 ace_llm_quantize_q8）：4 个相邻 lane 管一个
+ * 32 元素块（每 lane 8 个元素），块内 amax 用两次 k_shuffle_xor 归约，无屏障、
+ * 无 LDS。DSL 版在 prefill 的 M*K_top 行上只有 19 GB/s（一次 10.4 ms，每层两次），
+ * 这里按"块"铺满 grid。
+ * args: rows, K, x, xq, xsc */
+ace_error_t hip_builtin_quantq8_launch(void* dev, ace_dtype_t dtype,
+                                      const ace_launch_config_t* cfg,
+                                      void** args, int* sizes, int nargs,
+                                      void* stream) {
+    (void)cfg;
+    if (!dev || nargs != 5 || !args || !sizes) return ACE_ERROR_INVALID;
+    int rows = *(const int*)args[0];
+    int K = *(const int*)args[1];
+    if (rows <= 0 || K <= 0) return ACE_ERROR_INVALID;
+
+    hipSetDevice(((hip_device_t*)dev)->device_id);
+
+    ace_kernel_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.id = -1023;
+    def.name = "ace_llm_quantize_q8";
+    def.src = ACE_BUILTIN_QUANTQ8_SRC;
+    def.dtype = (int)dtype;
+    def.config = NULL;
+
+    /* 一个 block 出 64 个 32 元素块（BSIZE=256），grid 铺到 4096 封顶 */
+    int scw = (K + 31) >> 5;
+    long total = (long)rows * (long)scw;
+    long nb = (total + 63) / 64;
+    if (nb > 4096) nb = 4096;
+    if (nb < 1) nb = 1;
+    ace_launch_config_t c = {{(size_t)nb, 1, 1}, {256, 1, 1}, 0};
+    return hip_builtin_submit(dev, &def, &c, args, sizes, nargs, stream);
+}
+
 /* int8 KV 量化（同名覆盖 DSL 版 ace_llm_kv_quantize）：一个线程块处理一个
  * (token, head)，256 线程分摊 D 个元素、wave 内 shuffle 求 amax。
  * args: N, H, D, K, V, Kq, Vq, Ksc, Vsc */
@@ -2782,6 +2817,36 @@ ace_error_t hip_builtin_moe_route_launch(void* dev, ace_dtype_t dtype,
 
     hip_device_t* d = (hip_device_t*)dev;
     hipSetDevice(d->device_id);
+
+    /* E <= 1024（Qwen4 是 256）：并行版两个内核（直方图+前缀、wave 一专家写
+     * slot_map）。单块版是 O(E*T*K) 且只有一个 CU 在跑，prefill 时一次 3.9 ms
+     * （M=1024）到 7.4 ms（M=4096），48 层合计占 4K prefill 的 11%。 */
+    if (E <= 1024) {   /* 与设备端 ACE_MOE_SHARED_E 一致：LDS 直方图的上限 */
+        int ws = (d->props.warpSize > 0) ? d->props.warpSize : 64;
+        int nw = 256 / ws;
+        if (nw < 1) nw = 1;
+        ace_kernel_def_t dc;
+        memset(&dc, 0, sizeof(dc));
+        dc.id = -1024;
+        dc.name = "builtin_moe_route_cnt";
+        dc.src = ACE_BUILTIN_MOE_ROUTE_CNT_SRC;
+        dc.dtype = (int)dtype;
+        dc.config = NULL;
+        ace_launch_config_t cc = {{1, 1, 1}, {256, 1, 1}, 0};
+        ace_error_t rc = hip_builtin_submit(dev, &dc, &cc, args, sizes, nargs, stream);
+        if (rc != ACE_OK) return rc;
+
+        ace_kernel_def_t dm;
+        memset(&dm, 0, sizeof(dm));
+        dm.id = -1025;
+        dm.name = "builtin_moe_route_map";
+        dm.src = ACE_BUILTIN_MOE_ROUTE_MAP_SRC;
+        dm.dtype = (int)dtype;
+        dm.config = NULL;
+        size_t gx = (size_t)((E + nw - 1) / nw);
+        ace_launch_config_t cm = {{gx, 1, 1}, {256, 1, 1}, 0};
+        return hip_builtin_submit(dev, &dm, &cm, args, sizes, nargs, stream);
+    }
 #ifdef ACE_HIP_STATIC_BUILTIN
     hip_static_moe_t* me = hip_static_moe_entry(dev, d);
     if (me && me->route) {
