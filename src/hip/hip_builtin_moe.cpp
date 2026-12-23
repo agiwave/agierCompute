@@ -227,26 +227,42 @@ builtin_moe_gu_sw_##SFX(int E, int N, int K, int TM, int cap, \
                              num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc); \
 }
 
-#define ACE_MOE_GU_SW2_ENTRIES(DT, SFX) \
-extern "C" __global__ void __launch_bounds__(256) \
-builtin_moe_gu_sw2_##SFX(int E, int N, int K, int TM, int cap, \
-                         const int* tile_expert, const int* tile_row0, \
-                         const int* offsets, const int* num_tiles, \
-                         const signed char* xq, const float* xsc, \
-                         const unsigned int* gw, const float* gsc, \
-                         const unsigned int* uw, const float* usc, \
-                         signed char* hq, float* hsc) { \
-    ace_moe_gemm_gu2_body<DT>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
-                              num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc); \
-}
-
-ACE_MOE_GU_SW2_ENTRIES(float, f32)
-ACE_MOE_GU_SW2_ENTRIES(__half, f16)
-ACE_MOE_GU_SW2_ENTRIES(ace_bf16_t, bf16)
-
 ACE_MOE_GU_SW_ENTRIES(float, f32)
 ACE_MOE_GU_SW_ENTRIES(__half, f16)
 ACE_MOE_GU_SW_ENTRIES(ace_bf16_t, bf16)
+
+/* v1.43.0：Q4_K 原始块的 prefill 专家段（权重保持 checkpoint 原样：每 256 值一个
+ * 144 字节块，不再展开成 int8 + 独立缩放）。形态与 Strata-gfx906 的
+ * `i8b_kernel<12,true>`（gate/up）与 `i8b_kernel<12,false>`（down）一致：
+ * gu 的 128 行 tile、down 的 128 行 x 128 entry tile，都是 K 按 64 值一个 stage
+ * 双缓冲、激活在 LDS 里被整个 tile 共享。见 src/moe_device.h 的注释。 */
+#define ACE_MOE_GU_KQ_ENTRIES(DT, SFX) \
+extern "C" __global__ void __launch_bounds__(256) \
+builtin_moe_gu_kq_##SFX(int E, int N, int K, int TM, int cap, \
+                        const int* tile_expert, const int* tile_row0, \
+                        const int* offsets, const int* num_tiles, \
+                        const signed char* xq, const float* xsc, \
+                        const unsigned int* gw, const float* gsc, \
+                        const unsigned int* uw, const float* usc, \
+                        signed char* hq, float* hsc) { \
+    ace_moe_gemm_gu_body<DT, 1>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
+                                num_tiles, xq, xsc, gw, gsc, uw, usc, hq, hsc); \
+} \
+extern "C" __global__ void __launch_bounds__(256) \
+builtin_moe_gemm_kq_##SFX(int E, int N, int K, int TM, int cap, int fmt, int afmt, \
+                          const int* tile_expert, const int* tile_row0, \
+                          const int* offsets, const int* num_tiles, \
+                          const DT* sorted_x, const signed char* sorted_xq, \
+                          const float* sorted_xsc, const unsigned int* w, \
+                          const float* sc, DT* sorted_y) { \
+    (void)fmt; (void)afmt; (void)sorted_x; \
+    ace_moe_gemm_dn_body<DT, 1>(E, N, K, TM, cap, tile_expert, tile_row0, offsets, \
+                                num_tiles, sorted_xq, sorted_xsc, w, sc, sorted_y); \
+}
+
+ACE_MOE_GU_KQ_ENTRIES(float, f32)
+ACE_MOE_GU_KQ_ENTRIES(__half, f16)
+ACE_MOE_GU_KQ_ENTRIES(ace_bf16_t, bf16)
 
 /* decode 的 top-K 常见值是 8：把上界变成编译期常量以展开 8 次权重行加载。 */
 extern "C" __global__ void __launch_bounds__(256)

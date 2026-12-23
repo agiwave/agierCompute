@@ -210,7 +210,7 @@ ace_error_t hip_builtin_moe_gu_sw_launch(void* dev, ace_dtype_t dtype,
                                     const ace_launch_config_t* cfg,
                                     void** args, int* sizes, int nargs,
                                     void* stream);
-ace_error_t hip_builtin_moe_gu_sw2_launch(void* dev, ace_dtype_t dtype,
+ace_error_t hip_builtin_moe_gu_sw_kq_launch(void* dev, ace_dtype_t dtype,
                                     const ace_launch_config_t* cfg,
                                     void** args, int* sizes, int nargs,
                                     void* stream);

@@ -74,8 +74,8 @@ ACE_BACKEND_API void ace_backend_init_extra(void) {
     ace_builtin_register("HIP", "builtin_moe_gemm", hip_builtin_moe_gemm_launch);
     /* v1.41.0：prefill 专家 gate/up 融合（SwiGLU + H 量化在 epilogue） */
     ace_builtin_register("HIP", "builtin_moe_gu_sw", hip_builtin_moe_gu_sw_launch);
-    /* v1.42.0：同语义的低占用变体（A/B 用） */
-    ace_builtin_register("HIP", "builtin_moe_gu_sw2", hip_builtin_moe_gu_sw2_launch);
+    /* v1.43.0：Q4_K 原始块的专家段（gate/up 融合；down 走 builtin_moe_gemm 的 fmt 分派） */
+    ace_builtin_register("HIP", "builtin_moe_gu_kq", hip_builtin_moe_gu_sw_kq_launch);
 }
 
 #else

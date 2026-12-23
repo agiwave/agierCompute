@@ -2447,7 +2447,8 @@ typedef struct {
     hipFunction_t moe_dec_gu_kq[3][3];   /* v1.40.0 K-quant gu：[fmt][dtype] fmt 0/1/2 = Q4_K/Q5_K/Q6_K */
     hipFunction_t moe_dec_down_kq[3][3]; /* v1.40.0 K-quant down：[fmt][dtype] */
     hipFunction_t moe_gu_sw[3];      /* v1.41.0 prefill 的 gate/up + SwiGLU + H 量化 */
-    hipFunction_t moe_gu_sw2[3];     /* v1.42.0 低占用变体（64 行 tile、单缓冲） */
+    hipFunction_t moe_gu_kq[3];      /* v1.43.0 Q4_K 原始块的 gate/up（128 行 tile） */
+    hipFunction_t moe_gemm_kq[3];    /* v1.43.0 Q4_K 原始块的分组 GEMM（down） */
     hipFunction_t topk_p1;           /* v1.21.0 大词表两段式 top-K 的第一段 */
     hipFunction_t topk_p2;           /* v1.21.0 归并段 */
     hipFunction_t topk_w;            /* v1.21.0 一个 wave 一个 token（小 E） */
@@ -2517,9 +2518,12 @@ static hip_static_moe_t* hip_static_moe_entry(void* dev, hip_device_t* d) {
     hipModuleGetFunction(&e->moe_gu_sw[0], e->module, "builtin_moe_gu_sw_f32");
     hipModuleGetFunction(&e->moe_gu_sw[1], e->module, "builtin_moe_gu_sw_f16");
     hipModuleGetFunction(&e->moe_gu_sw[2], e->module, "builtin_moe_gu_sw_bf16");
-    hipModuleGetFunction(&e->moe_gu_sw2[0], e->module, "builtin_moe_gu_sw2_f32");
-    hipModuleGetFunction(&e->moe_gu_sw2[1], e->module, "builtin_moe_gu_sw2_f16");
-    hipModuleGetFunction(&e->moe_gu_sw2[2], e->module, "builtin_moe_gu_sw2_bf16");
+    hipModuleGetFunction(&e->moe_gu_kq[0], e->module, "builtin_moe_gu_kq_f32");
+    hipModuleGetFunction(&e->moe_gu_kq[1], e->module, "builtin_moe_gu_kq_f16");
+    hipModuleGetFunction(&e->moe_gu_kq[2], e->module, "builtin_moe_gu_kq_bf16");
+    hipModuleGetFunction(&e->moe_gemm_kq[0], e->module, "builtin_moe_gemm_kq_f32");
+    hipModuleGetFunction(&e->moe_gemm_kq[1], e->module, "builtin_moe_gemm_kq_f16");
+    hipModuleGetFunction(&e->moe_gemm_kq[2], e->module, "builtin_moe_gemm_kq_bf16");
     {
         static const char* kq_fmt[3] = {"q4k", "q5k", "q6k"};
         static const char* kq_dt[3] = {"f32", "f16", "bf16"};
@@ -3255,6 +3259,30 @@ ace_error_t hip_builtin_moe_gemm_launch(void* dev, ace_dtype_t dtype,
     int fmt = *(const int*)args[5];
     int afmt = *(const int*)args[6];
     if (E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0) return ACE_ERROR_INVALID;
+    /* v1.43.0：Q4_K 原始块（权重每 256 值一个 144 字节块，缩放/最小值在块内）。
+     * 形态是 Strata 的 i8b_kernel<·,false>：128 个权重行 x 128 个 entry 一个
+     * block、K 按 64 值一个 stage 双缓冲、LDS 53248 B。要求 K 是 256 的整数倍
+     * （块整块）、N 是 128 的整数倍、tile 行数不超过 128。 */
+    if (fmt == (int)ACE_DTYPE_Q4_K) {
+        if (afmt != (int)ACE_ACT_FMT_INT8) return ACE_ERROR_NOT_SUPPORTED;
+        if ((K % 256) != 0 || (N % 128) != 0 || TM > 128) return ACE_ERROR_NOT_SUPPORTED;
+        if (!args[13] || !args[14]) return ACE_ERROR_INVALID;
+        int slot_kq = hip_dtype_slot(dtype);
+        if (slot_kq < 0) return ACE_ERROR_INVALID;
+        void* kq_args[32];
+        for (int i = 0; i < nargs; i++) kq_args[i] = args[i];
+        hip_device_t* dk = (hip_device_t*)dev;
+        hipSetDevice(dk->device_id);
+#ifdef ACE_HIP_STATIC_BUILTIN
+        hip_static_moe_t* mek = hip_static_moe_entry(dev, dk);
+        if (mek && mek->moe_gemm_kq[slot_kq]) {
+            return hip_static_launch_moe(mek->moe_gemm_kq[slot_kq], (unsigned)cap,
+                                         (unsigned)(N / 128), 256, kq_args, sizes, nargs,
+                                         stream, "moe_gemm_kq", 53248u);
+        }
+#endif
+        return ACE_ERROR_NOT_SUPPORTED;
+    }
     if (fmt != (int)ACE_DTYPE_Q8_PACKED) return ACE_ERROR_INVALID;
     if (afmt != (int)ACE_ACT_FMT_T && afmt != (int)ACE_ACT_FMT_INT8)
         return ACE_ERROR_INVALID;
@@ -3348,13 +3376,14 @@ ace_error_t hip_builtin_moe_gu_sw_launch(void* dev, ace_dtype_t dtype,
 #endif
     return ACE_ERROR_NOT_SUPPORTED;
 }
-
-/* v1.42.0：低占用变体（64 行 tile、单缓冲、LDS 16896 B），语义与
- * builtin_moe_gu_sw 完全一致，只有 tile 与占用不同，用于 A/B 并发收益。 */
-ace_error_t hip_builtin_moe_gu_sw2_launch(void* dev, ace_dtype_t dtype,
-                                          const ace_launch_config_t* cfg,
-                                          void** args, int* sizes, int nargs,
-                                          void* stream) {
+/* v1.43.0：Q4_K 原始块的 gate/up 融合内核。ABI 与 builtin_moe_gu_sw 完全相同
+ * （权重指针指向 144 字节块的张量，gsc/usc 不用、可为空），形状要求换成
+ * K % 256 == 0（块整块）。LDS 53248 B（128 行 tile 的双缓冲 + 每个 32 值子块
+ * 一条 16 字节的 sc/d/min 记录 + 激活码和），与 Strata 的 53776 B 同量级。 */
+ace_error_t hip_builtin_moe_gu_sw_kq_launch(void* dev, ace_dtype_t dtype,
+                                         const ace_launch_config_t* cfg,
+                                         void** args, int* sizes, int nargs,
+                                         void* stream) {
     (void)cfg;
     if (!dev || nargs != 17 || !args || !sizes) return ACE_ERROR_INVALID;
     int E = *(const int*)args[0];
@@ -3363,21 +3392,21 @@ ace_error_t hip_builtin_moe_gu_sw2_launch(void* dev, ace_dtype_t dtype,
     int TM = *(const int*)args[3];
     int cap = *(const int*)args[4];
     if (E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0) return ACE_ERROR_INVALID;
-    if ((K & 63) != 0 || (N & 63) != 0) return ACE_ERROR_NOT_SUPPORTED;
-    if (TM > 64) return ACE_ERROR_NOT_SUPPORTED;   /* 一个 block 的激活行上限 */
+    if ((K % 256) != 0 || (N % 64) != 0 || TM > 128) return ACE_ERROR_NOT_SUPPORTED;
     int slot = hip_dtype_slot(dtype);
     if (slot < 0) return ACE_ERROR_INVALID;
     for (int i = 5; i < 17; i++) {
+        if (i == 12 || i == 14) continue;   /* gsc/usc：Q4_K 的缩放在块内 */
         if (!args[i]) return ACE_ERROR_INVALID;
     }
     hip_device_t* d = (hip_device_t*)dev;
     hipSetDevice(d->device_id);
 #ifdef ACE_HIP_STATIC_BUILTIN
     hip_static_moe_t* me = hip_static_moe_entry(dev, d);
-    if (me && me->moe_gu_sw2[slot]) {
-        return hip_static_launch_moe(me->moe_gu_sw2[slot], (unsigned)cap,
+    if (me && me->moe_gu_kq[slot]) {
+        return hip_static_launch_moe(me->moe_gu_kq[slot], (unsigned)cap,
                                      (unsigned)(N / 64), 256, args, sizes, nargs,
-                                     stream, "moe_gu_sw2", 16896u);
+                                     stream, "moe_gu_kq", 53248u);
     }
 #endif
     return ACE_ERROR_NOT_SUPPORTED;

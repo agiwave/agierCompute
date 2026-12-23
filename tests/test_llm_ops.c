@@ -464,7 +464,8 @@ static int run_basic_ops(ace_device_t dev, void* user_data) {
         ACE_TEST_CHECK(ace_buffer_read(bssc, hssc, (size_t)TK * nq * sizeof(float)) == ACE_OK);
 
         int used_fused = 0;
-        ace_error_t frc = ace_moe_gu_stage(dev, dt->dtype, TK, E, N, K, TM, cap,
+        ace_error_t frc = ace_moe_gu_stage(dev, dt->dtype, ACE_DTYPE_Q8_PACKED,
+                                           TK, E, N, K, TM, cap,
                                            bte, btr, boff, bnt, bxq, bxsc,
                                            bgw, bgsc, buw, busc, bfq, bfsc,
                                            &used_fused);

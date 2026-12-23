@@ -20,7 +20,10 @@ extern "C" {
  *
  * 输入：xq[T*K]、xsc[T, K/32] 为分组后的 int8 激活及其缩放（量化形式，
  *       与 T 精度形状无关，所以两条实现可以共用同一份输入与输出）；
- *       gw/uw [E, N, (K+3)/4]、gsc/usc [E, N, (K+31)/32] 为 Q8_PACKED 权重。
+ *       fmt 是权重格式（"数据是什么"，不是路径选择）：
+ *         ACE_DTYPE_Q8_PACKED —— gw/uw [E, N, (K+3)/4]、gsc/usc [E, N, (K+31)/32]；
+ *         ACE_DTYPE_Q4_K      —— gw/uw 为 [E*N, (K/256)*144] 的原始块行，
+ *                                gsc/usc 不用（缩放在块内），传 NULL 即可。
  * 输出：hq[T*N]（int8）、hsc[T, N/32]（float）。rows = T。
  * tile_expert/tile_row0/offsets/num_tiles 来自 builtin_moe_tile_alloc。
  *
@@ -28,6 +31,7 @@ extern "C" {
  * 权重每个 tile 只读一次、H 不落浮点中间 buffer），否则回退四段链路。
  * *used_fused 只用于报告实际走了哪条（基准/日志），不参与选择。 */
 ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
+                             ace_dtype_t fmt,
                              int rows, int E, int N, int K, int TM, int cap,
                              ace_buffer_t tile_expert, ace_buffer_t tile_row0,
                              ace_buffer_t offsets, ace_buffer_t num_tiles,
@@ -36,6 +40,19 @@ ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
                              ace_buffer_t uw, ace_buffer_t usc,
                              ace_buffer_t hq, ace_buffer_t hsc,
                              int* used_fused);
+
+/* 专家 down 段：语义 = down 分组 GEMM（分组激活 int8 -> T 精度的 [rows, N]）。
+ * 只有一处与公开链路不同：Q4_K 表项要让"一个 block 覆盖 128 个 entry"，tile 行数
+ * 小于 128 时这里按 128 重建 tile 列表（调用方的容量够，重建只让 tile 数变少），
+ * 其余格式与公开链路完全一致。 */
+ACE_API ace_error_t ace_moe_down_stage(ace_device_t dev, ace_dtype_t dtype,
+                             ace_dtype_t fmt,
+                             int rows, int E, int N, int K, int TM, int cap,
+                             ace_buffer_t tile_expert, ace_buffer_t tile_row0,
+                             ace_buffer_t offsets, ace_buffer_t num_tiles,
+                             ace_buffer_t xq, ace_buffer_t xsc,
+                             ace_buffer_t w, ace_buffer_t sc,
+                             ace_buffer_t y);
 
 #ifdef __cplusplus
 }   /* extern "C" */

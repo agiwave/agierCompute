@@ -6,15 +6,16 @@
  * 由库内部按张量格式、形状与后端能力判定。这里的入口只给仓库内部工具
  * （基准、测试）做分段计时与逐段对拍，声明在 engine_moe_internal.h。
  *
- * 融合内核 `builtin_moe_gu_sw` 的形态借鉴 Strata-gfx906 的 `i8b_kernel`
+ * 融合内核 `builtin_moe_gu_sw` 的形态移植自 Strata-gfx906 的 `i8b_kernel`
  * （engine/src/kernels/cuda/i8_expert.cuh）：128 行权重 x 128 个激活行的 tile、
- * K 按 64 个值一个 stage 双缓冲、gate/up 融进同一个内核、SwiGLU 与 H 的量化在
- * epilogue。MI50 实测这条形态在本仓库的 q8_a8 路径上**没有收益**（4K prompt
- * 1526 ms 对 1428 ms，同 TM=128），因此默认关闭，只有 ACE_MOE_GU_FUSED=1 时
- * 才启用；数据与根因见 docs/QWEN4_ROOFLINE_2026-12.md §5f。
+ * K 按 64 个值一个 stage 双缓冲、gate/up 融进同一个内核、激活在 LDS 里被整个
+ * tile 共享、SwiGLU 与 H 的量化在 epilogue。这是唯一的开发基线（下称 B）。
+ * 权重数据面到 v1.43.0 才补齐：Q8_PACKED（展开 int8 + 独立缩放）与 Q4_K
+ * （checkpoint 原样的 144 字节块）两个表项都由这一个内核吃。
  *
- * v1.42.0 的低占用变体（64 行 tile、单缓冲、LDS 16896 B、~110 VGPR）把这一段
- * 从 1369 ms 拉到 671 ms（4K prompt），所以默认走它；v1 保留做对照。
+ * 历史上另有三条路：ace 自研的 64 行单缓冲变体（v1.42，builtin_moe_gu_sw2）、
+ * 基准侧逐段发射的四段链路、库内四段回退。前两条已删除/冻结（见
+ * docs/KERNEL_BENCH.md §9 的路径表），四段链路只在融合内核不可用时回退。
  */
 #include <stdlib.h>
 
@@ -72,22 +73,24 @@ static int moe_gu_err_is_missing(ace_error_t rc) {
            rc == ACE_ERROR_NOT_FOUND;
 }
 
-/* 是否尝试融合路径：默认不试（实测无收益，见文件头）。环境变量只用于内部
- * 基准做 A/B，不是调用方接口。
- *   ACE_MOE_GU_FUSED=1  允许融合
- *   ACE_MOE_GU_V=1|2    1 = 128 行 tile 双缓冲（v1.41，默认），
- *                       2 = 64 行 tile 单缓冲低占用变体（v1.42） */
-static int moe_gu_fused_enabled(void) {
-    const char* e = getenv("ACE_MOE_GU_FUSED");
-    return (e && e[0] == '0') ? 0 : 1;   /* 默认走融合（4K 实测 +19%），=0 关闭 */
-}
+/* 专家 gate/up 段只有一条实现：移植自 Strata i8b_kernel 的 128 行双缓冲融合内核
+ * （builtin_moe_gu_sw / Q4_K 表项走 builtin_moe_gu_kq）。ace 自研的 64 行单缓冲
+ * 占用变体（v1.42，builtin_moe_gu_sw2）已删除，四段链路只作为融合内核不可用时的
+ * 回退，两者都不再有任何默认可达的开关（内部基准要跑四段时自己逐段发射）。 */
+#define ACE_MOE_GU_TM 128   /* 融合内核一个 block 覆盖的激活行数（I8B_BM） */
 
-static int moe_gu_variant(void) {
-    const char* e = getenv("ACE_MOE_GU_V");
-    return (e && e[0] == '1') ? 1 : 2;   /* 默认 v1.42 的低占用变体（实测更快） */
+/* Q4_K 表项的 tile 行数固定 128（Strata i8b_kernel 的 entry 边长）。tile 列表的
+ * 容量由调用方给（cap 是列表的元素数），行粒度变粗只会让 tile 数变少，所以重建
+ * 不需要额外缓冲：直接把列表按 128 行重排到调用方的三个 buffer 里。 */
+static ace_error_t moe_relist_tiles(ace_device_t dev, int E, int tm,
+                                    ace_buffer_t offsets, ace_buffer_t num_tiles,
+                                    ace_buffer_t tile_expert, ace_buffer_t tile_row0) {
+    return ace_builtin_moe_tile_alloc(dev, E, tm, offsets, tile_expert, tile_row0,
+                                      num_tiles);
 }
 
 ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
+                                     ace_dtype_t fmt,
                                      int rows, int E, int N, int K, int TM, int cap,
                                      ace_buffer_t tile_expert, ace_buffer_t tile_row0,
                                      ace_buffer_t offsets, ace_buffer_t num_tiles,
@@ -100,32 +103,38 @@ ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
         return ACE_ERROR_INVALID;
     if (used_fused) *used_fused = 0;
 
-    /* 融合路径要求 K、N 都是 64 的整数倍（tile 与 stage 的形状）。 */
-    int variant = moe_gu_variant();
-    if (moe_gu_fused_enabled() && ((K & 63) == 0) && ((N & 63) == 0) &&
-        moe_gu_cap_get(dev) != 0) {
-        /* tile 行数由这里自己定：两个融合变体都是"一个 block 覆盖 tile 的全部
-         * 激活行"，行数小于 64（v2）/128（v1）就会有多半 lane 组空转，所以
-         * 调用方的 TM 只当容量提示——不够时在这里按变体重建 tile 列表。其它段
-         * （down）仍用调用方的几何。 */
-        if (variant == 2 && TM > 64) variant = 1;
-        int tm_f = (variant == 2) ? 64 : 128;
+    const int q4k = (fmt == ACE_DTYPE_Q4_K);
+    /* 融合路径要求 K、N 都是 64 的整数倍（tile 与 stage 的形状）；Q4_K 的块是
+     * 256 个值一个，所以要求更严。 */
+    const int kunit = q4k ? 256 : 64;
+    if (((K % kunit) == 0) && ((N & 63) == 0) && moe_gu_cap_get(dev) != 0) {
+        /* tile 行数由这里自己定：融合内核是"一个 block 覆盖 tile 的全部激活行"，
+         * 行数小于 128 就会有多半 lane 组空转，所以调用方的 TM 只当容量提示——
+         * 不够时在这里按 128 行重建 tile 列表。其它段（down）用调用方的几何。 */
+        const int tm_f = ACE_MOE_GU_TM;
         ace_buffer_t te = tile_expert, tr = tile_row0, nt = num_tiles;
         ace_buffer_t bte2 = NULL, btr2 = NULL, bnt2 = NULL;
         if (TM < tm_f) {
-            int ncap = E + (rows + tm_f - 1) / tm_f + 4;
-            if (ace_buffer_alloc(dev, (size_t)ncap * sizeof(int), &bte2) == ACE_OK &&
-                ace_buffer_alloc(dev, (size_t)ncap * sizeof(int), &btr2) == ACE_OK &&
-                ace_buffer_alloc(dev, sizeof(int), &bnt2) == ACE_OK &&
-                ace_builtin_moe_tile_alloc(dev, E, tm_f, offsets, bte2, btr2, bnt2) == ACE_OK) {
-                te = bte2; tr = btr2; nt = bnt2;
+            if (q4k) {
+                /* 行粒度变粗只会让 tile 数变少，调用方的容量一定够。 */
+                ace_error_t rr = moe_relist_tiles(dev, E, tm_f, offsets, num_tiles,
+                                                  tile_expert, tile_row0);
+                if (rr != ACE_OK) return rr;
                 TM = tm_f;
-                cap = ncap;
+            } else {
+                int ncap = E + (rows + tm_f - 1) / tm_f + 4;
+                if (ace_buffer_alloc(dev, (size_t)ncap * sizeof(int), &bte2) == ACE_OK &&
+                    ace_buffer_alloc(dev, (size_t)ncap * sizeof(int), &btr2) == ACE_OK &&
+                    ace_buffer_alloc(dev, sizeof(int), &bnt2) == ACE_OK &&
+                    ace_builtin_moe_tile_alloc(dev, E, tm_f, offsets, bte2, btr2, bnt2) == ACE_OK) {
+                    te = bte2; tr = btr2; nt = bnt2;
+                    TM = tm_f;
+                    cap = ncap;
+                }
             }
         }
-        ace_error_t rc = moe_gu_fused_invoke(variant == 2 ? "builtin_moe_gu_sw2"
-                                                          : "builtin_moe_gu_sw",
-                                             dev, dtype, E, N, K, TM, cap,
+        const char* kname = q4k ? "builtin_moe_gu_kq" : "builtin_moe_gu_sw";
+        ace_error_t rc = moe_gu_fused_invoke(kname, dev, dtype, E, N, K, TM, cap,
                                              te, tr, offsets, nt,
                                              xq, xsc, gw, gsc, uw, usc, hq, hsc);
         ace_buffer_free(bte2);
@@ -147,12 +156,12 @@ ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
     if (rc == ACE_OK) rc = ace_buffer_alloc(dev, (size_t)rows * (size_t)N * es, &su);
     if (rc == ACE_OK) rc = ace_buffer_alloc(dev, (size_t)rows * (size_t)N * es, &sa);
     if (rc == ACE_OK) {
-        rc = ace_builtin_moe_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_INT8,
+        rc = ace_builtin_moe_gemm(dev, dtype, fmt, ACE_ACT_FMT_INT8,
                                   E, N, K, TM, cap, tile_expert, tile_row0, offsets,
                                   num_tiles, xq, xsc, gw, gsc, sg);
     }
     if (rc == ACE_OK) {
-        rc = ace_builtin_moe_gemm(dev, dtype, ACE_DTYPE_Q8_PACKED, ACE_ACT_FMT_INT8,
+        rc = ace_builtin_moe_gemm(dev, dtype, fmt, ACE_ACT_FMT_INT8,
                                   E, N, K, TM, cap, tile_expert, tile_row0, offsets,
                                   num_tiles, xq, xsc, uw, usc, su);
     }
@@ -162,4 +171,30 @@ ACE_API ace_error_t ace_moe_gu_stage(ace_device_t dev, ace_dtype_t dtype,
     ace_buffer_free(su);
     ace_buffer_free(sa);
     return rc;
+}
+
+ACE_API ace_error_t ace_moe_down_stage(ace_device_t dev, ace_dtype_t dtype,
+                                       ace_dtype_t fmt,
+                                       int rows, int E, int N, int K, int TM, int cap,
+                                       ace_buffer_t tile_expert, ace_buffer_t tile_row0,
+                                       ace_buffer_t offsets, ace_buffer_t num_tiles,
+                                       ace_buffer_t xq, ace_buffer_t xsc,
+                                       ace_buffer_t w, ace_buffer_t sc,
+                                       ace_buffer_t y) {
+    if (!dev || rows <= 0 || E <= 0 || N <= 0 || K <= 0 || TM <= 0 || cap <= 0)
+        return ACE_ERROR_INVALID;
+    /* Q4_K 表项按 128 个 entry 一个 block（Strata 的 i8b_kernel<·,false>）；
+     * 调用方的 tile 行数不足时按 128 重建列表，超过 128 时按 128 一段发射。 */
+    if (fmt == ACE_DTYPE_Q4_K && TM < 128) {
+        ace_error_t rr = moe_relist_tiles(dev, E, 128, offsets, num_tiles,
+                                          tile_expert, tile_row0);
+        if (rr != ACE_OK) return rr;
+        TM = 128;
+        int cap2 = E + (rows + 127) / 128 + 4;
+        if (cap2 < cap) cap = cap2;
+    }
+    if (fmt == ACE_DTYPE_Q4_K && TM > 128) return ACE_ERROR_NOT_SUPPORTED;
+    return ace_builtin_moe_gemm(dev, dtype, fmt, ACE_ACT_FMT_INT8,
+                                E, N, K, TM, cap, tile_expert, tile_row0, offsets,
+                                num_tiles, xq, xsc, w, sc, y);
 }

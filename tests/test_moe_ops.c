@@ -1286,6 +1286,233 @@ static int run_async_moe_gemm(ace_device_t dev, void* user_data) {
     return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
 }
 
+/* ============================================================================
+ * Q4_K 表项的 CPU 参考对拍（docs/WEIGHT_LAYOUT_SPEC.md §2.1、KERNEL_BENCH §8.2）
+ *
+ * 权重按 GGUF 的 144 字节块造（d/dmin 为有限 fp16、6 位 sc/mn、4 位码），
+ * 参考值 = 把块反量化成 float 之后、用同一份 int8 激活（码 × 每 32 值缩放）做的
+ * 点积。内核里每一步都是整数（dp4a 的 Σqa、mul24 的 ×sc），只有每 32 值一次的
+ * float fma，所以容差取"反量化误差 + float 累加"，不是零。
+ * 同一份反量化矩阵再按 32 值对称量化成 Q8_PACKED 跑一遍：Q4_K 与它的结果必须
+ * **不逐位相等**（块的量化格点不同），两个都在参考值附近。
+ * ============================================================================ */
+typedef struct {
+    int E, N, K, TM, cap;
+    const int* counts;   /* 每个专家的行数 */
+} q4k_case_t;
+
+static const int g_q4k_counts[4] = {100, 60, 60, 40};
+static const q4k_case_t g_q4k_cases[1] = {{4, 128, 512, 128, 8, g_q4k_counts}};
+
+static float h_half_to_float(unsigned short h) {   /* fp16 -> fp32（含次正规） */
+    const int sign = (h >> 15) & 1, e = (h >> 10) & 0x1F, m = h & 0x3FF;
+    float v;
+    if (e == 0) v = (float)m * (1.0f / 16777216.0f);
+    else if (e == 31) v = (m ? NAN : INFINITY);
+    else v = (float)(m + 1024) * powf(2.0f, (float)(e - 25));
+    return sign ? -v : v;
+}
+
+/* 一个 Q4_K 块（144 B / 256 值）反量化到 out[256] */
+static void h_q4k_dequant(const unsigned char* blk, float* out) {
+    const float d = h_half_to_float((unsigned short)(blk[0] | (blk[1] << 8)));
+    const float dmin = h_half_to_float((unsigned short)(blk[2] | (blk[3] << 8)));
+    for (int ib = 0; ib < 8; ib++) {
+        int sc, m;
+        if (ib < 4) {
+            sc = blk[4 + ib] & 63;
+            m = blk[4 + ib + 4] & 63;
+        } else {
+            sc = (blk[4 + ib + 4] & 15) | ((blk[4 + ib - 4] >> 6) << 4);
+            m = (blk[4 + ib + 4] >> 4) | ((blk[4 + ib] >> 6) << 4);
+        }
+        for (int j = 0; j < 32; j++) {
+            const unsigned char byte = blk[16 + 32 * (ib >> 1) + j];
+            const int q = (byte >> ((ib & 1) ? 4 : 0)) & 15;
+            out[ib * 32 + j] = d * (float)sc * (float)q - dmin * (float)m;
+        }
+    }
+}
+
+static int run_moe_gemm_q4k(ace_device_t dev, void* ud) {
+    const q4k_case_t* c = (const q4k_case_t*)ud;
+    const int E = c->E, N = c->N, K = c->K, TM = c->TM;
+    int rows = 0;
+    int hoff[8];
+    for (int e = 0; e < E; e++) { hoff[e] = rows; rows += c->counts[e]; }
+    hoff[E] = rows;
+    const int nb = K / 256;
+    const int scw = K / 32;
+    const size_t wrows = (size_t)E * (size_t)N;
+    const size_t wbytes = wrows * (size_t)nb * 144;
+    const size_t wq = wrows * (size_t)(K / 4) * sizeof(unsigned int);
+    const size_t ws = wrows * (size_t)scw * sizeof(float);
+
+    unsigned char* hw4 = (unsigned char*)malloc(wbytes);
+    unsigned int* hw8 = (unsigned int*)malloc(wq);
+    float* hw8s = (float*)malloc(ws);
+    float* wdec = (float*)malloc((size_t)K * sizeof(float));   /* 一行的反量化值 */
+    signed char* hxq = (signed char*)malloc((size_t)rows * K);
+    float* hxsc = (float*)malloc((size_t)rows * scw * sizeof(float));
+    float* href = (float*)malloc((size_t)rows * N * sizeof(float));
+    float* hgy = (float*)malloc((size_t)rows * N * sizeof(float));
+    float* hgyq8 = (float*)malloc((size_t)rows * N * sizeof(float));
+    int* hte = (int*)malloc((size_t)c->cap * sizeof(int));
+    int* htr = (int*)malloc((size_t)c->cap * sizeof(int));
+    if (!hw4 || !hw8 || !hw8s || !wdec || !hxq || !hxsc || !href || !hgy ||
+        !hgyq8 || !hte || !htr) {
+        return ACE_TEST_FAIL;
+    }
+
+    /* 权重：Q4_K 块（与 bench_qwen4_prefill 的 make_q4k 同一约定） */
+    unsigned int r = 0x9e3779b9u;
+    const unsigned short d_bits = 0x1d1fu;   /* 0.005 附近 */
+    const unsigned short m_bits = 0x1c83u;   /* 0.004 附近 */
+    for (size_t b = 0; b < wbytes / 144; b++) {
+        unsigned char* p = hw4 + b * 144;
+        p[0] = (unsigned char)(d_bits & 0xFF);
+        p[1] = (unsigned char)(d_bits >> 8);
+        p[2] = (unsigned char)(m_bits & 0xFF);
+        p[3] = (unsigned char)(m_bits >> 8);
+        for (int i = 0; i < 12; i++) {
+            r = r * 1664525u + 1013904223u;
+            if (i < 8) p[4 + i] = (unsigned char)((r >> 16) & 63u);
+            else p[4 + i] = (unsigned char)(((r >> 16) & 15u) | (((r >> 20) & 15u) << 4));
+        }
+        for (int i = 0; i < 128; i++) {
+            r = r * 1664525u + 1013904223u;
+            p[16 + i] = (unsigned char)(((r >> 16) & 15u) | (((r >> 20) & 15u) << 4));
+        }
+    }
+    /* 同一份块的 float 矩阵，再按 32 值对称量化成 Q8_PACKED（对照路径的权重） */
+    for (size_t row = 0; row < wrows; row++) {
+        for (int kb = 0; kb < nb; kb++) {
+            h_q4k_dequant(hw4 + (row * (size_t)nb + kb) * 144, wdec + kb * 256);
+        }
+        for (int kb = 0; kb < scw; kb++) {
+            float amax = 0.0f;
+            for (int k = 0; k < 32; k++) {
+                const float v = fabsf(wdec[kb * 32 + k]);
+                if (v > amax) amax = v;
+            }
+            const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+            const float inv = 1.0f / sc;
+            hw8s[row * (size_t)scw + kb] = sc;
+            for (int k = 0; k < 32; k++) {
+                float qv = wdec[kb * 32 + k] * inv;
+                int qi = (int)(qv >= 0.0f ? (qv + 0.5f) : (qv - 0.5f));
+                if (qi > 127) qi = 127;
+                if (qi < -127) qi = -127;
+                const size_t pos = (size_t)kb * 32 + k;
+                const size_t word = row * (size_t)(K / 4) + (pos >> 2);
+                unsigned int wv = hw8[word] & ~(0xFFu << ((pos & 3) * 8));
+                hw8[word] = wv | ((unsigned int)(unsigned char)(signed char)qi << ((pos & 3) * 8));
+            }
+        }
+    }
+    /* 激活与参考值 */
+    for (size_t i = 0; i < (size_t)rows * K; i++)
+        hxq[i] = (signed char)((int)(rng_next() % 17u) - 8);
+    for (size_t i = 0; i < (size_t)rows * scw; i++) hxsc[i] = rng_uniform(0.05f, 0.25f);
+    for (int rr = 0; rr < rows; rr++) {
+        int e = 0;
+        while (e < E - 1 && rr >= hoff[e + 1]) e++;
+        for (int n = 0; n < N; n++) {
+            const size_t row = (size_t)e * (size_t)N + n;
+            double acc = 0.0;
+            for (int k = 0; k < K; k++) {
+                const int kb = k >> 8, kk = k & 255;
+                if (kk == 0) h_q4k_dequant(hw4 + (row * (size_t)nb + (size_t)kb) * 144, wdec);
+                acc += (double)wdec[kk] *
+                       ((double)hxq[(size_t)rr * K + k] * (double)hxsc[(size_t)rr * scw + (k >> 5)]);
+            }
+            href[(size_t)rr * N + n] = (float)acc;
+        }
+    }
+    /* tile 列表：每个专家按 128 行切 */
+    int nt = 0;
+    for (int e = 0; e < E; e++)
+        for (int r0 = hoff[e]; r0 < hoff[e + 1]; r0 += TM) {
+            hte[nt] = e;
+            htr[nt] = r0;
+            nt++;
+        }
+    ACE_TEST_CHECK(nt <= c->cap);
+
+    ace_buffer_t boff = NULL, bte = NULL, btr = NULL, bnt = NULL;
+    ace_buffer_t bxq = NULL, bxsc = NULL, bw4 = NULL, bw8 = NULL, bw8s = NULL;
+    ace_buffer_t by = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)(E + 1) * sizeof(int), &boff) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)nt * sizeof(int), &bte) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)nt * sizeof(int), &btr) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(int), &bnt) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * K, &bxq) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * scw * sizeof(float), &bxsc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, wbytes, &bw4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, wq, &bw8) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, ws, &bw8s) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)rows * N * sizeof(float), &by) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(boff, hoff, (size_t)(E + 1) * sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bte, hte, (size_t)nt * sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(btr, htr, (size_t)nt * sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bnt, &nt, sizeof(int)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bxq, hxq, (size_t)rows * K) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bxsc, hxsc, (size_t)rows * scw * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bw4, hw4, wbytes) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bw8, hw8, wq) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bw8s, hw8s, ws) == ACE_OK);
+
+    ace_error_t rc = ace_builtin_moe_gemm(dev, ACE_DTYPE_FLOAT32, ACE_DTYPE_Q4_K,
+                                          ACE_ACT_FMT_INT8, E, N, K, TM, c->cap,
+                                          bte, btr, boff, bnt, bxq, bxsc,
+                                          bw4, NULL, by);
+    if (rc == ACE_ERROR_NOT_SUPPORTED || rc == ACE_ERROR_BACKEND ||
+        rc == ACE_ERROR_NOT_FOUND || rc == ACE_ERROR_INVALID) {
+        /* 后端没有 Q4_K 表项：CPU/CUDA/OpenCL/Vulkan 的内置分组 GEMM 目前只认
+         * Q8_PACKED（返回 INVALID），HIP 的 prefill 专家段认 Q4_K 原始块。
+         * 这里按"该后端未提供该表项"跳过，HIP 上走到下面的逐元素对拍。 */
+        ace_buffer_free(boff); ace_buffer_free(bte); ace_buffer_free(btr);
+        ace_buffer_free(bnt); ace_buffer_free(bxq); ace_buffer_free(bxsc);
+        ace_buffer_free(bw4); ace_buffer_free(bw8); ace_buffer_free(bw8s);
+        ace_buffer_free(by);
+        free(hw4); free(hw8); free(hw8s); free(wdec); free(hxq); free(hxsc);
+        free(href); free(hgy); free(hgyq8); free(hte); free(htr);
+        return ACE_TEST_SKIP;
+    }
+    ACE_TEST_CHECK(rc == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(by, hgy, (size_t)rows * N * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_builtin_moe_gemm(dev, ACE_DTYPE_FLOAT32, ACE_DTYPE_Q8_PACKED,
+                                        ACE_ACT_FMT_INT8, E, N, K, TM, c->cap,
+                                        bte, btr, boff, bnt, bxq, bxsc,
+                                        bw8, bw8s, by) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(by, hgyq8, (size_t)rows * N * sizeof(float)) == ACE_OK);
+
+    int failed = 0, ndiff = 0;
+    for (size_t i = 0; i < (size_t)rows * N && !failed; i++) {
+        const float tol = 2e-2f + 2e-3f * fabsf(href[i]);
+        if (!(fabsf(hgy[i] - href[i]) <= tol)) {
+            ace_test_failf(__FILE__, __LINE__,
+                           "moe_gemm Q4_K mismatch [%zu]: got %g expect %g",
+                           i, hgy[i], href[i]);
+            failed = 1;
+        }
+        if (hgy[i] != hgyq8[i]) ndiff++;
+    }
+    if (!failed && ndiff == 0) {
+        ace_test_failf(__FILE__, __LINE__,
+                       "Q4_K 与 Q8_PACKED 的结果逐位相等，说明 Q4_K 表项没真的生效");
+        failed = 1;
+    }
+
+    ace_buffer_free(boff); ace_buffer_free(bte); ace_buffer_free(btr);
+    ace_buffer_free(bnt); ace_buffer_free(bxq); ace_buffer_free(bxsc);
+    ace_buffer_free(bw4); ace_buffer_free(bw8); ace_buffer_free(bw8s);
+    ace_buffer_free(by);
+    free(hw4); free(hw8); free(hw8s); free(wdec); free(hxq); free(hxsc);
+    free(href); free(hgy); free(hgyq8); free(hte); free(htr);
+    return failed ? ACE_TEST_FAIL : ACE_TEST_PASS;
+}
+
 int main(void) {
     ace_test_case_t cases[64];
     static char names[64][80];
@@ -1358,6 +1585,10 @@ int main(void) {
     cases[n].name = "async stream moe ops + gemm";
     cases[n].run = run_async_moe_ops;
     cases[n].user_data = NULL;
+    n++;
+    cases[n].name = "moe_gemm Q4_K 原始块 vs CPU 反量化参考";
+    cases[n].run = run_moe_gemm_q4k;
+    cases[n].user_data = (void*)&g_q4k_cases[0];
     n++;
 
     return ace_test_run_devices("MoE Ops & INT8 GEMM Tests", cases, n);
