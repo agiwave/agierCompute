@@ -21,6 +21,8 @@
 /* 定义一次，供下方所有内核共享；不带 static/inline/__device__ 限定符，
  * 仅用具体类型，不依赖 T/GID/k_*。 */
 ACE_DEVICE_LIB(q4_shared,
+    /* 顶层类型声明：设备库/内核源码可定义结构体类型，内核可按值接收结构体参数 */
+    typedef struct { int n; float scale; float bias; } ace_lib_params_t;
     float ace_lib_silu(float x) { return x / (1.0f + exp(-x)); }
     float ace_lib_dequant_q8(int q, float scale) { return (float)q * scale; }
     unsigned int ace_lib_rotl(unsigned int x, int n) { return (x << n) | (x >> (32 - n)); }
@@ -51,6 +53,15 @@ ACE_KERNEL(lib_rotl,
     void lib_rotl(int n, unsigned int* a, unsigned int* o, int k) {
         if (GID < n) {
             o[GID] = ace_lib_rotl(a[GID], k);
+        }
+    }
+)
+
+/* 内核 4：按值接收结构体参数（宿主按 sizeof(struct) 传值，与原生内核 ABI 一致） */
+ACE_KERNEL(lib_struct,
+    void lib_struct(ace_lib_params_t p, T* a, T* o) {
+        if (GID < p.n) {
+            o[GID] = k_from_float(k_to_float(a[GID]) * p.scale + p.bias);
         }
     }
 )
@@ -170,12 +181,41 @@ static int run_rotl(ace_device_t dev, const dl_cfg_t* cfg) {
     return ACE_TEST_PASS;
 }
 
+static int run_struct(ace_device_t dev, const dl_cfg_t* cfg) {
+    const int n = 64;
+    const size_t bytes = (size_t)n * cfg->elem_size;
+    unsigned char* hx = (unsigned char*)calloc(1, bytes);
+    unsigned char* ho = (unsigned char*)calloc(1, bytes);
+    ACE_TEST_CHECK(hx && ho);
+    for (int i = 0; i < n; i++) host_write(hx, i, cfg, (float)(i % 9 - 4) * 0.5f);
+    ace_buffer_t ba, bo;
+    ACE_TEST_CHECK(upload(dev, bytes, hx, &ba) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bo) == ACE_OK);
+    ace_lib_params_t p; p.n = n; p.scale = 2.0f; p.bias = 0.25f;
+    void* args[] = {&p, ba, bo};
+    int sizes[] = {(int)sizeof(p), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_lib_struct(), cfg->dtype,
+                                     (size_t)n, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, bytes) == ACE_OK);
+    for (int i = 0; i < n; i++) {
+        float x = host_read(hx, i, cfg);
+        float expected = x * p.scale + p.bias;
+        float act = host_read(ho, i, cfg);
+        ACE_TEST_CHECK_MSG(fabsf(act - expected) <= cfg->tol,
+                           "%s lib_struct[%d]: %g vs %g", cfg->name, i, act, expected);
+    }
+    ace_buffer_free(ba); ace_buffer_free(bo);
+    free(hx); free(ho);
+    return ACE_TEST_PASS;
+}
+
 static int run_all(ace_device_t dev, void* user_data) {
     const dl_cfg_t* cfg = (const dl_cfg_t*)user_data;
     int rc;
     if ((rc = run_act(dev, cfg)) != ACE_TEST_PASS) return rc;
     if ((rc = run_dequant(dev, cfg)) != ACE_TEST_PASS) return rc;
-    return run_rotl(dev, cfg);
+    if ((rc = run_rotl(dev, cfg)) != ACE_TEST_PASS) return rc;
+    return run_struct(dev, cfg);
 }
 
 int main(void) {

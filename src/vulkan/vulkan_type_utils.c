@@ -670,6 +670,7 @@ static char* vk_split_and_translate_helpers(const char* src, const char* name,
 
     for (int fi = 0; fi < nfuncs; fi++) {
         if (fi == entry_idx) continue;
+        if (!funcs[fi].name[0]) continue;   /* 类型声明块：Vulkan 后端不参与翻译 */
         const char* fs = funcs[fi].start;
         const char* fe = funcs[fi].end;
         const char* lbrace = strchr(fs, '{');

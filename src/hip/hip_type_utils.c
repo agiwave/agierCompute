@@ -174,7 +174,8 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         if (i == entry_idx) continue;
         const char* hs = funcs[i].start;
         while (hs < funcs[i].end && (*hs == ' ' || *hs == '\t' || *hs == '\n' || *hs == '\r')) hs++;
-        strcat(helpers, "__device__ inline ");
+        /* 类型声明块（name 为空）原样注入，不加 __device__ 限定符 */
+        if (funcs[i].name[0]) strcat(helpers, "__device__ inline ");
         strncat(helpers, hs, (size_t)(funcs[i].end - hs));
         strcat(helpers, "\n");
     }

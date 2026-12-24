@@ -26,6 +26,12 @@ extern "C" {
  * 入口函数名必须等于内核名（或取最后一个函数）；其余函数在 GPU 上编译为
  * __device__ inline（CUDA/HIP）或 inline（OpenCL），在 CPU 上作为内核结构体
  * 的成员函数。这样复杂内核可以拆分可复用子程序，且一份源码五端一致。
+ *
+ * 源码/设备函数库还可以包含顶层类型声明（struct / union / enum 定义，如
+ *     typedef struct { int n; float* p; } my_args_t;
+ * ）：这类块被识别为“声明”（name 为空串），GPU 后端原样注入、不加函数
+ * 限定符；CPU 侧在 ACE_DEVICE_LIB 的匿名命名空间中同样合法。内核因此可以
+ * 按值接收结构体参数（宿主按 sizeof(struct) 传值，与原生内核 ABI 一致）。
  * ============================================================================ */
 typedef struct {
     const char* start;   /* 函数定义起点（返回类型处） */
@@ -75,6 +81,22 @@ static inline int ace_split_functions(const char* src, ace_src_func_t* out, int 
                     continue;
                 }
             }
+            /* 顶层类型声明（struct/union/enum 定义等）：整块（含结尾 ';'）原样保留，
+             * name 为空串，代码生成阶段不加函数限定符。 */
+            {
+                /* 结构体定义后可能还有 typedef 名，一直消费到顶层 ';' */
+                const char* de = q;
+                const char* t = de;
+                while (*t && *t != ';' && *t != '{' && *t != '}') t++;
+                if (*t == ';') de = t + 1;
+                ace_src_func_t* f = &out[count++];
+                f->start = seg_start;
+                f->end = de;
+                f->name[0] = '\0';
+                seg_start = de;
+                p = de;
+                continue;
+            }
         }
         p++;
     }
@@ -89,7 +111,12 @@ static inline int ace_find_entry_func(const ace_src_func_t* funcs, int n, const 
     for (int i = 0; i < n; i++) {
         if (kernel_name && strcmp(funcs[i].name, kernel_name) == 0) { idx = i; break; }
     }
-    if (idx < 0 && n > 0) idx = n - 1;
+    if (idx < 0) {
+        /* 取最后一个函数（跳过无名的类型声明块） */
+        for (int i = n - 1; i >= 0; i--) {
+            if (funcs[i].name[0]) { idx = i; break; }
+        }
+    }
     if (entry) *entry = idx;
     return n;
 }
@@ -212,7 +239,7 @@ static inline size_t ace_device_lib_emit(const char* qualifier, char* buf, size_
             const char* hs = funcs[fi].start;
             const char* he = funcs[fi].end;
             while (hs < he && (*hs == ' ' || *hs == '\t' || *hs == '\n' || *hs == '\r')) hs++;
-            size_t qlen = qualifier ? strlen(qualifier) : 0;
+            size_t qlen = (qualifier && funcs[fi].name[0]) ? strlen(qualifier) : 0;
             size_t flen = (size_t)(he - hs);
             if (used + qlen + flen + 4 >= cap) return used;
             if (qlen) { memcpy(buf + used, qualifier, qlen); used += qlen; }

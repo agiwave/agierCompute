@@ -344,6 +344,12 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         const char* hs = funcs[i].start;
         while (hs < funcs[i].end && (*hs == ' ' || *hs == '\t' || *hs == '\n' || *hs == '\r')) hs++;
         const char* he = funcs[i].end;
+        /* 类型声明块（name 为空）原样注入，不加 inline / 地址空间限定 */
+        if (!funcs[i].name[0]) {
+            strncat(helpers, hs, (size_t)(he - hs));
+            strcat(helpers, "\n");
+            continue;
+        }
         strcat(helpers, "inline ");
         const char* lp = hs;
         while (lp < he && *lp != '(') lp++;
