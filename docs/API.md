@@ -410,8 +410,11 @@ ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT16, N,
 | 块级归约 | `k_reduce_sum(v, work)` `k_reduce_max` `k_reduce_min` | 需 `ACE_SHARED(float, work, BSIZE)`；CUDA/HIP/OpenCL 走 shuffle 快速路径，结果写入 `work[0]` |
 | 块级扫描 | `k_prefix_scan(v, work)` | inclusive scan，结果写入 `work[LID]`；支持任意 block size |
 | 4×int8 点积 | `k_dot4_i8(a, b, c)` | 低字节在前 4 个 signed char 点积累加 `c`；CUDA `__dp4a`（sm_61+）、HIP `sdot4`（部分架构）、其余标量展开 |
+| 128-bit 向量访存 | `k_vload4f(p,i,a,b,c,d)` `k_vstore4f` `k_vload4u` `k_vstore4u` | 一次读/写 4 个 float 或 uint（16 字节）；CUDA/HIP 走 `float4/uint4`（对齐时），OpenCL 走 `vload4/vstore4`，其余标量展开并支持未对齐回退 |
+| 16×int8 向量点积 | `k_vdot4_i8(a0..a3, b0..b3)` | 对 4 个 uint（16 个 signed char）求点积；基于 `k_dot4_i8` 展开 |
+| 打包 half2/bf16x2 解包 | `k_f16x2_to_f32(w, lo, hi)` `k_bf16x2_to_f32` | 一次解包 1 个 uint 中的 2 个 FP16/BF16 位模式为 float |
 
-CPU 侧复杂原语（混合精度转换、`k_dot4_i8`、`k_fma`、原子操作）由 `ace_core` 通过 `ACE_API` 内置实现（见 `src/core/engine_primitives.c`），`ace.h` 仅保留声明与一行薄转发，不暴露 `<intrin.h>`、`__atomic` / `Interlocked` 等编译器相关细节。
+CPU 侧复杂原语（混合精度转换、`k_dot4_i8`、`k_fma`、原子操作、块级归约/扫描 `ace_cpu_block_reduce/scan`、共享内存分配 `ace_cpu_shared_begin/alloc`）由 `ace_core` 通过 `ACE_API` 内置实现（见 `src/core/engine_primitives.c` 与 `src/core/engine_cpu.c`），`ace.h` 仅保留声明与一行薄转发，不暴露 `<intrin.h>`、`__atomic` / `Interlocked`、屏障循环与 `thread_local` 共享内存分配等编译器/运行时相关细节。块级归约/扫描的元素运算通过 `combine` 回调复用 `X` 自带运算符，与 GPU 后端 JIT 注入前缀语义一致。
 
 一份 `ACE_KERNEL` 源码可包含多个函数：辅助函数会被 CUDA/HIP 编译为 `__device__ inline`、OpenCL 编译为 `inline`，与 `kernel_name` 同名的入口函数作为 kernel（当前 CUDA/HIP/OpenCL 支持，Vulkan 待补）。
 

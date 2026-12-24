@@ -95,4 +95,62 @@ static const char* ACE_GPU_WARP_REDUCE =
     "    return v;\n"
     "}\n";
 
+/* ---------------------------------------------------------------------------
+ * 128-bit 向量访存与打包运算原语（CUDA / HIP 共用；OpenCL/Vulkan 有独立实现）
+ *
+ * 调用形式五端统一，全部为宏以避免 OpenCL 指针地址空间限定问题：
+ *   k_vload4f(p, i, a, b, c, d)  从 ((float*)(p)) + i*4 读 4 个 float
+ *   k_vstore4f(p, i, a, b, c, d) 写 4 个 float
+ *   k_vload4u(p, i, a, b, c, d)  读 4 个 uint（= 16 个打包 int8）
+ *   k_vstore4u(p, i, a, b, c, d) 写 4 个 uint
+ *   k_vdot4_i8(...)              两个 ace_u32x4 的 16 个 int8×int8 累加
+ *   k_f16x2_to_f32(h2, a, b)     解包一个 32 位字中的两个 FP16
+ *   k_bf16x2_to_f32(h2, a, b)    解包一个 32 位字中的两个 BF16
+ *
+ * 对齐时走原生 128-bit 向量 load/store（LDG.E.128 / STG.E.128），
+ * 未对齐时退化为标量读写，保证任意子指针安全。
+ * --------------------------------------------------------------------------- */
+static const char* ACE_GPU_VECTOR_PREFIX =
+    "#define k_vload4f(p, i, a, b, c, d) do { \\\n"
+    "    const float* _vp = (const float*)(p) + (i)*4; \\\n"
+    "    if ((((unsigned long)_vp) & 15UL) == 0UL) { \\\n"
+    "        float4 _vv = *reinterpret_cast<const float4*>(_vp); \\\n"
+    "        (a) = _vv.x; (b) = _vv.y; (c) = _vv.z; (d) = _vv.w; \\\n"
+    "    } else { (a) = _vp[0]; (b) = _vp[1]; (c) = _vp[2]; (d) = _vp[3]; } \\\n"
+    "} while (0)\n"
+    "#define k_vstore4f(p, i, a, b, c, d) do { \\\n"
+    "    float* _vp = (float*)(p) + (i)*4; \\\n"
+    "    if ((((unsigned long)_vp) & 15UL) == 0UL) { \\\n"
+    "        float4 _vv; _vv.x = (a); _vv.y = (b); _vv.z = (c); _vv.w = (d); \\\n"
+    "        *reinterpret_cast<float4*>(_vp) = _vv; \\\n"
+    "    } else { _vp[0] = (a); _vp[1] = (b); _vp[2] = (c); _vp[3] = (d); } \\\n"
+    "} while (0)\n"
+    "#define k_vload4u(p, i, a, b, c, d) do { \\\n"
+    "    const unsigned int* _vp = (const unsigned int*)(p) + (i)*4; \\\n"
+    "    if ((((unsigned long)_vp) & 15UL) == 0UL) { \\\n"
+    "        uint4 _vv = *reinterpret_cast<const uint4*>(_vp); \\\n"
+    "        (a) = _vv.x; (b) = _vv.y; (c) = _vv.z; (d) = _vv.w; \\\n"
+    "    } else { (a) = _vp[0]; (b) = _vp[1]; (c) = _vp[2]; (d) = _vp[3]; } \\\n"
+    "} while (0)\n"
+    "#define k_vstore4u(p, i, a, b, c, d) do { \\\n"
+    "    unsigned int* _vp = (unsigned int*)(p) + (i)*4; \\\n"
+    "    if ((((unsigned long)_vp) & 15UL) == 0UL) { \\\n"
+    "        uint4 _vv; _vv.x = (a); _vv.y = (b); _vv.z = (c); _vv.w = (d); \\\n"
+    "        *reinterpret_cast<uint4*>(_vp) = _vv; \\\n"
+    "    } else { _vp[0] = (a); _vp[1] = (b); _vp[2] = (c); _vp[3] = (d); } \\\n"
+    "} while (0)\n"
+    "#define k_vdot4_i8(a0, a1, a2, a3, b0, b1, b2, b3) \\\n"
+    "    k_dot4_i8((a0), (b0), k_dot4_i8((a1), (b1), \\\n"
+    "              k_dot4_i8((a2), (b2), k_dot4_i8((a3), (b3), 0))))\n"
+    "#define k_f16x2_to_f32(h2, a, b) do { \\\n"
+    "    unsigned int _h = (unsigned int)(h2); \\\n"
+    "    (a) = k_f16_to_f32((unsigned short)(_h & 0xFFFFu)); \\\n"
+    "    (b) = k_f16_to_f32((unsigned short)((_h >> 16) & 0xFFFFu)); \\\n"
+    "} while (0)\n"
+    "#define k_bf16x2_to_f32(h2, a, b) do { \\\n"
+    "    unsigned int _h = (unsigned int)(h2); \\\n"
+    "    (a) = k_bf16_to_f32((unsigned short)(_h & 0xFFFFu)); \\\n"
+    "    (b) = k_bf16_to_f32((unsigned short)((_h >> 16) & 0xFFFFu)); \\\n"
+    "} while (0)\n";
+
 #endif /* ACE_GPU_PRIMITIVES_H */

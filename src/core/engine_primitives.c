@@ -250,3 +250,38 @@ int ace_cpu_dot4_i8(int a, int b, int c) {
 float ace_cpu_fma(float a, float b, float c) {
     return fmaf(a, b, c);
 }
+
+/* ---------- 块级集合原语骨架（归约 / 前缀扫描） ----------
+ * 与 GPU 后端 JIT 注入的 k_reduce_xxx / k_prefix_scan 语义一致：
+ *   - work 为 ACE_SHARED(T, work, N) 分配的共享工作区，N >= bsize；
+ *   - combine(dst, src) 为元素二元运算，由头文件薄转发以 X 自带运算符提供，
+ *     避免在此复刻 fp16/bf16 仿真语义造成双份真源；
+ *   - 结果写入 work[0]（归约）或 work[LID]（扫描），对所有线程可见。
+ *
+ * 采用「先并行写槽 + 一次屏障 + lid==0 顺序归约/扫描 + 一次屏障」，
+ * 固定 2 次屏障，支持任意 bsize（含非 2 的幂），在 CPU 上彻底消除
+ * 通用树形归约的 log2(BSIZE) 次屏障风暴；OpenMP 屏障由 ace_cpu_barrier
+ * 委托给 CPU 后端，非并行区（bsize==1）自动退化为无屏障空操作。 */
+void ace_cpu_block_reduce(const void* val, void* work, int lid, int bsize,
+                          size_t elem_size, ace_cpu_combine_fn combine) {
+    unsigned char* w = (unsigned char*)work;
+    memcpy(w + (size_t)lid * elem_size, val, elem_size);
+    ace_cpu_barrier();
+    if (lid == 0) {
+        for (int i = 1; i < bsize; i++)
+            combine(w, w + (size_t)i * elem_size);
+    }
+    ace_cpu_barrier();
+}
+
+void ace_cpu_block_scan(const void* val, void* work, int lid, int bsize,
+                        size_t elem_size, ace_cpu_combine_fn combine) {
+    unsigned char* w = (unsigned char*)work;
+    memcpy(w + (size_t)lid * elem_size, val, elem_size);
+    ace_cpu_barrier();
+    if (lid == 0) {
+        for (int i = 1; i < bsize; i++)
+            combine(w + (size_t)i * elem_size, w + (size_t)(i - 1) * elem_size);
+    }
+    ace_cpu_barrier();
+}

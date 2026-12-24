@@ -299,17 +299,6 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     inline static thread_local int BID = 0, BID_X = 0, BID_Y = 0, BID_Z = 0; \
     inline static thread_local int BSIZE = 1, BSIZE_X = 1, BSIZE_Y = 1, BSIZE_Z = 1; \
     inline static thread_local int NBLOCKS = 1, GRID_X = 1, GRID_Y = 1, GRID_Z = 1; \
-    inline static thread_local void* _ace_shared_base = nullptr; \
-    inline static thread_local size_t _ace_shared_offset = 0; \
-    inline static thread_local size_t _ace_shared_capacity = 0; \
-    static void* _ace_shared_alloc(size_t bytes) { \
-        size_t aligned = (_ace_shared_offset + 15u) & ~(size_t)15u; \
-        if (!_ace_shared_base || aligned > _ace_shared_capacity || \
-            bytes > _ace_shared_capacity - aligned) return nullptr; \
-        void* p = static_cast<unsigned char*>(_ace_shared_base) + aligned; \
-        _ace_shared_offset = aligned + bytes; \
-        return p; \
-    } \
     void BARRIER() { ace_cpu_barrier(); } \
     T K_ZERO = T(0), K_ONE = T(1), K_NEG_ONE = T(-1); \
     template<typename A, typename B> \
@@ -380,6 +369,26 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
         int o = i * 4; return p[o]*a + p[o+1]*b + p[o+2]*c + p[o+3]*d; } \
     template<typename X> static void k_vfill4(X* p, int i, X v) { \
         int o = i * 4; p[o] = v; p[o+1] = v; p[o+2] = v; p[o+3] = v; } \
+    /* ---- 128-bit 向量访存与打包运算（五端统一调用形式；CPU 参考语义） ---- */ \
+    template<typename X> static void k_vload4f(const X* p, int i, float& a, float& b, float& c, float& d) { \
+        const float* q = (const float*)(p) + i * 4; a = q[0]; b = q[1]; c = q[2]; d = q[3]; } \
+    template<typename X> static void k_vstore4f(X* p, int i, float a, float b, float c, float d) { \
+        float* q = (float*)(p) + i * 4; q[0] = a; q[1] = b; q[2] = c; q[3] = d; } \
+    template<typename X> static void k_vload4u(const X* p, int i, unsigned int& a, unsigned int& b, unsigned int& c, unsigned int& d) { \
+        const unsigned int* q = (const unsigned int*)(p) + i * 4; a = q[0]; b = q[1]; c = q[2]; d = q[3]; } \
+    template<typename X> static void k_vstore4u(X* p, int i, unsigned int a, unsigned int b, unsigned int c, unsigned int d) { \
+        unsigned int* q = (unsigned int*)(p) + i * 4; q[0] = a; q[1] = b; q[2] = c; q[3] = d; } \
+    static int k_vdot4_i8(unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3, \
+                          unsigned int b0, unsigned int b1, unsigned int b2, unsigned int b3) { \
+        return ace_cpu_dot4_i8((int)a0, (int)b0, \
+               ace_cpu_dot4_i8((int)a1, (int)b1, \
+               ace_cpu_dot4_i8((int)a2, (int)b2, ace_cpu_dot4_i8((int)a3, (int)b3, 0)))); } \
+    static void k_f16x2_to_f32(unsigned int h2, float& a, float& b) { \
+        a = ace_cpu_f16_to_f32((unsigned short)(h2 & 0xFFFFu)); \
+        b = ace_cpu_f16_to_f32((unsigned short)((h2 >> 16) & 0xFFFFu)); } \
+    static void k_bf16x2_to_f32(unsigned int h2, float& a, float& b) { \
+        a = ace_cpu_bf16_to_f32((unsigned short)(h2 & 0xFFFFu)); \
+        b = ace_cpu_bf16_to_f32((unsigned short)((h2 >> 16) & 0xFFFFu)); } \
     /* ---- int8x4 点积累加 / 混合精度转换（后端 API 薄转发，实现见 engine_primitives.c） ---- \
      * 与 GPU 后端 JIT 注入的同名原语语义一致；16 位以 unsigned short 位模式存取。 */ \
     static int k_dot4_i8(int a, int b, int c) { return ace_cpu_dot4_i8(a, b, c); } \
@@ -394,47 +403,30 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     template<typename X> static X k_warp_reduce_max(X v) { return v; } \
     template<typename X> static X k_warp_reduce_min(X v) { return v; } \
     static void k_syncwarp() {} \
-    /* ---- 块级语义化归约（五端统一；结果写入 work[0]，对所有线程可见） ---- \
-     * 使用端只需 ACE_SHARED(T, work, N) 声明工作区（N >= BSIZE）后调用本函数。 \
-     * 内部用共享内存 + 屏障完成树形归约，使用端不接触 shuffle/barrier 机制。 */ \
+    /* ---- 块级语义化归约/扫描（五端统一；由 ace_core 内置实现，头文件仅薄转发） ---- \
+     * 使用端只需 ACE_SHARED(T, work, N) 声明工作区（N >= BSIZE）后调用本函数； \
+     * 结果写入 work[0]（归约）或 work[LID]（扫描），对所有线程可见。 \
+     * 元素运算通过 combine 回调复用 X 自带运算符，后端只负责屏障与归约/扫描骨架， \
+     * 与 GPU 后端 JIT 注入前缀对称，使用端不接触 shuffle/barrier 机制。 */ \
     template<typename X> void k_reduce_sum(X v, X* work) { \
-        work[LID] = v; BARRIER(); \
-        for (int _n = BSIZE; _n > 1; ) { int _h = (_n + 1) >> 1; \
-            if (LID < _h && LID + _h < _n) work[LID] = work[LID] + work[LID + _h]; \
-            BARRIER(); _n = _h; \
-        } \
+        ace_cpu_block_reduce((const void*)&v, (void*)work, LID, BSIZE, sizeof(X), \
+            [](void* a, const void* b) { *(X*)a = *(X*)a + *(const X*)b; }); \
     } \
     template<typename X> void k_reduce_max(X v, X* work) { \
-        work[LID] = v; BARRIER(); \
-        for (int _n = BSIZE; _n > 1; ) { int _h = (_n + 1) >> 1; \
-            if (LID < _h && LID + _h < _n && work[LID] < work[LID + _h]) work[LID] = work[LID + _h]; \
-            BARRIER(); _n = _h; \
-        } \
+        ace_cpu_block_reduce((const void*)&v, (void*)work, LID, BSIZE, sizeof(X), \
+            [](void* a, const void* b) { if (*(X*)a < *(const X*)b) *(X*)a = *(const X*)b; }); \
     } \
     template<typename X> void k_reduce_min(X v, X* work) { \
-        work[LID] = v; BARRIER(); \
-        for (int _n = BSIZE; _n > 1; ) { int _h = (_n + 1) >> 1; \
-            if (LID < _h && LID + _h < _n && work[LID + _h] < work[LID]) work[LID] = work[LID + _h]; \
-            BARRIER(); _n = _h; \
-        } \
+        ace_cpu_block_reduce((const void*)&v, (void*)work, LID, BSIZE, sizeof(X), \
+            [](void* a, const void* b) { if (*(const X*)b < *(X*)a) *(X*)a = *(const X*)b; }); \
     } \
-    /* ---- 块级语义化前缀扫描（inclusive scan，五端统一） ---- \
-     * k_prefix_scan(v, work)：结束后 work[LID] = v[0] op v[1] op ... op v[LID]。 \
-     * 使用端需 ACE_SHARED(T, work, BSIZE) 提供工作区（N >= BSIZE）。 \
-     * Hillis-Steele 并行扫描，对任意 block size 正确；使用端不接触 barrier 机制。 \
-     * 每步 in-place：work[LID] += work[LID-offset]，步后一个屏障分隔。 */ \
     template<typename X> void k_prefix_scan(X v, X* work) { \
-        work[LID] = v; BARRIER(); \
-        for (int _o = 1; _o < BSIZE; _o <<= 1) { \
-            X _t = (LID >= _o) ? work[LID - _o] : X(0); \
-            BARRIER(); \
-            if (LID >= _o) work[LID] = work[LID] + _t; \
-            BARRIER(); \
-        } \
+        ace_cpu_block_scan((const void*)&v, (void*)work, LID, BSIZE, sizeof(X), \
+            [](void* a, const void* b) { *(X*)a = *(X*)a + *(const X*)b; }); \
     }
 
 #define ACE_SHARED(type, name, count) \
-    type* name = static_cast<type*>(_ace_shared_alloc(sizeof(type) * (size_t)(count)))
+    type* name = static_cast<type*>(ace_cpu_shared_alloc(sizeof(type) * (size_t)(count)))
 
 #define ACE_KERNEL(name, code) \
     static ace_kernel_t k_##name = NULL; \
@@ -452,8 +444,7 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
         obj->BID = info->bid; obj->BID_X = info->bid_x; obj->BID_Y = info->bid_y; obj->BID_Z = info->bid_z; \
         obj->BSIZE = info->bsize; obj->BSIZE_X = info->bsize_x; obj->BSIZE_Y = info->bsize_y; obj->BSIZE_Z = info->bsize_z; \
         obj->NBLOCKS = info->nblocks; obj->GRID_X = info->grid_x; obj->GRID_Y = info->grid_y; obj->GRID_Z = info->grid_z; \
-        obj->_ace_shared_base = info->shared_mem; obj->_ace_shared_offset = 0; \
-        obj->_ace_shared_capacity = info->shared_mem_size; \
+        ace_cpu_shared_begin(info->shared_mem, info->shared_mem_size); \
         ace::cpu_call_member(obj, &_AceKernel_##name<T>::name, args); \
     } \
     static ace_error_t _ace_cpu_launch_##name(ace_dtype_t dtype, const ace_launch_config_t* cfg, \
@@ -613,6 +604,20 @@ ACE_API ace_error_t ace_cpu_dispatch(const ace_launch_config_t* cfg, void* kerne
 
 /* CPU 块内屏障（由 CPU 后端的块级调度实现；用户代码通过 BARRIER() 调用） */
 ACE_API void ace_cpu_barrier(void);
+
+/* CPU 块内共享内存分配器（由 ace_core 内置实现，每线程独立状态；
+ * ACE_SHARED 宏通过 ace_cpu_shared_alloc 分配，屏障后由后端重置偏移）。 */
+ACE_API void ace_cpu_shared_begin(void* base, size_t capacity);
+ACE_API void* ace_cpu_shared_alloc(size_t bytes);
+
+/* CPU 块级集合原语（由 ace_core 内置实现，头文件仅薄转发；
+ * 与 GPU 后端 JIT 注入的 k_reduce_xxx / k_prefix_scan 语义一致，五端统一。
+ * combine 为元素二元运算回调，复用 X 自带运算符，避免fp16/bf16仿真语义双份真源）。 */
+typedef void (*ace_cpu_combine_fn)(void* dst, const void* src);
+ACE_API void ace_cpu_block_reduce(const void* val, void* work, int lid, int bsize,
+                                  size_t elem_size, ace_cpu_combine_fn combine);
+ACE_API void ace_cpu_block_scan(const void* val, void* work, int lid, int bsize,
+                                size_t elem_size, ace_cpu_combine_fn combine);
 
 /* 注册内核 */
 ACE_API ace_kernel_t ace_kernel_register(const char* name, const char* src);

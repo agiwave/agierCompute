@@ -278,4 +278,105 @@ ACE_KERNEL(q4_kv_append,
     }
 )
 
+/* ---------------------------------------------------------------------------
+ * 11. 向量化 Q8_PACKED GEMV：用 128-bit 向量访存一次读 16 字节权重 + 16 个激活，
+ *     对照 q4_gemv_q8 的标量版本。演示 k_vload4u / k_vload4f + 多函数 helper。
+ *     Wq/Ws/X/Y 布局与 q4_gemv_q8 相同；K 需为 16 的倍数（尾部另有标量回退）。
+ * --------------------------------------------------------------------------- */
+ACE_KERNEL(q4_gemv_q8_vec,
+    float q4_unpack_dot4(unsigned int w, float a0, float a1, float a2, float a3, float s) {
+        float r = 0.0f;
+        int q0 = (int)(w & 255u);        if (q0 >= 128) q0 -= 256;
+        int q1 = (int)((w >> 8) & 255u); if (q1 >= 128) q1 -= 256;
+        int q2 = (int)((w >> 16) & 255u); if (q2 >= 128) q2 -= 256;
+        int q3 = (int)((w >> 24) & 255u); if (q3 >= 128) q3 -= 256;
+        r = k_fma(a0, (float)q0 * s, r);
+        r = k_fma(a1, (float)q1 * s, r);
+        r = k_fma(a2, (float)q2 * s, r);
+        r = k_fma(a3, (float)q3 * s, r);
+        return r;
+    }
+    void q4_gemv_q8_vec(int M, int N, int K, float* X, unsigned int* Wq, float* Ws, float* Y) {
+        ACE_SHARED(float, work, 256);
+        int n = BID_X;
+        int m = BID_Y;
+        if (n < N && m < M) {
+            int kw = (K + 3) >> 2;
+            int scw = (K + 31) >> 5;
+            int nvec = K >> 4;            /* 16 个 K 元素 = 1 个向量块 */
+            float sum = 0.0f;
+            for (int v = LID; v < nvec; v += BSIZE) {
+                unsigned int w0; unsigned int w1; unsigned int w2; unsigned int w3;
+                k_vload4u(Wq + n * kw, v, w0, w1, w2, w3);
+                float a0; float a1; float a2; float a3;
+                float a4; float a5; float a6; float a7;
+                k_vload4f(X + m * K, v * 4 + 0, a0, a1, a2, a3);
+                k_vload4f(X + m * K, v * 4 + 1, a4, a5, a6, a7);
+                int k0 = v * 16;
+                float s0 = Ws[n * scw + (k0 >> 5)];
+                float s1 = Ws[n * scw + ((k0 + 8) >> 5)];
+                sum += q4_unpack_dot4(w0, a0, a1, a2, a3, s0);
+                sum += q4_unpack_dot4(w1, a4, a5, a6, a7, s0);
+                float a8; float a9; float a10; float a11;
+                float a12; float a13; float a14; float a15;
+                k_vload4f(X + m * K, v * 4 + 2, a8, a9, a10, a11);
+                k_vload4f(X + m * K, v * 4 + 3, a12, a13, a14, a15);
+                sum += q4_unpack_dot4(w2, a8, a9, a10, a11, s1);
+                sum += q4_unpack_dot4(w3, a12, a13, a14, a15, s1);
+            }
+            /* 尾部标量（K 非 16 倍数时） */
+            for (int k = nvec * 16 + LID; k < K; k += BSIZE) {
+                unsigned int word = Wq[n * kw + (k >> 2)];
+                int q = (int)((word >> ((k & 3) * 8)) & 255u);
+                if (q >= 128) q -= 256;
+                sum = k_fma(X[m * K + k], (float)q * Ws[n * scw + (k >> 5)], sum);
+            }
+            k_reduce_sum(sum, work);
+            if (LID == 0) Y[m * N + n] = work[0];
+        }
+    }
+)
+
+/* ---------------------------------------------------------------------------
+ * 12. int8×int8 向量点积：k_vload4u + k_vdot4_i8（16 个 int8 MAC），
+ *     对应量化 GEMM / int8 KV 的点积核心。
+ * --------------------------------------------------------------------------- */
+ACE_KERNEL(q4_vec_dot_i8,
+    void q4_vec_dot_i8(int nvec, unsigned int* A, unsigned int* B, int* out) {
+        int i = GID;
+        if (i < nvec) {
+            unsigned int a0; unsigned int a1; unsigned int a2; unsigned int a3;
+            unsigned int b0; unsigned int b1; unsigned int b2; unsigned int b3;
+            k_vload4u(A, i, a0, a1, a2, a3);
+            k_vload4u(B, i, b0, b1, b2, b3);
+            out[i] = k_vdot4_i8(a0, a1, a2, a3, b0, b1, b2, b3);
+        }
+    }
+)
+
+/* ---------------------------------------------------------------------------
+ * 13. half2/bf16x2 解包 + 向量存储：一次 128-bit 读 4 个 uint（8 个 half），
+ *     解包为 8 个 float 后用 k_vstore4f 写回两行。验证 FP16/BF16 权重向量解包。
+ * --------------------------------------------------------------------------- */
+ACE_KERNEL(q4_vec_half2_unpack,
+    void q4_vec_half2_unpack(int nvec, int mode, unsigned int* h, float* out) {
+        int i = GID;
+        if (i < nvec) {
+            unsigned int w0; unsigned int w1; unsigned int w2; unsigned int w3;
+            k_vload4u(h, i, w0, w1, w2, w3);
+            float f0; float f1; float f2; float f3;
+            float f4; float f5; float f6; float f7;
+            if (mode == 0) {
+                k_f16x2_to_f32(w0, f0, f1); k_f16x2_to_f32(w1, f2, f3);
+                k_f16x2_to_f32(w2, f4, f5); k_f16x2_to_f32(w3, f6, f7);
+            } else {
+                k_bf16x2_to_f32(w0, f0, f1); k_bf16x2_to_f32(w1, f2, f3);
+                k_bf16x2_to_f32(w2, f4, f5); k_bf16x2_to_f32(w3, f6, f7);
+            }
+            k_vstore4f(out, i * 2 + 0, f0, f1, f2, f3);
+            k_vstore4f(out, i * 2 + 1, f4, f5, f6, f7);
+        }
+    }
+)
+
 #endif /* ACE_QWEN4_KERNELS_H */

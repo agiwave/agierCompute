@@ -200,7 +200,40 @@ static const char* OCL_MIXED_PREFIX =
     "}\n"
     "#define k_fma(a, b, c) fma((float)(a), (float)(b), (float)(c))\n"
     "#define k_ldg(p, i) ((p)[(i)])\n"
-    "#define k_syncwarp() barrier(CLK_LOCAL_MEM_FENCE)\n";
+    "#define k_syncwarp() barrier(CLK_LOCAL_MEM_FENCE)\n"
+    "#define k_f16x2_to_f32(h2, a, b) do { \\\n"
+    "    unsigned int _h = (unsigned int)(h2); \\\n"
+    "    (a) = k_f16_to_f32((ushort)(_h & 0xFFFFu)); \\\n"
+    "    (b) = k_f16_to_f32((ushort)((_h >> 16) & 0xFFFFu)); \\\n"
+    "} while (0)\n"
+    "#define k_bf16x2_to_f32(h2, a, b) do { \\\n"
+    "    unsigned int _h = (unsigned int)(h2); \\\n"
+    "    (a) = k_bf16_to_f32((ushort)(_h & 0xFFFFu)); \\\n"
+    "    (b) = k_bf16_to_f32((ushort)((_h >> 16) & 0xFFFFu)); \\\n"
+    "} while (0)\n";
+
+/* 128-bit 向量访存（vload4/vstore4 支持任意地址空间，故用宏使调用点保留原指针限定符）。
+ * vload4(i, p) 读 p + 4*i 起 4 个分量；对齐时编译为 128-bit 访存。 */
+static const char* OCL_VECTOR_PREFIX =
+    "#define k_vload4f(p, i, a, b, c, d) do { \\\n"
+    "    float4 _vv = vload4((i), (p)); \\\n"
+    "    (a) = _vv.x; (b) = _vv.y; (c) = _vv.z; (d) = _vv.w; \\\n"
+    "} while (0)\n"
+    "#define k_vstore4f(p, i, a, b, c, d) do { \\\n"
+    "    float4 _vv = { (a), (b), (c), (d) }; \\\n"
+    "    vstore4(_vv, (i), (p)); \\\n"
+    "} while (0)\n"
+    "#define k_vload4u(p, i, a, b, c, d) do { \\\n"
+    "    uint4 _vv = vload4((i), (p)); \\\n"
+    "    (a) = _vv.x; (b) = _vv.y; (c) = _vv.z; (d) = _vv.w; \\\n"
+    "} while (0)\n"
+    "#define k_vstore4u(p, i, a, b, c, d) do { \\\n"
+    "    uint4 _vv = { (a), (b), (c), (d) }; \\\n"
+    "    vstore4(_vv, (i), (p)); \\\n"
+    "} while (0)\n"
+    "#define k_vdot4_i8(a0, a1, a2, a3, b0, b1, b2, b3) \\\n"
+    "    k_dot4_i8((a0), (b0), k_dot4_i8((a1), (b1), \\\n"
+    "              k_dot4_i8((a2), (b2), k_dot4_i8((a3), (b3), 0))))\n";
 
 /* warp 级归约：native 走 subgroup shuffle，fallback 因 wave=1 退化为恒等。
  * OpenCL C 不支持函数重载，故用 __typeof__ 宏实现泛型。 */
@@ -292,8 +325,9 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
 
     /* 构建基础代码框架 */
     size_t body_len = (size_t)(body_end - body_start);
-    size_t total_len = strlen(name) + body_len + strlen(helpers) + 16384 +
-                       strlen(type->extension) + strlen(type->k_zero);
+    size_t total_len = strlen(name) + body_len + strlen(helpers) + 24576 +
+                       strlen(type->extension) + strlen(type->k_zero) +
+                       strlen(OCL_VECTOR_PREFIX);
     char* out = (char*)malloc(total_len);
 
     char conv_macros[512];
@@ -344,7 +378,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
         "#define ACE_SHARED(type, name, count) __local type name[count]\n"
-        "%s%s%s%s"
+        "%s%s%s%s%s"
         "/*ACE_OPS*/\n"
         "%s",
         type->extension,
@@ -357,6 +391,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         use_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
         OCL_MIXED_PREFIX,
         use_subgroups ? OCL_WARP_REDUCE_NATIVE : OCL_WARP_REDUCE_FALLBACK,
+        OCL_VECTOR_PREFIX,
         helpers
     );
     free(helpers);

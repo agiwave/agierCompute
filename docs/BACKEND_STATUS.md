@@ -255,7 +255,12 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.2.1 (最新)
+### v1.2.4 (最新)
+- ✅ 128-bit 向量访存与打包点积原语（`k_vload4f/k_vstore4f/k_vload4u/k_vstore4u`、`k_vdot4_i8`、`k_f16x2_to_f32/k_bf16x2_to_f32`），五端统一
+- ✅ CPU 块级集合原语 API 化：`k_reduce_sum/max/min`、`k_prefix_scan`、`_ace_shared_alloc` 收敛到 `ace_core`，`ace.h` 仅薄转发；归约/扫描屏障次数降为固定 2 次
+- ✅ Qwen4 风格向量内核与标量与向量 Q8 GEMV 微基准（`bench_vec_gemv`）
+
+### v1.2.1
 - ✅ 新增 `ACE_SHARED` 共享内存与可移植 `BARRIER()`：CUDA/HIP/OpenCL/CPU 全部支持
 - ✅ CPU 检测到共享内存/屏障内核时自动切换块级 OpenMP 调度（调度细节留在 CPU 后端）
 - ✅ GPU 后端参数上限从 16 提升到 32，并检查 OpenCL `clSetKernelArg` 错误

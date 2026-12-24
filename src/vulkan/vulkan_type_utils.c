@@ -412,7 +412,17 @@ static const char* VK_MIXED_PREFIX =
     "float k_warp_reduce_min(float v) {\n"
     "    for (int d = 16; d >= 1; d >>= 1) { float t = k_shuffle_down(v, d); v = min(v, t); }\n"
     "    return v;\n"
-    "}\n";
+    "}\n"
+    "/* 128-bit 向量访存与打包运算（GLSL buffer 通过 #define 宏访问，标量索引由驱动合并） */\n"
+    "#define k_vload4f(p, i, a, b, c, d) do { (a)=(p)[(i)*4+0]; (b)=(p)[(i)*4+1]; (c)=(p)[(i)*4+2]; (d)=(p)[(i)*4+3]; } while (0)\n"
+    "#define k_vstore4f(p, i, a, b, c, d) do { (p)[(i)*4+0]=(a); (p)[(i)*4+1]=(b); (p)[(i)*4+2]=(c); (p)[(i)*4+3]=(d); } while (0)\n"
+    "#define k_vload4u(p, i, a, b, c, d) do { (a)=(p)[(i)*4+0]; (b)=(p)[(i)*4+1]; (c)=(p)[(i)*4+2]; (d)=(p)[(i)*4+3]; } while (0)\n"
+    "#define k_vstore4u(p, i, a, b, c, d) do { (p)[(i)*4+0]=(a); (p)[(i)*4+1]=(b); (p)[(i)*4+2]=(c); (p)[(i)*4+3]=(d); } while (0)\n"
+    "#define k_f16x2_to_f32(h2, a, b) do { uint _h=uint(h2); (a)=k_f16_to_f32(_h & 0xFFFFu); (b)=k_f16_to_f32((_h >> 16) & 0xFFFFu); } while (0)\n"
+    "#define k_bf16x2_to_f32(h2, a, b) do { uint _h=uint(h2); (a)=k_bf16_to_f32(_h & 0xFFFFu); (b)=k_bf16_to_f32((_h >> 16) & 0xFFFFu); } while (0)\n"
+    "#define k_vdot4_i8(a0, a1, a2, a3, b0, b1, b2, b3) \\\n"
+    "    k_dot4_i8((a0), (b0), k_dot4_i8((a1), (b1), \\\n"
+    "              k_dot4_i8((a2), (b2), k_dot4_i8((a3), (b3), 0))))\n";
 
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
                            ace_dtype_t dtype, int* n_buffers, int* n_scalars) {

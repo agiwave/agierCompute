@@ -411,6 +411,131 @@ static int run_kv_append(ace_device_t dev, const q4_cfg_t* cfg) {
     return ACE_TEST_PASS;
 }
 
+/* 向量化 Q8 GEMV 内核面向 FP32 激活（与真实 Q8 GEMV 一致；128-bit 访存按 4 字节分量） */
+static int run_vec_gemv_q8(ace_device_t dev, const q4_cfg_t* cfg) {
+    const int M = 2, N = 4, K = 64;
+    const size_t xbytes = (size_t)M * K * sizeof(float);
+    const size_t ybytes = (size_t)M * N * sizeof(float);
+    const int kw = (K + 3) / 4, scw = (K + 31) / 32;
+    float* hx = (float*)calloc(1, xbytes);
+    float* ho = (float*)calloc(1, ybytes);
+    unsigned int* hwq = (unsigned int*)calloc((size_t)N * kw, sizeof(unsigned int));
+    float* hws = (float*)calloc((size_t)N * scw, sizeof(float));
+    ACE_TEST_CHECK(hx && ho && hwq && hws);
+    for (int i = 0; i < M * K; i++) hx[i] = (float)((i * 7) % 15 - 7) * 0.1f;
+    for (int n = 0; n < N; n++) {
+        for (int k = 0; k < K; k++) {
+            int q = ((n * 13 + k * 5) % 21) - 10;
+            hwq[n * kw + (k >> 2)] |= (unsigned int)(q & 255) << ((k & 3) * 8);
+        }
+        for (int g = 0; g < scw; g++) hws[n * scw + g] = 0.05f + (float)((n + g) % 5) * 0.02f;
+    }
+    ace_buffer_t bx, bw, bs, bo;
+    ACE_TEST_CHECK(upload(dev, xbytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, (size_t)N * kw * sizeof(unsigned int), hwq, &bw) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, (size_t)N * scw * sizeof(float), hws, &bs) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, ybytes, &bo) == ACE_OK);
+    int arg_M = M, arg_N = N, arg_K = K;
+    void* args[] = {&arg_M, &arg_N, &arg_K, bx, bw, bs, bo};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+    ace_launch_config_t lcfg = q4_launch((size_t)N, (size_t)M, 1, 64, 1, 1);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_q4_gemv_q8_vec(), ACE_DTYPE_FLOAT32,
+                                     &lcfg, args, sizes, 7) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, ybytes) == ACE_OK);
+    for (int m = 0; m < M; m++) {
+        for (int n = 0; n < N; n++) {
+            float exp = 0.0f;
+            for (int k = 0; k < K; k++) {
+                int q = (int)((hwq[n * kw + (k >> 2)] >> ((k & 3) * 8)) & 255u);
+                if (q >= 128) q -= 256;
+                exp += hx[m * K + k] * (float)q * hws[n * scw + (k >> 5)];
+            }
+            ACE_TEST_CHECK_MSG(fabsf(ho[m * N + n] - exp) <= 2e-3f * (1.0f + fabsf(exp)),
+                               "%s gemv_q8_vec[%d,%d]: %g vs %g", cfg->name, m, n,
+                               ho[m * N + n], exp);
+        }
+    }
+    ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bs); ace_buffer_free(bo);
+    free(hx); free(ho); free(hwq); free(hws);
+    return ACE_TEST_PASS;
+}
+
+static int run_vec_dot_i8(ace_device_t dev, const q4_cfg_t* cfg) {
+    const int nvec = 8;
+    unsigned int* ha = (unsigned int*)calloc((size_t)nvec * 4, sizeof(unsigned int));
+    unsigned int* hb = (unsigned int*)calloc((size_t)nvec * 4, sizeof(unsigned int));
+    int* ho = (int*)calloc(nvec, sizeof(int));
+    ACE_TEST_CHECK(ha && hb && ho);
+    for (int i = 0; i < nvec * 4; i++) {
+        unsigned int a = 0, b = 0;
+        for (int j = 0; j < 4; j++) {
+            int qa = ((i * 7 + j * 3) % 19) - 9;
+            int qb = ((i * 5 + j * 11) % 17) - 8;
+            a |= (unsigned int)(qa & 255) << (j * 8);
+            b |= (unsigned int)(qb & 255) << (j * 8);
+        }
+        ha[i] = a; hb[i] = b;
+    }
+    ace_buffer_t ba, bb, bo;
+    ACE_TEST_CHECK(upload(dev, (size_t)nvec * 4 * sizeof(unsigned int), ha, &ba) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, (size_t)nvec * 4 * sizeof(unsigned int), hb, &bb) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, nvec * sizeof(int), &bo) == ACE_OK);
+    int arg_n = nvec;
+    void* args[] = {&arg_n, ba, bb, bo};
+    int sizes[] = {sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_q4_vec_dot_i8(), cfg->dtype,
+                                     (size_t)nvec, args, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, nvec * sizeof(int)) == ACE_OK);
+    for (int i = 0; i < nvec; i++) {
+        int exp = 0;
+        for (int j = 0; j < 16; j++) {
+            unsigned int wa = ha[i * 4 + (j >> 2)], wb = hb[i * 4 + (j >> 2)];
+            int qa = (int)((wa >> ((j & 3) * 8)) & 255u); if (qa >= 128) qa -= 256;
+            int qb = (int)((wb >> ((j & 3) * 8)) & 255u); if (qb >= 128) qb -= 256;
+            exp += qa * qb;
+        }
+        ACE_TEST_CHECK_MSG(ho[i] == exp, "%s vec_dot_i8[%d]: %d vs %d", cfg->name, i, ho[i], exp);
+    }
+    ace_buffer_free(ba); ace_buffer_free(bb); ace_buffer_free(bo);
+    free(ha); free(hb); free(ho);
+    return ACE_TEST_PASS;
+}
+
+static int run_vec_half2_unpack(ace_device_t dev, const q4_cfg_t* cfg, int mode) {
+    const int nvec = 4;
+    unsigned int* hh = (unsigned int*)calloc((size_t)nvec * 4, sizeof(unsigned int));
+    float* ho = (float*)calloc((size_t)nvec * 8, sizeof(float));
+    ACE_TEST_CHECK(hh && ho);
+    for (int i = 0; i < nvec * 4; i++) {
+        unsigned int lo, hi;
+        float a = (float)((i * 3) % 11 - 5) * 0.375f;
+        float b = (float)((i * 5) % 9 - 4) * 0.25f;
+        if (mode == 0) { lo = float_to_float16(a); hi = float_to_float16(b); }
+        else { lo = float_to_bfloat16(a); hi = float_to_bfloat16(b); }
+        hh[i] = lo | (hi << 16);
+    }
+    ace_buffer_t bh, bo;
+    ACE_TEST_CHECK(upload(dev, (size_t)nvec * 4 * sizeof(unsigned int), hh, &bh) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)nvec * 8 * sizeof(float), &bo) == ACE_OK);
+    int arg_n = nvec, arg_mode = mode;
+    void* args[] = {&arg_n, &arg_mode, bh, bo};
+    int sizes[] = {sizeof(int), sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_q4_vec_half2_unpack(), cfg->dtype,
+                                     (size_t)nvec, args, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, (size_t)nvec * 8 * sizeof(float)) == ACE_OK);
+    for (int i = 0; i < nvec * 4; i++) {
+        unsigned int lo = hh[i] & 0xFFFFu, hi = (hh[i] >> 16) & 0xFFFFu;
+        float ea = (mode == 0) ? float16_to_float((uint16_t)lo) : bfloat16_to_float((uint16_t)lo);
+        float eb = (mode == 0) ? float16_to_float((uint16_t)hi) : bfloat16_to_float((uint16_t)hi);
+        ACE_TEST_CHECK_MSG(fabsf(ho[i * 2] - ea) <= 1e-5f && fabsf(ho[i * 2 + 1] - eb) <= 1e-5f,
+                           "%s vec_half2[%d,mode=%d]: %g,%g vs %g,%g", cfg->name, i, mode,
+                           ho[i * 2], ho[i * 2 + 1], ea, eb);
+    }
+    ace_buffer_free(bh); ace_buffer_free(bo);
+    free(hh); free(ho);
+    return ACE_TEST_PASS;
+}
+
 static int run_qwen4_all(ace_device_t dev, void* user_data) {
     const q4_cfg_t* cfg = (const q4_cfg_t*)user_data;
     int rc;
@@ -422,7 +547,11 @@ static int run_qwen4_all(ace_device_t dev, void* user_data) {
     if ((rc = run_attention_gqa_i8(dev, cfg, 0, 3)) != ACE_TEST_PASS) return rc;
     if ((rc = run_mixed_cast(dev, cfg)) != ACE_TEST_PASS) return rc;
     if ((rc = run_warp_reduce(dev, cfg)) != ACE_TEST_PASS) return rc;
-    return run_kv_append(dev, cfg);
+    if ((rc = run_kv_append(dev, cfg)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_vec_gemv_q8(dev, cfg)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_vec_dot_i8(dev, cfg)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_vec_half2_unpack(dev, cfg, 0)) != ACE_TEST_PASS) return rc;
+    return run_vec_half2_unpack(dev, cfg, 1);
 }
 
 int main(void) {

@@ -2,6 +2,14 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.2.4）
+
+- **128-bit 向量访存与打包点积原语**（Qwen4 decode 带宽瓶颈第一优先级）：新增 `k_vload4f/k_vstore4f/k_vload4u/k_vstore4u`、`k_vdot4_i8`、`k_f16x2_to_f32/k_bf16x2_to_f32`，五端统一（CUDA/HIP `float4/uint4`、OpenCL `vload4/vstore4`、CPU 参考语义 + 未对齐回退）
+- **Qwen4 向量内核与微基准**：`tests/qwen4_kernels.h` 新增 `q4_gemv_q8_vec`（helper `q4_unpack_dot4` + 向量加载）、`q4_vec_dot_i8`、`q4_vec_half2_unpack`；`tests/bench_vec_gemv.c` 标量 vs 向量 Q8 GEMV 对比（CPU 约 1.2x、OpenCL 约 1.17x），支持可选 block 参数
+- **CPU 块级集合原语 API 化**：`k_reduce_sum/max/min`、`k_prefix_scan` 与 `_ace_shared_alloc` 从 `include/ace.h` 宏实现收敛到 `engine_primitives.c` / `engine_cpu.c`（`ace_cpu_block_reduce/scan`、`ace_cpu_shared_begin/alloc`），头文件仅一行薄转发、元素运算用 `combine` 回调复用 `X` 自带运算符；共享内存 thread_local 状态由「每内核类每 dtype 一份」收敛为「每线程一份」
+- **修复 CPU 归约屏障风暴**：CPU 块级归约/扫描由 `log2(BSIZE)+1` 次屏障的树形归约改为固定 2 次屏障的顺序归约/扫描，任意 block size 正确；`bench_vec_gemv CPU 64` 从 996 ms/iter 降至 377 ms/iter
+- 修复向量版 `q4_gemv_q8_vec` 归约写回未使用 `work[0]` 的正确性错误
+
 ## 已完成（v1.2.3）
 
 - **CPU 复杂原语 API 化**：`k_f16_to_f32/k_f32_to_f16/k_bf16_to_f32/k_f32_to_bf16`、`k_dot4_i8`、`k_fma` 及 13 个 CPU 原子原语（`ace_cpu_atomic_*`）统一由 `src/core/engine_primitives.c` 实现、随 `ace_core` 以 `ACE_API` 导出；`include/ace.h` 仅保留声明 + 一行薄转发，移除 `<intrin.h>` 与 `__atomic`/`Interlocked` 平台分叉
@@ -40,18 +48,18 @@
    - 在测试中实现 tiled GEMM（FP32/FP16/BF16/INT8 累加），验证多级分块和边界处理。
    - 为 QKV 投影、SwiGLU、MoE expert 矩阵乘提供可复用内核写法。
 2. **warp/子组与向量化**
-   - 已提供可移植 warp/subgroup shuffle、atomic、块级归约/扫描与 `k_dot4_i8` 原语；向量访存（float4/half2 等）封装仍待补齐。
+   - 已提供可移植 warp/subgroup shuffle、atomic、块级归约/扫描、`k_dot4_i8` 及 128-bit 向量访存 / half2·bf16x2 解包原语；后续扩展更宽向量（256-bit）与 Tensor Core/rocWMMA / MMA 原语。
    - 每核编译配置（`max_threads` / `max_regs` / `opt_level`）已接入后端与缓存键，待稳定后再对外暴露。
-   - 为 CUDA/HIP Tensor Core/rocWMMA 以及 OpenCL 向量类型预留后端扩展入口。
 3. **CPU 块级调度性能**
    - 已改为持久化 OpenMP team，避免每个 block 重建线程组；后续可继续优化线程数与 block 大小匹配策略。
+   - 已把块级归约/扫描的屏障次数降为固定 2 次，缓解了多 block 场景的 barrier 风暴；CPU 后端每个 block 末尾仍有通用屏障，推荐归约类内核在 CPU 上用 block=1（由 grid 维并行）；后续可引入「grid 维并行 + 每线程独立归约」调度进一步消除 block 间屏障。
    - CPU 向量化与原生 FP16/BF16 计算路径。
 4. **统一第二类型别名与内核互调**
    - 引入 `ace_half` / `ace_bf16` 或 `ACE_KERNEL_MIXED` + dtype2 缓存键，摆脱仅靠内建类型混用两种精度。
    - 全局设备函数库 / header 注册表，支持跨 `ACE_KERNEL` 的设备侧互调与公共 helper 复用。
    - Vulkan 多函数源码切分支持。
 5. **更高性能的内核机制**
-   - 动态共享内存、向量 load/store（float4/half2）、Tensor Core / WMMA 原语。
+   - 动态共享内存、Tensor Core / WMMA 原语。
    - 磁盘/AOT 缓存与 autotune，进一步缩小自定义内核与手工优化库的差距。
 
 ## 多设备推理方向
