@@ -950,4 +950,150 @@ ACE_KERNEL(q4_gemv_q8p_4rows,
     }
 )
 
+/* ---------------------------------------------------------------------------
+ * 17. Qwen4 调优迁移：分块 flash attention（GQA + int8 KV + split-KV）
+ *
+ * 对照 Qwen4 分支 attention_flash_device.h 的分块在线 softmax 与 split-KV：
+ *   - 每个 block 负责 (query head h, query token m, KV 分片 split)，
+ *     block=128 线程；grid=(H, M, nsplit)；
+ *   - KV 方向按 tile=128 分块：每线程算一个 token 的 score，块级归约
+ *     求 tile max / sum，在线 softmax 更新；
+ *   - PV 阶段每个线程 LID<D 负责一列 d，acc 常驻寄存器；P tile 暂存
+ *     shared 内存，不落显存；
+ *   - 各分片写 partial (mx, den, acc[D]) 到 scratch，由 combine 内核合并。
+ *   要求 D <= 128（与 q4_attention_gqa_i8 一致）。
+ * --------------------------------------------------------------------------- */
+ACE_KERNEL(q4_attention_flash_split,
+    void q4_attention_flash_split(int M, int N, int H, int Hkv, int D,
+                                  float scale, int causal, int winsz, int nsplit,
+                                  T* Q, signed char* Kq, signed char* Vq,
+                                  float* Ksc, float* Vsc, float* scratch) {
+        ACE_SHARED(float, qv, 128);
+        ACE_SHARED(float, pbuf, 128);
+        ACE_SHARED(float, work_max, 128);
+        ACE_SHARED(float, work_sum, 128);
+        int h = BID_X;
+        int m = BID_Y;
+        int split = BID_Z;
+        if (h < H && m < M) {
+            int gq = H / Hkv;
+            int hk = h / gq;
+            int qbase = (m * H + h) * D;
+            if (LID < D) qv[LID] = k_to_float(Q[qbase + LID]);
+            BARRIER();
+
+            int cur = N - M + m;
+            int lo = 0;
+            int hi = N;
+            if (causal) {
+                if (hi > cur + 1) hi = cur + 1;
+            }
+            if (winsz > 0) {
+                int wl = cur - winsz + 1;
+                if (wl > lo) lo = wl;
+            }
+            if (lo < 0) lo = 0;
+            if (hi < lo) hi = lo;
+            int len = hi - lo;
+            int chunk = 0;
+            if (len > 0) chunk = (len + nsplit - 1) / nsplit;
+            int slo = lo + split * chunk;
+            int shi = slo + chunk;
+            if (slo > hi) slo = hi;
+            if (shi > hi) shi = hi;
+            if (shi < slo) shi = slo;
+
+            float mx = -1e30f;
+            float den = 0.0f;
+            float acc = 0.0f;
+            for (int t0 = slo; t0 < shi; t0 += 128) {
+                int n = t0 + LID;
+                float sc = -1e30f;
+                if (n < shi) {
+                    int kvbase = (n * Hkv + hk) * D;
+                    float ks = Ksc[n * Hkv + hk];
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; d++)
+                        dot += qv[d] * ((float)Kq[kvbase + d] * ks);
+                    sc = dot * scale;
+                }
+                k_reduce_max(sc, work_max);
+                BARRIER();
+                float tilemax = work_max[0];
+                float nmx = mx;
+                if (tilemax > nmx) nmx = tilemax;
+                float alpha = kexp(mx - nmx);
+                float pv = 0.0f;
+                if (n < shi) pv = kexp(sc - nmx);
+                pbuf[LID] = pv;
+                BARRIER();
+                k_reduce_sum(pv, work_sum);
+                BARRIER();
+                float tilesum = work_sum[0];
+                den = den * alpha + tilesum;
+                if (LID < D) {
+                    float a = acc * alpha;
+                    int cnt = shi - t0;
+                    if (cnt > 128) cnt = 128;
+                    for (int i = 0; i < cnt; i++) {
+                        int nn = t0 + i;
+                        int kvbase = (nn * Hkv + hk) * D;
+                        float vs = Vsc[nn * Hkv + hk];
+                        a += pbuf[i] * ((float)Vq[kvbase + LID] * vs);
+                    }
+                    acc = a;
+                }
+                mx = nmx;
+                BARRIER();
+            }
+
+            int row = m * H + h;
+            int stride = M * H * (D + 2);
+            int pbase = split * stride + row * (D + 2);
+            if (LID == 0) {
+                scratch[pbase] = mx;
+                scratch[pbase + 1] = den;
+            }
+            if (LID < D) scratch[pbase + 2 + LID] = acc;
+        }
+    }
+)
+
+/* 合并 split-KV 的部分结果：grid=1D(M*H)，每线程合并一个 (m,h) 的全部 D 列 */
+ACE_KERNEL(q4_attention_combine,
+    void q4_attention_combine(int M, int H, int D, int nsplit,
+                              float* scratch, T* O) {
+        int idx = GID;
+        int total = M * H;
+        if (idx < total) {
+            int m = idx / H;
+            int h = idx - m * H;
+            int stride = total * (D + 2);
+            float gmx = -1e30f;
+            for (int s = 0; s < nsplit; s++) {
+                float mx = scratch[s * stride + idx * (D + 2)];
+                if (mx > gmx) gmx = mx;
+            }
+            float den = 0.0f;
+            for (int s = 0; s < nsplit; s++) {
+                int b = s * stride + idx * (D + 2);
+                float mx = scratch[b];
+                den += scratch[b + 1] * kexp(mx - gmx);
+            }
+            float inv = 0.0f;
+            if (den > 0.0f) inv = 1.0f / den;
+            int obase = (m * H + h) * D;
+            for (int d = 0; d < D; d++) {
+                float a = 0.0f;
+                for (int s = 0; s < nsplit; s++) {
+                    int b = s * stride + idx * (D + 2);
+                    float mx = scratch[b];
+                    a += scratch[b + 2 + d] * kexp(mx - gmx);
+                }
+                O[obase + d] = k_from_float(a * inv);
+            }
+        }
+    }
+)
+
 #endif /* ACE_QWEN4_KERNELS_H */

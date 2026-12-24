@@ -282,6 +282,95 @@ static int run_attention_gqa_i8(ace_device_t dev, const q4_cfg_t* cfg, int causa
     return ACE_TEST_PASS;
 }
 
+/* Qwen4 调优迁移验证：分块 flash attention + split-KV 合并 */
+static int run_attention_flash_split(ace_device_t dev, const q4_cfg_t* cfg,
+                                     int causal, int winsz, int nsplit) {
+    const int M = 2, N = 5, H = 4, Hkv = 2, D = 16;
+    const size_t qbytes = (size_t)M * H * D * cfg->elem_size;
+    const size_t kvbytes = (size_t)N * Hkv * D;
+    const size_t scbytes = (size_t)N * Hkv * sizeof(float);
+    unsigned char* hq = (unsigned char*)calloc(1, qbytes);
+    unsigned char* ho = (unsigned char*)calloc(1, qbytes);
+    signed char* hkq = (signed char*)calloc(1, kvbytes);
+    signed char* hvq = (signed char*)calloc(1, kvbytes);
+    float* hksc = (float*)calloc((size_t)N * Hkv, sizeof(float));
+    float* hvsc = (float*)calloc((size_t)N * Hkv, sizeof(float));
+    ACE_TEST_CHECK(hq && ho && hkq && hvq && hksc && hvsc);
+    for (int i = 0; i < M * H * D; i++) host_write(hq, i, cfg, (float)((i * 3) % 9 - 4) * 0.2f);
+    for (int i = 0; i < (int)(N * Hkv * D); i++) {
+        hkq[i] = (signed char)(((i * 7) % 17) - 8);
+        hvq[i] = (signed char)(((i * 5) % 13) - 6);
+    }
+    for (int i = 0; i < (int)(N * Hkv); i++) { hksc[i] = 0.1f; hvsc[i] = 0.2f; }
+    ace_buffer_t bq, bkq, bvq, bks, bvs, bo, bsc;
+    ACE_TEST_CHECK(upload(dev, qbytes, hq, &bq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, kvbytes, hkq, &bkq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, kvbytes, hvq, &bvq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, scbytes, hksc, &bks) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, scbytes, hvsc, &bvs) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, qbytes, &bo) == ACE_OK);
+    size_t scstride = (size_t)nsplit * M * H * (D + 2) * sizeof(float);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, scstride, &bsc) == ACE_OK);
+
+    int arg_M = M, arg_N = N, arg_H = H, arg_Hkv = Hkv, arg_D = D;
+    float scale = 1.0f / sqrtf((float)D);
+    int arg_causal = causal, arg_winsz = winsz, arg_nsplit = nsplit;
+    void* args[] = {&arg_M, &arg_N, &arg_H, &arg_Hkv, &arg_D, &scale,
+                    &arg_causal, &arg_winsz, &arg_nsplit,
+                    bq, bkq, bvq, bks, bvs, bsc};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   sizeof(float), sizeof(int), sizeof(int), sizeof(int),
+                   0, 0, 0, 0, 0, 0};
+    ace_launch_config_t lcfg = q4_launch((size_t)H, (size_t)M, (size_t)nsplit, 128, 1, 1);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_q4_attention_flash_split(), cfg->dtype,
+                                     &lcfg, args, sizes, 15) == ACE_OK);
+
+    int arg_cM = M, arg_cH = H, arg_cD = D, arg_cns = nsplit;
+    void* cargs[] = {&arg_cM, &arg_cH, &arg_cD, &arg_cns, bsc, bo};
+    int csizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_q4_attention_combine(), cfg->dtype,
+                                     (size_t)(M * H), cargs, csizes, 6) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, qbytes) == ACE_OK);
+
+    int gq = H / Hkv;
+    for (int m = 0; m < M; m++) {
+        int cur = N - M + m;
+        int lo = 0, hi = N;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
+        for (int h = 0; h < H; h++) {
+            int hk = h / gq;
+            float acc[16], mx = -1e30f, denom = 0.0f;
+            for (int d = 0; d < D; d++) acc[d] = 0.0f;
+            for (int n = lo; n < hi; n++) {
+                int kvbase = (n * Hkv + hk) * D;
+                float score = 0.0f;
+                for (int d = 0; d < D; d++)
+                    score += host_read(hq, (m * H + h) * D + d, cfg) * hkq[kvbase + d] * hksc[n * Hkv + hk];
+                score *= scale;
+                float nmx = fmaxf(score, mx), alpha = expf(mx - nmx), p = expf(score - nmx);
+                for (int d = 0; d < D; d++)
+                    acc[d] = acc[d] * alpha + p * hvq[kvbase + d] * hvsc[n * Hkv + hk];
+                denom = denom * alpha + p;
+                mx = nmx;
+            }
+            float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+            for (int d = 0; d < D; d++) {
+                float exp = acc[d] * inv;
+                float act = host_read(ho, (m * H + h) * D + d, cfg);
+                ACE_TEST_CHECK_MSG(fabsf(act - exp) <= cfg->tol * 2.0f,
+                                   "%s attn_flash[%d,%d,%d]: %g vs %g",
+                                   cfg->name, m, h, d, act, exp);
+            }
+        }
+    }
+    ace_buffer_free(bq); ace_buffer_free(bkq); ace_buffer_free(bvq);
+    ace_buffer_free(bks); ace_buffer_free(bvs); ace_buffer_free(bo);
+    ace_buffer_free(bsc);
+    free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+    return ACE_TEST_PASS;
+}
+
 static int run_mixed_cast(ace_device_t dev, const q4_cfg_t* cfg) {
     const int n = 32;
     const size_t tbytes = (size_t)n * cfg->elem_size;
@@ -914,6 +1003,8 @@ static int run_qwen4_all(ace_device_t dev, void* user_data) {
     if ((rc = run_gemv_q8(dev, cfg)) != ACE_TEST_PASS) return rc;
     if ((rc = run_attention_gqa_i8(dev, cfg, 1, 0)) != ACE_TEST_PASS) return rc;
     if ((rc = run_attention_gqa_i8(dev, cfg, 0, 3)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_attention_flash_split(dev, cfg, 1, 0, 3)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_attention_flash_split(dev, cfg, 0, 3, 2)) != ACE_TEST_PASS) return rc;
     if ((rc = run_mixed_cast(dev, cfg)) != ACE_TEST_PASS) return rc;
     if ((rc = run_warp_reduce(dev, cfg)) != ACE_TEST_PASS) return rc;
     if ((rc = run_kv_append(dev, cfg)) != ACE_TEST_PASS) return rc;
