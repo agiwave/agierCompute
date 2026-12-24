@@ -806,10 +806,14 @@ ACE_KERNEL(q4_gemv_q8p_4rows,
  *
  * 对照 Qwen4 分支 attention_flash_device.h 的分块在线 softmax 与 split-KV：
  *   - 每个 block 负责 (query head h, query token m, KV 分片 split)，
- *     block=128 线程；grid=(H, M, nsplit)；
- *   - KV 方向按 tile=128 分块：每线程算一个 token 的 score，块级归约
- *     求 tile max / sum，在线 softmax 更新；
- *   - PV 阶段每个线程 LID<D 负责一列 d，acc 常驻寄存器；P tile 暂存
+ *     block=256 线程；grid=(H, M, nsplit)；
+ *   - KV 方向按 tile=128 分块：
+ *     Score 阶段 4 线程协作一个 token：每线程连续负责 D/4 列，点积在
+ *     4 线程内合并；一次处理 64 个 token，2 轮覆盖 128 token tile；
+ *     同一 token 的 4 个线程连续读 Kq，减少跨线程分散访存；
+ *   - 在线 softmax 用块级 k_reduce_max / k_reduce_sum；
+ *   - PV 阶段 LID<D 与 D<=LID<2D 两组线程分别处理偶数/奇数 token，
+ *     每线程负责一列 d，acc 常驻寄存器，最后在 shared 合并；P tile 暂存
  *     shared 内存，不落显存；
  *   - 各分片写 partial (mx, den, acc[D]) 到 scratch，由 combine 内核合并。
  *   要求 D <= 128（与 q4_attention_gqa_i8 一致）。
@@ -821,8 +825,11 @@ ACE_KERNEL(q4_attention_flash_split,
                                   float* Ksc, float* Vsc, float* scratch) {
         ACE_SHARED(float, qv, 128);
         ACE_SHARED(float, pbuf, 128);
-        ACE_SHARED(float, work_max, 128);
-        ACE_SHARED(float, work_sum, 128);
+        ACE_SHARED(float, score_buf, 128);
+        ACE_SHARED(float, red, 256);
+        ACE_SHARED(float, work_max, 256);
+        ACE_SHARED(float, work_sum, 256);
+        ACE_SHARED(float, acc_hi, 128);
         int h = BID_X;
         int m = BID_Y;
         int split = BID_Z;
@@ -857,46 +864,78 @@ ACE_KERNEL(q4_attention_flash_split,
             float mx = -1e30f;
             float den = 0.0f;
             float acc = 0.0f;
+            int lane4 = LID & 3;
+            int slot4 = LID >> 2;
+            int dchunk = (D + 3) / 4;
+            int dlo = lane4 * dchunk;
+            int dhi = dlo + dchunk;
+            if (dhi > D) dhi = D;
             for (int t0 = slo; t0 < shi; t0 += 128) {
-                int n = t0 + LID;
-                float sc = -1e30f;
-                if (n < shi) {
-                    int kvbase = (n * Hkv + hk) * D;
-                    float ks = Ksc[n * Hkv + hk];
-                    float dot = 0.0f;
-                    for (int d = 0; d < D; d++)
-                        dot += qv[d] * ((float)Kq[kvbase + d] * ks);
-                    sc = dot * scale;
+                int cnt = shi - t0;
+                if (cnt > 128) cnt = 128;
+                for (int base = 0; base < 128; base += 64) {
+                    int local = base + slot4;
+                    int n = t0 + local;
+                    float part = 0.0f;
+                    if (local < 128) {
+                        if (n < shi) {
+                            int kvbase = (n * Hkv + hk) * D;
+                            if (dlo < dhi) {
+                                for (int d = dlo; d < dhi; d++)
+                                    part += qv[d] * (float)Kq[kvbase + d];
+                            }
+                        }
+                    }
+                    red[LID] = part;
+                    BARRIER();
+                    if (lane4 == 0 && local < 128) {
+                        float s = red[LID] + red[LID + 1] + red[LID + 2] + red[LID + 3];
+                        if (n < shi) score_buf[local] = s * Ksc[n * Hkv + hk] * scale;
+                        else score_buf[local] = -1e30f;
+                    }
+                    BARRIER();
                 }
+                float sc = -1e30f;
+                if (LID < 128) sc = score_buf[LID];
                 k_reduce_max(sc, work_max);
-                BARRIER();
                 float tilemax = work_max[0];
                 float nmx = mx;
                 if (tilemax > nmx) nmx = tilemax;
                 float alpha = kexp(mx - nmx);
                 float pv = 0.0f;
-                if (n < shi) pv = kexp(sc - nmx);
-                pbuf[LID] = pv;
-                BARRIER();
+                if (LID < 128) {
+                    if (t0 + LID < shi) pv = kexp(score_buf[LID] - nmx);
+                    pbuf[LID] = pv;
+                }
                 k_reduce_sum(pv, work_sum);
-                BARRIER();
                 float tilesum = work_sum[0];
                 den = den * alpha + tilesum;
                 if (LID < D) {
                     float a = acc * alpha;
-                    int cnt = shi - t0;
-                    if (cnt > 128) cnt = 128;
-                    for (int i = 0; i < cnt; i++) {
+                    for (int i = 0; i < cnt; i += 2) {
                         int nn = t0 + i;
                         int kvbase = (nn * Hkv + hk) * D;
                         float vs = Vsc[nn * Hkv + hk];
                         a += pbuf[i] * ((float)Vq[kvbase + LID] * vs);
                     }
                     acc = a;
+                } else if (LID < 2 * D) {
+                    int pcol = LID - D;
+                    float a = acc * alpha;
+                    for (int i = 1; i < cnt; i += 2) {
+                        int nn = t0 + i;
+                        int kvbase = (nn * Hkv + hk) * D;
+                        float vs = Vsc[nn * Hkv + hk];
+                        a += pbuf[i] * ((float)Vq[kvbase + pcol] * vs);
+                    }
+                    acc = a;
                 }
                 mx = nmx;
                 BARRIER();
             }
+            if (LID >= D && LID < 2 * D) acc_hi[LID - D] = acc;
+            BARRIER();
+            if (LID < D) acc += acc_hi[LID];
 
             int row = m * H + h;
             int stride = M * H * (D + 2);

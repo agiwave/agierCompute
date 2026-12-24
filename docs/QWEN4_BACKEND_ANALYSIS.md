@@ -30,9 +30,12 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
    `w = A*q + C`；循环/共享激活/归约/写回只写一份，格式差异放在同一
    `ACE_KERNEL` 多函数源码的 decode helper 中（fmt 0..4 选择）。
 3. `q4_attention_flash_split` + `q4_attention_combine`：分块 flash attention
-   （GQA + int8 KV + causal/sliding 窗口），tile=128 在线 softmax，PV 阶段
-   每线程负责一列 D，split-KV 部分结果写 scratch 后合并；对应 Qwen4 分支
-   `attention_flash_device.h` 的分块与 split-KV 思路。
+   （GQA + int8 KV + causal/sliding 窗口），tile=128 在线 softmax，split-KV
+   部分结果写 scratch 后合并。当前版本 block=256：K 点积改为 4 线程协作
+   一个 token（每线程连续负责 D/4 列，点积在 4 线程 shared 内合并，一次处理
+   64 token）；PV 阶段 LID<D 与 D<=LID<2D 两组线程分别处理偶数/奇数 token，
+   最后在 shared 合并。对应 Qwen4 分支 `attention_flash_device.h` 的分块与
+   split-KV 思路；性能尚未单独基准测试。
 4. `q4_moe_gate_up_i8`：MoE gate/up 融合 int8 dp4a GEMM + SwiGLU，使用
    `k_vload4u` + `k_vdot4_i8` 处理打包权重与量化激活。
 5. `q4_gdn_step`：GDN step，对照 Qwen4 分支的 row-group 合并访存几何：
@@ -62,7 +65,8 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
   HIP、4 个 Vulkan 设备 × FLOAT32/FLOAT16/BFLOAT16；含 6 种量化 GEMV、
   MoE int8 融合、分块 flash attention / split-KV 合并与 GDN step 测试）。
   GDN 用例覆盖 S=64（pair_mode 0/1，寄存器路径）与 S=136（两遍路径），
-  同时校验输出与更新后的 state。
+  同时校验输出与更新后的 state；attention 额外覆盖 M=2,N=140,D=64 多 tile
+  场景。
 - `build-main` 下 `ctest`：**14/14 passed**（改动前基线）。
 - `bench_gemv_quant` HIP (gfx906) FLOAT32 N=K=4096 对照（GB/s）：
 
@@ -102,9 +106,10 @@ GEMV 8 元素块/多行共享约 1.5~1.7×；decode attention GQA 合并 + split
 
 ## 尚存的机制与迁移缺口（按优先级）
 
-1. **Attention 性能细节**：已迁移分块 flash + split-KV 正确性版本；尚可加入
-   GQA 组内多 query 头共享 KV tile、half2 点积、LDS 激活/权重复用与
-   decode 专用几何，缩小与 Qwen4 分支静态内核的差距。
+1. **Attention 性能细节**：分块 flash + split-KV 版本已把 K 点积改为 4 线程
+   协作、PV 改为偶/奇 token 双组；尚可加入 GQA 组内多 query 头共享 KV tile、
+   half2 点积、LDS K/V tile 复用与 decode 专用几何，缩小与 Qwen4 分支静态
+   内核的差距。
 2. **量化 GEMV 进一步优化**：已迁移 8 元素分块与多行共享激活；尚可加入
    非对齐 32 位拼字/64 位加载、F32 路径 LDS 激活暂存与流式加载原语
    （`k_ldcg`），并继续评估单内核分派对低开销格式的影响。
