@@ -826,10 +826,10 @@ ACE_KERNEL(q4_attention_flash_split,
         ACE_SHARED(float, qv, 128);
         ACE_SHARED(float, pbuf, 128);
         ACE_SHARED(float, score_buf, 128);
-        ACE_SHARED(float, red, 256);
-        ACE_SHARED(float, work_max, 256);
-        ACE_SHARED(float, work_sum, 256);
-        ACE_SHARED(float, acc_hi, 128);
+        ACE_SHARED(float, red, 512);
+        ACE_SHARED(float, work_max, 512);
+        ACE_SHARED(float, work_sum, 512);
+        ACE_SHARED(float, acc_hi, 384);
         int h = BID_X;
         int m = BID_Y;
         int split = BID_Z;
@@ -871,43 +871,38 @@ ACE_KERNEL(q4_attention_flash_split,
             int dhi = dlo + dchunk;
             if (dhi > D) dhi = D;
             int pcol = LID;
-            int phalf = 0;
-            if (LID >= D) {
-                pcol = LID - D;
-                phalf = 1;
-            }
+            int pgroup = 0;
+            if (LID >= D) { pcol -= D; pgroup = 1; }
+            if (LID >= 2 * D) { pcol -= D; pgroup = 2; }
+            if (LID >= 3 * D) { pcol -= D; pgroup = 3; }
             for (int t0 = slo; t0 < shi; t0 += 128) {
                 int cnt = shi - t0;
                 if (cnt > 128) cnt = 128;
-                for (int base = 0; base < 128; base += 64) {
-                    int local = base + slot4;
-                    int n = t0 + local;
-                    float part = 0.0f;
-                    if (local < 128) {
-                        if (n < shi) {
-                            int kvbase = (n * Hkv + hk) * D;
-                            if (dlo < dhi) {
-                                int d = dlo;
-                                for (; d + 3 < dhi; d += 4) {
-                                    part += qv[d] * (float)Kq[kvbase + d] +
-                                            qv[d + 1] * (float)Kq[kvbase + d + 1] +
-                                            qv[d + 2] * (float)Kq[kvbase + d + 2] +
-                                            qv[d + 3] * (float)Kq[kvbase + d + 3];
-                                }
-                                for (; d < dhi; d++)
-                                    part += qv[d] * (float)Kq[kvbase + d];
-                            }
+                int local = slot4;
+                int n = t0 + local;
+                float part = 0.0f;
+                if (n < shi && local < 128) {
+                    int kvbase = (n * Hkv + hk) * D;
+                    if (dlo < dhi) {
+                        int d = dlo;
+                        for (; d + 3 < dhi; d += 4) {
+                            part += qv[d] * (float)Kq[kvbase + d] +
+                                    qv[d + 1] * (float)Kq[kvbase + d + 1] +
+                                    qv[d + 2] * (float)Kq[kvbase + d + 2] +
+                                    qv[d + 3] * (float)Kq[kvbase + d + 3];
                         }
+                        for (; d < dhi; d++)
+                            part += qv[d] * (float)Kq[kvbase + d];
                     }
-                    red[LID] = part;
-                    BARRIER();
-                    if (lane4 == 0 && local < 128) {
-                        float s = red[LID] + red[LID + 1] + red[LID + 2] + red[LID + 3];
-                        if (n < shi) score_buf[local] = s * Ksc[n * Hkv + hk] * scale;
-                        else score_buf[local] = -1e30f;
-                    }
-                    BARRIER();
                 }
+                red[LID] = part;
+                BARRIER();
+                if (lane4 == 0 && local < 128) {
+                    float s = red[LID] + red[LID + 1] + red[LID + 2] + red[LID + 3];
+                    if (n < shi) score_buf[local] = s * Ksc[n * Hkv + hk] * scale;
+                    else score_buf[local] = -1e30f;
+                }
+                BARRIER();
                 float sc = -1e30f;
                 if (LID < 128) sc = score_buf[LID];
                 k_reduce_max(sc, work_max);
@@ -923,24 +918,24 @@ ACE_KERNEL(q4_attention_flash_split,
                 k_reduce_sum(pv, work_sum);
                 float tilesum = work_sum[0];
                 den = den * alpha + tilesum;
-                if (LID < 2 * D) {
+                if (LID < 4 * D) {
                     float a = acc * alpha;
-                    int i = phalf;
-                    for (; i + 6 < cnt; i += 8) {
+                    int i = pgroup;
+                    for (; i + 12 < cnt; i += 16) {
                         int na = t0 + i;
-                        int nb = na + 2;
-                        int nc = na + 4;
-                        int nd = na + 6;
+                        int nb = na + 4;
+                        int nc = na + 8;
+                        int nd = na + 12;
                         int ba = (na * Hkv + hk) * D + pcol;
                         int bb = (nb * Hkv + hk) * D + pcol;
                         int bc = (nc * Hkv + hk) * D + pcol;
                         int bd = (nd * Hkv + hk) * D + pcol;
                         a += pbuf[i] * ((float)Vq[ba] * Vsc[na * Hkv + hk]) +
-                             pbuf[i + 2] * ((float)Vq[bb] * Vsc[nb * Hkv + hk]) +
-                             pbuf[i + 4] * ((float)Vq[bc] * Vsc[nc * Hkv + hk]) +
-                             pbuf[i + 6] * ((float)Vq[bd] * Vsc[nd * Hkv + hk]);
+                             pbuf[i + 4] * ((float)Vq[bb] * Vsc[nb * Hkv + hk]) +
+                             pbuf[i + 8] * ((float)Vq[bc] * Vsc[nc * Hkv + hk]) +
+                             pbuf[i + 12] * ((float)Vq[bd] * Vsc[nd * Hkv + hk]);
                     }
-                    for (; i < cnt; i += 2) {
+                    for (; i < cnt; i += 4) {
                         int nn = t0 + i;
                         int kvbase = (nn * Hkv + hk) * D;
                         float vs = Vsc[nn * Hkv + hk];
@@ -951,9 +946,10 @@ ACE_KERNEL(q4_attention_flash_split,
                 mx = nmx;
                 BARRIER();
             }
-            if (LID >= D && LID < 2 * D) acc_hi[LID - D] = acc;
+            if (LID < 4 * D && pgroup > 0)
+                acc_hi[(pgroup - 1) * 128 + pcol] = acc;
             BARRIER();
-            if (LID < D) acc += acc_hi[LID];
+            if (LID < D) acc += acc_hi[LID] + acc_hi[128 + LID] + acc_hi[256 + LID];
 
             int row = m * H + h;
             int stride = M * H * (D + 2);

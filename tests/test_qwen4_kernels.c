@@ -322,7 +322,7 @@ static int run_attention_flash_split(ace_device_t dev, const q4_cfg_t* cfg,
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                    sizeof(float), sizeof(int), sizeof(int), sizeof(int),
                    0, 0, 0, 0, 0, 0};
-    ace_launch_config_t lcfg = q4_launch((size_t)H, (size_t)M, (size_t)nsplit, 256, 1, 1);
+    ace_launch_config_t lcfg = q4_launch((size_t)H, (size_t)M, (size_t)nsplit, 512, 1, 1);
     ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_q4_attention_flash_split(), cfg->dtype,
                                      &lcfg, args, sizes, 15) == ACE_OK);
 
