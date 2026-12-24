@@ -27,6 +27,7 @@ set_source_files_properties(
     benchmark.c
     bench_gemm.c
     bench_gemv_quant.c
+    bench_attention.c
     test_qwen4_kernels.c
     test_mixed_dtype.c
     test_device_lib.c
@@ -174,6 +175,13 @@ else()
     target_link_libraries(bench_vec_gemv PRIVATE ace_core m)
 endif()
 
+add_executable(bench_attention bench_attention.c)
+if(WIN32)
+    target_link_libraries(bench_attention PRIVATE ace_core)
+else()
+    target_link_libraries(bench_attention PRIVATE ace_core m)
+endif()
+
 # =============================================================================
 # Custom targets
 # =============================================================================
@@ -197,6 +205,7 @@ add_custom_target(test-benchmark
     COMMAND bench_gemv_quant
     COMMAND bench_qwen4
     COMMAND bench_vec_gemv
-    DEPENDS benchmark bench_gemm bench_gemv_quant bench_qwen4 bench_vec_gemv
+    COMMAND bench_attention
+    DEPENDS benchmark bench_gemm bench_gemv_quant bench_qwen4 bench_vec_gemv bench_attention
     COMMENT "Running benchmarks..."
 )
