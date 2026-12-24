@@ -72,7 +72,8 @@ static inline const char* ocl_get_type_name(const ocl_device_t* dev, ace_dtype_t
     return ocl_dtype_info(&dev->dtype_table, dtype)->name;
 }
 
-char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src, ace_dtype_t dtype);
+char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src,
+                         ace_dtype_t dtype, ace_dtype_t dtype2);
 
 /* ============================================================================
  * Device management (opencl_device.c)

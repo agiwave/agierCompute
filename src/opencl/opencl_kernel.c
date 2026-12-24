@@ -44,7 +44,8 @@ ace_error_t ocl_prepare_kernel(ocl_device_t* d, ace_kernel_def_t* kernel_def,
     /* 如果未缓存，编译内核 */
     if (!cached) {
         ace_dtype_t dtype = (ace_dtype_t)kernel_def->dtype;
-        char* translated = ocl_translate_code(d, kernel_def->name, kernel_def->src, dtype);
+        ace_dtype_t dtype2 = (ace_dtype_t)kernel_def->dtype2;
+        char* translated = ocl_translate_code(d, kernel_def->name, kernel_def->src, dtype, dtype2);
 
         /* 可选调试输出：ACE_DEBUG_KERNEL=1 时打印生成的 OpenCL 代码 */
         if (ocl_kernel_debug_enabled()) {

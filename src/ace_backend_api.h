@@ -167,6 +167,7 @@ typedef struct {
     const char* name;    /* 内核名称 */
     const char* src;     /* 内核源代码 */
     int dtype;           /* 数据类型 */
+    int dtype2;          /* 第二类型（ACE_KERNEL_MIXED 用；已解析，AUTO 时等于 dtype） */
     ace_cpu_launch_fn_t cpu_launch;  /* CPU 入口（无则为 NULL） */
     /* JIT 编译配置（NULL=默认）。后端编译选项与缓存键必须包含此配置。 */
     const void* config;  /* 实际类型 ace_compile_config_t*，避免头文件循环依赖 */
@@ -176,7 +177,8 @@ typedef struct {
  * 不同编译配置必须产生不同键，避免命中错误特化的缓存。
  * 返回值可直接用于后端缓存桶哈希（% CACHE_SIZE）与条目比较。 */
 static inline int ace_kernel_cache_key(const ace_kernel_def_t* def) {
-    unsigned key = (unsigned)def->id * 1000003u + (unsigned)def->dtype * 9176u;
+    unsigned key = (unsigned)def->id * 1000003u + (unsigned)def->dtype * 9176u +
+                   (unsigned)def->dtype2 * 7919u;
     if (def->config) {
         const ace_compile_config_t* c = (const ace_compile_config_t*)def->config;
         key ^= (unsigned)c->tile_size * 0x9e3779b1u;
@@ -189,6 +191,14 @@ static inline int ace_kernel_cache_key(const ace_kernel_def_t* def) {
     }
     /* 保证正值（后端用 int 键，负 id 的 native kernel 不走 JIT 缓存） */
     return (int)(key & 0x7fffffffu);
+}
+
+/* 解析第二类型：仅 ACE_DTYPE_FLOAT32..ACE_DTYPE_BOOL 为有效 dtype2，
+ * ACE_DTYPE_AUTO（或未初始化/非法值）一律回退为主 dtype。 */
+static inline ace_dtype_t ace_resolve_dtype2(ace_dtype_t dtype, const ace_launch_config_t* cfg) {
+    if (cfg && cfg->dtype2 >= ACE_DTYPE_FLOAT32 && cfg->dtype2 <= ACE_DTYPE_BOOL)
+        return cfg->dtype2;
+    return dtype;
 }
 
 /* 生成 OpenCL 编译选项字符串（写入 buf，返回 buf）。

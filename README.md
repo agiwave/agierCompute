@@ -166,6 +166,7 @@ ctest -R LLM_Kernel_Test       # 单个测试
 - 类型转换：`k_to_float(x)`、`k_from_float(x)`，在 FLOAT16/BFLOAT16/整数上统一转为 FP32 累加后再写回 `T`。
 - 数学函数：`kexp`、`ksqrt`、`krsqrt`、`ktanh`、`klog`、`kpow`、`kabs`、`kmax`、`kmin`。
 - FLOAT32/FLOAT16/BFLOAT16 均可使用同一份 `ACE_KERNEL` 代码，详见 [LLM 内核开发指南](docs/LLM_GUIDE.md)。
+- 双类型内核 `ACE_KERNEL_MIXED`：源码可同时用 `T`（`dtype`）与 `T2`（`cfg.dtype2`）两种模板类型及 `k_to_float2/k_from_float2` 转换辅助，适合输入/输出不同精度的单内核；普通 `ACE_KERNEL` 保持单类型零开销。详见 [API 文档](docs/API.md)。
 
 ## 架构
 

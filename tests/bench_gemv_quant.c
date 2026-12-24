@@ -542,6 +542,7 @@ static int run_gemv(ace_device_t dev, const char* dev_name, const gemv_cfg_t* cf
     launch.grid[0] = (size_t)N; launch.grid[1] = 1; launch.grid[2] = 1;
     launch.block[0] = 256; launch.block[1] = 1; launch.block[2] = 1;
     launch.shared_mem = 0;
+    launch.dtype2 = ACE_DTYPE_AUTO;
 
     int aN = N, aK = K;
     ace_kernel_t kern = NULL;

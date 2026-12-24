@@ -255,7 +255,11 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.2.4 (最新)
+### v1.2.5 (最新)
+- ✅ 双类型内核 `ACE_KERNEL_MIXED` + `dtype2` 缓存键：`T`（dtype）与 `T2`（cfg->dtype2，`ACE_DTYPE_AUTO` 跟随主类型）可在单内核混用，`k_to_float2/k_from_float2` 转换辅助；五端注入 `T2` 与仿真类型定义，CPU 侧模板分派；普通 `ACE_KERNEL` 零组合开销
+- ✅ 新增 `Mixed_Dtype_Test`（5 组 `(T, T2)` × 2 内核，CPU/OpenCL 通过），修正 Vulkan `VK_MIXED_PREFIX` 占位符缺失与参数错位
+
+### v1.2.4
 - ✅ 128-bit 向量访存与打包点积原语（`k_vload4f/k_vstore4f/k_vload4u/k_vstore4u`、`k_vdot4_i8`、`k_f16x2_to_f32/k_bf16x2_to_f32`），五端统一
 - ✅ CPU 块级集合原语 API 化：`k_reduce_sum/max/min`、`k_prefix_scan`、`_ace_shared_alloc` 收敛到 `ace_core`，`ace.h` 仅薄转发；归约/扫描屏障次数降为固定 2 次
 - ✅ Qwen4 风格向量内核与标量与向量 Q8 GEMV 微基准（`bench_vec_gemv`）

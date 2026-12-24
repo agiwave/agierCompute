@@ -118,8 +118,8 @@ static inline const char* vk_get_type_name(const vk_device_internal_t* dev, ace_
     return vk_dtype_info(&dev->dtype_table, dtype)->name;
 }
 
-char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src, 
-                           ace_dtype_t dtype, int* n_buffers, int* n_scalars);
+char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
+                           ace_dtype_t dtype, ace_dtype_t dtype2, int* n_buffers, int* n_scalars);
 
 /* ============================================================================
  * Device management (vulkan_device.c)

@@ -118,8 +118,9 @@ static const char* HIP_WAVE_PREFIX =
     "#endif\n";
 
 char* hip_translate_code(const hip_device_t* dev, const char* name, const char* src, ace_dtype_t dtype,
-                         const ace_compile_config_t* config) {
+                         ace_dtype_t dtype2, const ace_compile_config_t* config) {
     const dtype_info_t* type = hip_dtype_info(&dev->dtype_table, dtype);
+    const dtype_info_t* type2 = hip_dtype_info(&dev->dtype_table, dtype2);
 
     char lb_attr[64] = "";
     if (config && config->max_threads > 0)
@@ -171,11 +172,11 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
     }
 
     size_t total_len = strlen(name) + entry_len + strlen(helpers) + 24576 +
-                       strlen(type->headers) + strlen(type->k_zero) +
+                       strlen(type->headers) + strlen(type2->headers) + strlen(type->k_zero) +
                        strlen(lb_attr) + strlen(ACE_GPU_VECTOR_PREFIX) + 64;
     char* out = (char*)malloc(total_len);
 
-    char conv_macros[512];
+    char conv_macros[1024];
     if (type->fn_to_f32 && type->fn_from_f32) {
         snprintf(conv_macros, sizeof(conv_macros),
                  "#define k_to_float(x) %s((x))\n"
@@ -186,11 +187,30 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
                  "#define k_to_float(x) ((float)(x))\n"
                  "#define k_from_float(x) ((T)(x))\n");
     }
+    char conv_macros2[512];
+    if (type2->fn_to_f32 && type2->fn_from_f32) {
+        snprintf(conv_macros2, sizeof(conv_macros2),
+                 "#define k_to_float2(x) %s((x))\n"
+                 "#define k_from_float2(x) %s((x))\n",
+                 type2->fn_to_f32, type2->fn_from_f32);
+    } else {
+        snprintf(conv_macros2, sizeof(conv_macros2),
+                 "#define k_to_float2(x) ((float)(x))\n"
+                 "#define k_from_float2(x) ((T2)(x))\n");
+    }
+    strncat(conv_macros, conv_macros2, sizeof(conv_macros) - strlen(conv_macros) - 1);
+
+    char hdr_all[1024];
+    snprintf(hdr_all, sizeof(hdr_all), "%s", type->headers);
+    if (type2->headers && type2->headers[0] && strcmp(type->headers, type2->headers) != 0) {
+        strncat(hdr_all, type2->headers, sizeof(hdr_all) - strlen(hdr_all) - 1);
+    }
 
     snprintf(out, total_len,
         "%s"
         "%s\n%s\n%s\n"
         "#define T %s\n"
+        "#define T2 %s\n"
         "#define GID_X ((int)(blockIdx.x * blockDim.x + threadIdx.x))\n"
         "#define GID_Y ((int)(blockIdx.y * blockDim.y + threadIdx.y))\n"
         "#define GID_Z ((int)(blockIdx.z * blockDim.z + threadIdx.z))\n"
@@ -227,11 +247,12 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "/*ACE_OPS*/\n"
         "%s"
         "extern \"C\" __global__ void%s %s%.*s\n",
-        type->headers,
+        hdr_all,
         type->k_zero,
         type->k_one,
         type->k_neg_one,
         type->name,
+        type2->name,
         conv_macros,
         HIP_ATOMIC_PREFIX,
         HIP_WAVE_PREFIX,
@@ -244,17 +265,21 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
     );
     free(helpers);
 
-    if (type->needs_emulation && type->type_def && type->type_def[0]) {
-        char* insert_pos = strstr(out, type->headers);
+    const dtype_info_t* emul_types[2] = { type, type2 };
+    for (int ei = 0; ei < 2; ei++) {
+        const dtype_info_t* et = emul_types[ei];
+        if (!et->needs_emulation || !et->type_def || !et->type_def[0]) continue;
+        if (ei == 1 && type->type_def && strcmp(type->type_def, et->type_def) == 0) continue;
+        char* insert_pos = strstr(out, et->headers);
         if (insert_pos) {
-            insert_pos += strlen(type->headers);
+            insert_pos += strlen(et->headers);
             size_t prefix_len = insert_pos - out;
-            size_t new_len = strlen(out) + strlen(type->type_def) + 10;
+            size_t new_len = strlen(out) + strlen(et->type_def) + 10;
             char* temp = (char*)malloc(new_len);
             if (temp) {
                 strncpy(temp, out, prefix_len);
                 temp[prefix_len] = '\0';
-                strcat(temp, type->type_def);
+                strcat(temp, et->type_def);
                 strcat(temp, "\n");
                 strcat(temp, insert_pos);
                 free(out);

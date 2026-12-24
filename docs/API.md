@@ -289,6 +289,37 @@ ACE_KERNEL(vec_add,
 );
 ```
 
+### ACE_KERNEL_MIXED
+
+定义同时使用 `T`（主类型，由 `ace_kernel_launch` 的 `dtype` 指定）与 `T2`（第二类型，由 `ace_launch_config_t.dtype2` 指定）的双类型内核。
+
+```c
+ACE_KERNEL_MIXED(name, code)
+```
+
+- `T` 的转换辅助：`k_to_float(x)` / `k_from_float(x)`；`T2` 的转换辅助：`k_to_float2(x)` / `k_from_float2(x)`。
+- `cfg.dtype2` 设为 `ACE_DTYPE_AUTO`（默认）时 `T2` 跟随主 `dtype`；设为具体类型时 `T2` 独立实例化。
+- 仅 `ACE_KERNEL_MIXED` 承担 `(dtype, dtype2)` 组合实例化成本；普通 `ACE_KERNEL` 保持 `using T2 = T;` 单类型零开销。
+- `dtype2` 纳入后端缓存键，不同 `(dtype, dtype2)` 组合互不串编译结果。
+- 五端（CPU/CUDA/HIP/OpenCL/Vulkan）语义一致。
+
+示例（F16 输入 + F32 权重/输出）：
+```c
+ACE_KERNEL_MIXED(mix_widen_mul,
+    void mix_widen_mul(T* X, T2* W, T2* Y, int n) {
+        if (GID < n) {
+            float x = k_to_float(X[GID]);
+            float w = k_to_float2(W[GID]);
+            Y[GID] = k_from_float2(x * w + 1.0f);
+        }
+    }
+);
+ace_launch_config_t cfg = ace_launch_1d(n, 64);
+cfg.dtype2 = ACE_DTYPE_FLOAT32;
+ace_kernel_launch(dev, _ace_get_mix_widen_mul(), ACE_DTYPE_FLOAT16,
+                  &cfg, args, sizes, 4);
+```
+
 ### ACE_CHECK
 
 错误检查（用于返回 ace_error_t 的函数）。
@@ -471,6 +502,7 @@ typedef struct ace_launch_config_ {
     size_t grid[3];     /* 工作组数量 */
     size_t block[3];    /* 每个工作组的线程数 */
     size_t shared_mem;  /* 动态共享内存大小 */
+    ace_dtype_t dtype2; /* 第二类型（ACE_KERNEL_MIXED 用；ACE_DTYPE_AUTO 表示跟随 dtype） */
 } ace_launch_config_t;
 
 /* 辅助函数 */

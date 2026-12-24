@@ -322,6 +322,7 @@ static ace_launch_config_t gemm_launch(int M, int N) {
     cfg.block[1] = 16;
     cfg.block[2] = 1;
     cfg.shared_mem = 0;
+    cfg.dtype2 = ACE_DTYPE_AUTO;
     return cfg;
 }
 

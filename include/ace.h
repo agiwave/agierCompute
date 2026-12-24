@@ -84,6 +84,8 @@ extern "C" {
  * 主机侧 16 位浮点转换辅助：ace_float_to_float16 / ace_float16_to_float /
  *   ace_float_to_bfloat16 / ace_bfloat16_to_float（与 ace_float16_t /
  *   ace_bfloat16_t 类型名一致；内核内原语为 k_f16_to_f32 等 k_* 形式）
+ * 双类型内核：ACE_KERNEL_MIXED 声明 T 与 T2 两种模板类型，分别由 dtype 与
+ *   ace_launch_config_t.dtype2 指定；k_from_float2/k_to_float2 为 T2 的转换辅助
  * 类型：ace_<名称>_t；回调类型：ace_<名称>_fn；不透明句柄：ace_<名称>_t
  * 宏/枚举常量：ACE_<模块>_<名称>，全大写下划线
  * 内核内可移植原语：k_*（见「内核原语」一节，五端统一）
@@ -151,6 +153,7 @@ typedef enum {
     ACE_DTYPE_UINT8   = 7,  /* UINT8 - 8 位无符号整数 */
     ACE_DTYPE_INT16   = 8,  /* INT16 - 16 位整数 */
     ACE_DTYPE_BOOL    = 9,  /* BOOL - 布尔值 */
+    ACE_DTYPE_AUTO    = -1, /* 仅用于 dtype2：第二类型跟随主 dtype */
 } ace_dtype_t;
 
 /* 数据类型大小辅助函数 */
@@ -272,6 +275,7 @@ struct ace_launch_config_ {
     size_t grid[3];     /* 工作组数量 */
     size_t block[3];    /* 每个工作组的线程数 */
     size_t shared_mem;  /* 动态共享内存大小（高级功能，默认0） */
+    ace_dtype_t dtype2; /* 第二类型（ACE_KERNEL_MIXED 用；ACE_DTYPE_AUTO 表示跟随 dtype） */
 };
 
 typedef struct ace_launch_config_ ace_launch_config_t;
@@ -281,7 +285,8 @@ static inline ace_launch_config_t ace_launch_1d(size_t n, size_t block) {
     ace_launch_config_t cfg = { 
         .grid = {(n + block - 1) / block, 1, 1}, 
         .block = {block, 1, 1},
-        .shared_mem = 0
+        .shared_mem = 0,
+        .dtype2 = ACE_DTYPE_AUTO
     };
     return cfg;
 }
@@ -290,7 +295,8 @@ static inline ace_launch_config_t ace_launch_2d(size_t nx, size_t ny, size_t bx,
     ace_launch_config_t cfg = { 
         .grid = {(nx + bx - 1) / bx, (ny + by - 1) / by, 1},
         .block = {bx, by, 1},
-        .shared_mem = 0
+        .shared_mem = 0,
+        .dtype2 = ACE_DTYPE_AUTO
     };
     return cfg;
 }
@@ -300,7 +306,8 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     ace_launch_config_t cfg = { 
         .grid = {(nx + bx - 1) / bx, (ny + by - 1) / by, (nz + bz - 1) / bz},
         .block = {bx, by, bz},
-        .shared_mem = 0
+        .shared_mem = 0,
+        .dtype2 = ACE_DTYPE_AUTO
     };
     return cfg;
 }
@@ -354,6 +361,9 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     template<typename X, typename Y> static double pow(X x, Y y) { return std::pow((double)x, (double)y); } \
     template<typename X> static float k_to_float(X x) { return (float)x; } \
     template<typename X> static T k_from_float(X x) { return T((float)x); } \
+    /* T2 为双类型内核的第二类型别名（单类型内核恒等于 T）；转换辅助供混合精度内核使用 */ \
+    template<typename X> static float k_to_float2(X x) { return (float)x; } \
+    template<typename X> static T2 k_from_float2(X x) { return T2((float)x); } \
     static float kexp(float x) { return std::exp(x); } \
     static float ksqrt(float x) { return std::sqrt(x); } \
     static float krsqrt(float x) { return 1.0f / std::sqrt(x); } \
@@ -451,24 +461,46 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
 #define ACE_SHARED(type, name, count) \
     type* name = static_cast<type*>(ace_cpu_shared_alloc(sizeof(type) * (size_t)(count)))
 
+/* 辅助：按第二类型 dtype2 分派到 _ace_cpu_dispatch_##name<T, T2>。
+ * 仅 ACE_KERNEL_MIXED 展开，避免所有内核都实例化 (dtype, dtype2) 组合。 */
+#define _ACE_CPU_DISPATCH_T2(T, name, dtype2, cfg, args) \
+    switch (dtype2) { \
+        case ACE_DTYPE_FLOAT32:  return _ace_cpu_dispatch_##name<T, float>(cfg, args); \
+        case ACE_DTYPE_FLOAT64:  return _ace_cpu_dispatch_##name<T, double>(cfg, args); \
+        case ACE_DTYPE_INT32:    return _ace_cpu_dispatch_##name<T, int32_t>(cfg, args); \
+        case ACE_DTYPE_INT64:    return _ace_cpu_dispatch_##name<T, int64_t>(cfg, args); \
+        case ACE_DTYPE_FLOAT16:  return _ace_cpu_dispatch_##name<T, ace::fp16>(cfg, args); \
+        case ACE_DTYPE_BFLOAT16: return _ace_cpu_dispatch_##name<T, ace::bf16>(cfg, args); \
+        case ACE_DTYPE_INT8:     return _ace_cpu_dispatch_##name<T, int8_t>(cfg, args); \
+        case ACE_DTYPE_UINT8:    return _ace_cpu_dispatch_##name<T, uint8_t>(cfg, args); \
+        case ACE_DTYPE_INT16:    return _ace_cpu_dispatch_##name<T, int16_t>(cfg, args); \
+        case ACE_DTYPE_BOOL:     return _ace_cpu_dispatch_##name<T, uint8_t>(cfg, args); \
+        default:                 return ACE_ERROR_INVALID; \
+    }
+
+/* 辅助：线程入口与 T2 分派器（模板实参由两个入口宏传入：单类型 T 或双类型 T, T2） */
+#define _ACE_CPU_THREAD_BODY(name, ...) \
+    _AceKernel_##name<__VA_ARGS__>* obj = static_cast<_AceKernel_##name<__VA_ARGS__>*>(ctx); \
+    obj->GID = info->gid; obj->GID_X = info->gid_x; obj->GID_Y = info->gid_y; obj->GID_Z = info->gid_z; \
+    obj->LID = info->lid; obj->LID_X = info->lid_x; obj->LID_Y = info->lid_y; obj->LID_Z = info->lid_z; \
+    obj->BID = info->bid; obj->BID_X = info->bid_x; obj->BID_Y = info->bid_y; obj->BID_Z = info->bid_z; \
+    obj->BSIZE = info->bsize; obj->BSIZE_X = info->bsize_x; obj->BSIZE_Y = info->bsize_y; obj->BSIZE_Z = info->bsize_z; \
+    obj->NBLOCKS = info->nblocks; obj->GRID_X = info->grid_x; obj->GRID_Y = info->grid_y; obj->GRID_Z = info->grid_z; \
+    ace_cpu_shared_begin(info->shared_mem, info->shared_mem_size); \
+    ace::cpu_call_member(obj, &_AceKernel_##name<__VA_ARGS__>::name, args);
+
 #define ACE_KERNEL(name, code) \
     static ace_kernel_t k_##name = NULL; \
     static const char* _ace_src_##name = #code; \
     template <typename T> \
     struct _AceKernel_##name { \
+        using T2 = T; \
         _ACE_CPU_KERNEL_MEMBERS \
         code \
     }; \
     template <typename T> \
     static void _ace_cpu_thread_##name(void* ctx, void** args, const ace_cpu_thread_info_t* info) { \
-        _AceKernel_##name<T>* obj = static_cast<_AceKernel_##name<T>*>(ctx); \
-        obj->GID = info->gid; obj->GID_X = info->gid_x; obj->GID_Y = info->gid_y; obj->GID_Z = info->gid_z; \
-        obj->LID = info->lid; obj->LID_X = info->lid_x; obj->LID_Y = info->lid_y; obj->LID_Z = info->lid_z; \
-        obj->BID = info->bid; obj->BID_X = info->bid_x; obj->BID_Y = info->bid_y; obj->BID_Z = info->bid_z; \
-        obj->BSIZE = info->bsize; obj->BSIZE_X = info->bsize_x; obj->BSIZE_Y = info->bsize_y; obj->BSIZE_Z = info->bsize_z; \
-        obj->NBLOCKS = info->nblocks; obj->GRID_X = info->grid_x; obj->GRID_Y = info->grid_y; obj->GRID_Z = info->grid_z; \
-        ace_cpu_shared_begin(info->shared_mem, info->shared_mem_size); \
-        ace::cpu_call_member(obj, &_AceKernel_##name<T>::name, args); \
+        _ACE_CPU_THREAD_BODY(name, T) \
     } \
     static ace_error_t _ace_cpu_launch_##name(ace_dtype_t dtype, const ace_launch_config_t* cfg, \
                                               void** args, size_t* sizes, int nargs) { \
@@ -524,6 +556,52 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
         return k_##name; \
     }
 
+/* 双类型内核：源码内可用 T（主 dtype）与 T2（cfg->dtype2 指定）两种模板类型，
+ * 以及 k_to_float/k_from_float（T）与 k_to_float2/k_from_float2（T2）转换辅助。
+ * 仅本宏实例化 (dtype, dtype2) 组合，普通 ACE_KERNEL 不受影响。
+ * 第二类型在 GPU 侧通过 #define T2 <type2> 注入，五端语义一致。 */
+#define ACE_KERNEL_MIXED(name, code) \
+    static ace_kernel_t k_##name = NULL; \
+    static const char* _ace_src_##name = #code; \
+    template <typename T, typename T2> \
+    struct _AceKernel_##name { \
+        _ACE_CPU_KERNEL_MEMBERS \
+        code \
+    }; \
+    template <typename T, typename T2> \
+    static void _ace_cpu_thread_##name(void* ctx, void** args, const ace_cpu_thread_info_t* info) { \
+        _ACE_CPU_THREAD_BODY(name, T, T2) \
+    } \
+    template <typename T, typename T2> \
+    static ace_error_t _ace_cpu_dispatch_##name(const ace_launch_config_t* cfg, void** args) { \
+        _AceKernel_##name<T, T2> obj; \
+        return ace_cpu_dispatch(cfg, &obj, args, &_ace_cpu_thread_##name<T, T2>); \
+    } \
+    static ace_error_t _ace_cpu_launch_##name(ace_dtype_t dtype, const ace_launch_config_t* cfg, \
+                                              void** args, size_t* sizes, int nargs) { \
+        (void)sizes; \
+        (void)nargs; \
+        ace_dtype_t dtype2 = (cfg && cfg->dtype2 >= ACE_DTYPE_FLOAT32 && cfg->dtype2 <= ACE_DTYPE_BOOL) \
+                             ? cfg->dtype2 : dtype; \
+        switch (dtype) { \
+            case ACE_DTYPE_FLOAT32:  _ACE_CPU_DISPATCH_T2(float,    name, dtype2, cfg, args) \
+            case ACE_DTYPE_FLOAT64:  _ACE_CPU_DISPATCH_T2(double,   name, dtype2, cfg, args) \
+            case ACE_DTYPE_INT32:    _ACE_CPU_DISPATCH_T2(int32_t,  name, dtype2, cfg, args) \
+            case ACE_DTYPE_INT64:    _ACE_CPU_DISPATCH_T2(int64_t,  name, dtype2, cfg, args) \
+            case ACE_DTYPE_FLOAT16:  _ACE_CPU_DISPATCH_T2(ace::fp16, name, dtype2, cfg, args) \
+            case ACE_DTYPE_BFLOAT16: _ACE_CPU_DISPATCH_T2(ace::bf16, name, dtype2, cfg, args) \
+            case ACE_DTYPE_INT8:     _ACE_CPU_DISPATCH_T2(int8_t,   name, dtype2, cfg, args) \
+            case ACE_DTYPE_UINT8:    _ACE_CPU_DISPATCH_T2(uint8_t,  name, dtype2, cfg, args) \
+            case ACE_DTYPE_INT16:    _ACE_CPU_DISPATCH_T2(int16_t,  name, dtype2, cfg, args) \
+            case ACE_DTYPE_BOOL:     _ACE_CPU_DISPATCH_T2(uint8_t,  name, dtype2, cfg, args) \
+            default: return ACE_ERROR_INVALID; \
+        } \
+    } \
+    static ace_kernel_t _ace_get_##name(void) { \
+        if (!k_##name) k_##name = ace_kernel_register_cpu(#name, _ace_src_##name, _ace_cpu_launch_##name); \
+        return k_##name; \
+    }
+
 #else
 
 #define ACE_KERNEL(name, code) \
@@ -533,6 +611,9 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
         if (!k_##name) k_##name = ace_kernel_register(#name, _ace_src_##name); \
         return k_##name; \
     }
+
+/* C 侧无模板，双类型内核的源码字符串注册与 ACE_KERNEL 等价 */
+#define ACE_KERNEL_MIXED(name, code) ACE_KERNEL(name, code)
 
 #endif
 

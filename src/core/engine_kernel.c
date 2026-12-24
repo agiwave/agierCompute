@@ -118,6 +118,7 @@ ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,
     kernel_def.name = tmpl->name;
     kernel_def.src = tmpl->src;
     kernel_def.dtype = (int)dtype;
+    kernel_def.dtype2 = (int)dtype; /* ace_kernel_invoke 为单类型 1D 入口，dtype2 恒等于 dtype */
     kernel_def.cpu_launch = tmpl->cpu_launch;
     kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
 
@@ -170,6 +171,7 @@ ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
     kernel_def.name = tmpl->name;
     kernel_def.src = tmpl->src;
     kernel_def.dtype = (int)dtype;
+    kernel_def.dtype2 = (int)ace_resolve_dtype2(dtype, config);
     kernel_def.cpu_launch = tmpl->cpu_launch;
     kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
 

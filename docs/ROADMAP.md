@@ -2,6 +2,12 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.2.5）
+
+- **双类型内核 `ACE_KERNEL_MIXED` + dtype2 缓存键**：一份内核源码可同时使用 `T`（`dtype`）与 `T2`（`ace_launch_config_t.dtype2`，`ACE_DTYPE_AUTO` 表示跟随主 dtype）两种模板类型，配合 `k_to_float/k_from_float` 与 `k_to_float2/k_from_float2` 转换辅助，实现输入/输出不同精度的单内核（如 F16 输入 + F32 累加输出）。普通 `ACE_KERNEL` 保持单类型（`using T2 = T;`）零组合实例化开销，仅 `ACE_KERNEL_MIXED` 承担 `(dtype, dtype2)` 组合成本（编译成本实验：70 内核 × 100 组合约 45s，故采用按需展开）
+- 五端后端注入 `T2`、`k_to_float2/k_from_float2` 与仿真类型定义（CUDA/HIP/OpenCL/Vulkan；CPU 侧模板分派）；`ace_kernel_def_t` 与 `ace_kernel_cache_key` 纳入 `dtype2`，不同 `(dtype, dtype2)` 组合互不串缓存
+- `tests/test_mixed_dtype.c`（`Mixed_Dtype_Test`）覆盖 5 组 `(T, T2)` × 2 个混合内核，CPU/OpenCL 通过；顺带修正 Vulkan 翻译器 `VK_MIXED_PREFIX` 占位符缺失与参数错位
+
 ## 已完成（v1.2.4）
 
 - **128-bit 向量访存与打包点积原语**（Qwen4 decode 带宽瓶颈第一优先级）：新增 `k_vload4f/k_vstore4f/k_vload4u/k_vstore4u`、`k_vdot4_i8`、`k_f16x2_to_f32/k_bf16x2_to_f32`，五端统一（CUDA/HIP `float4/uint4`、OpenCL `vload4/vstore4`、CPU 参考语义 + 未对齐回退）
@@ -54,8 +60,8 @@
    - 已改为持久化 OpenMP team，避免每个 block 重建线程组；后续可继续优化线程数与 block 大小匹配策略。
    - 已把块级归约/扫描的屏障次数降为固定 2 次，缓解了多 block 场景的 barrier 风暴；CPU 后端每个 block 末尾仍有通用屏障，推荐归约类内核在 CPU 上用 block=1（由 grid 维并行）；后续可引入「grid 维并行 + 每线程独立归约」调度进一步消除 block 间屏障。
    - CPU 向量化与原生 FP16/BF16 计算路径。
-4. **统一第二类型别名与内核互调**
-   - 引入 `ace_half` / `ace_bf16` 或 `ACE_KERNEL_MIXED` + dtype2 缓存键，摆脱仅靠内建类型混用两种精度。
+4. **内核互调与多函数源码**
+   - `ACE_KERNEL_MIXED` + dtype2 缓存键已完成（见 v1.2.5）；后续可引入 `ace_half` / `ace_bf16` 语义类型。
    - 全局设备函数库 / header 注册表，支持跨 `ACE_KERNEL` 的设备侧互调与公共 helper 复用。
    - Vulkan 多函数源码切分支持。
 5. **更高性能的内核机制**

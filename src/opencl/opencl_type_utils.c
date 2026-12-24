@@ -255,8 +255,10 @@ static const char* OCL_WARP_REDUCE_FALLBACK =
     "#define k_warp_reduce_max(v) (v)\n"
     "#define k_warp_reduce_min(v) (v)\n";
 
-char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
+char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src,
+                         ace_dtype_t dtype, ace_dtype_t dtype2) {
     const dtype_info_t* type = ocl_dtype_info(&dev->dtype_table, dtype);
+    const dtype_info_t* type2 = ocl_dtype_info(&dev->dtype_table, dtype2);
 
     /* 部分实现（如 Intel UHD 630 的 cl_khr_subgroups）声明支持扩展，但其
      * sub_group_* 内建在 clBuildProgram 时触发驱动段错误。默认使用可移植的
@@ -326,11 +328,11 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
     /* 构建基础代码框架 */
     size_t body_len = (size_t)(body_end - body_start);
     size_t total_len = strlen(name) + body_len + strlen(helpers) + 24576 +
-                       strlen(type->extension) + strlen(type->k_zero) +
+                       strlen(type->extension) + strlen(type2->extension) + strlen(type->k_zero) +
                        strlen(OCL_VECTOR_PREFIX);
     char* out = (char*)malloc(total_len);
 
-    char conv_macros[512];
+    char conv_macros[1024];
     if (type->fn_to_f32 && type->fn_from_f32) {
         snprintf(conv_macros, sizeof(conv_macros),
                  "#define k_to_float(x) %s((x))\n"
@@ -341,11 +343,30 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
                  "#define k_to_float(x) ((float)(x))\n"
                  "#define k_from_float(x) ((T)(x))\n");
     }
+    char conv_macros2[512];
+    if (type2->fn_to_f32 && type2->fn_from_f32) {
+        snprintf(conv_macros2, sizeof(conv_macros2),
+                 "#define k_to_float2(x) %s((x))\n"
+                 "#define k_from_float2(x) %s((x))\n",
+                 type2->fn_to_f32, type2->fn_from_f32);
+    } else {
+        snprintf(conv_macros2, sizeof(conv_macros2),
+                 "#define k_to_float2(x) ((float)(x))\n"
+                 "#define k_from_float2(x) ((T2)(x))\n");
+    }
+    strncat(conv_macros, conv_macros2, sizeof(conv_macros) - strlen(conv_macros) - 1);
+
+    char ext_all[512];
+    snprintf(ext_all, sizeof(ext_all), "%s", type->extension);
+    if (type2->extension && type2->extension[0] && strcmp(type->extension, type2->extension) != 0) {
+        strncat(ext_all, type2->extension, sizeof(ext_all) - strlen(ext_all) - 1);
+    }
 
     snprintf(out, total_len,
         "%s"
         "%s\n%s\n%s\n"
         "#define T %s\n"
+        "#define T2 %s\n"
         "#define GID_X ((int)get_global_id(0))\n"
         "#define GID_Y ((int)get_global_id(1))\n"
         "#define GID_Z ((int)get_global_id(2))\n"
@@ -381,11 +402,12 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "%s%s%s%s%s"
         "/*ACE_OPS*/\n"
         "%s",
-        type->extension,
+        ext_all,
         type->k_zero,
         type->k_one,
         type->k_neg_one,
         type->name,
+        type2->name,
         conv_macros,
         OCL_ATOMIC_PREFIX,
         use_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
@@ -419,23 +441,23 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
     strcat(out, entry_body);
     strcat(out, "\n");
 
-    /* 非原生支持时注入类型定义 */
-    if (type->needs_emulation && type->type_def && type->type_def[0]) {
-        char* insert_pos = strstr(out, type->extension);
-        if (insert_pos) {
-            insert_pos += strlen(type->extension);
-            size_t prefix_len = insert_pos - out;
-            size_t new_len = strlen(out) + strlen(type->type_def) + 10;
-            char* temp = (char*)malloc(new_len);
-            if (temp) {
-                strncpy(temp, out, prefix_len);
-                temp[prefix_len] = '\0';
-                strcat(temp, type->type_def);
-                strcat(temp, "\n");
-                strcat(temp, insert_pos);
-                free(out);
-                out = temp;
-            }
+    /* 非原生支持时注入类型定义（T 与 T2 各自注入，去重；紧跟扩展 pragma 之后） */
+    const dtype_info_t* emul_types[2] = { type, type2 };
+    for (int ei = 0; ei < 2; ei++) {
+        const dtype_info_t* et = emul_types[ei];
+        if (!et->needs_emulation || !et->type_def || !et->type_def[0]) continue;
+        if (ei == 1 && type->type_def && strcmp(type->type_def, et->type_def) == 0) continue;
+        size_t prefix_len = strlen(ext_all);
+        size_t new_len = strlen(out) + strlen(et->type_def) + 10;
+        char* temp = (char*)malloc(new_len);
+        if (temp) {
+            strncpy(temp, out, prefix_len);
+            temp[prefix_len] = '\0';
+            strcat(temp, et->type_def);
+            strcat(temp, "\n");
+            strcat(temp, out + prefix_len);
+            free(out);
+            out = temp;
         }
     }
 

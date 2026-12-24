@@ -22,9 +22,9 @@
 
 static int is_glsl_scalar_type(const char* s, size_t n) {
     static const char* types[] = {
-        /* T 为 DSL 泛型类型宏（#define T float 等），(T)expr 需重写为
+        /* T / T2 为 DSL 泛型类型宏（#define T float 等），(T)expr 需重写为
          * T(expr) 构造器形式，否则 GLSL 不接受 C 风格强转。 */
-        "T", "float", "double", "int", "uint", "bool",
+        "T", "T2", "float", "double", "int", "uint", "bool",
         "int64_t", "uint64_t", "float16_t", "uint16_t",
         "int8_t", "uint8_t", "int16_t"
     };
@@ -425,9 +425,10 @@ static const char* VK_MIXED_PREFIX =
     "              k_dot4_i8((a2), (b2), k_dot4_i8((a3), (b3), 0))))\n";
 
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
-                           ace_dtype_t dtype, int* n_buffers, int* n_scalars) {
+                           ace_dtype_t dtype, ace_dtype_t dtype2, int* n_buffers, int* n_scalars) {
     (void)name;
     const dtype_info_t* type = vk_dtype_info(&dev->dtype_table, dtype);
+    const dtype_info_t* type2 = vk_dtype_info(&dev->dtype_table, dtype2);
     
     /* 解析函数体 */
     const char* body_start = strchr(src, '{');
@@ -494,6 +495,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
             if (strncmp(typ, "const", 5) == 0) memmove(typ, typ + 5, strlen(typ + 5) + 1);
 
             if (!strcmp(typ, "T")) snprintf(param->glsl_type, sizeof(param->glsl_type), "T");
+            else if (!strcmp(typ, "T2")) snprintf(param->glsl_type, sizeof(param->glsl_type), "T2");
             else if (!strcmp(typ, "int") || !strcmp(typ, "int32_t") || !strcmp(typ, "signedint")) snprintf(param->glsl_type, sizeof(param->glsl_type), "int");
             else if (!strcmp(typ, "unsignedint") || !strcmp(typ, "uint") || !strcmp(typ, "uint32_t")) snprintf(param->glsl_type, sizeof(param->glsl_type), "uint");
             else if (!strcmp(typ, "float")) snprintf(param->glsl_type, sizeof(param->glsl_type), "float");
@@ -596,6 +598,60 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
                  "#define k_to_float(x) float(x)\n"
                  "#define k_from_float(x) T(x)\n");
     }
+    /* 第二类型 T2 的转换辅助（与 T 对称；仅 ACE_KERNEL_MIXED 使用） */
+    char conv_macros2[256];
+    if (type2->needs_emulation && type2->fn_to_f32 && type2->fn_from_f32) {
+        snprintf(conv_macros2, sizeof(conv_macros2),
+                 "#define k_to_float2(x) %s(x)\n"
+                 "#define k_from_float2(x) %s(x)\n",
+                 type2->fn_to_f32, type2->fn_from_f32);
+    } else {
+        snprintf(conv_macros2, sizeof(conv_macros2),
+                 "#define k_to_float2(x) float(x)\n"
+                 "#define k_from_float2(x) T2(x)\n");
+    }
+    strncat(conversion_macros, conv_macros2,
+            sizeof(conversion_macros) - strlen(conversion_macros) - 1);
+
+    /* 合并 T 与 T2 的扩展声明（按行去重，避免重复的 #extension 指令） */
+    char ext_all[1024];
+    ext_all[0] = '\0';
+    const char* ext_src[2] = { type->extensions, type2->extensions };
+    for (int ei = 0; ei < 2; ei++) {
+        const char* p = ext_src[ei];
+        if (!p) continue;
+        while (*p) {
+            const char* e = strchr(p, '\n');
+            size_t llen = e ? (size_t)(e - p) : strlen(p);
+            if (llen > 0 && llen < 256) {
+                char line[256];
+                memcpy(line, p, llen);
+                line[llen] = '\0';
+                char* found = strstr(ext_all, line);
+                /* 需整行匹配，避免 "#extension ..._int8" 命中 "..._int16" 之类前缀 */
+                int dup = 0;
+                while (found) {
+                    if ((found == ext_all || found[-1] == '\n') &&
+                        (found[llen] == '\n' || found[llen] == '\0')) { dup = 1; break; }
+                    found = strstr(found + 1, line);
+                }
+                if (!dup) {
+                    strncat(ext_all, line, sizeof(ext_all) - strlen(ext_all) - 1);
+                    strncat(ext_all, "\n", sizeof(ext_all) - strlen(ext_all) - 1);
+                }
+            }
+            if (!e) break;
+            p = e + 1;
+        }
+    }
+
+    /* 合并 T 与 T2 的仿真类型定义（去重） */
+    char typedef_all[8192];
+    snprintf(typedef_all, sizeof(typedef_all), "%s", type->type_def ? type->type_def : "");
+    if (type2->type_def && type2->type_def[0] &&
+        strcmp(type->type_def ? type->type_def : "", type2->type_def) != 0) {
+        strncat(typedef_all, type2->type_def, sizeof(typedef_all) - strlen(typedef_all) - 1);
+    }
 
     /* 原子操作前缀按设备能力选择：
      *  - int/uint 原子恒可用（GLSL 4.50 核心）；
@@ -633,19 +689,22 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
 
     /* 构建基础 GLSL 代码 */
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
-                 strlen(type->extensions) + strlen(type->type_def) + strlen(shared_decls) +
-                 strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext);
+                 strlen(ext_all) + strlen(typedef_all) + strlen(shared_decls) +
+                 strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
+                 strlen(type->name) + strlen(type2->name);
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
         "#version 450\n"
-        "%s" /* type->extensions */
+        "%s" /* ext_all (T + T2 扩展声明) */
         "%s" /* atomic_ext */
         "%s" /* atomic_prefix */
         "%s" /* VK_WAVE_PREFIX */
+        "%s" /* VK_MIXED_PREFIX */
         "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n"
         "#define T %s\n" /* type->name */
-        "%s" /* type->type_def */
+        "#define T2 %s\n" /* type2->name */
+        "%s" /* typedef_all (T + T2 仿真类型定义) */
         "%s" /* buffers */
         "%s" /* push_constants */
         "%s" /* pc_access */
@@ -705,21 +764,22 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "void main() {\n"
         "%s" /* body */
         "}\n",
-        type->extensions,
+        ext_all,
         atomic_ext,
         atomic_prefix,
         VK_WAVE_PREFIX,
         VK_MIXED_PREFIX,
         type->name,
-        type->type_def,
+        type2->name,
+        typedef_all,
         buffers,
         push_constants,
         pc_access,
         conversion_macros,
+        shared_decls,
         type->k_zero,
         type->k_one,
         type->k_neg_one,
-        shared_decls,
         af_funcs,
         body
     );

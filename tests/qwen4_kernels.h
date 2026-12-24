@@ -26,6 +26,7 @@ static inline ace_launch_config_t q4_launch(size_t gx, size_t gy, size_t gz,
     cfg.grid[0] = gx; cfg.grid[1] = gy; cfg.grid[2] = gz;
     cfg.block[0] = bx; cfg.block[1] = by; cfg.block[2] = bz;
     cfg.shared_mem = 0;
+    cfg.dtype2 = ACE_DTYPE_AUTO;
     return cfg;
 }
 

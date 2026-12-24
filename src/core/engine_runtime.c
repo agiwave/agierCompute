@@ -126,6 +126,7 @@ ace_error_t ace_kernel_invoke_async(ace_device_t dev, ace_kernel_t kernel,
         kernel_def.name = tmpl->name;
         kernel_def.src = tmpl->src;
         kernel_def.dtype = (int)dtype;
+        kernel_def.dtype2 = (int)dtype; /* ace_kernel_invoke_async 为单类型 1D 入口 */
         kernel_def.cpu_launch = tmpl->cpu_launch;
         /* 与同步 ace_kernel_invoke 保持一致：传递编译配置。
          * 缺少此初始化会让后端读到栈上野指针 config，在 NVRTC 编译时崩溃。 */

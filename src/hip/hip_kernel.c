@@ -19,7 +19,8 @@
 static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* kernel_def,
                                              int kernel_id, int bucket, hip_kernel_t** out_kernel) {
     ace_dtype_t dtype = (ace_dtype_t)kernel_def->dtype;
-    char* hip_src = hip_translate_code(d, kernel_def->name, kernel_def->src, dtype,
+    ace_dtype_t dtype2 = (ace_dtype_t)kernel_def->dtype2;
+    char* hip_src = hip_translate_code(d, kernel_def->name, kernel_def->src, dtype, dtype2,
                                        (const ace_compile_config_t*)kernel_def->config);
     if (!hip_src) return ACE_ERROR_MEM;
 

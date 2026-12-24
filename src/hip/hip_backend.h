@@ -57,7 +57,7 @@ static inline const char* hip_get_type_name(const hip_device_t* dev, ace_dtype_t
 }
 
 char* hip_translate_code(const hip_device_t* dev, const char* name, const char* src, ace_dtype_t dtype,
-                         const ace_compile_config_t* config);
+                         ace_dtype_t dtype2, const ace_compile_config_t* config);
 
 /* ============================================================================
  * Device management (hip_device.c)

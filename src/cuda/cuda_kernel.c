@@ -28,7 +28,8 @@ static int cuda_kernel_debug_enabled(void) {
 static ace_error_t compile_and_cache_kernel(cuda_device_t* d, ace_kernel_def_t* kernel_def,
                                              int kernel_id, int bucket, cuda_kernel_t** out_kernel) {
     ace_dtype_t dtype = (ace_dtype_t)kernel_def->dtype;
-    char* cuda_src = cuda_translate_code(d, kernel_def->name, kernel_def->src, dtype,
+    ace_dtype_t dtype2 = (ace_dtype_t)kernel_def->dtype2;
+    char* cuda_src = cuda_translate_code(d, kernel_def->name, kernel_def->src, dtype, dtype2,
                                          (const ace_compile_config_t*)kernel_def->config);
     
     /* 可选调试输出：ACE_DEBUG_KERNEL=1 时打印生成的 CUDA 代码 */
