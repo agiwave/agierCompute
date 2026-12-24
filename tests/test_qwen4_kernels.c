@@ -954,16 +954,15 @@ static int run_gemv_quant_4rows(ace_device_t dev, const q4_cfg_t* cfg) {
             sizes[3] = sizes[4] = sizes[5] = sizes[6] = 0;
             nargs = 7;
         } else {
-            if (fmt == Q4F_Q8_0) kern = _ace_get_q4_gemv_q8_0_4rows();
-            else if (fmt == Q4F_Q4_0) kern = _ace_get_q4_gemv_q4_0_4rows();
-            else if (fmt == Q4F_Q4K) kern = _ace_get_q4_gemv_q4k_4rows();
-            else if (fmt == Q4F_Q5K) kern = _ace_get_q4_gemv_q5k_4rows();
-            else kern = _ace_get_q4_gemv_q6k_4rows();
-            args[0] = &arg_M; args[1] = &arg_N; args[2] = &arg_K;
-            args[3] = bx; args[4] = bw; args[5] = bo;
-            sizes[0] = sizeof(int); sizes[1] = sizeof(int); sizes[2] = sizeof(int);
-            sizes[3] = sizes[4] = sizes[5] = 0;
-            nargs = 6;
+            /* 5 种 GGUF 格式共用一个入口内核，fmt 选择格式解码 helper */
+            int arg_fmt = fmt - 1;
+            kern = _ace_get_q4_gemv_gguf_4rows();
+            args[0] = &arg_M; args[1] = &arg_N; args[2] = &arg_K; args[3] = &arg_fmt;
+            args[4] = bx; args[5] = bw; args[6] = bo;
+            sizes[0] = sizeof(int); sizes[1] = sizeof(int);
+            sizes[2] = sizeof(int); sizes[3] = sizeof(int);
+            sizes[4] = sizes[5] = sizes[6] = 0;
+            nargs = 7;
         }
         int gx = (N + 3) / 4;
         ace_launch_config_t lcfg = q4_launch((size_t)gx, (size_t)M, 1, 256, 1, 1);

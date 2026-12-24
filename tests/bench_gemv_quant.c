@@ -545,6 +545,7 @@ static int run_gemv(ace_device_t dev, const char* dev_name, const gemv_cfg_t* cf
     if (sbytes) ace_buffer_write(bs, hw + wbytes, sbytes);
 
     int aM = 1, aN = N, aK = K;
+    int aFmt = (fi->fmt >= FMT_Q8_0) ? (fi->fmt - 1) : 0;
     ace_kernel_t kern = NULL;
     void* args[7];
     int sizes[7];
@@ -560,18 +561,13 @@ static int run_gemv(ace_device_t dev, const char* dev_name, const gemv_cfg_t* cf
             sizes[3] = sizes[4] = sizes[5] = sizes[6] = 0;
             nargs = 7;
         } else {
-            switch (fi->fmt) {
-                case FMT_Q8_0: kern = _ace_get_q4_gemv_q8_0_4rows(); break;
-                case FMT_Q4_0: kern = _ace_get_q4_gemv_q4_0_4rows(); break;
-                case FMT_Q4K:  kern = _ace_get_q4_gemv_q4k_4rows();   break;
-                case FMT_Q5K:  kern = _ace_get_q4_gemv_q5k_4rows();   break;
-                default:       kern = _ace_get_q4_gemv_q6k_4rows();   break;
-            }
-            args[0] = &aM; args[1] = &aN; args[2] = &aK;
-            args[3] = bx; args[4] = bw; args[5] = by;
-            sizes[0] = sizeof(int); sizes[1] = sizeof(int); sizes[2] = sizeof(int);
-            sizes[3] = sizes[4] = sizes[5] = 0;
-            nargs = 6;
+            kern = _ace_get_q4_gemv_gguf_4rows();
+            args[0] = &aM; args[1] = &aN; args[2] = &aK; args[3] = &aFmt;
+            args[4] = bx; args[5] = bw; args[6] = by;
+            sizes[0] = sizeof(int); sizes[1] = sizeof(int);
+            sizes[2] = sizeof(int); sizes[3] = sizeof(int);
+            sizes[4] = sizes[5] = sizes[6] = 0;
+            nargs = 7;
         }
     } else if (fi->fmt == FMT_Q8P) {
         kern = _ace_get_bench_gemv_q8();

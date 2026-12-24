@@ -23,21 +23,53 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
 
 ## 已迁移的 Qwen4 调优内核（主线测试用例）
 
-1. `q4_gemv_q8_4rows`：Q8_PACKED GEMV，每 block 4 行共享激活，每线程一次
-   处理 16 个 K 元素（4 个 uint 权重向量读 + 16 个激活），4 组 `k_reduce_sum`
-   归约。对应 Qwen4 分支“8/16 元素块 + 每 wave 多行共享激活”的 decode 优化。
-2. `q4_moe_gate_up_i8`：MoE gate/up 融合 int8 dp4a GEMM + SwiGLU，使用
-   `k_vload4u` + `k_vdot4_i8` 处理打包权重与量化激活，对应 Qwen4 分支
-   gfx906 上从标量 CUDA-core 路径切换到 int8 dp4a 的 MoE prefill 优化。
+1. `q4_gemv_q8_4rows` / `q4_gemv_q8p_4rows`：Q8_PACKED GEMV，每 block 4 行
+   共享激活，每线程处理 8/16 个 K 元素，4 组 `k_reduce_sum` 归约。
+2. `q4_gemv_gguf_4rows`：GGUF Q8_0/Q4_0/Q4_K/Q5_K/Q6_K 的**单内核格式分派**，
+   每线程 8 元素分块（块内缩放只解码一次）、4 行共享激活、线性解码
+   `w = A*q + C`；循环/共享激活/归约/写回只写一份，格式差异放在同一
+   `ACE_KERNEL` 多函数源码的 decode helper 中（fmt 0..4 选择）。
+3. `q4_attention_flash_split` + `q4_attention_combine`：分块 flash attention
+   （GQA + int8 KV + causal/sliding 窗口），tile=128 在线 softmax，PV 阶段
+   每线程负责一列 D，split-KV 部分结果写 scratch 后合并；对应 Qwen4 分支
+   `attention_flash_device.h` 的分块与 split-KV 思路。
+4. `q4_moe_gate_up_i8`：MoE gate/up 融合 int8 dp4a GEMM + SwiGLU，使用
+   `k_vload4u` + `k_vdot4_i8` 处理打包权重与量化激活。
 
 以上内核均为普通 `ACE_KERNEL` 自定义内核，只使用公开原语，无内置 DSL。
+
+### 量化多格式内核的去重机制
+
+- GGUF 的 5 种量化格式不再各写一份 GEMV 内核：共用 `q4_gemv_gguf_4rows`
+  的块循环与归约骨架，格式解码封装为同一多函数源码里的 helper；
+- 设备库 `ACE_DEVICE_LIB` 适合放与 T/缓冲区指针无关的纯标量 helper，
+  可在不同内核间复用；本实现中带权重缓冲区指针的解码 helper 放在内核
+  多函数源码内（Vulkan 按调用点做指针特化）；
+- Q8_PACKED 因使用 `unsigned int*` 打包字与独立 scale 数组，保留独立内核；
+- 权衡：单内核运行时 `fmt` 分派会带来少量分支/寄存器占用开销。HIP 实测
+  Q4_K/Q5_K/Q6_K 持平或更快，Q8_0 约 -3%，Q4_0（解码最便宜）约 -23%；
+  若某格式成为热点，可保留专用内核或进一步按格式拆 helper。
 
 ## 验证结果（本轮实测）
 
 - `build-main/bin/test_qwen4_kernels`：**21 passed, 0 failed**（CPU、CUDA、
-  HIP、4 个 Vulkan 设备 × FLOAT32/FLOAT16/BFLOAT16；含新增 4 行 GEMV 与
-  MoE int8 融合测试）。
-- `build-main` 下 `ctest`：**14/14 passed**。
+  HIP、4 个 Vulkan 设备 × FLOAT32/FLOAT16/BFLOAT16；含 6 种量化 GEMV、
+  MoE int8 融合与分块 flash attention / split-KV 合并测试）。
+- `build-main` 下 `ctest`：**14/14 passed**（改动前基线）。
+- `bench_gemv_quant` HIP (gfx906) FLOAT32 N=K=4096 对照（GB/s）：
+
+| 格式 | 朴素 | 优化（专用内核） | 优化（单内核分派） |
+|------|------|-----------------|-------------------|
+| Q8_PACKED | 187.4 | 232.8 | 232.6 |
+| Q8_0 | 130.0 | 187.4 | 180.8 |
+| Q4_0 | 69.0 | 129.1 | 99.3 |
+| Q4_K | 39.0 | 72.1 | 75.2 |
+| Q5_K | 44.1 | 82.4 | 87.5 |
+| Q6_K | 56.8 | 92.5 | 129.3 |
+
+- `bench_gemv_quant` CUDA 优化版（专用内核阶段实测，重构后因本机其他进程
+  占满 GPU 未取得可靠重测）：Q8_PACKED 142.0→190.1、Q8_0 98.9→160.0、
+  Q4_0 54.4→105.6、Q4_K 31.0→88.8、Q5_K 33.5→88.3、Q6_K 48.2→114.8 GB/s。
 - `bench_gemv_quant` 主线朴素内核基线（N=4096, K=4096, FLOAT32）：
 
 | 后端 | 格式 | 有效带宽 | 算力 | 耗时 |
@@ -62,12 +94,12 @@ GEMV 8 元素块/多行共享约 1.5~1.7×；decode attention GQA 合并 + split
 
 ## 尚存的机制与迁移缺口（按优先级）
 
-1. **Attention 高性能内核**：主线 `q4_attention_gqa_i8` 仍是逐 token 朴素
-   在线 softmax。尚未迁移 flash 分块（score tile + online softmax 分块归约）、
-   decode GQA 合并与 split-KV。预计是 Qwen4 端到端最大差距来源。
-2. **量化 GEMV 其余格式**：仅 Q8_PACKED 有 4 行共享激活版本；Q4_K/Q5_K/Q6_K/
-   Q4_0/Q8_0 仍需按 Qwen4 的块解码（8 元素块、寄存器线性化 `w=A*q+C`、
-   非对齐 32 位拼字、LDS 激活暂存）迁移。
+1. **Attention 性能细节**：已迁移分块 flash + split-KV 正确性版本；尚可加入
+   GQA 组内多 query 头共享 KV tile、half2 点积、LDS 激活/权重复用与
+   decode 专用几何，缩小与 Qwen4 分支静态内核的差距。
+2. **量化 GEMV 进一步优化**：已迁移 8 元素分块与多行共享激活；尚可加入
+   非对齐 32 位拼字/64 位加载、F32 路径 LDS 激活暂存与流式加载原语
+   （`k_ldcg`），并继续评估单内核分派对低开销格式的影响。
 3. **MoE 分组 GEMM**：目前迁移的是每 token 每输出融合 dp4a；尚未迁移按专家
    分组 tile GEMM、激活量化融合与预取。
 4. **GDN step** 内核尚未迁入主线测试/基准。
@@ -82,9 +114,7 @@ GEMV 8 元素块/多行共享约 1.5~1.7×；decode attention GQA 合并 + split
 
 ## 建议下一步
 
-1. 将 `q4_gemv_q8_4rows` 迁移模式推广到 Q4_K/Q5_K/Q6_K/Q8_0/Q4_0，并在
-   `bench_gemv_quant` 中并列测量朴素版与优化版。
-2. 在 `tests/qwen4_kernels.h` 增加 flash attention 分块内核与 decode GQA
-   合并 + split-KV 内核，作为 correctness + benchmark 用例。
-3. 增补覆盖 MoE 分组 GEMM 与 GDN step 的可移植测试内核。
-4. 视需要公开编译配置与补 `k_ldcg` / half2 dot 原语，并更新 `docs/API.md`。
+1. 增补覆盖 MoE 分组 GEMM 与 GDN step 的可移植测试内核。
+2. 为 flash attention 与量化 GEMV 增加独立性能基准（含 decode 形状），
+   在负载空闲时重测 CUDA/HIP/Vulkan。
+3. 视需要公开编译配置与补 `k_ldcg` / half2 dot 原语，并更新 `docs/API.md`。
