@@ -17,6 +17,7 @@
 #include <string.h>
 #include "ace.h"
 #include "lib/ace_bench.h"
+#include "qwen4_kernels.h"
 
 /* ============================================================================
  * 内核：每 block 计算一行输出，block=256 线程，grid=(N,1,1)
@@ -417,6 +418,7 @@ static const ace_quant_layout_t g_fmt_layouts[FMT_COUNT] = {
 typedef struct {
     int fmt;
     const char* name;
+    int opt;   /* 0=朴素内核，1=Qwen4 迁移的 4 行共享激活内核 */
     size_t row_bytes(int K) const {
         return ace_quant_byte_size(&g_fmt_layouts[fmt], (size_t)K);
     }
@@ -542,18 +544,36 @@ static int run_gemv(ace_device_t dev, const char* dev_name, const gemv_cfg_t* cf
     ace_buffer_write(bw, hw, wbytes);
     if (sbytes) ace_buffer_write(bs, hw + wbytes, sbytes);
 
-    ace_launch_config_t launch;
-    launch.grid[0] = (size_t)N; launch.grid[1] = 1; launch.grid[2] = 1;
-    launch.block[0] = 256; launch.block[1] = 1; launch.block[2] = 1;
-    launch.shared_mem = 0;
-    launch.dtype2 = ACE_DTYPE_AUTO;
-
-    int aN = N, aK = K;
+    int aM = 1, aN = N, aK = K;
     ace_kernel_t kern = NULL;
-    void* args[6];
-    int sizes[6];
+    void* args[7];
+    int sizes[7];
     int nargs;
-    if (fi->fmt == FMT_Q8P) {
+    size_t gx = (size_t)N;
+    if (fi->opt) {
+        gx = (size_t)((N + 3) / 4);
+        if (fi->fmt == FMT_Q8P) {
+            kern = _ace_get_q4_gemv_q8p_4rows();
+            args[0] = &aM; args[1] = &aN; args[2] = &aK;
+            args[3] = bx; args[4] = bw; args[5] = bs; args[6] = by;
+            sizes[0] = sizeof(int); sizes[1] = sizeof(int); sizes[2] = sizeof(int);
+            sizes[3] = sizes[4] = sizes[5] = sizes[6] = 0;
+            nargs = 7;
+        } else {
+            switch (fi->fmt) {
+                case FMT_Q8_0: kern = _ace_get_q4_gemv_q8_0_4rows(); break;
+                case FMT_Q4_0: kern = _ace_get_q4_gemv_q4_0_4rows(); break;
+                case FMT_Q4K:  kern = _ace_get_q4_gemv_q4k_4rows();   break;
+                case FMT_Q5K:  kern = _ace_get_q4_gemv_q5k_4rows();   break;
+                default:       kern = _ace_get_q4_gemv_q6k_4rows();   break;
+            }
+            args[0] = &aM; args[1] = &aN; args[2] = &aK;
+            args[3] = bx; args[4] = bw; args[5] = by;
+            sizes[0] = sizeof(int); sizes[1] = sizeof(int); sizes[2] = sizeof(int);
+            sizes[3] = sizes[4] = sizes[5] = 0;
+            nargs = 6;
+        }
+    } else if (fi->fmt == FMT_Q8P) {
         kern = _ace_get_bench_gemv_q8();
         args[0] = &aN; args[1] = &aK; args[2] = bx; args[3] = bw; args[4] = bs; args[5] = by;
         sizes[0] = sizeof(int); sizes[1] = sizeof(int);
@@ -572,6 +592,12 @@ static int run_gemv(ace_device_t dev, const char* dev_name, const gemv_cfg_t* cf
         sizes[2] = sizes[3] = sizes[4] = 0;
         nargs = 5;
     }
+
+    ace_launch_config_t launch;
+    launch.grid[0] = gx; launch.grid[1] = 1; launch.grid[2] = 1;
+    launch.block[0] = 256; launch.block[1] = 1; launch.block[2] = 1;
+    launch.shared_mem = 0;
+    launch.dtype2 = ACE_DTYPE_AUTO;
 
     int bad = 0;
     if (ace_kernel_launch(dev, kern, cfg->dtype, &launch, args, sizes, nargs) != ACE_OK) {
@@ -640,14 +666,21 @@ int main(int argc, char** argv) {
     const char* filter = (argc > 1) ? argv[1] : NULL;
     int count = 0;
     ace_device_count(ACE_DEVICE_ALL, &count);
-    fmt_info_t fmts[FMT_COUNT] = {
-        {FMT_Q8P,  "Q8_PACKED"},
-        {FMT_Q8_0, "Q8_0"},
-        {FMT_Q4_0, "Q4_0"},
-        {FMT_Q4K,  "Q4_K"},
-        {FMT_Q5K,  "Q5_K"},
-        {FMT_Q6K,  "Q6_K"},
+    const fmt_info_t fmts[] = {
+        {FMT_Q8P,  "Q8_PACKED",     0},
+        {FMT_Q8P,  "Q8_PACKED_opt", 1},
+        {FMT_Q8_0, "Q8_0",          0},
+        {FMT_Q8_0, "Q8_0_opt",      1},
+        {FMT_Q4_0, "Q4_0",          0},
+        {FMT_Q4_0, "Q4_0_opt",      1},
+        {FMT_Q4K,  "Q4_K",          0},
+        {FMT_Q4K,  "Q4_K_opt",      1},
+        {FMT_Q5K,  "Q5_K",          0},
+        {FMT_Q5K,  "Q5_K_opt",      1},
+        {FMT_Q6K,  "Q6_K",          0},
+        {FMT_Q6K,  "Q6_K_opt",      1},
     };
+    const int nfmts = (int)(sizeof(fmts) / sizeof(fmts[0]));
     int failures = 0;
     for (int i = 0; i < count; i++) {
         ace_device_t dev = NULL;
@@ -662,7 +695,7 @@ int main(int argc, char** argv) {
         }
         printf("\n[%s] %s\n", dn, props.name);
         for (size_t d = 0; d < sizeof(g_cfgs) / sizeof(g_cfgs[0]); d++) {
-            for (int f = 0; f < FMT_COUNT; f++) {
+            for (int f = 0; f < nfmts; f++) {
                 failures += run_gemv(dev, dn, &g_cfgs[d], &fmts[f], 37, 70, 1, 0);
                 failures += run_gemv(dev, dn, &g_cfgs[d], &fmts[f], 1, 1, 1, 0);
                 failures += run_gemv(dev, dn, &g_cfgs[d], &fmts[f], 9, 33, 1, 0);
@@ -681,7 +714,7 @@ int main(int argc, char** argv) {
             continue;
         }
         for (size_t d = 0; d < sizeof(g_cfgs) / sizeof(g_cfgs[0]); d++) {
-            for (int f = 0; f < FMT_COUNT; f++)
+            for (int f = 0; f < nfmts; f++)
                 run_gemv(dev, dn, &g_cfgs[d], &fmts[f], 4096, 4096, 0, 20);
         }
         ace_device_release(dev);

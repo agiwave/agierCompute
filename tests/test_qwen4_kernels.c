@@ -666,6 +666,245 @@ static int run_moe_gate_up_i8(ace_device_t dev, const q4_cfg_t* cfg) {
     return ACE_TEST_PASS;
 }
 
+/* ---- Qwen4 调优迁移验证：6 种量化 GEMV 的 4 行共享激活内核 ---- */
+enum { Q4F_Q8P = 0, Q4F_Q8_0, Q4F_Q4_0, Q4F_Q4K, Q4F_Q5K, Q4F_Q6K, Q4F_COUNT };
+
+static float q4_host_half(const unsigned char* p) {
+    uint16_t h; memcpy(&h, p, sizeof(h));
+    return ace_float16_to_float((ace_float16_t)h);
+}
+
+static float q4_decode_weight(int fmt, const unsigned char* hw, int wbytes,
+                              int row, int K, int nb, int k) {
+    if (fmt == Q4F_Q8P) {
+        int kw = (K + 3) / 4, scw = (K + 31) / 32;
+        const unsigned int* wq = (const unsigned int*)hw;
+        const float* sc = (const float*)(hw + wbytes);
+        unsigned int word = wq[row * kw + (k >> 2)];
+        int q = (int)((word >> ((k & 3) * 8)) & 255u);
+        if (q >= 128) q -= 256;
+        return (float)q * sc[row * scw + (k >> 5)];
+    }
+    if (fmt == Q4F_Q8_0) {
+        const unsigned char* blk = hw + (size_t)(row * nb + (k >> 5)) * 34;
+        int q = (int)blk[2 + (k & 31)];
+        if (q >= 128) q -= 256;
+        return q4_host_half(blk) * (float)q;
+    }
+    if (fmt == Q4F_Q4_0) {
+        const unsigned char* blk = hw + (size_t)(row * nb + (k >> 5)) * 18;
+        int kk = k & 31;
+        int qb = blk[2 + (kk & 15)];
+        int q = (kk < 16) ? (qb & 15) : (qb >> 4);
+        return q4_host_half(blk) * (float)(q - 8);
+    }
+    const unsigned char* blk;
+    if (fmt == Q4F_Q4K || fmt == Q4F_Q5K) {
+        blk = hw + (size_t)(row * nb + (k >> 8)) * (fmt == Q4F_Q4K ? 144 : 176);
+        int kk = k & 255;
+        float d = q4_host_half(blk), dmin = q4_host_half(blk + 2);
+        int j = kk >> 5;
+        int sc, mn;
+        if (j < 4) { sc = blk[4 + j] & 63; mn = blk[8 + j] & 63; }
+        else {
+            sc = (blk[8 + j] & 15) | ((blk[j] >> 6) << 4);
+            mn = (blk[8 + j] >> 4) | ((blk[4 + j] >> 6) << 4);
+        }
+        int g = kk >> 6, nib = (kk >> 5) & 1, l = kk & 31;
+        if (fmt == Q4F_Q4K) {
+            int q = blk[16 + 32 * g + l];
+            q = (j & 1) ? (q >> 4) : (q & 15);
+            return d * (float)sc * (float)q - dmin * (float)mn;
+        }
+        int ql = blk[48 + g * 32 + l];
+        int lo = nib ? (ql >> 4) : (ql & 15);
+        int qh = blk[16 + l];
+        int bit = (qh >> (2 * g + nib)) & 1;
+        return d * (float)sc * (float)(lo + (bit ? 16 : 0)) - dmin * (float)mn;
+    }
+    blk = hw + (size_t)(row * nb + (k >> 8)) * 210;
+    int kk = k & 255;
+    float d = q4_host_half(blk);
+    int n = kk >> 7, seg = (kk >> 5) & 3, l = kk & 31;
+    int ql = blk[2 + n * 64 + (seg & 1) * 32 + l];
+    int lo = (seg >> 1) ? (ql >> 4) : (ql & 15);
+    int qh = blk[130 + n * 32 + l];
+    int hi = (qh >> (seg * 2)) & 3;
+    int q = lo | (hi << 4);
+    int si = n * 8 + seg * 2 + (l >> 4);
+    int sc = (int)(signed char)blk[194 + si];
+    return d * (float)sc * (float)(q - 32);
+}
+
+static void q4_fill_weights(int fmt, unsigned char* hw, int N, int K) {
+    if (fmt == Q4F_Q8P) {
+        int kw = (K + 3) / 4, scw = (K + 31) / 32;
+        unsigned int* w = (unsigned int*)hw;
+        float* sc = (float*)(hw + (size_t)N * kw * sizeof(unsigned int));
+        for (int n = 0; n < N; n++) {
+            for (int g = 0; g < scw; g++)
+                sc[n * scw + g] = 0.25f + (float)((n + g * 3) % 4) * 0.0625f;
+            for (int k = 0; k < K; k++) {
+                int q = ((n * 7 + k * 3) % 17) - 8;
+                w[n * kw + (k >> 2)] |= ((unsigned int)(q & 0xFF)) << ((k & 3) * 8);
+            }
+        }
+        return;
+    }
+    if (fmt == Q4F_Q8_0) {
+        int nb = (K + 31) / 32;
+        for (int n = 0; n < N; n++) {
+            for (int b = 0; b < nb; b++) {
+                unsigned char* blk = hw + (size_t)(n * nb + b) * 34;
+                uint16_t d = ace_float_to_float16(0.0625f);
+                blk[0] = (unsigned char)(d & 0xFF);
+                blk[1] = (unsigned char)(d >> 8);
+                for (int i = 0; i < 32; i++)
+                    blk[2 + i] = (unsigned char)(((n * 7 + b * 3 + i * 5) % 31) - 15);
+            }
+        }
+        return;
+    }
+    if (fmt == Q4F_Q4_0) {
+        int nb = (K + 31) / 32;
+        for (int n = 0; n < N; n++) {
+            for (int b = 0; b < nb; b++) {
+                unsigned char* blk = hw + (size_t)(n * nb + b) * 18;
+                uint16_t d = ace_float_to_float16(0.0625f);
+                blk[0] = (unsigned char)(d & 0xFF);
+                blk[1] = (unsigned char)(d >> 8);
+                for (int i = 0; i < 16; i++)
+                    blk[2 + i] = (unsigned char)((n * 11 + b * 5 + i * 13) & 0xFF);
+            }
+        }
+        return;
+    }
+    int nb = (K + 255) / 256;
+    for (int n = 0; n < N; n++) {
+        for (int b = 0; b < nb; b++) {
+            if (fmt == Q4F_Q4K || fmt == Q4F_Q5K) {
+                int bs = (fmt == Q4F_Q4K) ? 144 : 176;
+                unsigned char* blk = hw + (size_t)(n * nb + b) * bs;
+                uint16_t d = ace_float_to_float16(0.0001220703125f);
+                uint16_t dm = ace_float_to_float16(0.00006103515625f);
+                blk[0] = (unsigned char)(d & 0xFF);
+                blk[1] = (unsigned char)(d >> 8);
+                blk[2] = (unsigned char)(dm & 0xFF);
+                blk[3] = (unsigned char)(dm >> 8);
+                for (int i = 0; i < 12; i++)
+                    blk[4 + i] = (unsigned char)((n * 37 + b * 13 + i * 7) & 0xFF);
+                if (fmt == Q4F_Q4K) {
+                    for (int i = 0; i < 128; i++)
+                        blk[16 + i] = (unsigned char)((n * 11 + b * 5 + i * 13) & 0xFF);
+                } else {
+                    for (int i = 0; i < 32; i++)
+                        blk[16 + i] = (unsigned char)((n * 11 + b * 5 + i * 13) & 0xFF);
+                    for (int i = 0; i < 128; i++)
+                        blk[48 + i] = (unsigned char)((n * 17 + b * 3 + i * 11) & 0xFF);
+                }
+            } else {
+                unsigned char* blk = hw + (size_t)(n * nb + b) * 210;
+                uint16_t d = ace_float_to_float16(0.0001220703125f);
+                blk[0] = (unsigned char)(d & 0xFF);
+                blk[1] = (unsigned char)(d >> 8);
+                for (int i = 0; i < 128; i++)
+                    blk[2 + i] = (unsigned char)((n * 11 + b * 5 + i * 13) & 0xFF);
+                for (int i = 0; i < 64; i++)
+                    blk[130 + i] = (unsigned char)((n * 7 + b * 3 + i * 17) & 0xFF);
+                for (int i = 0; i < 16; i++) {
+                    int sc = ((n * 5 + b * 3 + i * 7) % 31) - 15;
+                    blk[194 + i] = (unsigned char)(signed char)sc;
+                }
+            }
+        }
+    }
+}
+
+static int run_gemv_quant_4rows(ace_device_t dev, const q4_cfg_t* cfg) {
+    static const ace_quant_layout_t layouts[Q4F_COUNT] = {
+        {   4,   4, 4, 4},
+        {  32,  34, 1, 1},
+        {  32,  18, 2, 1},
+        { 256, 144, 2, 1},
+        { 256, 176, 2, 1},
+        { 256, 210, 2, 1},
+    };
+    const int M = 2, N = 5, K = 300;
+    const int kw = (K + 3) / 4, scw = (K + 31) / 32;
+    const size_t xbytes = (size_t)M * K * cfg->elem_size;
+    const size_t ybytes = (size_t)M * N * cfg->elem_size;
+    unsigned char* hx = (unsigned char*)calloc(1, xbytes);
+    unsigned char* ho = (unsigned char*)calloc(1, ybytes);
+    ACE_TEST_CHECK(hx && ho);
+    for (int i = 0; i < M * K; i++)
+        host_write(hx, i, cfg, (float)(((i * 5) % 9) - 4) * 0.125f);
+
+    for (int fmt = 0; fmt < Q4F_COUNT; fmt++) {
+        size_t wbytes = (size_t)N * ace_quant_byte_size(&layouts[fmt], (size_t)K);
+        size_t sbytes = (fmt == Q4F_Q8P) ? (size_t)N * scw * sizeof(float) : 0;
+        unsigned char* hw = (unsigned char*)calloc(1, wbytes + sbytes);
+        ACE_TEST_CHECK(hw != NULL);
+        q4_fill_weights(fmt, hw, N, K);
+
+        ace_buffer_t bx, bw, bs = NULL, bo;
+        ACE_TEST_CHECK(upload(dev, xbytes, hx, &bx) == ACE_TEST_PASS);
+        ACE_TEST_CHECK(upload(dev, wbytes, hw, &bw) == ACE_TEST_PASS);
+        if (sbytes) ACE_TEST_CHECK(upload(dev, sbytes, hw + wbytes, &bs) == ACE_TEST_PASS);
+        ACE_TEST_CHECK(ace_buffer_alloc(dev, ybytes, &bo) == ACE_OK);
+
+        int arg_M = M, arg_N = N, arg_K = K;
+        void* args[7];
+        int sizes[7];
+        int nargs;
+        ace_kernel_t kern;
+        if (fmt == Q4F_Q8P) {
+            kern = _ace_get_q4_gemv_q8p_4rows();
+            args[0] = &arg_M; args[1] = &arg_N; args[2] = &arg_K;
+            args[3] = bx; args[4] = bw; args[5] = bs; args[6] = bo;
+            sizes[0] = sizeof(int); sizes[1] = sizeof(int); sizes[2] = sizeof(int);
+            sizes[3] = sizes[4] = sizes[5] = sizes[6] = 0;
+            nargs = 7;
+        } else {
+            if (fmt == Q4F_Q8_0) kern = _ace_get_q4_gemv_q8_0_4rows();
+            else if (fmt == Q4F_Q4_0) kern = _ace_get_q4_gemv_q4_0_4rows();
+            else if (fmt == Q4F_Q4K) kern = _ace_get_q4_gemv_q4k_4rows();
+            else if (fmt == Q4F_Q5K) kern = _ace_get_q4_gemv_q5k_4rows();
+            else kern = _ace_get_q4_gemv_q6k_4rows();
+            args[0] = &arg_M; args[1] = &arg_N; args[2] = &arg_K;
+            args[3] = bx; args[4] = bw; args[5] = bo;
+            sizes[0] = sizeof(int); sizes[1] = sizeof(int); sizes[2] = sizeof(int);
+            sizes[3] = sizes[4] = sizes[5] = 0;
+            nargs = 6;
+        }
+        int gx = (N + 3) / 4;
+        ace_launch_config_t lcfg = q4_launch((size_t)gx, (size_t)M, 1, 256, 1, 1);
+        ACE_TEST_CHECK(ace_kernel_launch(dev, kern, cfg->dtype, &lcfg, args, sizes, nargs) == ACE_OK);
+        ACE_TEST_CHECK(ace_buffer_read(bo, ho, ybytes) == ACE_OK);
+
+        int nb = (int)ace_quant_block_count(&layouts[fmt], (size_t)K);
+        (void)kw;
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < N; n++) {
+                float exp = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    float wv = q4_decode_weight(fmt, hw, (int)wbytes, n, K, nb, k);
+                    exp += host_read(hx, m * K + k, cfg) * wv;
+                }
+                float act = host_read(ho, m * N + n, cfg);
+                ACE_TEST_CHECK_MSG(fabsf(act - exp) <= cfg->tol * (1.0f + fabsf(exp)),
+                                   "%s gemv_quant_4rows[fmt=%d,%d,%d]: %g vs %g",
+                                   cfg->name, fmt, m, n, act, exp);
+            }
+        }
+        ace_buffer_free(bx); ace_buffer_free(bw);
+        if (bs) ace_buffer_free(bs);
+        ace_buffer_free(bo);
+        free(hw);
+    }
+    free(hx); free(ho);
+    return ACE_TEST_PASS;
+}
+
 static int run_qwen4_all(ace_device_t dev, void* user_data) {
     const q4_cfg_t* cfg = (const q4_cfg_t*)user_data;
     int rc;
@@ -683,6 +922,7 @@ static int run_qwen4_all(ace_device_t dev, void* user_data) {
     if ((rc = run_vec_half2_unpack(dev, cfg, 0)) != ACE_TEST_PASS) return rc;
     if ((rc = run_vec_half2_unpack(dev, cfg, 1)) != ACE_TEST_PASS) return rc;
     if ((rc = run_gemv_q8_4rows(dev, cfg)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_gemv_quant_4rows(dev, cfg)) != ACE_TEST_PASS) return rc;
     return run_moe_gate_up_i8(dev, cfg);
 }
 

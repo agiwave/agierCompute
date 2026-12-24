@@ -495,4 +495,459 @@ ACE_KERNEL(q4_moe_gate_up_i8,
     }
 )
 
+/* ---------------------------------------------------------------------------
+ * 16. Qwen4 调优迁移：GGUF 量化 GEMV 家族（8 元素分块 + 4 行共享激活）
+ *
+ * 对照 Qwen4 分支 gemv_quant_device.h 的 decode 优化：
+ *   - 每线程一次处理 8 个连续的 K 元素（chunk 落在单个 32 元素子块内，
+ *     缩放/最小值只需解码一次），激活从全局内存只读一次，被 4 行权重复用；
+ *   - 权重线性化为 w = A*q + C，先累加 sum(x*q) 与 sum(x)，每个 chunk
+ *     只做一次乘加；
+ *   - K 非 8 倍数时尾部激活补 0（权重块按 ceil 分配仍可读），无需尾循环；
+ *   - grid=(ceil(N/4), M)，block=256，用 k_reduce_sum 在五端一致归约。
+ * 注意：格式布局与 tests/bench_gemv_quant.c 的主机参考一致（Q6_K 的 d 在块首）。
+ * --------------------------------------------------------------------------- */
+
+/* GGUF Q4_K：144 B / 256 元素 */
+ACE_KERNEL(q4_gemv_q4k_4rows,
+    void q4_gemv_q4k_4rows(int M, int N, int K, T* X, unsigned char* Wq, T* Y) {
+        ACE_SHARED(float, work0, 256);
+        ACE_SHARED(float, work1, 256);
+        ACE_SHARED(float, work2, 256);
+        ACE_SHARED(float, work3, 256);
+        int nbase = BID_X * 4;
+        int m = BID_Y;
+        if (m < M && nbase < N) {
+            int nb = (K + 255) >> 8;
+            int nchunks = (K + 7) >> 3;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            for (int c = LID; c < nchunks; c += BSIZE) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int t = 0; t < 8; t++) {
+                    float xvv = 0.0f;
+                    if (k0 + t < K) xvv = k_to_float(X[m * K + k0 + t]);
+                    xv[t] = xvv;
+                }
+                int b = k0 >> 8;
+                int kk = k0 & 255;
+                int j = kk >> 5;
+                int l0 = kk & 31;
+                int g = j >> 1;
+                int nib = j & 1;
+                for (int r = 0; r < 4; r++) {
+                    int row = nbase + r;
+                    if (row < N) {
+                        int base = (row * nb + b) * 144;
+                        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+                        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+                        float d = k_f16_to_f32((unsigned short)hb);
+                        float dmin = k_f16_to_f32((unsigned short)mb);
+                        int sc;
+                        int mn;
+                        if (j < 4) {
+                            sc = ((int)Wq[base + 4 + j]) & 63;
+                            mn = ((int)Wq[base + 8 + j]) & 63;
+                        } else {
+                            sc = (((int)Wq[base + 8 + j]) & 15) |
+                                 ((((int)Wq[base + j]) >> 6) << 4);
+                            mn = (((int)Wq[base + 8 + j]) >> 4) |
+                                 ((((int)Wq[base + 4 + j]) >> 6) << 4);
+                        }
+                        float A = d * (float)sc;
+                        float C = -dmin * (float)mn;
+                        float sq = 0.0f;
+                        float sx = 0.0f;
+                        int qbase = base + 16 + 32 * g + l0;
+                        for (int t = 0; t < 8; t++) {
+                            int qb = (int)Wq[qbase + t];
+                            int q = (nib != 0) ? (qb >> 4) : (qb & 15);
+                            sq += xv[t] * (float)q;
+                            sx += xv[t];
+                        }
+                        float dot = A * sq + C * sx;
+                        if (r == 0) s0 += dot;
+                        else if (r == 1) s1 += dot;
+                        else if (r == 2) s2 += dot;
+                        else s3 += dot;
+                    }
+                }
+            }
+            k_reduce_sum(s0, work0);
+            k_reduce_sum(s1, work1);
+            k_reduce_sum(s2, work2);
+            k_reduce_sum(s3, work3);
+            if (LID == 0) {
+                if (nbase + 0 < N) Y[m * N + nbase + 0] = k_from_float(work0[0]);
+                if (nbase + 1 < N) Y[m * N + nbase + 1] = k_from_float(work1[0]);
+                if (nbase + 2 < N) Y[m * N + nbase + 2] = k_from_float(work2[0]);
+                if (nbase + 3 < N) Y[m * N + nbase + 3] = k_from_float(work3[0]);
+            }
+        }
+    }
+)
+
+/* GGUF Q5_K：176 B / 256 元素 */
+ACE_KERNEL(q4_gemv_q5k_4rows,
+    void q4_gemv_q5k_4rows(int M, int N, int K, T* X, unsigned char* Wq, T* Y) {
+        ACE_SHARED(float, work0, 256);
+        ACE_SHARED(float, work1, 256);
+        ACE_SHARED(float, work2, 256);
+        ACE_SHARED(float, work3, 256);
+        int nbase = BID_X * 4;
+        int m = BID_Y;
+        if (m < M && nbase < N) {
+            int nb = (K + 255) >> 8;
+            int nchunks = (K + 7) >> 3;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            for (int c = LID; c < nchunks; c += BSIZE) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int t = 0; t < 8; t++) {
+                    float xvv = 0.0f;
+                    if (k0 + t < K) xvv = k_to_float(X[m * K + k0 + t]);
+                    xv[t] = xvv;
+                }
+                int b = k0 >> 8;
+                int kk = k0 & 255;
+                int j = kk >> 5;
+                int l0 = kk & 31;
+                int g = j >> 1;
+                int nib = j & 1;
+                for (int r = 0; r < 4; r++) {
+                    int row = nbase + r;
+                    if (row < N) {
+                        int base = (row * nb + b) * 176;
+                        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+                        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+                        float d = k_f16_to_f32((unsigned short)hb);
+                        float dmin = k_f16_to_f32((unsigned short)mb);
+                        int sc;
+                        int mn;
+                        if (j < 4) {
+                            sc = ((int)Wq[base + 4 + j]) & 63;
+                            mn = ((int)Wq[base + 8 + j]) & 63;
+                        } else {
+                            sc = (((int)Wq[base + 8 + j]) & 15) |
+                                 ((((int)Wq[base + j]) >> 6) << 4);
+                            mn = (((int)Wq[base + 8 + j]) >> 4) |
+                                 ((((int)Wq[base + 4 + j]) >> 6) << 4);
+                        }
+                        float A = d * (float)sc;
+                        float C = -dmin * (float)mn;
+                        float sq = 0.0f;
+                        float sx = 0.0f;
+                        int qlbase = base + 48 + 32 * g + l0;
+                        int qhbase = base + 16 + l0;
+                        for (int t = 0; t < 8; t++) {
+                            int ql = (int)Wq[qlbase + t];
+                            int lo = (nib != 0) ? (ql >> 4) : (ql & 15);
+                            int qh = (int)Wq[qhbase + t];
+                            int bit = (qh >> j) & 1;
+                            int q = lo + ((bit != 0) ? 16 : 0);
+                            sq += xv[t] * (float)q;
+                            sx += xv[t];
+                        }
+                        float dot = A * sq + C * sx;
+                        if (r == 0) s0 += dot;
+                        else if (r == 1) s1 += dot;
+                        else if (r == 2) s2 += dot;
+                        else s3 += dot;
+                    }
+                }
+            }
+            k_reduce_sum(s0, work0);
+            k_reduce_sum(s1, work1);
+            k_reduce_sum(s2, work2);
+            k_reduce_sum(s3, work3);
+            if (LID == 0) {
+                if (nbase + 0 < N) Y[m * N + nbase + 0] = k_from_float(work0[0]);
+                if (nbase + 1 < N) Y[m * N + nbase + 1] = k_from_float(work1[0]);
+                if (nbase + 2 < N) Y[m * N + nbase + 2] = k_from_float(work2[0]);
+                if (nbase + 3 < N) Y[m * N + nbase + 3] = k_from_float(work3[0]);
+            }
+        }
+    }
+)
+
+/* GGUF Q6_K：210 B / 256 元素 */
+ACE_KERNEL(q4_gemv_q6k_4rows,
+    void q4_gemv_q6k_4rows(int M, int N, int K, T* X, unsigned char* Wq, T* Y) {
+        ACE_SHARED(float, work0, 256);
+        ACE_SHARED(float, work1, 256);
+        ACE_SHARED(float, work2, 256);
+        ACE_SHARED(float, work3, 256);
+        int nbase = BID_X * 4;
+        int m = BID_Y;
+        if (m < M && nbase < N) {
+            int nb = (K + 255) >> 8;
+            int nchunks = (K + 7) >> 3;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            for (int c = LID; c < nchunks; c += BSIZE) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int t = 0; t < 8; t++) {
+                    float xvv = 0.0f;
+                    if (k0 + t < K) xvv = k_to_float(X[m * K + k0 + t]);
+                    xv[t] = xvv;
+                }
+                int b = k0 >> 8;
+                int kk = k0 & 255;
+                int j = kk >> 5;
+                int l0 = kk & 31;
+                int nseg = j >> 2;
+                int seg = j & 3;
+                int si = nseg * 8 + seg * 2 + ((l0 >> 4) & 1);
+                for (int r = 0; r < 4; r++) {
+                    int row = nbase + r;
+                    if (row < N) {
+                        int base = (row * nb + b) * 210;
+                        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+                        float d = k_f16_to_f32((unsigned short)hb);
+                        int sb = (int)Wq[base + 194 + si];
+                        int sc = (sb >= 128) ? (sb - 256) : sb;
+                        float A = d * (float)sc;
+                        float sq = 0.0f;
+                        float sx = 0.0f;
+                        int qlbase = base + 2 + nseg * 64 + (seg & 1) * 32 + l0;
+                        int qhbase = base + 130 + nseg * 32 + l0;
+                        for (int t = 0; t < 8; t++) {
+                            int ql = (int)Wq[qlbase + t];
+                            int lo = ((seg >> 1) != 0) ? (ql >> 4) : (ql & 15);
+                            int qh = (int)Wq[qhbase + t];
+                            int hi = (qh >> (seg * 2)) & 3;
+                            int q = lo | (hi << 4);
+                            sq += xv[t] * (float)q;
+                            sx += xv[t];
+                        }
+                        float dot = A * (sq - 32.0f * sx);
+                        if (r == 0) s0 += dot;
+                        else if (r == 1) s1 += dot;
+                        else if (r == 2) s2 += dot;
+                        else s3 += dot;
+                    }
+                }
+            }
+            k_reduce_sum(s0, work0);
+            k_reduce_sum(s1, work1);
+            k_reduce_sum(s2, work2);
+            k_reduce_sum(s3, work3);
+            if (LID == 0) {
+                if (nbase + 0 < N) Y[m * N + nbase + 0] = k_from_float(work0[0]);
+                if (nbase + 1 < N) Y[m * N + nbase + 1] = k_from_float(work1[0]);
+                if (nbase + 2 < N) Y[m * N + nbase + 2] = k_from_float(work2[0]);
+                if (nbase + 3 < N) Y[m * N + nbase + 3] = k_from_float(work3[0]);
+            }
+        }
+    }
+)
+
+/* GGUF Q4_0：18 B / 32 元素 */
+ACE_KERNEL(q4_gemv_q4_0_4rows,
+    void q4_gemv_q4_0_4rows(int M, int N, int K, T* X, unsigned char* Wq, T* Y) {
+        ACE_SHARED(float, work0, 256);
+        ACE_SHARED(float, work1, 256);
+        ACE_SHARED(float, work2, 256);
+        ACE_SHARED(float, work3, 256);
+        int nbase = BID_X * 4;
+        int m = BID_Y;
+        if (m < M && nbase < N) {
+            int nb = (K + 31) >> 5;
+            int nchunks = (K + 7) >> 3;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            for (int c = LID; c < nchunks; c += BSIZE) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int t = 0; t < 8; t++) {
+                    float xvv = 0.0f;
+                    if (k0 + t < K) xvv = k_to_float(X[m * K + k0 + t]);
+                    xv[t] = xvv;
+                }
+                int b = k0 >> 5;
+                int l0 = k0 & 31;
+                for (int r = 0; r < 4; r++) {
+                    int row = nbase + r;
+                    if (row < N) {
+                        int base = (row * nb + b) * 18;
+                        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+                        float d = k_f16_to_f32((unsigned short)hb);
+                        float sq = 0.0f;
+                        float sx = 0.0f;
+                        for (int t = 0; t < 8; t++) {
+                            int kk = l0 + t;
+                            int qb = (int)Wq[base + 2 + (kk & 15)];
+                            int q = (kk < 16) ? (qb & 15) : (qb >> 4);
+                            sq += xv[t] * (float)q;
+                            sx += xv[t];
+                        }
+                        float dot = d * (sq - 8.0f * sx);
+                        if (r == 0) s0 += dot;
+                        else if (r == 1) s1 += dot;
+                        else if (r == 2) s2 += dot;
+                        else s3 += dot;
+                    }
+                }
+            }
+            k_reduce_sum(s0, work0);
+            k_reduce_sum(s1, work1);
+            k_reduce_sum(s2, work2);
+            k_reduce_sum(s3, work3);
+            if (LID == 0) {
+                if (nbase + 0 < N) Y[m * N + nbase + 0] = k_from_float(work0[0]);
+                if (nbase + 1 < N) Y[m * N + nbase + 1] = k_from_float(work1[0]);
+                if (nbase + 2 < N) Y[m * N + nbase + 2] = k_from_float(work2[0]);
+                if (nbase + 3 < N) Y[m * N + nbase + 3] = k_from_float(work3[0]);
+            }
+        }
+    }
+)
+
+/* GGUF Q8_0：34 B / 32 元素 */
+ACE_KERNEL(q4_gemv_q8_0_4rows,
+    void q4_gemv_q8_0_4rows(int M, int N, int K, T* X, unsigned char* Wq, T* Y) {
+        ACE_SHARED(float, work0, 256);
+        ACE_SHARED(float, work1, 256);
+        ACE_SHARED(float, work2, 256);
+        ACE_SHARED(float, work3, 256);
+        int nbase = BID_X * 4;
+        int m = BID_Y;
+        if (m < M && nbase < N) {
+            int nb = (K + 31) >> 5;
+            int nchunks = (K + 7) >> 3;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            for (int c = LID; c < nchunks; c += BSIZE) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int t = 0; t < 8; t++) {
+                    float xvv = 0.0f;
+                    if (k0 + t < K) xvv = k_to_float(X[m * K + k0 + t]);
+                    xv[t] = xvv;
+                }
+                int b = k0 >> 5;
+                int l0 = k0 & 31;
+                for (int r = 0; r < 4; r++) {
+                    int row = nbase + r;
+                    if (row < N) {
+                        int base = (row * nb + b) * 34;
+                        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+                        float d = k_f16_to_f32((unsigned short)hb);
+                        float sq = 0.0f;
+                        for (int t = 0; t < 8; t++) {
+                            int qb = (int)Wq[base + 2 + l0 + t];
+                            int q = (qb >= 128) ? (qb - 256) : qb;
+                            sq += xv[t] * (float)q;
+                        }
+                        float dot = d * sq;
+                        if (r == 0) s0 += dot;
+                        else if (r == 1) s1 += dot;
+                        else if (r == 2) s2 += dot;
+                        else s3 += dot;
+                    }
+                }
+            }
+            k_reduce_sum(s0, work0);
+            k_reduce_sum(s1, work1);
+            k_reduce_sum(s2, work2);
+            k_reduce_sum(s3, work3);
+            if (LID == 0) {
+                if (nbase + 0 < N) Y[m * N + nbase + 0] = k_from_float(work0[0]);
+                if (nbase + 1 < N) Y[m * N + nbase + 1] = k_from_float(work1[0]);
+                if (nbase + 2 < N) Y[m * N + nbase + 2] = k_from_float(work2[0]);
+                if (nbase + 3 < N) Y[m * N + nbase + 3] = k_from_float(work3[0]);
+            }
+        }
+    }
+)
+
+/* Q8_PACKED：每 4 个 int8 打包进一个 uint，每 32 元素一个 float 缩放 */
+ACE_KERNEL(q4_gemv_q8p_4rows,
+    void q4_gemv_q8p_4rows(int M, int N, int K, T* X, unsigned int* Wq,
+                           float* Ws, T* Y) {
+        ACE_SHARED(float, work0, 256);
+        ACE_SHARED(float, work1, 256);
+        ACE_SHARED(float, work2, 256);
+        ACE_SHARED(float, work3, 256);
+        int nbase = BID_X * 4;
+        int m = BID_Y;
+        if (m < M && nbase < N) {
+            int kw = (K + 3) >> 2;
+            int scw = (K + 31) >> 5;
+            int nchunks = (K + 7) >> 3;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            for (int c = LID; c < nchunks; c += BSIZE) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int t = 0; t < 8; t++) {
+                    float xvv = 0.0f;
+                    if (k0 + t < K) xvv = k_to_float(X[m * K + k0 + t]);
+                    xv[t] = xvv;
+                }
+                int wd0 = k0 >> 2;
+                for (int r = 0; r < 4; r++) {
+                    int row = nbase + r;
+                    if (row < N) {
+                        unsigned int w0 = Wq[row * kw + wd0];
+                        unsigned int w1 = 0u;
+                        if (k0 + 4 < K) w1 = Wq[row * kw + wd0 + 1];
+                        float sc = Ws[row * scw + (k0 >> 5)];
+                        int q0 = (int)(w0 & 255u);
+                        if (q0 >= 128) q0 -= 256;
+                        int q1 = (int)((w0 >> 8) & 255u);
+                        if (q1 >= 128) q1 -= 256;
+                        int q2 = (int)((w0 >> 16) & 255u);
+                        if (q2 >= 128) q2 -= 256;
+                        int q3 = (int)((w0 >> 24) & 255u);
+                        if (q3 >= 128) q3 -= 256;
+                        int q4 = (int)(w1 & 255u);
+                        if (q4 >= 128) q4 -= 256;
+                        int q5 = (int)((w1 >> 8) & 255u);
+                        if (q5 >= 128) q5 -= 256;
+                        int q6 = (int)((w1 >> 16) & 255u);
+                        if (q6 >= 128) q6 -= 256;
+                        int q7 = (int)((w1 >> 24) & 255u);
+                        if (q7 >= 128) q7 -= 256;
+                        float dot = xv[0] * (float)q0 + xv[1] * (float)q1 +
+                                    xv[2] * (float)q2 + xv[3] * (float)q3 +
+                                    xv[4] * (float)q4 + xv[5] * (float)q5 +
+                                    xv[6] * (float)q6 + xv[7] * (float)q7;
+                        dot = dot * sc;
+                        if (r == 0) s0 += dot;
+                        else if (r == 1) s1 += dot;
+                        else if (r == 2) s2 += dot;
+                        else s3 += dot;
+                    }
+                }
+            }
+            k_reduce_sum(s0, work0);
+            k_reduce_sum(s1, work1);
+            k_reduce_sum(s2, work2);
+            k_reduce_sum(s3, work3);
+            if (LID == 0) {
+                if (nbase + 0 < N) Y[m * N + nbase + 0] = k_from_float(work0[0]);
+                if (nbase + 1 < N) Y[m * N + nbase + 1] = k_from_float(work1[0]);
+                if (nbase + 2 < N) Y[m * N + nbase + 2] = k_from_float(work2[0]);
+                if (nbase + 3 < N) Y[m * N + nbase + 3] = k_from_float(work3[0]);
+            }
+        }
+    }
+)
+
 #endif /* ACE_QWEN4_KERNELS_H */
