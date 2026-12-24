@@ -47,11 +47,11 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
    查询头（32 行），block=512（32 行 × 16 lane），grid=(ceil(M/8),
    Hkv*ceil(gq/4), nsplit)；BK=16，Q/K/V/P 暂存 LDS（约 27KB，适配 Vulkan
    32KB shared 限制），K/V 对 32 行复用；行距 129 避免 bank 冲突；score 循环
-   展开 4 列，PV 每线程 8 列寄存器累加、载入时把 D 外列置零以去掉内层分支；
-   无效行跳过 score/PV。M<=4 仍走旧 `q4_attention_flash_split`（tile 固定 32
-   行在 decode 浪费大），M>4 走 tile，主机侧按此选择。HIP prefill 2.277→
-   1.456 ms（1475 GFLOPS，1.6×），CUDA 3.752→2.340 ms（1.6×），Vulkan RADV
-   3.223→2.780 ms。
+   展开 4 列，PV 每线程 8 列寄存器累加、BK=16 按 4 个 token 展开、载入时
+   把 D 外列置零以去掉内层分支；无效行跳过 score/PV。M<=4 仍走旧
+   `q4_attention_flash_split`（tile 固定 32 行在 decode 浪费大），M>4 走
+   tile，主机侧按此选择。HIP prefill 2.277→1.390 ms（1545 GFLOPS，1.6×），
+   CUDA 3.752→2.336 ms（1.6×），Vulkan RADV 3.223→2.386 ms。
 5. `q4_moe_gate_up_i8`：MoE gate/up 融合 int8 dp4a GEMM + SwiGLU，使用
    `k_vload4u` + `k_vdot4_i8` 处理打包权重与量化激活。
 6. `q4_gdn_step`：GDN step，对照 Qwen4 分支的 row-group 合并访存几何：
@@ -101,15 +101,16 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
 - 新增 `bench_attention`（朴素 `q4_attention_gqa_i8` vs flash split-KV +
   combine；decode 做朴素对比校验，prefill 因朴素内核触发 RADV 设备超时只测
   flash），实测（FLOAT32，causal，nsplit=4，D=128，M=128/N=2048 prefill）：
-  - 当前（tile prefill + 旧 split decode）：HIP gfx906 prefill 1.456 ms /
-    1475 GFLOPS，decode 0.252 ms / 66.6 GFLOPS；CUDA RTX A3000 prefill
-    2.340 ms / 918 GFLOPS，decode 0.097 ms / 173.6 GFLOPS。
-  - Vulkan：RADV VEGA20 prefill 2.780 ms / 773 GFLOPS，decode 0.486 ms；
-    NVIDIA RTX A3000 prefill 16.67 ms / 129 GFLOPS，decode 0.720 ms；
-    Intel ARL prefill 26.38 ms / 81 GFLOPS，decode 1.451 ms；llvmpipe prefill
-    68.16 ms / 31 GFLOPS，decode 2.543 ms。
+  - 当前（tile prefill + 旧 split decode）：HIP gfx906 prefill 1.390 ms /
+    1545 GFLOPS，decode 0.252 ms / 66.7 GFLOPS；CUDA RTX A3000 prefill
+    2.336 ms / 920 GFLOPS，decode 0.098 ms / 172 GFLOPS。
+  - Vulkan：RADV VEGA20 prefill 2.386 ms / 900 GFLOPS，decode 0.521 ms；
+    NVIDIA RTX A3000 prefill 13.13 ms / 164 GFLOPS，decode 0.752 ms；
+    Intel ARL prefill 25.83 ms / 83 GFLOPS，decode 1.416 ms；llvmpipe prefill
+    65.92 ms / 33 GFLOPS，decode 2.677 ms（Vulkan 多设备连续跑偶有一次
+    RADV launch 失败，单独重跑正常，读数有波动）。
   最初 HIP prefill 为 9.524 ms / 225.5 GFLOPS；对照 Qwen4 分支记录（HIP
-  0.290 ms / 7167 GFLOPS，CUDA 0.61 ms），当前差约 5×（HIP）/ 3.8×
+  0.290 ms / 7167 GFLOPS，CUDA 0.61 ms），当前差约 4.8×（HIP）/ 3.8×
   （CUDA）。早期差距主因是每 block 仅 1 个 `(m,h)` 导致 K/V 被重复读取；
   tile 内核已做到 32 行共享 KV，但相对 Qwen4 仍有差距：Qwen4 达到 128 行
   共享 KV（32 token × 4 head），并使用 half2 打包点积；本实现为 32 行 ×
@@ -139,8 +140,8 @@ GEMV 8 元素块/多行共享约 1.5~1.7×；decode attention GQA 合并 + split
 ## 尚存的机制与迁移缺口（按优先级）
 
 1. **Attention 性能细节**：当前 tiled 内核已做到 32 行共享 KV（HIP
-   prefill 1.456 ms / 1475 GFLOPS），与 Qwen4 分支（HIP 0.290 ms）仍约
-   5×。差距来自 32 行 vs 128 行的 KV 复用、FP32 标量原语 vs half2 打包
+   prefill 1.390 ms / 1545 GFLOPS），与 Qwen4 分支（HIP 0.290 ms）仍约
+   4.8×。差距来自 32 行 vs 128 行的 KV 复用、FP32 标量原语 vs half2 打包
    点积，以及 Vulkan 32KB shared 预算限制。后续可在不破坏可移植性的前提
    下评估 64 行 tile（需 F16 shared 或更小 BK）、打包点积原语与 decode
    专用几何（当前 decode 仍用旧 split 内核）。

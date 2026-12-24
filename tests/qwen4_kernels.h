@@ -1062,8 +1062,8 @@ ACE_KERNEL(q4_attention_flash_split,
  *     同一 shared 缓冲在 score 后改载 V tile；Ps 存 score/p；
  *   - score：每线程算自己行的 1 个 KV token 点积（循环 D），按行 causal/
  *     window 掩码；tx==0 线程做该行 tile max / sum 归约；
- *   - PV：每行 16 lane 各持 8 个 D 列累加器 acc[8]（寄存器），循环 BK=16
- *     个 token；alpha 缩放与 softmax 同步；
+ *   - PV：每行 16 lane 各持 8 个 D 列累加器 acc[8]（寄存器），BK=16 个
+ *     token 按 4 个一组展开；alpha 缩放与 softmax 同步；
  *   - Qs 行距 129、Ks 行距 129 消除 LDS bank 冲突；PV 内层去掉列边界分支
  *     （D 外列在载入时置零）；无效行跳过 score/PV 计算；
  *   - 仅在 32KB shared 预算内（D=128 时约 27KB），适配 Vulkan 限制。
@@ -1253,17 +1253,23 @@ ACE_KERNEL(q4_attention_flash_tile,
                     acc5 *= alpha;
                     acc6 *= alpha;
                     acc7 *= alpha;
-                    for (int k = 0; k < 16; k++) {
-                        float p = Ps[r * 16 + k];
-                        int kb = k * 129;
-                        acc0 += p * Ks[kb + c0];
-                        acc1 += p * Ks[kb + c1];
-                        acc2 += p * Ks[kb + c2];
-                        acc3 += p * Ks[kb + c3];
-                        acc4 += p * Ks[kb + c4];
-                        acc5 += p * Ks[kb + c5];
-                        acc6 += p * Ks[kb + c6];
-                        acc7 += p * Ks[kb + c7];
+                    for (int k = 0; k < 16; k += 4) {
+                        float pa = Ps[r * 16 + k];
+                        float pb = Ps[r * 16 + k + 1];
+                        float pc = Ps[r * 16 + k + 2];
+                        float pd = Ps[r * 16 + k + 3];
+                        int kb0 = k * 129;
+                        int kb1 = kb0 + 129;
+                        int kb2 = kb0 + 258;
+                        int kb3 = kb0 + 387;
+                        acc0 += pa * Ks[kb0 + c0] + pb * Ks[kb1 + c0] + pc * Ks[kb2 + c0] + pd * Ks[kb3 + c0];
+                        acc1 += pa * Ks[kb0 + c1] + pb * Ks[kb1 + c1] + pc * Ks[kb2 + c1] + pd * Ks[kb3 + c1];
+                        acc2 += pa * Ks[kb0 + c2] + pb * Ks[kb1 + c2] + pc * Ks[kb2 + c2] + pd * Ks[kb3 + c2];
+                        acc3 += pa * Ks[kb0 + c3] + pb * Ks[kb1 + c3] + pc * Ks[kb2 + c3] + pd * Ks[kb3 + c3];
+                        acc4 += pa * Ks[kb0 + c4] + pb * Ks[kb1 + c4] + pc * Ks[kb2 + c4] + pd * Ks[kb3 + c4];
+                        acc5 += pa * Ks[kb0 + c5] + pb * Ks[kb1 + c5] + pc * Ks[kb2 + c5] + pd * Ks[kb3 + c5];
+                        acc6 += pa * Ks[kb0 + c6] + pb * Ks[kb1 + c6] + pc * Ks[kb2 + c6] + pd * Ks[kb3 + c6];
+                        acc7 += pa * Ks[kb0 + c7] + pb * Ks[kb1 + c7] + pc * Ks[kb2 + c7] + pd * Ks[kb3 + c7];
                     }
                 }
                 BARRIER();
