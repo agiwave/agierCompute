@@ -15,6 +15,7 @@
 #include "ace.h"
 #include "vulkan_backend.h"
 #include "vulkan_kernel_ops_table.h"
+#include "../ace_backend_api.h"
 
 /* ============================================================================
  * 公共 API：GLSL 代码翻译
@@ -78,6 +79,54 @@ static size_t scan_glsl_operand(const char* s) {
 }
 
 /* GLSL 不支持 C 风格强制类型转换，把 (float)x 转成 float(x)。 */
+/* 把内核源码中的 C 多词整型类型替换为 GLSL 类型（unsigned int -> uint 等）。
+ * GLSL 中 unsigned / signed 是保留字且没有多词类型写法。 */
+static char* rewrite_c_int_types(const char* src) {
+    static const struct { const char* from; const char* to; } rules[] = {
+        {"unsigned int", "uint"},
+        {"unsigned short", "uint16_t"},
+        {"unsigned char", "uint8_t"},
+        {"signed char", "int8_t"},
+        {"signed int", "int"},
+        {"unsigned long", "uint"},
+        {"long long", "int"},
+    };
+    size_t cap = strlen(src) * 2 + 256;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    size_t o = 0;
+    const char* p = src;
+    while (*p) {
+        int matched = 0;
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            for (size_t r = 0; r < sizeof(rules) / sizeof(rules[0]); r++) {
+                size_t fl = strlen(rules[r].from);
+                if (strncmp(p, rules[r].from, fl) == 0 &&
+                    !(isalnum((unsigned char)p[fl]) || p[fl] == '_')) {
+                    /* 确认是独立类型词（前一个字符不是标识符字符） */
+                    int prev_ok = (p == src) || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
+                    if (prev_ok) {
+                        size_t tl = strlen(rules[r].to);
+                        if (o + tl + 1 < cap) {
+                            memcpy(out + o, rules[r].to, tl);
+                            o += tl;
+                        }
+                        p += fl;
+                        matched = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!matched) {
+            if (o + 2 < cap) out[o++] = *p;
+            p++;
+        }
+    }
+    out[o] = '\0';
+    return out;
+}
+
 static char* rewrite_c_casts(const char* src) {
     size_t cap = strlen(src) * 2 + 64;
     char* out = (char*)malloc(cap);
@@ -355,7 +404,8 @@ static const char* VK_WAVE_PREFIX =
 
 /* 混合精度转换 / 融合乘加 / 只读缓存 / warp 同步 / warp 归约（GLSL 版，与 T 无关） */
 static const char* VK_MIXED_PREFIX =
-    "float k_f16_to_f32(uint h) {\n"
+    "float k_f16_to_f32(uint16_t h16) {\n"
+    "    uint h = uint(h16);\n"
     "    uint sign = (h & 0x8000u) << 16;\n"
     "    uint exp = (h >> 10) & 0x1Fu;\n"
     "    uint man = h & 0x3FFu;\n"
@@ -367,21 +417,21 @@ static const char* VK_MIXED_PREFIX =
     "    if (exp == 31u) return uintBitsToFloat(sign | 0x7F800000u | (man << 13));\n"
     "    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (man << 13));\n"
     "}\n"
-    "uint k_f32_to_f16(float f) {\n"
+    "uint16_t k_f32_to_f16(float f) {\n"
     "    uint u = floatBitsToUint(f);\n"
     "    uint sign = (u >> 16) & 0x8000u;\n"
     "    uint absu = u & 0x7FFFFFFFu;\n"
-    "    if (absu >= 0x7F800000u) return sign | ((absu > 0x7F800000u) ? 0x7E00u : 0x7C00u);\n"
+    "    if (absu >= 0x7F800000u) return uint16_t(sign | ((absu > 0x7F800000u) ? 0x7E00u : 0x7C00u));\n"
     "    if (absu < 0x38800000u) {\n"
-    "        if (absu < 0x33000000u) return sign;\n"
+    "        if (absu < 0x33000000u) return uint16_t(sign);\n"
     "        uint e = absu >> 23;\n"
     "        uint mant = (absu & 0x7FFFFFu) | 0x800000u;\n"
     "        uint shift = 126u - e;\n"
     "        uint k = mant >> shift;\n"
     "        uint rem = mant & ((1u << shift) - 1u);\n"
-    "        uint half = 1u << (shift - 1u);\n"
-    "        if (rem > half || (rem == half && ((k & 1u) != 0u))) k++;\n"
-    "        return sign | k;\n"
+    "        uint halfv = 1u << (shift - 1u);\n"
+    "        if (rem > halfv || (rem == halfv && ((k & 1u) != 0u))) k++;\n"
+    "        return uint16_t(sign | k);\n"
     "    }\n"
     "    uint exp = (absu >> 23) - 112u;\n"
     "    uint mant = absu & 0x7FFFFFu;\n"
@@ -389,47 +439,481 @@ static const char* VK_MIXED_PREFIX =
     "    uint rem = mant & 0x1FFFu;\n"
     "    if (rem > 0x1000u || (rem == 0x1000u && ((m & 1u) != 0u))) m++;\n"
     "    if (m >= 1024u) { m = 0u; exp++; }\n"
-    "    if (exp >= 31u) return sign | 0x7C00u;\n"
-    "    return sign | (exp << 10) | m;\n"
+    "    if (exp >= 31u) return uint16_t(sign | 0x7C00u);\n"
+    "    return uint16_t(sign | (exp << 10) | m);\n"
     "}\n"
-    "float k_bf16_to_f32(uint h) { return uintBitsToFloat(h << 16); }\n"
-    "uint k_f32_to_bf16(float f) {\n"
+    "float k_bf16_to_f32(uint16_t h16) { uint h = uint(h16); return uintBitsToFloat(h << 16); }\n"
+    "uint16_t k_f32_to_bf16(float f) {\n"
     "    uint u = floatBitsToUint(f);\n"
-    "    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16) | 0x40u;\n"
-    "    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;\n"
+    "    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x40u);\n"
+    "    return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);\n"
     "}\n"
     "#define k_fma(a, b, c) fma(float(a), float(b), float(c))\n"
     "#define k_ldg(p, i) ((p)[(i)])\n"
     "#define k_syncwarp() ace_barrier()\n"
-    "float k_warp_reduce_sum(float v) {\n"
-    "    for (int d = 16; d >= 1; d >>= 1) { float t = k_shuffle_down(v, d); v += t; }\n"
-    "    return v;\n"
-    "}\n"
-    "float k_warp_reduce_max(float v) {\n"
-    "    for (int d = 16; d >= 1; d >>= 1) { float t = k_shuffle_down(v, d); v = max(v, t); }\n"
-    "    return v;\n"
-    "}\n"
-    "float k_warp_reduce_min(float v) {\n"
-    "    for (int d = 16; d >= 1; d >>= 1) { float t = k_shuffle_down(v, d); v = min(v, t); }\n"
-    "    return v;\n"
-    "}\n"
+    "float k_warp_reduce_sum(float v) { return subgroupAdd(v); }\n"
+    "float k_warp_reduce_max(float v) { return subgroupMax(v); }\n"
+    "float k_warp_reduce_min(float v) { return subgroupMin(v); }\n"
     "/* 128-bit 向量访存与打包运算（GLSL buffer 通过 #define 宏访问，标量索引由驱动合并） */\n"
-    "#define k_vload4f(p, i, a, b, c, d) do { (a)=(p)[(i)*4+0]; (b)=(p)[(i)*4+1]; (c)=(p)[(i)*4+2]; (d)=(p)[(i)*4+3]; } while (0)\n"
-    "#define k_vstore4f(p, i, a, b, c, d) do { (p)[(i)*4+0]=(a); (p)[(i)*4+1]=(b); (p)[(i)*4+2]=(c); (p)[(i)*4+3]=(d); } while (0)\n"
-    "#define k_vload4u(p, i, a, b, c, d) do { (a)=(p)[(i)*4+0]; (b)=(p)[(i)*4+1]; (c)=(p)[(i)*4+2]; (d)=(p)[(i)*4+3]; } while (0)\n"
-    "#define k_vstore4u(p, i, a, b, c, d) do { (p)[(i)*4+0]=(a); (p)[(i)*4+1]=(b); (p)[(i)*4+2]=(c); (p)[(i)*4+3]=(d); } while (0)\n"
-    "#define k_f16x2_to_f32(h2, a, b) do { uint _h=uint(h2); (a)=k_f16_to_f32(_h & 0xFFFFu); (b)=k_f16_to_f32((_h >> 16) & 0xFFFFu); } while (0)\n"
-    "#define k_bf16x2_to_f32(h2, a, b) do { uint _h=uint(h2); (a)=k_bf16_to_f32(_h & 0xFFFFu); (b)=k_bf16_to_f32((_h >> 16) & 0xFFFFu); } while (0)\n"
+    "#define k_vload4f(p, i, a, b, c, d) do { (a)=(p)[(i)*4+0]; (b)=(p)[(i)*4+1]; (c)=(p)[(i)*4+2]; (d)=(p)[(i)*4+3]; } while (false)\n"
+    "#define k_vstore4f(p, i, a, b, c, d) do { (p)[(i)*4+0]=(a); (p)[(i)*4+1]=(b); (p)[(i)*4+2]=(c); (p)[(i)*4+3]=(d); } while (false)\n"
+    "#define k_vload4u(p, i, a, b, c, d) do { (a)=(p)[(i)*4+0]; (b)=(p)[(i)*4+1]; (c)=(p)[(i)*4+2]; (d)=(p)[(i)*4+3]; } while (false)\n"
+    "#define k_vstore4u(p, i, a, b, c, d) do { (p)[(i)*4+0]=(a); (p)[(i)*4+1]=(b); (p)[(i)*4+2]=(c); (p)[(i)*4+3]=(d); } while (false)\n"
+    "#define k_f16x2_to_f32(h2, a, b) do { uint _h=uint(h2); (a)=k_f16_to_f32(uint16_t(_h & 0xFFFFu)); (b)=k_f16_to_f32(uint16_t((_h >> 16) & 0xFFFFu)); } while (false)\n"
+    "#define k_bf16x2_to_f32(h2, a, b) do { uint _h=uint(h2); (a)=k_bf16_to_f32(uint16_t(_h & 0xFFFFu)); (b)=k_bf16_to_f32(uint16_t((_h >> 16) & 0xFFFFu)); } while (false)\n"
     "#define k_vdot4_i8(a0, a1, a2, a3, b0, b1, b2, b3) \\\n"
-    "    k_dot4_i8((a0), (b0), k_dot4_i8((a1), (b1), \\\n"
-    "              k_dot4_i8((a2), (b2), k_dot4_i8((a3), (b3), 0))))\n";
+    "    k_dot4_i8(int(a0), int(b0), k_dot4_i8(int(a1), int(b1), \\\n"
+    "              k_dot4_i8(int(a2), int(b2), k_dot4_i8(int(a3), int(b3), 0))))\n";
+
+/* ---- 多函数源码支持：把 helper 函数翻译为 GLSL 函数 ---- */
+typedef struct {
+    char name[64];
+    char glsl_type[32];
+    int is_buffer;
+} vk_param_info_t;
+
+typedef struct {
+    char name[64];
+    char glsl_type[32];
+    int is_ptr;
+} vk_hparam_t;
+
+static void vk_map_glsl_type(const char* typ, char* out, size_t cap) {
+    if (!strcmp(typ, "T")) snprintf(out, cap, "T");
+    else if (!strcmp(typ, "T2")) snprintf(out, cap, "T2");
+    else if (!strcmp(typ, "int") || !strcmp(typ, "int32_t") || !strcmp(typ, "signedint")) snprintf(out, cap, "int");
+    else if (!strcmp(typ, "unsignedint") || !strcmp(typ, "uint") || !strcmp(typ, "uint32_t")) snprintf(out, cap, "uint");
+    else if (!strcmp(typ, "float")) snprintf(out, cap, "float");
+    else if (!strcmp(typ, "double")) snprintf(out, cap, "double");
+    else if (!strcmp(typ, "bool")) snprintf(out, cap, "bool");
+    else if (!strcmp(typ, "int64_t") || !strcmp(typ, "int64")) snprintf(out, cap, "int64_t");
+    else if (!strcmp(typ, "uint64_t") || !strcmp(typ, "uint64")) snprintf(out, cap, "uint64_t");
+    else if (!strcmp(typ, "int16_t") || !strcmp(typ, "int16") || !strcmp(typ, "short") || !strcmp(typ, "signedshort")) snprintf(out, cap, "int16_t");
+    else if (!strcmp(typ, "uint16_t") || !strcmp(typ, "uint16") || !strcmp(typ, "unsignedshort")) snprintf(out, cap, "uint16_t");
+    else if (!strcmp(typ, "int8_t") || !strcmp(typ, "int8") || !strcmp(typ, "signedchar") || !strcmp(typ, "char")) snprintf(out, cap, "int8_t");
+    else if (!strcmp(typ, "uint8_t") || !strcmp(typ, "uint8") || !strcmp(typ, "unsignedchar")) snprintf(out, cap, "uint8_t");
+    else snprintf(out, cap, "T");
+}
+
+/* 解析参数列表文本（括号内），返回参数个数。 */
+static int vk_parse_params(const char* s, const char* end, vk_hparam_t* out, int max) {
+    int n = 0;
+    const char* p = s;
+    while (p < end && n < max) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) p++;
+        if (p >= end || *p == ')') break;
+        const char* seg = p;
+        const char* q = p;
+        while (q < end && *q != ',') q++;
+        const char* seg_end = q;
+        p = (q < end) ? q + 1 : q;
+        while (seg_end > seg && (seg_end[-1] == ' ' || seg_end[-1] == '\t' || seg_end[-1] == '\n' || seg_end[-1] == '\r')) seg_end--;
+        if (seg_end <= seg) continue;
+        const char* ne = seg_end;
+        const char* ns = ne;
+        while (ns > seg && (isalnum((unsigned char)ns[-1]) || ns[-1] == '_')) ns--;
+        if (ns == ne) continue;
+        vk_hparam_t* hp = &out[n];
+        size_t nl = (size_t)(ne - ns);
+        if (nl >= sizeof(hp->name)) nl = sizeof(hp->name) - 1;
+        memcpy(hp->name, ns, nl); hp->name[nl] = '\0';
+        const char* t = seg;
+        const char* te = ns;
+        while (te > t && (te[-1] == ' ' || te[-1] == '\t' || te[-1] == '\n' || te[-1] == '\r')) te--;
+        int is_ptr = 0;
+        for (const char* r = seg; r < ns; r++) if (*r == '*' || *r == '&') is_ptr = 1;
+        char typ[96]; size_t tl = 0;
+        for (const char* r = t; r < te; r++) {
+            if (*r == '*' || *r == '&' || *r == ' ' || *r == '\t' || *r == '\n' || *r == '\r') continue;
+            if (tl + 1 < sizeof(typ)) typ[tl++] = *r;
+        }
+        typ[tl] = '\0';
+        if (strncmp(typ, "const", 5) == 0) memmove(typ, typ + 5, strlen(typ + 5) + 1);
+        hp->is_ptr = is_ptr;
+        vk_map_glsl_type(typ, hp->glsl_type, sizeof(hp->glsl_type));
+        n++;
+    }
+    return n;
+}
+
+static void vk_replace_ident(const char* src, const char* ident, const char* repl,
+                             char* dst, size_t cap) {
+    size_t used = 0;
+    size_t il = strlen(ident);
+    const char* p = src;
+    while (*p) {
+        if (strncmp(p, ident, il) == 0 &&
+            (p == src || !(isalnum((unsigned char)p[-1]) || p[-1] == '_')) &&
+            !(isalnum((unsigned char)p[il]) || p[il] == '_')) {
+            size_t rl = strlen(repl);
+            if (used + rl + 1 >= cap) break;
+            memcpy(dst + used, repl, rl); used += rl;
+            p += il;
+        } else {
+            if (used + 2 >= cap) break;
+            dst[used++] = *p++;
+        }
+    }
+    dst[used] = '\0';
+}
+
+/* 把多函数内核拆成入口函数源码 + 翻译好的 GLSL helper 函数集合。 */
+static char* vk_split_and_translate_helpers(const char* src, const char* name,
+                                            char** entry_out, char** helpers_out) {
+    ace_src_func_t funcs[16];
+    int nfuncs = ace_split_functions(src, funcs, 16);
+    int entry_idx = -1;
+    ace_find_entry_func(funcs, nfuncs, name, &entry_idx);
+    if (nfuncs <= 1 || entry_idx < 0) return NULL;
+
+    char* glsl_helpers = (char*)calloc(1, 65536);
+    if (!glsl_helpers) return NULL;
+    char* entry = (char*)malloc((size_t)(funcs[entry_idx].end - funcs[entry_idx].start) + 1);
+    if (!entry) { free(glsl_helpers); return NULL; }
+    size_t entry_len = (size_t)(funcs[entry_idx].end - funcs[entry_idx].start);
+    memcpy(entry, funcs[entry_idx].start, entry_len);
+    entry[entry_len] = '\0';
+
+    for (int fi = 0; fi < nfuncs; fi++) {
+        if (fi == entry_idx) continue;
+        const char* fs = funcs[fi].start;
+        const char* fe = funcs[fi].end;
+        const char* lbrace = strchr(fs, '{');
+        if (!lbrace || lbrace >= fe) continue;
+        const char* lparen = strchr(fs, '(');
+        if (!lparen || lparen >= lbrace) continue;
+        /* 定位函数名，再从函数名前提取返回类型（支持多词类型） */
+        const char* fn_end = lparen;
+        while (fn_end > fs && (fn_end[-1] == ' ' || fn_end[-1] == '\t')) fn_end--;
+        const char* fn_start = fn_end;
+        while (fn_start > fs && (isalnum((unsigned char)fn_start[-1]) || fn_start[-1] == '_')) fn_start--;
+        const char* ret_end = fn_start;
+        while (ret_end > fs && (ret_end[-1] == ' ' || ret_end[-1] == '\t' || ret_end[-1] == '\n' || ret_end[-1] == '\r')) ret_end--;
+        char retty[64]; size_t rtl = 0;
+        for (const char* q = fs; q < ret_end && rtl + 1 < sizeof(retty); q++) {
+            if (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') continue;
+            retty[rtl++] = *q;
+        }
+        retty[rtl] = '\0';
+        if (strncmp(retty, "static", 6) == 0) memmove(retty, retty + 6, strlen(retty + 6) + 1);
+        if (strncmp(retty, "inline", 6) == 0) memmove(retty, retty + 6, strlen(retty + 6) + 1);
+        char glsl_ret[32];
+        vk_map_glsl_type(retty, glsl_ret, sizeof(glsl_ret));
+
+        const char* rparen = lparen;
+        { int depth = 0; for (const char* q = lparen; q < lbrace; q++) { if (*q == '(') depth++; else if (*q == ')') { depth--; if (depth == 0) { rparen = q; break; } } } }
+        vk_hparam_t hp[16];
+        int nhp = vk_parse_params(lparen + 1, rparen, hp, 16);
+        int has_ptr = 0;
+        for (int k = 0; k < nhp; k++) if (hp[k].is_ptr) has_ptr = 1;
+
+        const char* body_s = lbrace + 1;
+        const char* body_e = fe - 1;
+        while (body_e > body_s && *body_e != '}') body_e--;
+        size_t blen = (size_t)(body_e - body_s);
+        char* body_raw = (char*)malloc(blen + 1);
+        if (!body_raw) continue;
+        memcpy(body_raw, body_s, blen); body_raw[blen] = '\0';
+        char* body_i = rewrite_c_int_types(body_raw);
+        if (body_i) { free(body_raw); body_raw = body_i; }
+        char* body_c = rewrite_c_casts(body_raw);
+        if (body_c) { free(body_raw); body_raw = body_c; }
+        /* 重命名非指针参数：避免与入口函数的 push-constant 宏（如 #define D pc.s4）冲突 */
+        char hp_new[16][80];
+        for (int k = 0; k < nhp; k++) {
+            snprintf(hp_new[k], sizeof(hp_new[k]), "_vk_%s", hp[k].name);
+            if (hp[k].is_ptr) continue;
+            char* nxt = (char*)malloc(strlen(body_raw) * 3 + 4096);
+            if (!nxt) continue;
+            vk_replace_ident(body_raw, hp[k].name, hp_new[k], nxt, strlen(body_raw) * 3 + 4096);
+            free(body_raw);
+            body_raw = nxt;
+        }
+
+        if (!has_ptr) {
+            size_t used = strlen(glsl_helpers);
+            used += (size_t)snprintf(glsl_helpers + used, 65536 - used, "%s %s(", glsl_ret, funcs[fi].name);
+            int first = 1;
+            for (int k = 0; k < nhp; k++) {
+                if (hp[k].is_ptr) continue;
+                used += (size_t)snprintf(glsl_helpers + used, 65536 - used, "%s%s %s",
+                                         first ? "" : ", ", hp[k].glsl_type, hp_new[k]);
+                first = 0;
+            }
+            snprintf(glsl_helpers + used, 65536 - used, ") {\n%s\n}\n", body_raw);
+        } else {
+            int spec = 0;
+            size_t used = strlen(glsl_helpers);
+            const char* scan = entry;
+            size_t hname_len = strlen(funcs[fi].name);
+            char* new_entry = (char*)malloc(strlen(entry) * 3 + 4096);
+            if (!new_entry) { free(body_raw); continue; }
+            new_entry[0] = '\0';
+            const char* ep = entry;
+            while ((scan = strstr(ep, funcs[fi].name)) != NULL) {
+                int ok = (scan == entry || !(isalnum((unsigned char)scan[-1]) || scan[-1] == '_')) &&
+                         !(isalnum((unsigned char)scan[hname_len]) || scan[hname_len] == '_');
+                const char* lpar = ok ? strchr(scan + hname_len, '(') : NULL;
+                if (!ok || !lpar) {
+                    size_t cl = (size_t)(scan - ep) + hname_len;
+                    strncat(new_entry, ep, cl);
+                    ep = scan + hname_len;
+                    continue;
+                }
+                const char* rpar = lpar;
+                { int depth = 0; for (const char* q = lpar; *q; q++) { if (*q == '(') depth++; else if (*q == ')') { depth--; if (depth == 0) { rpar = q; break; } } } }
+                char args[16][128];
+                int nargs = 0;
+                { const char* q = lpar + 1; while (q < rpar && nargs < 16) {
+                    while (q < rpar && (*q == ' ' || *q == '\t')) q++;
+                    const char* a0 = q; int depth = 0;
+                    while (q < rpar && !(*q == ',' && depth == 0)) { if (*q == '(') depth++; else if (*q == ')') depth--; q++; }
+                    size_t al = (size_t)(q - a0);
+                    while (al > 0 && (a0[al-1] == ' ' || a0[al-1] == '\t')) al--;
+                    if (al >= sizeof(args[0])) al = sizeof(args[0]) - 1;
+                    memcpy(args[nargs], a0, al); args[nargs][al] = '\0'; nargs++;
+                    if (q < rpar) q++;
+                } }
+                if (nargs == nhp) {
+                    char sym[64]; snprintf(sym, sizeof(sym), "%s_vk%d", funcs[fi].name, spec++);
+                    char* cur = strdup(body_raw);
+                    for (int k = 0; k < nhp && cur; k++) {
+                        if (!hp[k].is_ptr) continue;
+                        char* nxt = (char*)malloc(strlen(cur) * 3 + 4096);
+                        if (!nxt) { free(cur); cur = NULL; break; }
+                        vk_replace_ident(cur, hp[k].name, args[k], nxt, strlen(cur) * 3 + 4096);
+                        free(cur); cur = nxt;
+                    }
+                    if (cur) {
+                        used += (size_t)snprintf(glsl_helpers + used, 65536 - used, "%s %s(", glsl_ret, sym);
+                        int first = 1;
+                        for (int k = 0; k < nhp; k++) {
+                            if (hp[k].is_ptr) continue;
+                            used += (size_t)snprintf(glsl_helpers + used, 65536 - used, "%s%s %s",
+                                                     first ? "" : ", ", hp[k].glsl_type, hp_new[k]);
+                            first = 0;
+                        }
+                        used += (size_t)snprintf(glsl_helpers + used, 65536 - used, ") {\n%s\n}\n", cur);
+                        free(cur);
+                    }
+                    size_t cl = (size_t)(scan - ep);
+                    strncat(new_entry, ep, cl);
+                    strcat(new_entry, sym);
+                    strcat(new_entry, "(");
+                    int first = 1;
+                    for (int k = 0; k < nhp; k++) {
+                        if (hp[k].is_ptr) continue;
+                        if (!first) strcat(new_entry, ", ");
+                        strcat(new_entry, args[k]);
+                        first = 0;
+                    }
+                    strcat(new_entry, ")");
+                    ep = rpar + 1;
+                    continue;
+                }
+                size_t cl = (size_t)(scan - ep) + hname_len;
+                strncat(new_entry, ep, cl);
+                ep = scan + hname_len;
+            }
+            strcat(new_entry, ep);
+            free(entry);
+            entry = new_entry;
+        }
+        free(body_raw);
+    }
+    *entry_out = entry;
+    *helpers_out = glsl_helpers;
+    return entry;
+}
+
+/* 返回标量参数的数值类别：1=int/uint，2=float/double，0=非标量参数 */
+static int vk_scalar_param_kind(const vk_param_info_t* params, int n_params,
+                                const char* name, size_t len) {
+    for (int i = 0; i < n_params; i++) {
+        if (params[i].is_buffer) continue;
+        if (strlen(params[i].name) != len || strncmp(params[i].name, name, len) != 0) continue;
+        const char* t = params[i].glsl_type;
+        if (!strcmp(t, "int") || !strcmp(t, "uint")) return 1;
+        if (!strcmp(t, "float") || !strcmp(t, "double")) return 2;
+        return 0;
+    }
+    return 0;
+}
+
+/* C 允许 int/float 直接作为布尔条件（if (flag)、flag && x），GLSL 要求严格 bool。
+ * 这里把条件表达式里的裸标量参数改写成显式比较，覆盖常见可移植内核写法。 */
+static void vk_rewrite_cond_expr(const char* s, size_t len,
+                                 const vk_param_info_t* params, int n_params,
+                                 char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    while (len > 0 && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) { s++; len--; }
+    while (len > 0 && (s[len-1] == ' ' || s[len-1] == '\t' || s[len-1] == '\n' || s[len-1] == '\r')) len--;
+    if (len == 0) return;
+
+    if (s[0] == '(' && s[len-1] == ')') {
+        int depth = 0, wraps = 1;
+        for (size_t i = 0; i < len; i++) {
+            if (s[i] == '(') depth++;
+            else if (s[i] == ')') { depth--; if (depth == 0 && i + 1 < len) { wraps = 0; break; } }
+        }
+        if (wraps) {
+            char inner[1024];
+            vk_rewrite_cond_expr(s + 1, len - 2, params, n_params, inner, sizeof(inner));
+            snprintf(out, cap, "(%s)", inner);
+            return;
+        }
+    }
+
+    int pdepth = 0, bdepth = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const char* op = (pass == 0) ? "||" : "&&";
+        size_t oplen = 2;
+        pdepth = bdepth = 0;
+        for (size_t i = 0; i + 1 < len; i++) {
+            char c = s[i];
+            if (c == '(') pdepth++;
+            else if (c == ')') pdepth--;
+            else if (c == '[') bdepth++;
+            else if (c == ']') bdepth--;
+            if (pdepth == 0 && bdepth == 0 && c == op[0] && s[i+1] == op[1]) {
+                char left[1024], right[1024];
+                vk_rewrite_cond_expr(s, i, params, n_params, left, sizeof(left));
+                vk_rewrite_cond_expr(s + i + oplen, len - i - oplen, params, n_params, right, sizeof(right));
+                snprintf(out, cap, "%s %s %s", left, op, right);
+                return;
+            }
+        }
+    }
+
+    pdepth = bdepth = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '(') pdepth++;
+        else if (c == ')') pdepth--;
+        else if (c == '[') bdepth++;
+        else if (c == ']') bdepth--;
+        if (pdepth != 0 || bdepth != 0) continue;
+        if (c == '=' && i + 1 < len && s[i+1] == '=') {
+            memcpy(out, s, len); out[len] = '\0'; return;
+        }
+        if (c == '!' && i + 1 < len && s[i+1] == '=') {
+            memcpy(out, s, len); out[len] = '\0'; return;
+        }
+        if ((c == '<' || c == '>') && i + 1 < len && s[i+1] == '=') {
+            memcpy(out, s, len); out[len] = '\0'; return;
+        }
+        if (c == '<' || c == '>') {
+            memcpy(out, s, len); out[len] = '\0'; return;
+        }
+    }
+
+    if (s[0] == '!' && !(len > 1 && s[1] == '=')) {
+        char inner[1024];
+        vk_rewrite_cond_expr(s + 1, len - 1, params, n_params, inner, sizeof(inner));
+        snprintf(out, cap, "!(%s)", inner);
+        return;
+    }
+
+    int ident = 1;
+    for (size_t i = 0; i < len; i++) {
+        if (!(isalnum((unsigned char)s[i]) || s[i] == '_')) { ident = 0; break; }
+    }
+    if (ident) {
+        int kind = vk_scalar_param_kind(params, n_params, s, len);
+        if (kind == 1) {
+            snprintf(out, cap, "((%.*s) != 0)", (int)len, s);
+            return;
+        }
+        if (kind == 2) {
+            snprintf(out, cap, "((%.*s) != 0.0)", (int)len, s);
+            return;
+        }
+    }
+
+    memcpy(out, s, len);
+    out[len] = '\0';
+}
+
+/* 扫描函数体，重写 if/while 的条件表达式 */
+static char* vk_rewrite_bool_conditions(const char* body, const vk_param_info_t* params,
+                                        int n_params) {
+    if (!body) return NULL;
+    size_t cap = strlen(body) * 2 + 256;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    size_t used = 0;
+    size_t n = strlen(body);
+    for (size_t i = 0; i < n; ) {
+        int is_kw = 0;
+        size_t kwlen = 0;
+        if (i + 2 <= n && strncmp(body + i, "if", 2) == 0 &&
+            (i == 0 || !(isalnum((unsigned char)body[i-1]) || body[i-1] == '_')) &&
+            (i + 2 >= n || !(isalnum((unsigned char)body[i+2]) || body[i+2] == '_'))) {
+            is_kw = 1; kwlen = 2;
+        } else if (i + 5 <= n && strncmp(body + i, "while", 5) == 0 &&
+                   (i == 0 || !(isalnum((unsigned char)body[i-1]) || body[i-1] == '_')) &&
+                   (i + 5 >= n || !(isalnum((unsigned char)body[i+5]) || body[i+5] == '_'))) {
+            is_kw = 1; kwlen = 5;
+        }
+        if (!is_kw) {
+            if (used + 2 >= cap) break;
+            out[used++] = body[i++];
+            continue;
+        }
+        size_t j = i + kwlen;
+        while (j < n && (body[j] == ' ' || body[j] == '\t' || body[j] == '\n' || body[j] == '\r')) j++;
+        if (j >= n || body[j] != '(') {
+            if (used + 2 >= cap) break;
+            out[used++] = body[i++];
+            continue;
+        }
+        size_t open = j;
+        int depth = 0;
+        size_t close = open;
+        for (size_t k = open; k < n; k++) {
+            if (body[k] == '(') depth++;
+            else if (body[k] == ')') { depth--; if (depth == 0) { close = k; break; } }
+        }
+        if (depth != 0) {
+            if (used + 2 >= cap) break;
+            out[used++] = body[i++];
+            continue;
+        }
+        size_t cond_len = close - open - 1;
+        char cond[1024];
+        vk_rewrite_cond_expr(body + open + 1, cond_len, params, n_params, cond, sizeof(cond));
+        size_t kw_copy = open - i;
+        size_t clen = strlen(cond);
+        if (used + kw_copy + clen + 4 >= cap) break;
+        memcpy(out + used, body + i, kw_copy);
+        used += kw_copy;
+        out[used++] = '(';
+        memcpy(out + used, cond, clen);
+        used += clen;
+        out[used++] = ')';
+        i = close + 1;
+    }
+    out[used] = '\0';
+    return out;
+}
 
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
                            ace_dtype_t dtype, ace_dtype_t dtype2, int* n_buffers, int* n_scalars) {
     (void)name;
     const dtype_info_t* type = vk_dtype_info(&dev->dtype_table, dtype);
     const dtype_info_t* type2 = vk_dtype_info(&dev->dtype_table, dtype2);
-    
+
+    /* 多函数源码：helpers 翻译为 GLSL 函数，入口函数单独交由下面流程处理 */
+    char* entry_src = NULL;
+    char* glsl_helpers = NULL;
+    if (vk_split_and_translate_helpers(src, name, &entry_src, &glsl_helpers) && entry_src) {
+        src = entry_src;
+    } else {
+        entry_src = NULL;
+        glsl_helpers = NULL;
+    }
+
     /* 解析函数体 */
     const char* body_start = strchr(src, '{');
     const char* body_end = strrchr(src, '}');
@@ -440,8 +924,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     }
 
     /* 解析参数 */
-    typedef struct { char name[64]; char glsl_type[32]; int is_buffer; } param_info_t;
-    param_info_t params[16];
+    vk_param_info_t params[16];
     int n_params = 0;
     *n_buffers = 0;
     *n_scalars = 0;
@@ -479,7 +962,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
             while (ns > s && (isalnum((unsigned char)ns[-1]) || ns[-1] == '_')) ns--;
             if (end == ns) continue;
 
-            param_info_t* param = &params[n_params];
+            vk_param_info_t* param = &params[n_params];
             size_t nlen = (size_t)(end - ns);
             if (nlen >= sizeof(param->name)) nlen = sizeof(param->name) - 1;
             memcpy(param->name, ns, nlen);
@@ -493,21 +976,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
             }
             typ[tl] = '\0';
             if (strncmp(typ, "const", 5) == 0) memmove(typ, typ + 5, strlen(typ + 5) + 1);
-
-            if (!strcmp(typ, "T")) snprintf(param->glsl_type, sizeof(param->glsl_type), "T");
-            else if (!strcmp(typ, "T2")) snprintf(param->glsl_type, sizeof(param->glsl_type), "T2");
-            else if (!strcmp(typ, "int") || !strcmp(typ, "int32_t") || !strcmp(typ, "signedint")) snprintf(param->glsl_type, sizeof(param->glsl_type), "int");
-            else if (!strcmp(typ, "unsignedint") || !strcmp(typ, "uint") || !strcmp(typ, "uint32_t")) snprintf(param->glsl_type, sizeof(param->glsl_type), "uint");
-            else if (!strcmp(typ, "float")) snprintf(param->glsl_type, sizeof(param->glsl_type), "float");
-            else if (!strcmp(typ, "double")) snprintf(param->glsl_type, sizeof(param->glsl_type), "double");
-            else if (!strcmp(typ, "bool")) snprintf(param->glsl_type, sizeof(param->glsl_type), "bool");
-            else if (!strcmp(typ, "int64_t") || !strcmp(typ, "int64")) snprintf(param->glsl_type, sizeof(param->glsl_type), "int64_t");
-            else if (!strcmp(typ, "uint64_t") || !strcmp(typ, "uint64")) snprintf(param->glsl_type, sizeof(param->glsl_type), "uint64_t");
-            else if (!strcmp(typ, "int16_t") || !strcmp(typ, "int16")) snprintf(param->glsl_type, sizeof(param->glsl_type), "int16_t");
-            else if (!strcmp(typ, "uint16_t") || !strcmp(typ, "uint16")) snprintf(param->glsl_type, sizeof(param->glsl_type), "uint16_t");
-            else if (!strcmp(typ, "int8_t") || !strcmp(typ, "int8")) snprintf(param->glsl_type, sizeof(param->glsl_type), "int8_t");
-            else if (!strcmp(typ, "uint8_t") || !strcmp(typ, "uint8")) snprintf(param->glsl_type, sizeof(param->glsl_type), "uint8_t");
-            else snprintf(param->glsl_type, sizeof(param->glsl_type), "T");
+            vk_map_glsl_type(typ, param->glsl_type, sizeof(param->glsl_type));
 
             param->is_buffer = is_ptr;
             if (is_ptr) (*n_buffers)++; else (*n_scalars)++;
@@ -553,9 +1022,13 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     for (int i = 0; i < n_params && buf_idx < *n_buffers; i++) {
         if (params[i].is_buffer) {
             char buf_decl[256];
+            /* 按参数声明的指针元素类型生成 buffer 类型（如 unsigned int* -> uint[]、
+             * int* -> int[]、float* -> float[]），使同一内核可混用多种参数类型。 */
+            const char* elem_type = params[i].glsl_type;
+            if (!elem_type[0]) elem_type = type->name;
             snprintf(buf_decl, sizeof(buf_decl),
                 "layout(binding = %d, std430) buffer B%d { %s d%d[]; };\n",
-                buf_idx, buf_idx, type->name, buf_idx);
+                buf_idx, buf_idx, elem_type, buf_idx);
             strcat(buffers, buf_decl);
             if (need_uint_view) {
                 char uv_decl[256];
@@ -577,11 +1050,21 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     strncpy(body, body_start + 1, body_len);
     body[body_len] = '\0';
 
-    /* 转换 C 风格类型转换，然后提升 ACE_SHARED 到全局作用域 */
+    /* 转换 C 多词整型类型与 C 风格类型转换，然后提升 ACE_SHARED 到全局作用域 */
+    char* body_ints = rewrite_c_int_types(body);
+    if (body_ints) {
+        free(body);
+        body = body_ints;
+    }
     char* glsl_body = rewrite_c_casts(body);
     if (glsl_body) {
         free(body);
         body = glsl_body;
+    }
+    char* cond_body = vk_rewrite_bool_conditions(body, params, n_params);
+    if (cond_body) {
+        free(body);
+        body = cond_body;
     }
     char shared_decls[4096];
     hoist_shared_decls(body, shared_decls, sizeof(shared_decls));
@@ -613,9 +1096,27 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     strncat(conversion_macros, conv_macros2,
             sizeof(conversion_macros) - strlen(conversion_macros) - 1);
 
+    /* 参数或内核体使用 8/16 位整型时补齐显式算术类型与存储扩展 */
+    int uses_int8 = 0, uses_int16 = 0;
+    for (int i = 0; i < n_params; i++) {
+        if (!strcmp(params[i].glsl_type, "int8_t") || !strcmp(params[i].glsl_type, "uint8_t")) uses_int8 = 1;
+        if (!strcmp(params[i].glsl_type, "int16_t") || !strcmp(params[i].glsl_type, "uint16_t")) uses_int16 = 1;
+    }
+    if (strstr(body, "int8_t") || strstr(body, "uint8_t")) uses_int8 = 1;
+    if (strstr(body, "int16_t") || strstr(body, "uint16_t")) uses_int16 = 1;
+
     /* 合并 T 与 T2 的扩展声明（按行去重，避免重复的 #extension 指令） */
-    char ext_all[1024];
+    char ext_all[2048];
     ext_all[0] = '\0';
+    /* 混合精度前缀（k_f16_to_f32 等）固定使用 uint16_t，需显式 16 位算术类型扩展 */
+    strcat(ext_all, "#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require\n");
+    if (uses_int8) {
+        strcat(ext_all, "#extension GL_EXT_shader_8bit_storage : require\n");
+        strcat(ext_all, "#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require\n");
+    }
+    if (uses_int16) {
+        strcat(ext_all, "#extension GL_EXT_shader_16bit_storage : require\n");
+    }
     const char* ext_src[2] = { type->extensions, type2->extensions };
     for (int ei = 0; ei < 2; ei++) {
         const char* p = ext_src[ei];
@@ -688,14 +1189,19 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     }
 
     /* 全局设备函数库的公共 helper（GLSL 函数为普通定义，无需限定符） */
-    char devlib[32768];
-    ace_device_lib_emit(NULL, devlib, sizeof(devlib));
+    char devlib_raw[32768];
+    ace_device_lib_emit(NULL, devlib_raw, sizeof(devlib_raw));
+    char* devlib_tmp = rewrite_c_int_types(devlib_raw);
+    char* devlib_c = rewrite_c_casts(devlib_tmp ? devlib_tmp : devlib_raw);
+    const char* devlib = devlib_c ? devlib_c : (devlib_tmp ? devlib_tmp : devlib_raw);
+    free(devlib_tmp);
+    const char* helpers_glsl = glsl_helpers ? glsl_helpers : "";
 
     /* 构建基础 GLSL 代码 */
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(ext_all) + strlen(typedef_all) + strlen(shared_decls) +
                  strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
-                 strlen(type->name) + strlen(type2->name) + strlen(devlib);
+                 strlen(type->name) + strlen(type2->name) + strlen(devlib) + strlen(helpers_glsl);
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
@@ -705,6 +1211,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s" /* atomic_prefix */
         "%s" /* VK_WAVE_PREFIX */
         "%s" /* VK_MIXED_PREFIX */
+        "%s\n" /* devlib (全局设备函数库公共 helper，置于参数/缓冲宏之前避免命名冲突) */
         "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n"
         "#define T %s\n" /* type->name */
         "#define T2 %s\n" /* type2->name */
@@ -764,7 +1271,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s\n" /* k_one */
         "%s\n" /* k_neg_one */
         "%s\n" /* af_funcs */
-        "%s\n" /* devlib (全局设备函数库公共 helper) */
+        "%s\n" /* 多函数源码 helper */
         "void ace_barrier() { memoryBarrierShared(); barrier(); }\n"
         "void main() {\n"
         "%s" /* body */
@@ -774,6 +1281,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         atomic_prefix,
         VK_WAVE_PREFIX,
         VK_MIXED_PREFIX,
+        devlib,
         type->name,
         type2->name,
         typedef_all,
@@ -786,11 +1294,13 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         type->k_one,
         type->k_neg_one,
         af_funcs,
-        devlib,
+        helpers_glsl,
         body
     );
 
     free(body);
+    if (glsl_helpers) free(glsl_helpers);
+    if (entry_src) free(entry_src);
 
     /* float 原子仿真路径：把内核源码中的 atomic_add/max/min/xchg/cas(ptr, ...)
      * 重写为 ace_af_*N(duN, idx, ...)。ptr 经 #define 映射到 dN，

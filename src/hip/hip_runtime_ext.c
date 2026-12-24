@@ -400,6 +400,15 @@ static ace_error_t hip_native_launch(void* dev, void* func, ace_launch_config_t*
         }
     }
 
+    if (cfg->shared_mem > 48u * 1024u) {
+        hipError_t ar = hipFuncSetAttribute((hipFunction_t)func,
+            hipFuncAttributeMaxDynamicSharedMemorySize, (int)cfg->shared_mem);
+        if (ar != hipSuccess) {
+            printf("[HIP] hipFuncSetAttribute (native) failed: %s\n", hipGetErrorString(ar));
+            return ACE_ERROR_LAUNCH;
+        }
+    }
+
     hipError_t err = hipModuleLaunchKernel(
         (hipFunction_t)func,
         (unsigned int)cfg->grid[0], (unsigned int)cfg->grid[1], (unsigned int)cfg->grid[2],

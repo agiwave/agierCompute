@@ -177,6 +177,17 @@ static ace_error_t hip_launch_kernel_internal(hip_device_t* d, ace_kernel_def_t*
 #endif
     }
 
+    /* 动态共享内存超过 48KB 时需为函数设置上限属性（LDS 64KB 等） */
+    if (cfg->shared_mem > 48u * 1024u && cfg->shared_mem > cached->max_dyn_shared) {
+        hipError_t ar = hipFuncSetAttribute(cached->func,
+            hipFuncAttributeMaxDynamicSharedMemorySize, (int)cfg->shared_mem);
+        if (ar != hipSuccess) {
+            printf("[HIP] hipFuncSetAttribute(max dynamic shared) failed: %s\n", hipGetErrorString(ar));
+            return ACE_ERROR_LAUNCH;
+        }
+        cached->max_dyn_shared = cfg->shared_mem;
+    }
+
     if (n > 32) return ACE_ERROR_INVALID;
     void* kernel_args[32];
     void* ptr_values[32];

@@ -24,6 +24,7 @@ typedef struct cuda_kernel_s {
     CUmodule module;
     CUfunction func;
     char* name;
+    size_t max_dyn_shared;       /* 已设置的最大动态共享内存属性 */
     struct cuda_kernel_s* next;  /* 哈希表链式处理 */
 } cuda_kernel_t;
 

@@ -102,9 +102,12 @@ static const char* HIP_WAVE_PREFIX =
     "if (_acegwid > 0) _acegt = _acegt + _acegb; (w)[LID] = _acegt; __syncthreads(); " \
     "} else { (w)[LID]=(v); __syncthreads(); " \
     "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:(T)0; __syncthreads(); " \
-    /* 可移植 int8x4 点积累加：支持 dot4 的架构走硬件指令，其余标量展开 */
+    "if (LID>=_o) (w)[LID]=(w)[LID]+_t; __syncthreads(); } } } while(0)\n";
+
+/* 可移植 int8x4 点积累加：支持 dot4 的架构走硬件指令，其余标量展开 */
+static const char* HIP_DOT4_PREFIX =
     "#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)\n"
-    "#define k_dot4_i8(a, b, c) __builtin_amdgcn_sdot4((a), (b), (c), false)\n"
+    "#define k_dot4_i8(a, b, c) __builtin_amdgcn_sdot4((int)(a), (int)(b), (c), false)\n"
     "#else\n"
     "__device__ inline int _acegDot4i8(int a, int b, int c) {\n"
     "    int s = c;\n"
@@ -114,7 +117,7 @@ static const char* HIP_WAVE_PREFIX =
     "    s += (int)(signed char)((a >> 24) & 255) * (int)(signed char)((b >> 24) & 255);\n"
     "    return s;\n"
     "}\n"
-    "#define k_dot4_i8(a, b, c) _acegDot4i8((a), (b), (c))\n"
+    "#define k_dot4_i8(a, b, c) _acegDot4i8((int)(a), (int)(b), (c))\n"
     "#endif\n";
 
 char* hip_translate_code(const hip_device_t* dev, const char* name, const char* src, ace_dtype_t dtype,
@@ -246,7 +249,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s%s"
+        "%s%s%s%s%s%s"
         "/*ACE_OPS*/\n"
         "%s"
         "extern \"C\" __global__ void%s %s%.*s\n",
@@ -262,6 +265,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         ACE_GPU_MIXED_PREFIX,
         ACE_GPU_WARP_REDUCE,
         ACE_GPU_VECTOR_PREFIX,
+        HIP_DOT4_PREFIX,
         helpers,
         lb_attr,
         name, (int)entry_len, entry_sig

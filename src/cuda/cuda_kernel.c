@@ -196,6 +196,17 @@ ace_error_t cuda_kernel_launch_async(void* dev, ace_kernel_def_t* kernel_def,
      * （此处为 cuda_buffer_t*，内含真实 CUdeviceptr）。核心层透传该对象，
      * 由后端自行解引用取真实设备指针。
      * sizes[i] <= 0 表示该参数是 buffer 对象，否则是标量值指针。 */
+    /* 动态共享内存超过 48KB 时需为函数设置上限属性，否则 cuLaunchKernel 失败 */
+    if (cfg->shared_mem > 48u * 1024u && cfg->shared_mem > cached->max_dyn_shared) {
+        CUresult ar = cuFuncSetAttribute(cached->func,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)cfg->shared_mem);
+        if (ar != CUDA_SUCCESS) {
+            printf("[CUDA] cuFuncSetAttribute(max dynamic shared) failed: %d\n", ar);
+            return ACE_ERROR_LAUNCH;
+        }
+        cached->max_dyn_shared = cfg->shared_mem;
+    }
+
     if (n > 32) return ACE_ERROR_INVALID;
     void* kernel_args[32];
     CUdeviceptr ptr_values[32];

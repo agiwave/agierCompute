@@ -37,10 +37,11 @@
 | `k_fma` / `k_ldg` / `k_syncwarp` | `fmaf` / `__ldg` / `__syncwarp` | 同 CUDA | `fma` / 直接读 / `barrier` | GLSL 内建 / 直接读 / `barrier` | `ace_core` API / 直读 / 空 |
 | `k_warp_reduce_sum/max/min` | shuffle 快速路径 | 同 CUDA | 原生子组或恒等回退 | GLSL 子组 | 恒等（单 lane） |
 | `atomic_add/max/min/cas/xchg/...` | CUDA 原子内建 | HIP 原子内建 | OpenCL 原子内建 | GLSL 原子 | `ace_core` API（`__atomic`/`Interlocked`） |
-| 多函数源码（helper + 入口） | 支持（`__device__ inline`） | 支持 | 支持（`inline`，指针加 `__global`） | 待补 | 天然支持（成员函数） |
+| 多函数源码（helper + 入口） | 支持（`__device__ inline`） | 支持 | 支持（`inline`，指针加 `__global`） | 支持（翻译为 GLSL 函数；带指针 helper 按调用点特化） | 天然支持（成员函数） |
 | 内部编译配置 `max_threads` | `__launch_bounds__` | `__launch_bounds__` | 忽略 | 忽略 | 忽略 |
 | 内部编译配置 `max_regs` | NVRTC `--maxrregcount` | 忽略 | 忽略 | 忽略 | 忽略 |
 | 内部编译配置 `opt_level` | NVRTC 无 `-O` 旋钮 | `-O3`（默认 `-O2`） | 忽略 | 忽略 | 忽略 |
+| 动态共享内存 >48KB | 启动前 `cuFuncSetAttribute` 自动设置 | 启动前 `hipFuncSetAttribute` 自动设置 | 由 launch 配置决定 | shared 数组静态大小 | `calloc` |
 
 > 原内置 GEMM/GEMV 内核已移出框架，作为性能测试用例存在：
 > `tests/bench_gemm.c`（tiled GEMM / INT8 GEMM / MoE 分组 GEMM）与
@@ -50,6 +51,13 @@
 > Qwen4-35B-A3B 风格内核套件与端到端推理基准：`tests/test_qwen4_kernels.c`（正确性）
 > 与 `tests/bench_qwen4.c`（单解码层推理，逐 token 与主机参考比对）。
 > 运行：`test_qwen4_kernels`、`bench_qwen4 CPU` / `bench_qwen4 OPENCL`。
+>
+> `test_qwen4_kernels` 还包含从 Qwen4 分支调优思路迁移的可移植内核：
+> `q4_gemv_q8_4rows`（每 block 4 行共享激活、16 元素向量读权重）与
+> `q4_moe_gate_up_i8`（int8 dp4a 融合 gate/up + SwiGLU）。
+> 注意：Vulkan 部分驱动（如 Intel ARL）的 warp 级 shuffle 归约与
+> `gl_SubgroupSize` 行为不完全一致；跨端内核应优先用 `k_reduce_sum`，
+> 或在单 block 单 wave 场景使用 `k_warp_reduce_*`。
 
 ## 后端架构
 

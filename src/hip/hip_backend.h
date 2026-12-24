@@ -24,6 +24,7 @@ typedef struct hip_kernel_s {
     hipModule_t module;
     hipFunction_t func;
     char* name;
+    size_t max_dyn_shared;       /* 已设置的最大动态共享内存属性 */
     struct hip_kernel_s* next;
 } hip_kernel_t;
 

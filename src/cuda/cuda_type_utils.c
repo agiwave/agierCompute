@@ -18,7 +18,7 @@
  * a/b 各打包 4 个有符号 8 位整数（低字节在前），返回 c + sum(a_i * b_i)。
  * sm_61+ 走硬件 __dp4a；旧架构退化为标量展开（同一份内核源码五端可移植）。 */
 static const char* CUDA_DOT4_DP4A =
-    "#define k_dot4_i8(a, b, c) __dp4a((a), (b), (c))\n";
+    "#define k_dot4_i8(a, b, c) __dp4a((int)(a), (int)(b), (c))\n";
 
 static const char* CUDA_DOT4_SCALAR =
     "__device__ inline int _acegDot4i8(int a, int b, int c) {\n"
@@ -29,7 +29,7 @@ static const char* CUDA_DOT4_SCALAR =
     "    s += (int)(signed char)((a >> 24) & 255) * (int)(signed char)((b >> 24) & 255);\n"
     "    return s;\n"
     "}\n"
-    "#define k_dot4_i8(a, b, c) _acegDot4i8((a), (b), (c))\n";
+    "#define k_dot4_i8(a, b, c) _acegDot4i8((int)(a), (int)(b), (c))\n";
 
 static const char* CUDA_ATOMIC_PREFIX =
     "#define atomic_add(ptr, val) atomicAdd((ptr), (val))\n"

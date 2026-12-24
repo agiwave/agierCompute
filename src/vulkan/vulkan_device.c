@@ -26,7 +26,7 @@ ace_error_t vk_init(ace_backend_info_t* info) {
         .applicationVersion = 1,
         .pEngineName = "ACE",
         .engineVersion = 1,
-        .apiVersion = VK_API_VERSION_1_0
+        .apiVersion = VK_API_VERSION_1_2
     };
     VkInstanceCreateInfo create_info = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -156,6 +156,38 @@ ace_error_t vk_device_get(int idx, void** dev) {
         tls_feat.timelineSemaphore = VK_TRUE;
         tls_feat.pNext = next;
         next = &tls_feat;
+    }
+    /* 启用 8/16 位存储与 shaderFloat16/shaderInt8：自定义内核用 int8_t/uint8_t
+     * 参数表达 int8 KV/量化权重，用 float16_t 表达 FP16。先查询再只启用支持的特性。 */
+    VkPhysicalDevice8BitStorageFeatures storage8_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES
+    };
+    VkPhysicalDevice16BitStorageFeatures storage16_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES
+    };
+    VkPhysicalDeviceShaderFloat16Int8Features float16_int8_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES
+    };
+    {
+        VkPhysicalDeviceFeatures2 q2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
+        };
+        storage8_feat.pNext = &storage16_feat;
+        storage16_feat.pNext = &float16_int8_feat;
+        q2.pNext = &storage8_feat;
+        vkGetPhysicalDeviceFeatures2(d->dev->physical_device, &q2);
+    }
+    if (storage8_feat.storageBuffer8BitAccess) {
+        storage8_feat.pNext = next;
+        next = &storage8_feat;
+    }
+    if (storage16_feat.storageBuffer16BitAccess) {
+        storage16_feat.pNext = next;
+        next = &storage16_feat;
+    }
+    if (float16_int8_feat.shaderFloat16 || float16_int8_feat.shaderInt8) {
+        float16_int8_feat.pNext = next;
+        next = &float16_int8_feat;
     }
     feat2.pNext = next;
 
