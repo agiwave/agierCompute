@@ -259,6 +259,7 @@ typedef struct {
     const void* native_func;
     ace_kernel_t kernel;
     ace_dtype_t dtype;
+    ace_gateway_filter_fn filter;
     int arg_sizes[MAX_INVOKE_ARGS];
     int nargs;
 } gw_hot_t;
@@ -362,7 +363,8 @@ ace_device_t ace_gateway_device(void) {
 ace_error_t ace_gateway_register_kernel(const void* native_func,
                                         ace_kernel_t kernel,
                                         ace_dtype_t dtype,
-                                        const int* arg_sizes, int nargs) {
+                                        const int* arg_sizes, int nargs,
+                                        ace_gateway_filter_fn filter) {
     if (!native_func || !kernel) return ACE_ERROR_INVALID;
     if (nargs < 0 || nargs > MAX_INVOKE_ARGS) return ACE_ERROR_INVALID;
     if (nargs > 0 && !arg_sizes) return ACE_ERROR_INVALID;
@@ -383,6 +385,7 @@ ace_error_t ace_gateway_register_kernel(const void* native_func,
     h->native_func = native_func;
     h->kernel = kernel;
     h->dtype = dtype;
+    h->filter = filter;
     h->nargs = nargs;
     for (int i = 0; i < nargs; i++) h->arg_sizes[i] = arg_sizes[i];
     GW_UNLOCK();
@@ -449,7 +452,7 @@ ace_error_t ace_gateway_launch(const void* func,
         GW_UNLOCK();
     }
 
-    if (found) {
+    if (found && (!hot.filter || hot.filter(func, grid, block, args, shared_mem, native_stream))) {
         ace_device_t dev = ace_gateway_device();
         if (dev && dev->backend &&
             (dev->backend->ops.kernel_launch_async || dev->backend->ops.kernel_launch) &&

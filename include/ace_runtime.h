@@ -88,16 +88,24 @@ ACE_API ace_error_t ace_gateway_launch(const void* func,
                                        const size_t grid[3], const size_t block[3],
                                        void** args, size_t shared_mem, void* native_stream,
                                        ace_gateway_native_fn native);
+/* 热算子路由兼容性判定回调：返回非 0 表示可用 ACE_KERNEL 执行，
+ * 返回 0 表示该次启动参数不满足 ABI/形状约束，交回原生内核。 */
+typedef int (*ace_gateway_filter_fn)(const void* func,
+                                     const size_t grid[3], const size_t block[3],
+                                     void** args, size_t shared_mem, void* native_stream);
+
 /* 把一个已迁移到 ACE_KERNEL 的热算子登记到网关。
  * native_func : 宿主原生启动入口收到的 func（与 <<<...>>> 一致）
  * kernel      : 对应的 ACE_KERNEL 句柄
  * arg_sizes   : 与宿主内核参数一一对应；>0 表示该参数的字节数（值传递），
  *               <=0 表示该参数为设备指针（args[i] 为指向指针的指针）
+ * filter      : 可选的形状/ABI 兼容判定，NULL 表示始终路由
  * 重复登记同一个 native_func 会更新映射。 */
 ACE_API ace_error_t ace_gateway_register_kernel(const void* native_func,
                                                 ace_kernel_t kernel,
                                                 ace_dtype_t dtype,
-                                                const int* arg_sizes, int nargs);
+                                                const int* arg_sizes, int nargs,
+                                                ace_gateway_filter_fn filter);
 /* 网关当前绑定的 ACE 设备（未初始化时按默认 GPU 后端自动绑定） */
 ACE_API ace_device_t ace_gateway_device(void);
 /* 累计经网关的启动次数（launches = ace_kernels + native_kernels） */

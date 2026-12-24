@@ -80,7 +80,7 @@ int main(void) {
     int arg_sizes[3] = {0, (int)sizeof(int), (int)sizeof(float)};
     CHECK(ace_gateway_register_kernel(tag_ace,
                                       _ace_get_gw_fill(),
-                                      ACE_DTYPE_FLOAT32, arg_sizes, 3),
+                                      ACE_DTYPE_FLOAT32, arg_sizes, 3, NULL),
           "ace_gateway_register_kernel");
     g_native_calls = 0;
     CHECK(do_launch(tag_ace, out, N, 3.0f), "ace gateway launch");
@@ -91,9 +91,29 @@ int main(void) {
         return 1;
     }
 
+    /* 3. 过滤回调拒绝时回退原生内核 */
+    const void* tag_filter = (const void*)0x1003;
+    CHECK(ace_gateway_register_kernel(tag_filter, _ace_get_gw_fill(),
+                                      ACE_DTYPE_FLOAT32, arg_sizes, 3, NULL),
+          "register filter kernel");
+    CHECK(ace_gateway_register_kernel(tag_filter, _ace_get_gw_fill(),
+                                      ACE_DTYPE_FLOAT32, arg_sizes, 3,
+                                      [](const void*, const size_t[3], const size_t[3],
+                                         void** a, size_t, void*) -> int {
+                                          return *(float*)a[2] <= 10.0f ? 1 : 0;
+                                      }),
+          "register filter");
+    g_native_calls = 0;
+    CHECK(do_launch(tag_filter, out, N, 3.0f), "filter accept launch");
+    CHECK(do_launch(tag_filter, out, N, 20.0f), "filter reject launch");
+    if (g_native_calls != 1 || fabsf(out[0] - 120.0f) > 1e-5f) {
+        fprintf(stderr, "FAIL filter path: calls=%d out0=%f\n", g_native_calls, out[0]);
+        return 1;
+    }
+
     unsigned long long l1, a1, n1;
     ace_gateway_stats(&l1, &a1, &n1);
-    if (l1 - l0 != 2 || a1 - a0 != 1 || n1 - n0 != 1) {
+    if (l1 - l0 != 4 || a1 - a0 != 2 || n1 - n0 != 2) {
         fprintf(stderr, "FAIL stats: launches=%llu ace=%llu native=%llu\n",
                 l1 - l0, a1 - a0, n1 - n0);
         return 1;
