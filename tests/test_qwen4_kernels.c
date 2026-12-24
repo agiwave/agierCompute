@@ -322,8 +322,16 @@ static int run_attention_flash_split(ace_device_t dev, const q4_cfg_t* cfg,
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                    sizeof(float), sizeof(int), sizeof(int), sizeof(int),
                    0, 0, 0, 0, 0, 0};
-    ace_launch_config_t lcfg = q4_launch((size_t)H, (size_t)((M + 3) / 4), (size_t)nsplit, 512, 1, 1);
-    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_q4_attention_flash_split(), cfg->dtype,
+    ace_launch_config_t lcfg;
+    ace_kernel_t kern;
+    if (M <= 4) {
+        lcfg = q4_launch((size_t)H, (size_t)((M + 3) / 4), (size_t)nsplit, 512, 1, 1);
+        kern = _ace_get_q4_attention_flash_split();
+    } else {
+        lcfg = q4_attention_tile_launch(M, H, Hkv, nsplit);
+        kern = _ace_get_q4_attention_flash_tile();
+    }
+    ACE_TEST_CHECK(ace_kernel_launch(dev, kern, cfg->dtype,
                                      &lcfg, args, sizes, 15) == ACE_OK);
 
     int arg_cM = M, arg_cH = H, arg_cD = D, arg_cns = nsplit;
@@ -360,8 +368,8 @@ static int run_attention_flash_split(ace_device_t dev, const q4_cfg_t* cfg,
                 float exp = acc[d] * inv;
                 float act = host_read(ho, (m * H + h) * D + d, cfg);
                 ACE_TEST_CHECK_MSG(fabsf(act - exp) <= cfg->tol * 2.0f,
-                                   "%s attn_flash[%d,%d,%d]: %g vs %g",
-                                   cfg->name, m, h, d, act, exp);
+                                   "%s attn_flash[M=%d,N=%d,D=%d][%d,%d,%d]: %g vs %g",
+                                   cfg->name, M, N, D, m, h, d, act, exp);
             }
         }
     }

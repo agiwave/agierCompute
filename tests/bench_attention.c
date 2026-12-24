@@ -67,10 +67,17 @@ static ace_error_t launch_flash(ace_device_t dev, const attn_shape_t* s,
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                    sizeof(float), sizeof(int), sizeof(int), sizeof(int),
                    0, 0, 0, 0, 0, 0};
-    ace_launch_config_t lcfg = q4_launch((size_t)s->H, (size_t)((M + 3) / 4),
-                                         (size_t)s->nsplit, 512, 1, 1);
-    ace_error_t err = ace_kernel_launch(dev, _ace_get_q4_attention_flash_split(),
-                                        ACE_DTYPE_FLOAT32, &lcfg, args, sizes, 15);
+    ace_launch_config_t lcfg;
+    ace_kernel_t kern;
+    if (M <= 4) {
+        lcfg = q4_launch((size_t)s->H, (size_t)((M + 3) / 4), (size_t)s->nsplit,
+                         512, 1, 1);
+        kern = _ace_get_q4_attention_flash_split();
+    } else {
+        lcfg = q4_attention_tile_launch(M, s->H, s->Hkv, s->nsplit);
+        kern = _ace_get_q4_attention_flash_tile();
+    }
+    ace_error_t err = ace_kernel_launch(dev, kern, ACE_DTYPE_FLOAT32, &lcfg, args, sizes, 15);
     if (err != ACE_OK) return err;
     int cM = M, cH = s->H, cD = s->D, cns = s->nsplit;
     void* cargs[] = {&cM, &cH, &cD, &cns, bsc, bo};

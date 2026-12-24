@@ -30,6 +30,15 @@ static inline ace_launch_config_t q4_launch(size_t gx, size_t gy, size_t gz,
     return cfg;
 }
 
+/* tiled flash attention 启动配置：
+ * grid=(ceil(M/8), Hkv*ceil(gq/4), nsplit)，block=512。 */
+static inline ace_launch_config_t q4_attention_tile_launch(int M, int H, int Hkv, int nsplit) {
+    int gq = H / Hkv;
+    int ng = (gq + 3) / 4;
+    if (ng < 1) ng = 1;
+    return q4_launch((size_t)((M + 7) / 8), (size_t)(Hkv * ng), (size_t)nsplit, 512, 1, 1);
+}
+
 /* ---------------------------------------------------------------------------
  * 1. RMSNorm：每 block 处理一行，dim <= BSIZE，shuffle 快速路径归约
  * --------------------------------------------------------------------------- */
@@ -1037,6 +1046,244 @@ ACE_KERNEL(q4_attention_flash_split,
                     }
                 }
                 BARRIER();
+            }
+        }
+    }
+)
+
+/* ---------------------------------------------------------------------------
+ * 17b. Tiled flash attention：多 query token × 多查询头共享 KV tile
+ *
+ * 对照 Qwen4 分支 attention_flash_device.h 的行 tile 思路：
+ *   - 每个 block 负责 (M tile 8 token, 最多 4 个查询头 = 32 行, KV 分片)；
+ *     block=512 = 32 行 × 16 个 tx lane；
+ *   - 行 r = hloc*8 + tloc；tx 负责 KV token 或 D 列方向；
+ *   - Qs 32xD / Ks 16xD 暂存 shared，K tile(BK=16) 只加载一次供 32 行复用；
+ *     同一 shared 缓冲在 score 后改载 V tile；Ps 存 score/p；
+ *   - score：每线程算自己行的 1 个 KV token 点积（循环 D），按行 causal/
+ *     window 掩码；tx==0 线程做该行 tile max / sum 归约；
+ *   - PV：每行 16 lane 各持 8 个 D 列累加器 acc[8]（寄存器），循环 BK=16
+ *     个 token；alpha 缩放与 softmax 同步；
+ *   - Qs 行距 129、Ks 行距 129 消除 LDS bank 冲突；PV 内层去掉列边界分支
+ *     （D 外列在载入时置零）；无效行跳过 score/PV 计算；
+ *   - 仅在 32KB shared 预算内（D=128 时约 27KB），适配 Vulkan 限制。
+ * --------------------------------------------------------------------------- */
+ACE_KERNEL(q4_attention_flash_tile,
+    void q4_attention_flash_tile(int M, int N, int H, int Hkv, int D,
+                                 float scale, int causal, int winsz, int nsplit,
+                                 T* Q, signed char* Kq, signed char* Vq,
+                                 float* Ksc, float* Vsc, float* scratch) {
+        ACE_SHARED(float, Qs, 4128);
+        ACE_SHARED(float, Ks, 2064);
+        ACE_SHARED(float, Ps, 512);
+        ACE_SHARED(float, mx_s, 32);
+        ACE_SHARED(float, den_s, 32);
+        ACE_SHARED(float, alpha_s, 32);
+        int r = LID >> 4;
+        int tx = LID & 15;
+        int mbase = BID_X * 8;
+        int split = BID_Z;
+        if (mbase < M) {
+            int gq = H / Hkv;
+            int ng = (gq + 3) / 4;
+            int y = BID_Y;
+            int hgroup = y % ng;
+            int hk = y / ng;
+            int h0 = hk * gq + hgroup * 4;
+            int hw = gq - hgroup * 4;
+            if (hw > 4) hw = 4;
+            if (hw < 0) hw = 0;
+            int tloc = r & 7;
+            int hloc = r >> 3;
+            int mrow = mbase + tloc;
+            int head = h0 + hloc;
+            int row_ok = 0;
+            if (hk < Hkv) {
+                if (hloc < hw) {
+                    if (mrow < M) {
+                        if (head < H) row_ok = 1;
+                    }
+                }
+            }
+            int tq_count = M - mbase;
+            if (tq_count > 8) tq_count = 8;
+            if (tq_count < 0) tq_count = 0;
+
+            int cur = N - M + mrow;
+            int rlo = 0;
+            int rhi = N;
+            if (causal && rhi > cur + 1) rhi = cur + 1;
+            if (winsz > 0) {
+                int wl = cur - winsz + 1;
+                if (wl > rlo) rlo = wl;
+            }
+            if (rlo < 0) rlo = 0;
+            if (rhi < rlo) rhi = rlo;
+
+            int cur0 = N - M + mbase;
+            int cur1 = cur0 + tq_count - 1;
+            int lo_min = 0;
+            if (winsz > 0) {
+                lo_min = cur0 - winsz + 1;
+                if (lo_min < 0) lo_min = 0;
+            }
+            int hi_max = N;
+            if (causal && hi_max > cur1 + 1) hi_max = cur1 + 1;
+            if (hi_max < lo_min) hi_max = lo_min;
+            int len = hi_max - lo_min;
+            int chunk = 0;
+            if (len > 0) chunk = (len + nsplit - 1) / nsplit;
+            int slo = lo_min + split * chunk;
+            int shi = slo + chunk;
+            if (slo > hi_max) slo = hi_max;
+            if (shi > hi_max) shi = hi_max;
+            if (shi < slo) shi = slo;
+
+            for (int idx = LID; idx < 4096; idx += 512) {
+                int rr = idx >> 7;
+                int d = idx & 127;
+                int rtl = rr & 7;
+                int rhl = rr >> 3;
+                int mr = mbase + rtl;
+                int hr = h0 + rhl;
+                float qv = 0.0f;
+                if (d < D && rhl < hw && mr < M && hr < H)
+                    qv = k_to_float(Q[(mr * H + hr) * D + d]);
+                Qs[rr * 129 + d] = qv;
+            }
+            if (tx == 0) {
+                mx_s[r] = -1e30f;
+                den_s[r] = 0.0f;
+                alpha_s[r] = 1.0f;
+            }
+            BARRIER();
+
+            int c0 = tx;
+            int c1 = tx + 16;
+            int c2 = tx + 32;
+            int c3 = tx + 48;
+            int c4 = tx + 64;
+            int c5 = tx + 80;
+            int c6 = tx + 96;
+            int c7 = tx + 112;
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            float acc2 = 0.0f;
+            float acc3 = 0.0f;
+            float acc4 = 0.0f;
+            float acc5 = 0.0f;
+            float acc6 = 0.0f;
+            float acc7 = 0.0f;
+            for (int t0 = slo; t0 < shi; t0 += 16) {
+                for (int idx = LID; idx < 2048; idx += 512) {
+                    int kk = idx >> 7;
+                    int d = idx & 127;
+                    int n = t0 + kk;
+                    float kv = 0.0f;
+                    if (n < shi && d < D)
+                        kv = (float)Kq[(n * Hkv + hk) * D + d];
+                    Ks[kk * 129 + d] = kv;
+                }
+                BARRIER();
+                int n = t0 + tx;
+                float sc = 0.0f;
+                if (row_ok != 0) {
+                    if (n < shi) {
+                        int qb = r * 129;
+                        int kb0 = tx * 129;
+                        int d = 0;
+                        for (; d + 3 < D; d += 4) {
+                            sc += Qs[qb + d] * Ks[kb0 + d] +
+                                  Qs[qb + d + 1] * Ks[kb0 + d + 1] +
+                                  Qs[qb + d + 2] * Ks[kb0 + d + 2] +
+                                  Qs[qb + d + 3] * Ks[kb0 + d + 3];
+                        }
+                        for (; d < D; d++)
+                            sc += Qs[qb + d] * Ks[kb0 + d];
+                    }
+                }
+                float scv = -1e30f;
+                if ((row_ok != 0) && n < shi && n >= rlo && n < rhi)
+                    scv = sc * Ksc[n * Hkv + hk] * scale;
+                Ps[r * 16 + tx] = scv;
+                BARRIER();
+                if (tx == 0) {
+                    float tm = -1e30f;
+                    for (int k = 0; k < 16; k++) {
+                        if (Ps[r * 16 + k] > tm) tm = Ps[r * 16 + k];
+                    }
+                    float old = mx_s[r];
+                    float nmx = old;
+                    float alpha = 1.0f;
+                    if (tm > -1e29f) {
+                        if (tm > nmx) nmx = tm;
+                        alpha = kexp(old - nmx);
+                    }
+                    mx_s[r] = nmx;
+                    alpha_s[r] = alpha;
+                }
+                BARRIER();
+                float pv = 0.0f;
+                if (Ps[r * 16 + tx] > -1e29f)
+                    pv = kexp(Ps[r * 16 + tx] - mx_s[r]);
+                Ps[r * 16 + tx] = pv;
+                BARRIER();
+                if (tx == 0) {
+                    float s = 0.0f;
+                    for (int k = 0; k < 16; k++) s += Ps[r * 16 + k];
+                    den_s[r] = den_s[r] * alpha_s[r] + s;
+                }
+                for (int idx = LID; idx < 2048; idx += 512) {
+                    int kk = idx >> 7;
+                    int d = idx & 127;
+                    int nn = t0 + kk;
+                    float vv = 0.0f;
+                    if (nn < shi && d < D)
+                        vv = (float)Vq[(nn * Hkv + hk) * D + d] * Vsc[nn * Hkv + hk];
+                    Ks[kk * 129 + d] = vv;
+                }
+                BARRIER();
+                if (row_ok != 0) {
+                    float alpha = alpha_s[r];
+                    acc0 *= alpha;
+                    acc1 *= alpha;
+                    acc2 *= alpha;
+                    acc3 *= alpha;
+                    acc4 *= alpha;
+                    acc5 *= alpha;
+                    acc6 *= alpha;
+                    acc7 *= alpha;
+                    for (int k = 0; k < 16; k++) {
+                        float p = Ps[r * 16 + k];
+                        int kb = k * 129;
+                        acc0 += p * Ks[kb + c0];
+                        acc1 += p * Ks[kb + c1];
+                        acc2 += p * Ks[kb + c2];
+                        acc3 += p * Ks[kb + c3];
+                        acc4 += p * Ks[kb + c4];
+                        acc5 += p * Ks[kb + c5];
+                        acc6 += p * Ks[kb + c6];
+                        acc7 += p * Ks[kb + c7];
+                    }
+                }
+                BARRIER();
+            }
+            if (row_ok != 0) {
+                int row = mrow * H + head;
+                int stride = M * H * (D + 2);
+                int pbase = split * stride + row * (D + 2);
+                if (tx == 0) {
+                    scratch[pbase] = mx_s[r];
+                    scratch[pbase + 1] = den_s[r];
+                }
+                if (c0 < D) scratch[pbase + 2 + c0] = acc0;
+                if (c1 < D) scratch[pbase + 2 + c1] = acc1;
+                if (c2 < D) scratch[pbase + 2 + c2] = acc2;
+                if (c3 < D) scratch[pbase + 2 + c3] = acc3;
+                if (c4 < D) scratch[pbase + 2 + c4] = acc4;
+                if (c5 < D) scratch[pbase + 2 + c5] = acc5;
+                if (c6 < D) scratch[pbase + 2 + c6] = acc6;
+                if (c7 < D) scratch[pbase + 2 + c7] = acc7;
             }
         }
     }
