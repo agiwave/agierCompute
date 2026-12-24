@@ -11,6 +11,7 @@
 #include "ace.h"
 #include "cuda_backend.h"
 #include "cuda_kernel_ops_table.h"
+#include "../ace_gpu_primitives.h"
 
 /* 原子操作前缀：T 为内核 dtype 别名，ATOMIC 为对应的原子内建函数 */
 /* 可移植 int8x4 点积累加原语 k_dot4_i8(a, b, c)：
@@ -140,10 +141,45 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         return out;
     }
 
-    size_t body_len = body_end - body_start - 1;
+    /* 切分源码中的函数定义：辅助函数编译为 __device__ inline，入口函数为 kernel */
+    ace_src_func_t funcs[16];
+    int nfuncs = ace_split_functions(src, funcs, 16);
+    int entry_idx = -1;
+    ace_find_entry_func(funcs, nfuncs, name, &entry_idx);
+
+    const char* entry_sig = NULL;
+    size_t entry_len = 0;
+    if (entry_idx >= 0) {
+        entry_sig = strchr(funcs[entry_idx].start, '(');
+        if (entry_sig && entry_sig < funcs[entry_idx].end)
+            entry_len = (size_t)(funcs[entry_idx].end - entry_sig);
+        else
+            entry_sig = NULL;
+    }
+    if (!entry_sig) {
+        /* 兜底：旧行为（从第一个 '(' 到源码末尾） */
+        entry_sig = strchr(src, '(');
+        entry_len = entry_sig ? strlen(entry_sig) : 0;
+    }
+
+    size_t helpers_len = 1;
+    for (int i = 0; i < nfuncs; i++) {
+        if (i == entry_idx) continue;
+        helpers_len += (size_t)(funcs[i].end - funcs[i].start) + 32;
+    }
+    char* helpers = (char*)malloc(helpers_len);
+    helpers[0] = '\0';
+    for (int i = 0; i < nfuncs; i++) {
+        if (i == entry_idx) continue;
+        const char* hs = funcs[i].start;
+        while (hs < funcs[i].end && (*hs == ' ' || *hs == '\t' || *hs == '\n' || *hs == '\r')) hs++;
+        strcat(helpers, "__device__ inline ");
+        strncat(helpers, hs, (size_t)(funcs[i].end - hs));
+        strcat(helpers, "\n");
+    }
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 8192 +
+    size_t total_len = strlen(name) + entry_len + strlen(helpers) + 16384 +
                        strlen(type->headers) + strlen(type->k_zero) +
                        strlen(dot_dsl) + strlen(lb_attr) + 64;
     char* out = (char*)malloc(total_len);
@@ -196,8 +232,10 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s"
-        "extern \"C\" __global__ void%s %s%s\n",
+        "%s%s%s%s%s"
+        "/*ACE_OPS*/\n"
+        "%s"
+        "extern \"C\" __global__ void%s %s%.*s\n",
         type->headers,
         type->k_zero,
         type->k_one,
@@ -207,9 +245,13 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         CUDA_ATOMIC_PREFIX,
         CUDA_WAVE_PREFIX,
         dot_dsl,
+        ACE_GPU_MIXED_PREFIX,
+        ACE_GPU_WARP_REDUCE,
+        helpers,
         lb_attr,
-        name, strchr(src, '(')
+        name, (int)entry_len, entry_sig
     );
+    free(helpers);
 
     /* 非原生支持时注入类型定义 */
     if (type->needs_emulation && type->type_def && type->type_def[0]) {
@@ -256,7 +298,8 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
                         }
                         if (op && op->inject && !already_injected) {
                             if (injected_count < (int)(sizeof(injected_ops)/sizeof(injected_ops[0]))) injected_ops[injected_count++] = op->name;
-                            char* insert_pos = strstr(out, "extern \"C\"");
+                            char* insert_pos = strstr(out, "/*ACE_OPS*/");
+                            if (!insert_pos) insert_pos = strstr(out, "extern \"C\"");
                             if (!insert_pos) insert_pos = out + strlen(out);
                             
                             char inject_buf[512];

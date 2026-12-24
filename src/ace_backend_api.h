@@ -8,12 +8,91 @@
 #define ACE_BACKEND_API_H
 
 #include <stddef.h>
+#include <string.h>
+#include <ctype.h>
 #include "ace.h"
 #include "ace_compile_config.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ============================================================================
+ * 内核源码函数切分（支持单份源码内多个函数：辅助函数 + 入口函数）
+ *
+ * ACE_KERNEL 的源码可以写成：
+ *     float helper(float x) { ... }
+ *     void my_kernel(int n, T* a) { ... }
+ * 入口函数名必须等于内核名（或取最后一个函数）；其余函数在 GPU 上编译为
+ * __device__ inline（CUDA/HIP）或 inline（OpenCL），在 CPU 上作为内核结构体
+ * 的成员函数。这样复杂内核可以拆分可复用子程序，且一份源码五端一致。
+ * ============================================================================ */
+typedef struct {
+    const char* start;   /* 函数定义起点（返回类型处） */
+    const char* end;     /* 函数结尾 '}' 之后 */
+    char name[64];       /* 函数名 */
+} ace_src_func_t;
+
+static inline int ace_split_functions(const char* src, ace_src_func_t* out, int max_funcs) {
+    if (!src || !out || max_funcs <= 0) return 0;
+    int count = 0;
+    const char* seg_start = src;
+    const char* p = src;
+    while (*p && count < max_funcs) {
+        if (*p == '{') {
+            int depth = 0;
+            const char* q = p;
+            while (*q) {
+                if (*q == '{') depth++;
+                else if (*q == '}') { depth--; if (depth == 0) { q++; break; } }
+                q++;
+            }
+            /* 在 seg_start..p 内定位函数名：'(' 前紧邻的标识符 */
+            const char* rp = p;
+            while (rp > seg_start && rp[-1] != ')') rp--;
+            if (rp > seg_start) {
+                int pdepth = 0;
+                const char* lp = rp - 1;
+                while (lp > seg_start) {
+                    if (*lp == ')') pdepth++;
+                    else if (*lp == '(') { pdepth--; if (pdepth == 0) break; }
+                    lp--;
+                }
+                const char* ne = lp;
+                while (ne > seg_start && (ne[-1] == ' ' || ne[-1] == '\t' || ne[-1] == '\n' || ne[-1] == '\r')) ne--;
+                const char* ns = ne;
+                while (ns > seg_start && (isalnum((unsigned char)ns[-1]) || ns[-1] == '_')) ns--;
+                if (ns < ne) {
+                    ace_src_func_t* f = &out[count++];
+                    f->start = seg_start;
+                    f->end = q;
+                    size_t nlen = (size_t)(ne - ns);
+                    if (nlen >= sizeof(f->name)) nlen = sizeof(f->name) - 1;
+                    memcpy(f->name, ns, nlen);
+                    f->name[nlen] = '\0';
+                    seg_start = q;
+                    p = q;
+                    continue;
+                }
+            }
+        }
+        p++;
+    }
+    return count;
+}
+
+/* 找到入口函数（按名字匹配；找不到时取最后一个函数）。
+ * 返回函数个数；entry 为入口索引（-1 表示未找到任何函数）。 */
+static inline int ace_find_entry_func(const ace_src_func_t* funcs, int n, const char* kernel_name,
+                                      int* entry) {
+    int idx = -1;
+    for (int i = 0; i < n; i++) {
+        if (kernel_name && strcmp(funcs[i].name, kernel_name) == 0) { idx = i; break; }
+    }
+    if (idx < 0 && n > 0) idx = n - 1;
+    if (entry) *entry = idx;
+    return n;
+}
 
 /* ============================================================================
  * 后端导出宏

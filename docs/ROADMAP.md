@@ -2,6 +2,14 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.2.3）
+
+- **CPU 复杂原语 API 化**：`k_f16_to_f32/k_f32_to_f16/k_bf16_to_f32/k_f32_to_bf16`、`k_dot4_i8`、`k_fma` 及 13 个 CPU 原子原语（`ace_cpu_atomic_*`）统一由 `src/core/engine_primitives.c` 实现、随 `ace_core` 以 `ACE_API` 导出；`include/ace.h` 仅保留声明 + 一行薄转发，移除 `<intrin.h>` 与 `__atomic`/`Interlocked` 平台分叉
+- **新增混合精度与通用原语**：`k_fma`、`k_ldg`、`k_syncwarp`、`k_warp_reduce_sum/max/min`，以及 16 位 half/bf16 位模式转换（可在单内核内混用多种 dtype）
+- **多函数源码支持**：CUDA/HIP/OpenCL 翻译器用 `ace_split_functions` 切分 helper + 入口函数，helper 编为 `__device__ inline` / `inline`，入口仍为 kernel（Vulkan 待补）
+- **Qwen4-35B-A3B 风格内核套件与端到端推理基准**：`tests/qwen4_kernels.h`（RMSNorm、RoPE、SwiGLU、Q8_PACKED GEMV、GQA+int8 KV 注意力、混合精度转换、warp 归约、int8 量化、残差加、KV 偏移追加），`tests/test_qwen4_kernels.c` 与 `tests/bench_qwen4.c` 覆盖 FLOAT32/FLOAT16/BFLOAT16 × CPU/OpenCL，端到端单解码层与主机参考逐 token 比对
+- **CPU 块级调度优化**：持久化 OpenMP team 替代每 block fork/join；基准按后端选择归约块大小，CPU 达千 tok/s 量级
+
 ## 已完成（v1.2.2）
 
 - 移除内置 DSL 内核（GEMM/GEMV 系列不再注入编译单元），框架回归“原语 + 用户内核”定位
@@ -36,8 +44,15 @@
    - 每核编译配置（`max_threads` / `max_regs` / `opt_level`）已接入后端与缓存键，待稳定后再对外暴露。
    - 为 CUDA/HIP Tensor Core/rocWMMA 以及 OpenCL 向量类型预留后端扩展入口。
 3. **CPU 块级调度性能**
-   - 避免每个 block 重建 OpenMP 线程组；支持持久线程池、线程数与 block 大小匹配策略。
+   - 已改为持久化 OpenMP team，避免每个 block 重建线程组；后续可继续优化线程数与 block 大小匹配策略。
    - CPU 向量化与原生 FP16/BF16 计算路径。
+4. **统一第二类型别名与内核互调**
+   - 引入 `ace_half` / `ace_bf16` 或 `ACE_KERNEL_MIXED` + dtype2 缓存键，摆脱仅靠内建类型混用两种精度。
+   - 全局设备函数库 / header 注册表，支持跨 `ACE_KERNEL` 的设备侧互调与公共 helper 复用。
+   - Vulkan 多函数源码切分支持。
+5. **更高性能的内核机制**
+   - 动态共享内存、向量 load/store（float4/half2）、Tensor Core / WMMA 原语。
+   - 磁盘/AOT 缓存与 autotune，进一步缩小自定义内核与手工优化库的差距。
 
 ## 多设备推理方向
 

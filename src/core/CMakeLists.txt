@@ -9,6 +9,7 @@ add_library(ace_core SHARED
     engine_kernel.c
     engine_runtime.c
     engine_cpu.c
+    engine_primitives.c
 )
 
 target_include_directories(ace_core

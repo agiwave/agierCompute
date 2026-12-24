@@ -147,7 +147,7 @@ ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size);
 ## 5. 当前限制与注意事项
 
 - **共享内存与屏障**：已支持 `ACE_SHARED(type, name, count)` 和 `BARRIER()`，覆盖 CUDA/HIP/OpenCL/CPU。CPU 后端在检测到这两个原语时自动切换为块级调度（每个 block 用 OpenMP 线程组执行，默认共享缓冲区 256KB，可用 `cfg.shared_mem` 调整）；未启用 OpenMP 构建的 CPU 后端会返回错误。OpenCL 动态本地内存和 Vulkan 共享内存仍需后续补齐。
-- **warp/子组原语与 Tensor Core**：尚未提供 `__shfl_*`、WMMA/MMA、subgroup、atomic 等可移植封装；若 strata 内核依赖这些高级指令，需要后续增加跨后端操作表或后端专用内核入口。
+- **warp/子组原语与 Tensor Core**：已提供 `k_wave_size`/`k_shuffle*`/`k_ballot`、`k_warp_reduce_*`、`atomic_*`、块级归约/扫描、`k_dot4_i8`、混合精度转换等可移植封装；WMMA/MMA（Tensor Core）、向量 load/store 与动态共享内存仍需后续补齐。若 strata 内核依赖这些高级指令，需要后续增加跨后端操作表或后端专用内核入口。
 - **Vulkan**：当前环境已构建并验证（`libvulkan-dev` + `libshaderc-dev`）；`ACE_SHARED`/`BARRIER()` 仍需后续补齐。
 - **OpenCL FP16**：设备不支持 `cl_khr_fp16` 时使用 `ushort` 模拟转换，性能和精度不同于原生 FP16。
 - **异步/流**：现有多数后端调用后会同步等待；高吞吐流水线需要后续的 stream/event 支持。

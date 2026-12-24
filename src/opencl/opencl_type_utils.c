@@ -153,6 +153,75 @@ static const char* OCL_WAVE_PREFIX_FALLBACK =
     "}\n"
     "#define k_dot4_i8(a, b, c) _acegDot4i8((a), (b), (c))\n";
 
+/* 混合精度转换 / 融合乘加 / 只读缓存 / warp 同步（OpenCL 版，与 T 无关） */
+static const char* OCL_MIXED_PREFIX =
+    "inline float k_f16_to_f32(ushort h) {\n"
+    "    uint sign = ((uint)(h & 0x8000u)) << 16;\n"
+    "    uint exp = (h >> 10) & 0x1Fu;\n"
+    "    uint man = h & 0x3FFu;\n"
+    "    if (exp == 0u) {\n"
+    "        if (man == 0u) return as_float(sign);\n"
+    "        float v = (float)man * 5.9604644775390625e-8f;\n"
+    "        return sign ? -v : v;\n"
+    "    }\n"
+    "    if (exp == 31u) return as_float(sign | 0x7F800000u | (man << 13));\n"
+    "    return as_float(sign | ((exp + 112u) << 23) | (man << 13));\n"
+    "}\n"
+    "inline ushort k_f32_to_f16(float f) {\n"
+    "    uint u = as_uint(f);\n"
+    "    uint sign = (u >> 16) & 0x8000u;\n"
+    "    uint absu = u & 0x7FFFFFFFu;\n"
+    "    if (absu >= 0x7F800000u) return (ushort)(sign | ((absu > 0x7F800000u) ? 0x7E00u : 0x7C00u));\n"
+    "    if (absu < 0x38800000u) {\n"
+    "        if (absu < 0x33000000u) return (ushort)sign;\n"
+    "        uint e = absu >> 23;\n"
+    "        uint mant = (absu & 0x7FFFFFu) | 0x800000u;\n"
+    "        uint shift = 126u - e;\n"
+    "        uint k = mant >> shift;\n"
+    "        uint rem = mant & ((1u << shift) - 1u);\n"
+    "        uint hval = 1u << (shift - 1u);\n"
+    "        if (rem > hval || (rem == hval && (k & 1u))) k++;\n"
+    "        return (ushort)(sign | k);\n"
+    "    }\n"
+    "    uint exp = (absu >> 23) - 112u;\n"
+    "    uint mant = absu & 0x7FFFFFu;\n"
+    "    uint m = mant >> 13;\n"
+    "    uint rem = mant & 0x1FFFu;\n"
+    "    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) m++;\n"
+    "    if (m >= 1024u) { m = 0u; exp++; }\n"
+    "    if (exp >= 31u) return (ushort)(sign | 0x7C00u);\n"
+    "    return (ushort)(sign | (exp << 10) | m);\n"
+    "}\n"
+    "inline float k_bf16_to_f32(ushort h) { return as_float(((uint)h) << 16); }\n"
+    "inline ushort k_f32_to_bf16(float f) {\n"
+    "    uint u = as_uint(f);\n"
+    "    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (ushort)((u >> 16) | 0x40u);\n"
+    "    return (ushort)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);\n"
+    "}\n"
+    "#define k_fma(a, b, c) fma((float)(a), (float)(b), (float)(c))\n"
+    "#define k_ldg(p, i) ((p)[(i)])\n"
+    "#define k_syncwarp() barrier(CLK_LOCAL_MEM_FENCE)\n";
+
+/* warp 级归约：native 走 subgroup shuffle，fallback 因 wave=1 退化为恒等。
+ * OpenCL C 不支持函数重载，故用 __typeof__ 宏实现泛型。 */
+static const char* OCL_WARP_REDUCE_NATIVE =
+    "#define _ACEG_OCL_WRED(NAME, OP) ({ __typeof__(v) _acew = (v); int _ws = k_wave_size(); \\n"
+    "    if (_ws >= 64) { __typeof__(v) _t = k_shuffle_down(_acew, 32); _acew = (OP); } \\n"
+    "    { __typeof__(v) _t = k_shuffle_down(_acew, 16); _acew = (OP); } \\n"
+    "    { __typeof__(v) _t = k_shuffle_down(_acew, 8); _acew = (OP); } \\n"
+    "    { __typeof__(v) _t = k_shuffle_down(_acew, 4); _acew = (OP); } \\n"
+    "    { __typeof__(v) _t = k_shuffle_down(_acew, 2); _acew = (OP); } \\n"
+    "    { __typeof__(v) _t = k_shuffle_down(_acew, 1); _acew = (OP); } \\n"
+    "    _acew; })\n"
+    "#define k_warp_reduce_sum(v) _ACEG_OCL_WRED(k_warp_reduce_sum, _acew + _t)\n"
+    "#define k_warp_reduce_max(v) _ACEG_OCL_WRED(k_warp_reduce_max, fmax(_acew, _t))\n"
+    "#define k_warp_reduce_min(v) _ACEG_OCL_WRED(k_warp_reduce_min, fmin(_acew, _t))\n";
+
+static const char* OCL_WARP_REDUCE_FALLBACK =
+    "#define k_warp_reduce_sum(v) (v)\n"
+    "#define k_warp_reduce_max(v) (v)\n"
+    "#define k_warp_reduce_min(v) (v)\n";
+
 char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src, ace_dtype_t dtype) {
     const dtype_info_t* type = ocl_dtype_info(&dev->dtype_table, dtype);
 
@@ -172,10 +241,58 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         return out;
     }
 
-    size_t body_len = body_end - body_start - 1;
+    /* 切分源码中的函数定义：辅助函数编译为 inline，入口函数为 __kernel */
+    ace_src_func_t funcs[16];
+    int nfuncs = ace_split_functions(src, funcs, 16);
+    int entry_idx = -1;
+    ace_find_entry_func(funcs, nfuncs, name, &entry_idx);
+
+    const char* entry_sig = NULL;
+    size_t entry_len = 0;
+    if (entry_idx >= 0) {
+        entry_sig = strchr(funcs[entry_idx].start, '(');
+        if (entry_sig && entry_sig < funcs[entry_idx].end)
+            entry_len = (size_t)(funcs[entry_idx].end - entry_sig);
+        else
+            entry_sig = NULL;
+    }
+    if (!entry_sig) { entry_sig = strchr(src, '('); entry_len = entry_sig ? strlen(entry_sig) : 0; }
+
+    size_t helpers_len = 1;
+    for (int i = 0; i < nfuncs; i++) {
+        if (i == entry_idx) continue;
+        helpers_len += (size_t)(funcs[i].end - funcs[i].start) * 2 + 64;
+    }
+    char* helpers = (char*)malloc(helpers_len + 256);
+    helpers[0] = '\0';
+    /* 辅助函数：指针参数加 __global 限定符（OpenCL C 要求显式地址空间） */
+    for (int i = 0; i < nfuncs; i++) {
+        if (i == entry_idx) continue;
+        const char* hs = funcs[i].start;
+        while (hs < funcs[i].end && (*hs == ' ' || *hs == '\t' || *hs == '\n' || *hs == '\r')) hs++;
+        const char* he = funcs[i].end;
+        strcat(helpers, "inline ");
+        const char* lp = hs;
+        while (lp < he && *lp != '(') lp++;
+        if (lp < he) {
+            strncat(helpers, hs, (size_t)(lp + 1 - hs));
+            const char* rp = lp + 1;
+            while (rp < he && *rp != ')') {
+                if (*rp == '*' && rp > lp + 1 && rp[-1] != '*' && rp[1] != '*') strcat(helpers, " __global");
+                char ch[2] = {*rp, '\0'}; strcat(helpers, ch);
+                rp++;
+            }
+            if (rp < he) { char ch[2] = {*rp, '\0'}; strcat(helpers, ch); rp++; }
+            strncat(helpers, rp, (size_t)(he - rp));
+        } else {
+            strncat(helpers, hs, (size_t)(he - hs));
+        }
+        strcat(helpers, "\n");
+    }
 
     /* 构建基础代码框架 */
-    size_t total_len = strlen(name) + body_len + 8192 +
+    size_t body_len = (size_t)(body_end - body_start);
+    size_t total_len = strlen(name) + body_len + strlen(helpers) + 16384 +
                        strlen(type->extension) + strlen(type->k_zero);
     char* out = (char*)malloc(total_len);
 
@@ -227,7 +344,9 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
         "#define ACE_SHARED(type, name, count) __local type name[count]\n"
-        "%s%s",
+        "%s%s%s%s"
+        "/*ACE_OPS*/\n"
+        "%s",
         type->extension,
         type->k_zero,
         type->k_one,
@@ -235,22 +354,23 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         type->name,
         conv_macros,
         OCL_ATOMIC_PREFIX,
-        use_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK
+        use_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
+        OCL_MIXED_PREFIX,
+        use_subgroups ? OCL_WARP_REDUCE_NATIVE : OCL_WARP_REDUCE_FALLBACK,
+        helpers
     );
+    free(helpers);
 
-    /* 处理参数列表，添加 __global 限定符 */
-    const char* params_start = strchr(src, '(');
-    const char* params_end = strchr(src, ')');
+    /* 处理入口函数参数列表，添加 __global 限定符 */
+    const char* params_start = entry_sig;
+    const char* params_end = params_start ? strchr(params_start, ')') : NULL;
     if (params_start && params_end) {
         strcat(out, "__kernel void ");
         strcat(out, name);
-        
-        /* 简单处理：直接复制参数列表，在 * 前添加 __global */
         const char* p = params_start;
         while (p <= params_end) {
-            if (*p == '*' && p > params_start && *(p-1) != '*' && *(p+1) != '*') {
+            if (*p == '*' && p > params_start && *(p-1) != '*' && *(p+1) != '*')
                 strcat(out, " __global");
-            }
             char ch[2] = {*p, '\0'};
             strcat(out, ch);
             p++;
@@ -258,8 +378,10 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         strcat(out, "\n");
     }
 
-    /* 追加函数体 */
-    strcat(out, body_start);
+    /* 追加入口函数体 */
+    const char* entry_body = entry_sig ? strchr(entry_sig, '{') : body_start;
+    if (!entry_body) entry_body = body_start;
+    strcat(out, entry_body);
     strcat(out, "\n");
 
     /* 非原生支持时注入类型定义 */
@@ -311,7 +433,8 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
                             if (injected_count < (int)(sizeof(injected_ops) / sizeof(injected_ops[0]))) {
                                 injected_ops[injected_count++] = op->name;
                             }
-                            char* insert_pos = strstr(out, "__kernel");
+                            char* insert_pos = strstr(out, "/*ACE_OPS*/");
+                            if (!insert_pos) insert_pos = strstr(out, "__kernel");
                             if (!insert_pos) insert_pos = out + strlen(out);
                             
                             char inject_buf[512];

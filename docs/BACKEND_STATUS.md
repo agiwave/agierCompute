@@ -32,7 +32,12 @@
 |------|------|-----|--------|--------|-----|
 | `k_wave_size` / `k_shuffle*` / `k_ballot` | warp 原生 | wavefront 原生 | 有 subgroups 时原生，默认回退单 lane | 单 lane | 单 lane |
 | `k_reduce_sum/max/min`、`k_prefix_scan` | shuffle 快速路径（`wave>=32` 且整除） | 同 CUDA | 原生子组快速路径；回退树形 | 树形 | 树形 |
-| `k_dot4_i8(a,b,c)` | `__dp4a`（sm_61+），更早架构标量 | 选中 gfx 架构 `sdot4`，其余标量 | 标量展开 | GLSL 标量展开 | 标量展开 |
+| `k_dot4_i8(a,b,c)` | `__dp4a`（sm_61+），更早架构标量 | 选中 gfx 架构 `sdot4`，其余标量 | 标量展开 | GLSL 标量展开 | 标量（`ace_core` API） |
+| `k_f16_to_f32` / `k_f32_to_f16` / `k_bf16_to_f32` / `k_f32_to_bf16` | `__device__ inline` 位转换 | 同 CUDA | `ushort`/`as_float`/`as_uint` | GLSL 位操作 | `ace_core` API（RNE） |
+| `k_fma` / `k_ldg` / `k_syncwarp` | `fmaf` / `__ldg` / `__syncwarp` | 同 CUDA | `fma` / 直接读 / `barrier` | GLSL 内建 / 直接读 / `barrier` | `ace_core` API / 直读 / 空 |
+| `k_warp_reduce_sum/max/min` | shuffle 快速路径 | 同 CUDA | 原生子组或恒等回退 | GLSL 子组 | 恒等（单 lane） |
+| `atomic_add/max/min/cas/xchg/...` | CUDA 原子内建 | HIP 原子内建 | OpenCL 原子内建 | GLSL 原子 | `ace_core` API（`__atomic`/`Interlocked`） |
+| 多函数源码（helper + 入口） | 支持（`__device__ inline`） | 支持 | 支持（`inline`，指针加 `__global`） | 待补 | 天然支持（成员函数） |
 | 内部编译配置 `max_threads` | `__launch_bounds__` | `__launch_bounds__` | 忽略 | 忽略 | 忽略 |
 | 内部编译配置 `max_regs` | NVRTC `--maxrregcount` | 忽略 | 忽略 | 忽略 | 忽略 |
 | 内部编译配置 `opt_level` | NVRTC 无 `-O` 旋钮 | `-O3`（默认 `-O2`） | 忽略 | 忽略 | 忽略 |
@@ -41,6 +46,10 @@
 > `tests/bench_gemm.c`（tiled GEMM / INT8 GEMM / MoE 分组 GEMM）与
 > `tests/bench_gemv_quant.c`（Q8_PACKED / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K）。
 > 运行：`bench_gemm CUDA`、`bench_gemv_quant CUDA`（可传 `CPU`/`OPENCL`/`HIP` 过滤设备）。
+>
+> Qwen4-35B-A3B 风格内核套件与端到端推理基准：`tests/test_qwen4_kernels.c`（正确性）
+> 与 `tests/bench_qwen4.c`（单解码层推理，逐 token 与主机参考比对）。
+> 运行：`test_qwen4_kernels`、`bench_qwen4 CPU` / `bench_qwen4 OPENCL`。
 
 ## 后端架构
 

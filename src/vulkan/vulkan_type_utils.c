@@ -353,6 +353,67 @@ static const char* VK_WAVE_PREFIX =
         "for (int _o=1; _o<BSIZE; _o<<=1) { T _t=(LID>=_o)?(w)[LID-_o]:T(0); ace_barrier(); " \
         "if (LID>=_o) (w)[LID]=(w)[LID]+_t; ace_barrier(); } } while(false)\n";
 
+/* 混合精度转换 / 融合乘加 / 只读缓存 / warp 同步 / warp 归约（GLSL 版，与 T 无关） */
+static const char* VK_MIXED_PREFIX =
+    "float k_f16_to_f32(uint h) {\n"
+    "    uint sign = (h & 0x8000u) << 16;\n"
+    "    uint exp = (h >> 10) & 0x1Fu;\n"
+    "    uint man = h & 0x3FFu;\n"
+    "    if (exp == 0u) {\n"
+    "        if (man == 0u) return uintBitsToFloat(sign);\n"
+    "        float v = float(man) * 5.9604644775390625e-8;\n"
+    "        return sign != 0u ? -v : v;\n"
+    "    }\n"
+    "    if (exp == 31u) return uintBitsToFloat(sign | 0x7F800000u | (man << 13));\n"
+    "    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (man << 13));\n"
+    "}\n"
+    "uint k_f32_to_f16(float f) {\n"
+    "    uint u = floatBitsToUint(f);\n"
+    "    uint sign = (u >> 16) & 0x8000u;\n"
+    "    uint absu = u & 0x7FFFFFFFu;\n"
+    "    if (absu >= 0x7F800000u) return sign | ((absu > 0x7F800000u) ? 0x7E00u : 0x7C00u);\n"
+    "    if (absu < 0x38800000u) {\n"
+    "        if (absu < 0x33000000u) return sign;\n"
+    "        uint e = absu >> 23;\n"
+    "        uint mant = (absu & 0x7FFFFFu) | 0x800000u;\n"
+    "        uint shift = 126u - e;\n"
+    "        uint k = mant >> shift;\n"
+    "        uint rem = mant & ((1u << shift) - 1u);\n"
+    "        uint half = 1u << (shift - 1u);\n"
+    "        if (rem > half || (rem == half && ((k & 1u) != 0u))) k++;\n"
+    "        return sign | k;\n"
+    "    }\n"
+    "    uint exp = (absu >> 23) - 112u;\n"
+    "    uint mant = absu & 0x7FFFFFu;\n"
+    "    uint m = mant >> 13;\n"
+    "    uint rem = mant & 0x1FFFu;\n"
+    "    if (rem > 0x1000u || (rem == 0x1000u && ((m & 1u) != 0u))) m++;\n"
+    "    if (m >= 1024u) { m = 0u; exp++; }\n"
+    "    if (exp >= 31u) return sign | 0x7C00u;\n"
+    "    return sign | (exp << 10) | m;\n"
+    "}\n"
+    "float k_bf16_to_f32(uint h) { return uintBitsToFloat(h << 16); }\n"
+    "uint k_f32_to_bf16(float f) {\n"
+    "    uint u = floatBitsToUint(f);\n"
+    "    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16) | 0x40u;\n"
+    "    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;\n"
+    "}\n"
+    "#define k_fma(a, b, c) fma(float(a), float(b), float(c))\n"
+    "#define k_ldg(p, i) ((p)[(i)])\n"
+    "#define k_syncwarp() ace_barrier()\n"
+    "float k_warp_reduce_sum(float v) {\n"
+    "    for (int d = 16; d >= 1; d >>= 1) { float t = k_shuffle_down(v, d); v += t; }\n"
+    "    return v;\n"
+    "}\n"
+    "float k_warp_reduce_max(float v) {\n"
+    "    for (int d = 16; d >= 1; d >>= 1) { float t = k_shuffle_down(v, d); v = max(v, t); }\n"
+    "    return v;\n"
+    "}\n"
+    "float k_warp_reduce_min(float v) {\n"
+    "    for (int d = 16; d >= 1; d >>= 1) { float t = k_shuffle_down(v, d); v = min(v, t); }\n"
+    "    return v;\n"
+    "}\n";
+
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
                            ace_dtype_t dtype, int* n_buffers, int* n_scalars) {
     (void)name;
@@ -638,6 +699,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         atomic_ext,
         atomic_prefix,
         VK_WAVE_PREFIX,
+        VK_MIXED_PREFIX,
         type->name,
         type->type_def,
         buffers,

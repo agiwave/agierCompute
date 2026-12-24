@@ -27,6 +27,8 @@ set_source_files_properties(
     benchmark.c
     bench_gemm.c
     bench_gemv_quant.c
+    test_qwen4_kernels.c
+    bench_qwen4.c
     PROPERTIES LANGUAGE CXX
 )
 
@@ -128,6 +130,22 @@ set_tests_properties(MultiDevice_Test PROPERTIES LABELS "Core;MultiDevice" TIMEO
 add_test(NAME Portability_Test COMMAND test_portability)
 set_tests_properties(Portability_Test PROPERTIES LABELS "Core;Portability" TIMEOUT 300)
 
+add_executable(test_qwen4_kernels test_qwen4_kernels.c)
+if(WIN32)
+    target_link_libraries(test_qwen4_kernels PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_qwen4_kernels PRIVATE ace_core ace_test m)
+endif()
+add_test(NAME Qwen4_Kernel_Test COMMAND test_qwen4_kernels)
+set_tests_properties(Qwen4_Kernel_Test PROPERTIES LABELS "Core;LLM;Qwen4" TIMEOUT 300)
+
+add_executable(bench_qwen4 bench_qwen4.c)
+if(WIN32)
+    target_link_libraries(bench_qwen4 PRIVATE ace_core)
+else()
+    target_link_libraries(bench_qwen4 PRIVATE ace_core m)
+endif()
+
 # =============================================================================
 # Custom targets
 # =============================================================================
@@ -140,7 +158,8 @@ add_custom_target(test-quick
 
 add_custom_target(test-all
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice test_portability
+    DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice
+            test_portability test_qwen4_kernels
     COMMENT "Running all tests..."
 )
 
@@ -148,6 +167,7 @@ add_custom_target(test-benchmark
     COMMAND benchmark
     COMMAND bench_gemm
     COMMAND bench_gemv_quant
-    DEPENDS benchmark bench_gemm bench_gemv_quant
+    COMMAND bench_qwen4
+    DEPENDS benchmark bench_gemm bench_gemv_quant bench_qwen4
     COMMENT "Running benchmarks..."
 )

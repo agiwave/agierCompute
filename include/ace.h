@@ -50,150 +50,6 @@
 #include <type_traits>
 #include <utility>
 
-/* ============================================================================
- * CPU 原子原语的底层实现（内部使用，不属于公共 API）
- *
- * 重要：CPU 后端在 OpenMP 并行路径下会有多个线程同时执行同一内核，因此
- * _ACE_CPU_KERNEL_MEMBERS 中的原子操作必须是真正的原子操作，否则会产生
- * 数据竞争（丢失更新）。这里使用编译器内建实现：
- *   - GCC/Clang：__atomic 内建；浮点通过整数位模式别名 + CAS 循环实现
- *     （__atomic 内建不接受浮点指针）。
- *   - MSVC：Interlocked 内建；浮点通过位模式 CAS 循环实现。
- * ============================================================================ */
-#if defined(_MSC_VER)
-  #include <intrin.h>
-#endif
-
-namespace ace_cpu_atomic {
-
-#if defined(_MSC_VER)
-  static inline int add(int* p, int v) {
-      return (int)_InterlockedExchangeAdd((volatile long*)p, (long)v);
-  }
-  static inline long long add(long long* p, long long v) {
-      return _InterlockedExchangeAdd64(p, v);
-  }
-  static inline float add(float* p, float v) {
-      volatile long* ip = (volatile long*)p;
-      long old = _InterlockedCompareExchange(ip, 0, 0), desired;
-      float fo, fn;
-      for (;;) {
-          std::memcpy(&fo, &old, sizeof(float));
-          fn = fo + v;
-          std::memcpy(&desired, &fn, sizeof(float));
-          long prev = _InterlockedCompareExchange(ip, desired, old);
-          if (prev == old) return fo;
-          old = prev;
-      }
-  }
-  static inline double add(double* p, double v) {
-      volatile __int64* ip = (volatile __int64*)p;
-      __int64 old = _InterlockedCompareExchange64(ip, 0, 0), desired;
-      double fo, fn;
-      for (;;) {
-          std::memcpy(&fo, &old, sizeof(double));
-          fn = fo + v;
-          std::memcpy(&desired, &fn, sizeof(double));
-          __int64 prev = _InterlockedCompareExchange64(ip, desired, old);
-          if (prev == old) return fo;
-          old = prev;
-      }
-  }
-  static inline int cas(int* p, int expected, int val) {
-      return (int)_InterlockedCompareExchange((volatile long*)p, (long)val, (long)expected);
-  }
-  static inline int xchg(int* p, int v) {
-      return (int)_InterlockedExchange((volatile long*)p, (long)v);
-  }
-  static inline int band(int* p, int v) {
-      return (int)_InterlockedAnd((volatile long*)p, (long)v);
-  }
-  static inline int bor(int* p, int v) {
-      return (int)_InterlockedOr((volatile long*)p, (long)v);
-  }
-  static inline int bxor(int* p, int v) {
-      return (int)_InterlockedXor((volatile long*)p, (long)v);
-  }
-  static inline int maximum(int* p, int v) {
-      int old = _InterlockedCompareExchange((volatile long*)p, 0, 0);
-      while (v > old) {
-          int prev = _InterlockedCompareExchange((volatile long*)p, (long)v, (long)old);
-          if (prev == old) break;
-          old = prev;
-      }
-      return old;
-  }
-  static inline int minimum(int* p, int v) {
-      int old = _InterlockedCompareExchange((volatile long*)p, 0, 0);
-      while (v < old) {
-          int prev = _InterlockedCompareExchange((volatile long*)p, (long)v, (long)old);
-          if (prev == old) break;
-          old = prev;
-      }
-      return old;
-  }
-
-#else /* GCC / Clang */
-
-  static inline int add(int* p, int v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
-  static inline long long add(long long* p, long long v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
-  static inline float add(float* p, float v) {
-      uint32_t* ip = reinterpret_cast<uint32_t*>(p);
-      uint32_t old = __atomic_load_n(ip, __ATOMIC_SEQ_CST), desired;
-      float fo, fn;
-      do {
-          std::memcpy(&fo, &old, sizeof(float));
-          fn = fo + v;
-          std::memcpy(&desired, &fn, sizeof(float));
-      } while (!__atomic_compare_exchange_n(ip, &old, desired, false,
-                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-      return fo;
-  }
-  static inline double add(double* p, double v) {
-      uint64_t* ip = reinterpret_cast<uint64_t*>(p);
-      uint64_t old = __atomic_load_n(ip, __ATOMIC_SEQ_CST), desired;
-      double fo, fn;
-      do {
-          std::memcpy(&fo, &old, sizeof(double));
-          fn = fo + v;
-          std::memcpy(&desired, &fn, sizeof(double));
-      } while (!__atomic_compare_exchange_n(ip, &old, desired, false,
-                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-      return fo;
-  }
-  static inline int maximum(int* p, int v) {
-      int old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
-      while (v > old) {
-          if (__atomic_compare_exchange_n(p, &old, v, false,
-                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
-      }
-      return old;
-  }
-  static inline int minimum(int* p, int v) {
-      int old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
-      while (v < old) {
-          if (__atomic_compare_exchange_n(p, &old, v, false,
-                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
-      }
-      return old;
-  }
-  static inline int cas(int* p, int expected, int val) {
-      int old = expected;
-      __atomic_compare_exchange_n(p, &old, val, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-      return old; /* 成功时等于 expected，失败时为当前值 —— 均为“旧值”，符合 atomicCAS 语义 */
-  }
-  static inline int xchg(int* p, int v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
-  static inline int band(int* p, int v) { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
-  static inline int bor(int* p, int v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
-  static inline int bxor(int* p, int v) { return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); }
-
-#endif
-
-static inline int inc(int* p) { return add(p, 1); }
-static inline int dec(int* p) { return add(p, -1); }
-
-} /* namespace ace_cpu_atomic */
-
 extern "C" {
 #endif
 
@@ -495,20 +351,20 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     static float kabs(float x) { return std::fabs(x); } \
     static float kmax(float a, float b) { return a > b ? a : b; } \
     static float kmin(float a, float b) { return a < b ? a : b; } \
-    /* ---- 原子操作（CPU 真并发语义：OpenMP 并行路径下线程安全） ---- */ \
-    static int atomic_add(int* p, int v) { return ace_cpu_atomic::add(p, v); } \
-    static long long atomic_add(long long* p, long long v) { return ace_cpu_atomic::add(p, v); } \
-    static float atomic_add(float* p, float v) { return ace_cpu_atomic::add(p, v); } \
-    static double atomic_add(double* p, double v) { return ace_cpu_atomic::add(p, v); } \
-    static int atomic_max(int* p, int v) { return ace_cpu_atomic::maximum(p, v); } \
-    static int atomic_min(int* p, int v) { return ace_cpu_atomic::minimum(p, v); } \
-    static int atomic_cas(int* p, int expected, int val) { return ace_cpu_atomic::cas(p, expected, val); } \
-    static int atomic_xchg(int* p, int v) { return ace_cpu_atomic::xchg(p, v); } \
-    static int atomic_inc(int* p) { return ace_cpu_atomic::inc(p); } \
-    static int atomic_dec(int* p) { return ace_cpu_atomic::dec(p); } \
-    static int atomic_or(int* p, int v) { return ace_cpu_atomic::bor(p, v); } \
-    static int atomic_and(int* p, int v) { return ace_cpu_atomic::band(p, v); } \
-    static int atomic_xor(int* p, int v) { return ace_cpu_atomic::bxor(p, v); } \
+    /* ---- 原子操作（CPU 真并发语义：由 ace_core 内置实现，头文件仅薄转发） ---- */ \
+    static int atomic_add(int* p, int v) { return ace_cpu_atomic_add_i32(p, v); } \
+    static long long atomic_add(long long* p, long long v) { return ace_cpu_atomic_add_i64(p, v); } \
+    static float atomic_add(float* p, float v) { return ace_cpu_atomic_add_f32(p, v); } \
+    static double atomic_add(double* p, double v) { return ace_cpu_atomic_add_f64(p, v); } \
+    static int atomic_max(int* p, int v) { return ace_cpu_atomic_max_i32(p, v); } \
+    static int atomic_min(int* p, int v) { return ace_cpu_atomic_min_i32(p, v); } \
+    static int atomic_cas(int* p, int expected, int val) { return ace_cpu_atomic_cas_i32(p, expected, val); } \
+    static int atomic_xchg(int* p, int v) { return ace_cpu_atomic_xchg_i32(p, v); } \
+    static int atomic_inc(int* p) { return ace_cpu_atomic_inc_i32(p); } \
+    static int atomic_dec(int* p) { return ace_cpu_atomic_dec_i32(p); } \
+    static int atomic_or(int* p, int v) { return ace_cpu_atomic_or_i32(p, v); } \
+    static int atomic_and(int* p, int v) { return ace_cpu_atomic_and_i32(p, v); } \
+    static int atomic_xor(int* p, int v) { return ace_cpu_atomic_xor_i32(p, v); } \
     /* ---- warp/subgroup 原语（CPU 语义：单线程模拟，shuffle 返回自身，ballot 仅本 lane 位） ---- */ \
     static int k_wave_size() { return 1; } \
     static int k_wave_active_mask() { return 1; } \
@@ -524,15 +380,20 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
         int o = i * 4; return p[o]*a + p[o+1]*b + p[o+2]*c + p[o+3]*d; } \
     template<typename X> static void k_vfill4(X* p, int i, X v) { \
         int o = i * 4; p[o] = v; p[o+1] = v; p[o+2] = v; p[o+3] = v; } \
-    /* ---- int8x4 点积累加（CPU 参考语义；GPU 后端映射到 dp4a / sdot4 等硬件指令） ---- */ \
-    static int k_dot4_i8(int a, int b, int c) { \
-        int s = c; \
-        s += (int)(signed char)(a & 255) * (int)(signed char)(b & 255); \
-        s += (int)(signed char)((a >> 8) & 255) * (int)(signed char)((b >> 8) & 255); \
-        s += (int)(signed char)((a >> 16) & 255) * (int)(signed char)((b >> 16) & 255); \
-        s += (int)(signed char)((a >> 24) & 255) * (int)(signed char)((b >> 24) & 255); \
-        return s; \
-    } \
+    /* ---- int8x4 点积累加 / 混合精度转换（后端 API 薄转发，实现见 engine_primitives.c） ---- \
+     * 与 GPU 后端 JIT 注入的同名原语语义一致；16 位以 unsigned short 位模式存取。 */ \
+    static int k_dot4_i8(int a, int b, int c) { return ace_cpu_dot4_i8(a, b, c); } \
+    static float k_f16_to_f32(unsigned short h) { return ace_cpu_f16_to_f32(h); } \
+    static unsigned short k_f32_to_f16(float f) { return ace_cpu_f32_to_f16(f); } \
+    static float k_bf16_to_f32(unsigned short h) { return ace_cpu_bf16_to_f32(h); } \
+    static unsigned short k_f32_to_bf16(float f) { return ace_cpu_f32_to_bf16(f); } \
+    /* ---- 融合乘加 / 只读缓存加载 / warp 级归约 / warp 同步 ---- */ \
+    static float k_fma(float a, float b, float c) { return ace_cpu_fma(a, b, c); } \
+    template<typename X> static X k_ldg(const X* p, int i) { return p[i]; } \
+    template<typename X> static X k_warp_reduce_sum(X v) { return v; } \
+    template<typename X> static X k_warp_reduce_max(X v) { return v; } \
+    template<typename X> static X k_warp_reduce_min(X v) { return v; } \
+    static void k_syncwarp() {} \
     /* ---- 块级语义化归约（五端统一；结果写入 work[0]，对所有线程可见） ---- \
      * 使用端只需 ACE_SHARED(T, work, N) 声明工作区（N >= BSIZE）后调用本函数。 \
      * 内部用共享内存 + 屏障完成树形归约，使用端不接触 shuffle/barrier 机制。 */ \
@@ -769,6 +630,33 @@ ACE_API ace_error_t ace_kernel_invoke(ace_device_t dev, ace_kernel_t kernel,
 ACE_API ace_error_t ace_kernel_launch(ace_device_t dev, ace_kernel_t kernel,
                                        ace_dtype_t dtype, ace_launch_config_t* config,
                                        void** args, int* types, int nargs);
+
+/* ----------------------------------------------------------------------------
+ * CPU 复杂原语（由 ace_core 后端内置实现，头文件仅薄转发）
+ * 与 GPU 后端 JIT 注入的同名 k_* 原语语义一致，保证一份源码五端统一。
+ * ---------------------------------------------------------------------------- */
+ACE_API float ace_cpu_f16_to_f32(unsigned short h);
+ACE_API unsigned short ace_cpu_f32_to_f16(float f);
+ACE_API float ace_cpu_bf16_to_f32(unsigned short h);
+ACE_API unsigned short ace_cpu_f32_to_bf16(float f);
+ACE_API int ace_cpu_dot4_i8(int a, int b, int c);
+ACE_API float ace_cpu_fma(float a, float b, float c);
+
+/* CPU 原子原语（由 ace_core 内置实现，头文件仅薄转发；CPU 后端 OpenMP 并行路径下真并发安全）。
+ * 命名带位宽后缀以避免 C 链接重载；与 GPU 后端 JIT 注入的 atomic_* 语义一致。 */
+ACE_API int ace_cpu_atomic_add_i32(int* p, int v);
+ACE_API long long ace_cpu_atomic_add_i64(long long* p, long long v);
+ACE_API float ace_cpu_atomic_add_f32(float* p, float v);
+ACE_API double ace_cpu_atomic_add_f64(double* p, double v);
+ACE_API int ace_cpu_atomic_max_i32(int* p, int v);
+ACE_API int ace_cpu_atomic_min_i32(int* p, int v);
+ACE_API int ace_cpu_atomic_cas_i32(int* p, int expected, int val);
+ACE_API int ace_cpu_atomic_xchg_i32(int* p, int v);
+ACE_API int ace_cpu_atomic_inc_i32(int* p);
+ACE_API int ace_cpu_atomic_dec_i32(int* p);
+ACE_API int ace_cpu_atomic_or_i32(int* p, int v);
+ACE_API int ace_cpu_atomic_and_i32(int* p, int v);
+ACE_API int ace_cpu_atomic_xor_i32(int* p, int v);
 
 /* ----------------------------------------------------------------------------
  * 同步（可选，buffer_read会自动同步）

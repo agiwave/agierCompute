@@ -1,0 +1,437 @@
+/**
+ * @file test_qwen4_kernels.c
+ * @brief Qwen4 风格可移植内核套件正确性测试（CPU/CUDA/OpenCL/HIP/Vulkan）
+ *
+ * 验证新机制：多函数源码（helper + 入口）、混合精度转换、k_fma、
+ * k_warp_reduce_sum、k_reduce_sum shuffle 快速路径、混合类型参数。
+ * 每个用例均与主机参考实现逐元素比对。
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ace.h"
+#include "ace_test.h"
+#include "qwen4_kernels.h"
+
+typedef struct {
+    ace_dtype_t dtype;
+    const char* name;
+    size_t elem_size;
+    float tol;
+} q4_cfg_t;
+
+static q4_cfg_t g_cfgs[] = {
+    {ACE_DTYPE_FLOAT32,  "FLOAT32",  4, 2e-3f},
+    {ACE_DTYPE_FLOAT16,  "FLOAT16",  2, 3e-2f},
+    {ACE_DTYPE_BFLOAT16, "BFLOAT16", 2, 1e-1f},
+};
+
+static float host_read(const unsigned char* raw, int idx, const q4_cfg_t* cfg) {
+    const unsigned char* p = raw + (size_t)idx * cfg->elem_size;
+    if (cfg->dtype == ACE_DTYPE_FLOAT32) {
+        float v; memcpy(&v, p, sizeof(v)); return v;
+    }
+    uint16_t h; memcpy(&h, p, sizeof(h));
+    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? float16_to_float(h) : bfloat16_to_float(h);
+}
+
+static void host_write(unsigned char* raw, int idx, const q4_cfg_t* cfg, float v) {
+    unsigned char* p = raw + (size_t)idx * cfg->elem_size;
+    if (cfg->dtype == ACE_DTYPE_FLOAT32) { memcpy(p, &v, sizeof(v)); return; }
+    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? float_to_float16(v) : float_to_bfloat16(v);
+    memcpy(p, &h, sizeof(h));
+}
+
+static int upload(ace_device_t dev, size_t bytes, const void* data, ace_buffer_t* out) {
+    ace_buffer_t b = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &b) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(b, data, bytes) == ACE_OK);
+    *out = b;
+    return ACE_TEST_PASS;
+}
+
+static int run_rmsnorm(ace_device_t dev, const q4_cfg_t* cfg) {
+    const int rows = 3, dim = 32;
+    const size_t bytes = (size_t)rows * dim * cfg->elem_size;
+    const size_t wbytes = (size_t)dim * cfg->elem_size;
+    unsigned char* hx = (unsigned char*)calloc(1, bytes);
+    unsigned char* hw = (unsigned char*)calloc(1, wbytes);
+    unsigned char* ho = (unsigned char*)calloc(1, bytes);
+    ACE_TEST_CHECK(hx && hw && ho);
+    for (int i = 0; i < rows * dim; i++) host_write(hx, i, cfg, (float)((i * 5) % 13 - 6) * 0.2f);
+    for (int j = 0; j < dim; j++) host_write(hw, j, cfg, 0.5f + (float)(j % 4) * 0.25f);
+    ace_buffer_t bx, bw, bo;
+    ACE_TEST_CHECK(upload(dev, bytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, wbytes, hw, &bw) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bo) == ACE_OK);
+    int arg_rows = rows, arg_dim = dim; float eps = 1e-5f;
+    void* args[] = {&arg_rows, &arg_dim, &eps, bx, bw, bo};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(float), 0, 0, 0};
+    ace_launch_config_t lcfg = q4_launch((size_t)rows, 1, 1, 256, 1, 1);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_q4_rmsnorm(), cfg->dtype,
+                                     &lcfg, args, sizes, 6) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, bytes) == ACE_OK);
+    for (int r = 0; r < rows; r++) {
+        float ss = 0.0f;
+        for (int j = 0; j < dim; j++) { float v = host_read(hx, r * dim + j, cfg); ss += v * v; }
+        float inv = 1.0f / sqrtf(ss / (float)dim + eps);
+        for (int j = 0; j < dim; j++) {
+            float exp = host_read(hx, r * dim + j, cfg) * inv * host_read(hw, j, cfg);
+            float act = host_read(ho, r * dim + j, cfg);
+            ACE_TEST_CHECK_MSG(fabsf(act - exp) <= cfg->tol,
+                               "%s rmsnorm[%d,%d]: %g vs %g", cfg->name, r, j, act, exp);
+        }
+    }
+    ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bo);
+    free(hx); free(hw); free(ho);
+    return ACE_TEST_PASS;
+}
+
+static int run_rope(ace_device_t dev, const q4_cfg_t* cfg) {
+    const int rows = 3, D = 16, halfd = D / 2;
+    const size_t bytes = (size_t)rows * D * cfg->elem_size;
+    unsigned char *hx = (unsigned char*)calloc(1, bytes), *ho = (unsigned char*)calloc(1, bytes);
+    float* hc = (float*)calloc((size_t)rows * halfd, sizeof(float));
+    float* hs = (float*)calloc((size_t)rows * halfd, sizeof(float));
+    ACE_TEST_CHECK(hx && ho && hc && hs);
+    for (int i = 0; i < rows * D; i++) host_write(hx, i, cfg, (float)((i * 3) % 11 - 5) * 0.3f);
+    for (int i = 0; i < rows * halfd; i++) {
+        float ang = (float)(i % 7) * 0.4f;
+        hc[i] = cosf(ang); hs[i] = sinf(ang);
+    }
+    ace_buffer_t bx, bo, bc, bs;
+    ACE_TEST_CHECK(upload(dev, bytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, (size_t)rows * halfd * sizeof(float), hc, &bc) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, (size_t)rows * halfd * sizeof(float), hs, &bs) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bo) == ACE_OK);
+    int arg_rows = rows, arg_D = D, arg_mode = 0;
+    void* args[] = {&arg_rows, &arg_D, &arg_mode, bx, bc, bs, bo};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_q4_rope(), cfg->dtype,
+                                     (size_t)(rows * halfd), args, sizes, 7) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, bytes) == ACE_OK);
+    for (int r = 0; r < rows; r++) {
+        for (int i = 0; i < halfd; i++) {
+            int a = r * D + 2 * i, b = a + 1;
+            float va = host_read(hx, a, cfg), vb = host_read(hx, b, cfg);
+            float c = hc[r * halfd + i], s = hs[r * halfd + i];
+            float ea = va * c - vb * s, eb = va * s + vb * c;
+            ACE_TEST_CHECK_MSG(fabsf(host_read(ho, a, cfg) - ea) <= cfg->tol,
+                               "%s rope[%d,%d]: %g vs %g", cfg->name, r, a, host_read(ho, a, cfg), ea);
+            ACE_TEST_CHECK_MSG(fabsf(host_read(ho, b, cfg) - eb) <= cfg->tol,
+                               "%s rope[%d,%d]: %g vs %g", cfg->name, r, b, host_read(ho, b, cfg), eb);
+        }
+    }
+    ace_buffer_free(bx); ace_buffer_free(bo); ace_buffer_free(bc); ace_buffer_free(bs);
+    free(hx); free(ho); free(hc); free(hs);
+    return ACE_TEST_PASS;
+}
+
+static int run_swiglu(ace_device_t dev, const q4_cfg_t* cfg) {
+    const int n = 32;
+    const size_t bytes = (size_t)n * cfg->elem_size;
+    unsigned char *hg = (unsigned char*)calloc(1, bytes), *hu = (unsigned char*)calloc(1, bytes);
+    unsigned char* ho = (unsigned char*)calloc(1, bytes);
+    ACE_TEST_CHECK(hg && hu && ho);
+    for (int i = 0; i < n; i++) {
+        host_write(hg, i, cfg, (float)(i % 9 - 4) * 0.3f);
+        host_write(hu, i, cfg, (float)(i % 7 - 3) * 0.4f);
+    }
+    ace_buffer_t bg, bu, bo;
+    ACE_TEST_CHECK(upload(dev, bytes, hg, &bg) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, bytes, hu, &bu) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, bytes, &bo) == ACE_OK);
+    int arg_n = n;
+    void* args[] = {&arg_n, bg, bu, bo};
+    int sizes[] = {sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_q4_swiglu(), cfg->dtype,
+                                     (size_t)n, args, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, bytes) == ACE_OK);
+    for (int i = 0; i < n; i++) {
+        float g = host_read(hg, i, cfg), u = host_read(hu, i, cfg);
+        float exp = (g / (1.0f + expf(-g))) * u;
+        ACE_TEST_CHECK_MSG(fabsf(host_read(ho, i, cfg) - exp) <= cfg->tol,
+                           "%s swiglu[%d]: %g vs %g", cfg->name, i, host_read(ho, i, cfg), exp);
+    }
+    ace_buffer_free(bg); ace_buffer_free(bu); ace_buffer_free(bo);
+    free(hg); free(hu); free(ho);
+    return ACE_TEST_PASS;
+}
+
+static int run_gemv_q8(ace_device_t dev, const q4_cfg_t* cfg) {
+    const int M = 2, N = 4, K = 64;
+    const size_t xbytes = (size_t)M * K * cfg->elem_size;
+    const size_t ybytes = (size_t)M * N * cfg->elem_size;
+    const int kw = (K + 3) / 4, scw = (K + 31) / 32;
+    unsigned char* hx = (unsigned char*)calloc(1, xbytes);
+    unsigned char* ho = (unsigned char*)calloc(1, ybytes);
+    unsigned int* hwq = (unsigned int*)calloc((size_t)N * kw, sizeof(unsigned int));
+    float* hws = (float*)calloc((size_t)N * scw, sizeof(float));
+    ACE_TEST_CHECK(hx && ho && hwq && hws);
+    for (int i = 0; i < M * K; i++) host_write(hx, i, cfg, (float)((i * 7) % 15 - 7) * 0.1f);
+    for (int n = 0; n < N; n++) {
+        for (int k = 0; k < K; k++) {
+            int q = ((n * 13 + k * 5) % 21) - 10;
+            if (q < -127) q = -127;
+            int byte = q & 255;
+            hwq[n * kw + (k >> 2)] |= (unsigned int)byte << ((k & 3) * 8);
+        }
+        for (int g = 0; g < scw; g++) hws[n * scw + g] = 0.05f + (float)((n + g) % 5) * 0.02f;
+    }
+    ace_buffer_t bx, bw, bs, bo;
+    ACE_TEST_CHECK(upload(dev, xbytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, (size_t)N * kw * sizeof(unsigned int), hwq, &bw) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, (size_t)N * scw * sizeof(float), hws, &bs) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, ybytes, &bo) == ACE_OK);
+    int arg_M = M, arg_N = N, arg_K = K;
+    void* args[] = {&arg_M, &arg_N, &arg_K, bx, bw, bs, bo};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+    ace_launch_config_t lcfg = q4_launch((size_t)N, (size_t)M, 1, 256, 1, 1);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_q4_gemv_q8(), cfg->dtype,
+                                     &lcfg, args, sizes, 7) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, ybytes) == ACE_OK);
+    for (int m = 0; m < M; m++) {
+        for (int n = 0; n < N; n++) {
+            float exp = 0.0f;
+            for (int k = 0; k < K; k++) {
+                int q = (int)((hwq[n * kw + (k >> 2)] >> ((k & 3) * 8)) & 255u);
+                if (q >= 128) q -= 256;
+                exp += host_read(hx, m * K + k, cfg) * (float)q * hws[n * scw + (k >> 5)];
+            }
+            float act = host_read(ho, m * N + n, cfg);
+            ACE_TEST_CHECK_MSG(fabsf(act - exp) <= cfg->tol * (1.0f + fabsf(exp)),
+                               "%s gemv_q8[%d,%d]: %g vs %g", cfg->name, m, n, act, exp);
+        }
+    }
+    ace_buffer_free(bx); ace_buffer_free(bw); ace_buffer_free(bs); ace_buffer_free(bo);
+    free(hx); free(ho); free(hwq); free(hws);
+    return ACE_TEST_PASS;
+}
+
+static int run_attention_gqa_i8(ace_device_t dev, const q4_cfg_t* cfg, int causal, int winsz) {
+    const int M = 2, N = 5, H = 4, Hkv = 2, D = 16;
+    const size_t qbytes = (size_t)M * H * D * cfg->elem_size;
+    const size_t kvbytes = (size_t)N * Hkv * D;
+    const size_t scbytes = (size_t)N * Hkv * sizeof(float);
+    unsigned char* hq = (unsigned char*)calloc(1, qbytes);
+    unsigned char* ho = (unsigned char*)calloc(1, qbytes);
+    signed char* hkq = (signed char*)calloc(1, kvbytes);
+    signed char* hvq = (signed char*)calloc(1, kvbytes);
+    float* hksc = (float*)calloc((size_t)N * Hkv, sizeof(float));
+    float* hvsc = (float*)calloc((size_t)N * Hkv, sizeof(float));
+    ACE_TEST_CHECK(hq && ho && hkq && hvq && hksc && hvsc);
+    for (int i = 0; i < M * H * D; i++) host_write(hq, i, cfg, (float)((i * 3) % 9 - 4) * 0.2f);
+    for (int i = 0; i < (int)(N * Hkv * D); i++) {
+        hkq[i] = (signed char)(((i * 7) % 17) - 8);
+        hvq[i] = (signed char)(((i * 5) % 13) - 6);
+    }
+    for (int i = 0; i < (int)(N * Hkv); i++) { hksc[i] = 0.1f; hvsc[i] = 0.2f; }
+    ace_buffer_t bq, bkq, bvq, bks, bvs, bo;
+    ACE_TEST_CHECK(upload(dev, qbytes, hq, &bq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, kvbytes, hkq, &bkq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, kvbytes, hvq, &bvq) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, scbytes, hksc, &bks) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, scbytes, hvsc, &bvs) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, qbytes, &bo) == ACE_OK);
+    int arg_M = M, arg_N = N, arg_H = H, arg_Hkv = Hkv, arg_D = D;
+    float scale = 1.0f / sqrtf((float)D);
+    int arg_causal = causal, arg_winsz = winsz;
+    void* args[] = {&arg_M, &arg_N, &arg_H, &arg_Hkv, &arg_D, &scale,
+                    &arg_causal, &arg_winsz, bq, bkq, bvq, bks, bvs, bo};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                   sizeof(float), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_q4_attention_gqa_i8(), cfg->dtype,
+                                     (size_t)M, args, sizes, 14) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, qbytes) == ACE_OK);
+    int gq = H / Hkv;
+    for (int m = 0; m < M; m++) {
+        int cur = N - M + m;
+        int lo = 0, hi = N;
+        if (causal && hi > cur + 1) hi = cur + 1;
+        if (winsz > 0) { int wl = cur - winsz + 1; if (wl > lo) lo = wl; }
+        for (int h = 0; h < H; h++) {
+            int hk = h / gq;
+            float acc[16], mx = -1e30f, denom = 0.0f;
+            for (int d = 0; d < D; d++) acc[d] = 0.0f;
+            for (int n = lo; n < hi; n++) {
+                int kvbase = (n * Hkv + hk) * D;
+                float score = 0.0f;
+                for (int d = 0; d < D; d++)
+                    score += host_read(hq, (m * H + h) * D + d, cfg) * hkq[kvbase + d] * hksc[n * Hkv + hk];
+                score *= scale;
+                float nmx = fmaxf(score, mx), alpha = expf(mx - nmx), p = expf(score - nmx);
+                for (int d = 0; d < D; d++)
+                    acc[d] = acc[d] * alpha + p * hvq[kvbase + d] * hvsc[n * Hkv + hk];
+                denom = denom * alpha + p;
+                mx = nmx;
+            }
+            float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+            for (int d = 0; d < D; d++) {
+                float exp = acc[d] * inv;
+                float act = host_read(ho, (m * H + h) * D + d, cfg);
+                ACE_TEST_CHECK_MSG(fabsf(act - exp) <= cfg->tol * 2.0f,
+                                   "%s attn[%d,%d,%d]: %g vs %g", cfg->name, m, h, d, act, exp);
+            }
+        }
+    }
+    ace_buffer_free(bq); ace_buffer_free(bkq); ace_buffer_free(bvq);
+    ace_buffer_free(bks); ace_buffer_free(bvs); ace_buffer_free(bo);
+    free(hq); free(ho); free(hkq); free(hvq); free(hksc); free(hvsc);
+    return ACE_TEST_PASS;
+}
+
+static int run_mixed_cast(ace_device_t dev, const q4_cfg_t* cfg) {
+    const int n = 32;
+    const size_t tbytes = (size_t)n * cfg->elem_size;
+    unsigned char* hx = (unsigned char*)calloc(1, tbytes);
+    unsigned char* ho = (unsigned char*)calloc(1, tbytes);
+    unsigned short* hh = (unsigned short*)calloc(n, sizeof(unsigned short));
+    ACE_TEST_CHECK(hx && ho && hh);
+    for (int i = 0; i < n; i++)
+        host_write(hx, i, cfg, (float)((i * 3) % 11 - 5) * 0.375f); /* FP16 可精确表示 */
+    ace_buffer_t bx, bh, bo;
+    ACE_TEST_CHECK(upload(dev, tbytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, n * sizeof(unsigned short), hh, &bh) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, tbytes, &bo) == ACE_OK);
+    int arg_n = n;
+    void* args[] = {&arg_n, bx, bh, bo};
+    int sizes[] = {sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_q4_mixed_cast(), cfg->dtype,
+                                     (size_t)n, args, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, tbytes) == ACE_OK);
+    unsigned short* h16 = (unsigned short*)calloc(n, sizeof(unsigned short));
+    ACE_TEST_CHECK(h16);
+    ACE_TEST_CHECK(ace_buffer_read(bh, h16, n * sizeof(unsigned short)) == ACE_OK);
+    for (int i = 0; i < n; i++) {
+        float v = host_read(hx, i, cfg);
+        float exp16 = float16_to_float(float_to_float16(v));
+        ACE_TEST_CHECK_MSG(fabsf(float16_to_float(h16[i]) - exp16) <= 1e-5f,
+                           "%s mixed_cast h16[%d]: %g vs %g", cfg->name, i,
+                           float16_to_float(h16[i]), exp16);
+        ACE_TEST_CHECK_MSG(fabsf(host_read(ho, i, cfg) - exp16) <= cfg->tol,
+                           "%s mixed_cast[%d]: %g vs %g", cfg->name, i,
+                           host_read(ho, i, cfg), exp16);
+    }
+    ace_buffer_free(bx); ace_buffer_free(bh); ace_buffer_free(bo);
+    free(hx); free(ho); free(hh); free(h16);
+    return ACE_TEST_PASS;
+}
+
+static int run_warp_reduce(ace_device_t dev, const q4_cfg_t* cfg) {
+    const int rows = 3, BSIZE = 256;
+    const size_t xbytes = (size_t)rows * BSIZE * cfg->elem_size;
+    const size_t ybytes = (size_t)rows * cfg->elem_size;
+    unsigned char* hx = (unsigned char*)calloc(1, xbytes);
+    unsigned char* ho = (unsigned char*)calloc(1, ybytes);
+    ACE_TEST_CHECK(hx && ho);
+    for (int i = 0; i < rows * BSIZE; i++)
+        host_write(hx, i, cfg, (float)((i % 7) - 3) * 0.25f);
+    ace_buffer_t bx, bo;
+    ACE_TEST_CHECK(upload(dev, xbytes, hx, &bx) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, ybytes, &bo) == ACE_OK);
+    int arg_rows = rows;
+    void* args[] = {&arg_rows, bx, bo};
+    int sizes[] = {sizeof(int), 0, 0};
+    ace_launch_config_t lcfg = q4_launch((size_t)rows, 1, 1, 256, 1, 1);
+    ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_q4_warp_reduce(), cfg->dtype,
+                                     &lcfg, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, ho, ybytes) == ACE_OK);
+    for (int r = 0; r < rows; r++) {
+        float exp = 0.0f;
+        for (int j = 0; j < BSIZE; j++) exp += host_read(hx, r * BSIZE + j, cfg);
+        float act = host_read(ho, r, cfg);
+        ACE_TEST_CHECK_MSG(fabsf(act - exp) <= cfg->tol * 20.0f,
+                           "%s warp_reduce[%d]: %g vs %g", cfg->name, r, act, exp);
+    }
+    ace_buffer_free(bx); ace_buffer_free(bo);
+    free(hx); free(ho);
+    return ACE_TEST_PASS;
+}
+
+static int run_kv_append(ace_device_t dev, const q4_cfg_t* cfg) {
+    const int pos = 2, kv_dim = 32, n_kv = 4, max_seq = 5;
+    const float scale = 0.05f;
+    const size_t xbytes = (size_t)kv_dim * cfg->elem_size;
+    unsigned char* hk = (unsigned char*)calloc(1, xbytes);
+    unsigned char* hv = (unsigned char*)calloc(1, xbytes);
+    signed char* hkq = (signed char*)calloc((size_t)max_seq * kv_dim, 1);
+    signed char* hvq = (signed char*)calloc((size_t)max_seq * kv_dim, 1);
+    float* hksc = (float*)calloc((size_t)max_seq * n_kv, sizeof(float));
+    float* hvsc = (float*)calloc((size_t)max_seq * n_kv, sizeof(float));
+    ACE_TEST_CHECK(hk && hv && hkq && hvq && hksc && hvsc);
+    for (int i = 0; i < kv_dim; i++) {
+        host_write(hk, i, cfg, (float)((i * 3) % 13 - 6) * 0.4f);
+        host_write(hv, i, cfg, (float)((i * 5) % 11 - 5) * 0.3f);
+    }
+    ace_buffer_t bk, bv, bkq, bvq, bksc, bvsc;
+    ACE_TEST_CHECK(upload(dev, xbytes, hk, &bk) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(upload(dev, xbytes, hv, &bv) == ACE_TEST_PASS);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)max_seq * kv_dim, &bkq) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)max_seq * kv_dim, &bvq) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)max_seq * n_kv * sizeof(float), &bksc) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)max_seq * n_kv * sizeof(float), &bvsc) == ACE_OK);
+    int apos = pos, akv = kv_dim, anch = n_kv;
+    void* args[] = {&apos, &akv, &anch, (void*)&scale, bk, bv, bkq, bvq, bksc, bvsc};
+    int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(float), 0, 0, 0, 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_q4_kv_append(), cfg->dtype,
+                                     (size_t)kv_dim, args, sizes, 10) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bkq, hkq, (size_t)max_seq * kv_dim) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bvq, hvq, (size_t)max_seq * kv_dim) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bksc, hksc, (size_t)max_seq * n_kv * sizeof(float)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bvsc, hvsc, (size_t)max_seq * n_kv * sizeof(float)) == ACE_OK);
+    for (int i = 0; i < kv_dim; i++) {
+        float ek = host_read(hk, i, cfg) / scale;
+        int qk = (int)(ek + (ek >= 0 ? 0.5f : -0.5f));
+        if (qk > 127) qk = 127; if (qk < -127) qk = -127;
+        float ev = host_read(hv, i, cfg) / scale;
+        int qv = (int)(ev + (ev >= 0 ? 0.5f : -0.5f));
+        if (qv > 127) qv = 127; if (qv < -127) qv = -127;
+        ACE_TEST_CHECK_MSG(hkq[pos * kv_dim + i] == (signed char)qk,
+                           "%s kv_append k[%d]: %d vs %d", cfg->name, i,
+                           hkq[pos * kv_dim + i], qk);
+        ACE_TEST_CHECK_MSG(hvq[pos * kv_dim + i] == (signed char)qv,
+                           "%s kv_append v[%d]: %d vs %d", cfg->name, i,
+                           hvq[pos * kv_dim + i], qv);
+        /* 其余行保持零 */
+        ACE_TEST_CHECK_MSG(hkq[(pos - 1) * kv_dim + i] == 0,
+                           "%s kv_append untouched k[%d]", cfg->name, i);
+    }
+    for (int h = 0; h < n_kv; h++) {
+        ACE_TEST_CHECK_MSG(fabsf(hksc[pos * n_kv + h] - scale) <= 1e-6f,
+                           "%s kv_append ksc[%d]: %g", cfg->name, h, hksc[pos * n_kv + h]);
+        ACE_TEST_CHECK_MSG(fabsf(hvsc[pos * n_kv + h] - scale) <= 1e-6f,
+                           "%s kv_append vsc[%d]: %g", cfg->name, h, hvsc[pos * n_kv + h]);
+    }
+    ace_buffer_free(bk); ace_buffer_free(bv);
+    ace_buffer_free(bkq); ace_buffer_free(bvq);
+    ace_buffer_free(bksc); ace_buffer_free(bvsc);
+    free(hk); free(hv); free(hkq); free(hvq); free(hksc); free(hvsc);
+    return ACE_TEST_PASS;
+}
+
+static int run_qwen4_all(ace_device_t dev, void* user_data) {
+    const q4_cfg_t* cfg = (const q4_cfg_t*)user_data;
+    int rc;
+    if ((rc = run_rmsnorm(dev, cfg)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_rope(dev, cfg)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_swiglu(dev, cfg)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_gemv_q8(dev, cfg)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_attention_gqa_i8(dev, cfg, 1, 0)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_attention_gqa_i8(dev, cfg, 0, 3)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_mixed_cast(dev, cfg)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_warp_reduce(dev, cfg)) != ACE_TEST_PASS) return rc;
+    return run_kv_append(dev, cfg);
+}
+
+int main(void) {
+    ace_test_case_t cases[sizeof(g_cfgs) / sizeof(g_cfgs[0])];
+    for (size_t i = 0; i < sizeof(g_cfgs) / sizeof(g_cfgs[0]); i++) {
+        cases[i].name = g_cfgs[i].name;
+        cases[i].run = run_qwen4_all;
+        cases[i].user_data = &g_cfgs[i];
+    }
+    return ace_test_run_devices("Qwen4 Kernel Suite", cases,
+                                sizeof(cases) / sizeof(cases[0]));
+}

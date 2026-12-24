@@ -401,14 +401,19 @@ ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT16, N,
 
 | 类别 | 原语 | 说明 |
 |------|------|------|
-| 数学 | `kexp` `ksqrt` `krsqrt` `ktanh` `klog` `kpow` `kabs` `kmax` `kmin` | 浮点数学函数 |
+| 数学 | `kexp` `ksqrt` `krsqrt` `ktanh` `klog` `kpow` `kabs` `kmax` `kmin` `k_fma(a,b,c)` | 浮点数学函数与融合乘加 |
 | 转换 | `k_to_float(x)` `k_from_float(x)` | `T` 与 `float` 互转 |
-| 共享内存/同步 | `ACE_SHARED(type, name, count)` `BARRIER()` | 块内共享内存与屏障（CPU 自动切块级调度） |
-| Warp/子组 | `k_wave_size()` `k_wave_active_mask()` `k_shuffle(v, lane)` `k_shuffle_up/down(v, d)` `k_shuffle_xor(v, m)` `k_ballot(pred)` | 无子组能力的后端退化为单 lane 语义 |
-| 原子 | `atomic_add/max/min/cas/xchg/inc/dec/or/and/xor` | 支持 int / long long / float / double |
+| 混合精度 | `k_f16_to_f32` `k_f32_to_f16` `k_bf16_to_f32` `k_f32_to_bf16` | 以 `unsigned short` 位模式传递 FP16/BF16，便于单内核混用多种精度 |
+| 访存/同步 | `k_ldg(p, i)` `k_syncwarp()` `ACE_SHARED(type, name, count)` `BARRIER()` | 只读访存、warp 同步、块内共享内存与屏障（CPU 自动切块级调度） |
+| Warp/子组 | `k_wave_size()` `k_wave_active_mask()` `k_shuffle(v, lane)` `k_shuffle_up/down(v, d)` `k_shuffle_xor(v, m)` `k_ballot(pred)` `k_warp_reduce_sum/max/min(v)` | 无子组能力的后端退化为单 lane 语义 |
+| 原子 | `atomic_add/max/min/cas/xchg/inc/dec/or/and/xor` | 支持 int / long long / float / double；CPU 真并发语义 |
 | 块级归约 | `k_reduce_sum(v, work)` `k_reduce_max` `k_reduce_min` | 需 `ACE_SHARED(float, work, BSIZE)`；CUDA/HIP/OpenCL 走 shuffle 快速路径，结果写入 `work[0]` |
 | 块级扫描 | `k_prefix_scan(v, work)` | inclusive scan，结果写入 `work[LID]`；支持任意 block size |
 | 4×int8 点积 | `k_dot4_i8(a, b, c)` | 低字节在前 4 个 signed char 点积累加 `c`；CUDA `__dp4a`（sm_61+）、HIP `sdot4`（部分架构）、其余标量展开 |
+
+CPU 侧复杂原语（混合精度转换、`k_dot4_i8`、`k_fma`、原子操作）由 `ace_core` 通过 `ACE_API` 内置实现（见 `src/core/engine_primitives.c`），`ace.h` 仅保留声明与一行薄转发，不暴露 `<intrin.h>`、`__atomic` / `Interlocked` 等编译器相关细节。
+
+一份 `ACE_KERNEL` 源码可包含多个函数：辅助函数会被 CUDA/HIP 编译为 `__device__ inline`、OpenCL 编译为 `inline`，与 `kernel_name` 同名的入口函数作为 kernel（当前 CUDA/HIP/OpenCL 支持，Vulkan 待补）。
 
 > 编译配置（`max_threads` / `max_regs` / `opt_level` 等 JIT 旋钮）目前为内部能力，不通过 `ace.h` 暴露。
 

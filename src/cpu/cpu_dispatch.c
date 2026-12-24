@@ -114,21 +114,24 @@ static ace_error_t cpu_dispatch_impl(const ace_launch_config_t* cfg, void* kerne
         int bsize_i = (int)g.bsize;
         ace_error_t result = ACE_OK;
 
-        for (size_t bz = 0; bz < g.gz && result == ACE_OK; bz++) {
-            for (size_t by = 0; by < g.gy && result == ACE_OK; by++) {
-                for (size_t bx = 0; bx < g.gx && result == ACE_OK; bx++) {
-                    int team_ok = 1;
-                    #pragma omp parallel num_threads(bsize_i)
-                    {
-                        int tid = omp_get_thread_num();
-                        if (omp_get_num_threads() != bsize_i) {
-                            #pragma omp atomic write
-                            team_ok = 0;
-                        } else {
-                            size_t lx = (size_t)tid % g.bx;
-                            size_t rest = (size_t)tid / g.bx;
-                            size_t ly = rest % g.by;
-                            size_t lz = rest / g.by;
+        /* 一次创建 bsize 个线程的常驻 team，循环遍历所有 block，
+         * 避免为每个 block 重复 fork/join OpenMP team（后者在多 block 内核上开销极大）。
+         * 每个 block 结束时插入 barrier，保证共享内存在下一个 block 前完成读写。 */
+        int team_ok = 1;
+        #pragma omp parallel num_threads(bsize_i)
+        {
+            int tid = omp_get_thread_num();
+            if (omp_get_num_threads() != bsize_i) {
+                #pragma omp atomic write
+                team_ok = 0;
+            } else {
+                size_t lx = (size_t)tid % g.bx;
+                size_t rest = (size_t)tid / g.bx;
+                size_t ly = rest % g.by;
+                size_t lz = rest / g.by;
+                for (size_t bz = 0; bz < g.gz; bz++) {
+                    for (size_t by = 0; by < g.gy; by++) {
+                        for (size_t bx = 0; bx < g.gx; bx++) {
                             size_t x = bx * g.bx + lx;
                             size_t y = by * g.by + ly;
                             size_t z = bz * g.bz + lz;
@@ -138,12 +141,13 @@ static ace_error_t cpu_dispatch_impl(const ace_launch_config_t* cfg, void* kerne
                             info.shared_mem = shared;
                             info.shared_mem_size = shared_size;
                             thread_fn(kernel_ctx, args, &info);
+                            #pragma omp barrier
                         }
                     }
-                    if (!team_ok) result = ACE_ERROR_LAUNCH;
                 }
             }
         }
+        if (!team_ok) result = ACE_ERROR_LAUNCH;
         free(shared);
         return result;
     }
