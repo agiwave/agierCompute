@@ -219,7 +219,7 @@ static int run_wave_size(ace_device_t dev) {
     int sizes[] = {sizeof(int), 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_wave_size(), ACE_DTYPE_FLOAT32,
                                      (size_t)n, args, sizes, 2) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
 
     for (int i = 0; i < n; i++) {
@@ -249,7 +249,7 @@ static int run_shuffle_self(ace_device_t dev) {
     int sizes[] = {sizeof(int), 0, 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_shuffle_self(), ACE_DTYPE_FLOAT32,
                                      (size_t)n, args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
 
     /* 结果应落在输入集合 [0.5, 8.0] 内（lane0 广播或单 lane 退化均满足） */
@@ -281,7 +281,7 @@ static int run_shuffle_down(ace_device_t dev) {
     int sizes[] = {sizeof(int), 0, 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_shuffle_down(), ACE_DTYPE_FLOAT32,
                                      (size_t)n, args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
 
     /* 每个值至少为自身 1.0；有相邻 lane 时为 2.0 */
@@ -308,7 +308,7 @@ static int run_ballot(ace_device_t dev) {
     int sizes[] = {sizeof(int), 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_ballot(), ACE_DTYPE_FLOAT32,
                                      (size_t)n, args, sizes, 2) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
 
     /* 结果应为 0 或 1（可计算即可，不假设 lane 布局） */
@@ -334,7 +334,7 @@ static int run_atomic_add_n(ace_device_t dev, int n) {
     int sizes[] = {sizeof(int), 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_atomic_add(), ACE_DTYPE_INT32,
                                      (size_t)n, args, sizes, 2) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bacc, &out, sizeof(int)) == ACE_OK);
 
     ACE_TEST_CHECK_MSG(out == n, "atomic_add result=%d expected=%d", out, n);
@@ -371,7 +371,7 @@ static int run_reduce(ace_device_t dev, ace_kernel_t kernel, int op) {
     ace_launch_config_t cfg = ace_launch_1d((size_t)n, (size_t)block);
     ACE_TEST_CHECK(ace_kernel_launch(dev, kernel, ACE_DTYPE_FLOAT32,
                                      &cfg, args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
 
     for (int b = 0; b < nblocks; b++) {
@@ -412,7 +412,7 @@ static int test_reduce_odd(ace_device_t dev, void* ud) {
     ace_launch_config_t cfg = ace_launch_1d((size_t)n, 100);
     ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_port_reduce_odd(), ACE_DTYPE_FLOAT32,
                                      &cfg, args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bout, &out, sizeof(out)) == ACE_OK);
     ACE_TEST_CHECK_MSG(fabsf(out - 5050.f) <= 1e-2f,
                        "reduce_odd got=%g expected=5050", out);
@@ -439,7 +439,7 @@ static int run_scan(ace_device_t dev, ace_kernel_t kernel, int block) {
     ace_launch_config_t cfg = ace_launch_1d((size_t)n, (size_t)block);
     ACE_TEST_CHECK(ace_kernel_launch(dev, kernel, ACE_DTYPE_FLOAT32,
                                      &cfg, args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
 
     /* 逐 block 验证 inclusive scan：out[b*block + j] == sum(in[b*block..b*block+j]) */
@@ -475,7 +475,7 @@ static int test_scan_odd(ace_device_t dev, void* ud) {
     ace_launch_config_t cfg = ace_launch_1d((size_t)n, 100);
     ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_port_scan_odd(), ACE_DTYPE_FLOAT32,
                                      &cfg, args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
     float acc = 0.f;
     for (int j = 0; j < n; j++) {
@@ -512,7 +512,7 @@ static int run_vsum4(ace_device_t dev) {
     int sizes[] = {sizeof(int), 0, 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_vsum4(), ACE_DTYPE_FLOAT32,
                                      (size_t)ngroups, args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
 
     for (int g = 0; g < ngroups; g++) {
@@ -537,7 +537,7 @@ static int run_vfill4(ace_device_t dev) {
     int sizes[] = {sizeof(int), 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_vfill4(), ACE_DTYPE_FLOAT32,
                                      (size_t)ngroups, args, sizes, 2) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
 
     for (int g = 0; g < ngroups; g++) {
@@ -567,7 +567,7 @@ static int test_reduce_big(ace_device_t dev, void* ud) {
     ace_launch_config_t cfg = ace_launch_1d((size_t)n, (size_t)block);
     ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_port_reduce_big(), ACE_DTYPE_FLOAT32,
                                      &cfg, args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
 
     for (int b = 0; b < nblocks; b++) {
@@ -599,7 +599,7 @@ static int test_scan_big(ace_device_t dev, void* ud) {
     ace_launch_config_t cfg = ace_launch_1d((size_t)n, (size_t)block);
     ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_port_scan_big(), ACE_DTYPE_FLOAT32,
                                      &cfg, args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bout, out, sizeof(out)) == ACE_OK);
 
     for (int b = 0; b < nblocks; b++) {
@@ -670,7 +670,7 @@ static int test_dot4_i8(ace_device_t dev, void* ud) {
     int sizes[] = {sizeof(int), 0, 0, sizeof(int), 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_dot4_i8(), ACE_DTYPE_INT32,
                                      (size_t)n, args, sizes, 5) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     ACE_TEST_CHECK(ace_buffer_read(bo, out, sizeof(out)) == ACE_OK);
 
     for (int i = 0; i < n; i++) {

@@ -212,7 +212,7 @@ static int run_binary(ace_device_t dev, ace_kernel_t kernel, binary_op_t op) {
     int sizes[] = {sizeof(int), 0, 0, 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT32, (size_t)n,
                                      args, sizes, 4) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     memset(out, 0, sizeof(out));
     ACE_TEST_CHECK(ace_buffer_read(bc, out, out_bytes) == ACE_OK);
 
@@ -247,7 +247,7 @@ static int run_unary(ace_device_t dev, ace_kernel_t kernel,
     int sizes[] = {sizeof(int), 0, 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT32, (size_t)n,
                                      args, sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     memset(out, 0, sizeof(out));
     ACE_TEST_CHECK(ace_buffer_read(bout, out, out_bytes) == ACE_OK);
 
@@ -308,7 +308,7 @@ static int test_scalar_scale(ace_device_t dev, void* user_data) {
 
     int arg_n = n;
     ACE_INVOKE(dev, scale, ACE_DTYPE_FLOAT32, (size_t)n, arg_n, alpha, bin, bout);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     memset(out, 0, sizeof(out));
     ACE_TEST_CHECK(ace_buffer_read(bout, out, out_bytes) == ACE_OK);
 
@@ -356,7 +356,7 @@ static int test_fill_and_copy(ace_device_t dev, void* user_data) {
     int copy_sizes[] = {sizeof(int), 0, 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_copy(), ACE_DTYPE_FLOAT32, (size_t)n,
                                      copy_args, copy_sizes, 3) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
 
     memset(fill_out, 0, sizeof(fill_out));
     memset(copy_out, 0, sizeof(copy_out));
@@ -459,7 +459,7 @@ static int test_launch_configs(ace_device_t dev, void* user_data) {
             ace_error_t err = ace_kernel_launch(dev, _ace_get_vec_add(), ACE_DTYPE_FLOAT32,
                                                 &cfg, args, arg_sizes, 4);
             ACE_TEST_CHECK(err == ACE_OK);
-            ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+            ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
             memset(out, 0, out_bytes);
             ACE_TEST_CHECK(ace_buffer_read(bc, out, out_bytes) == ACE_OK);
 
@@ -570,7 +570,7 @@ static int run_index_probe(ace_device_t dev, ace_launch_config_t cfg) {
     int sizes[] = {sizeof(int), 0};
     ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_index_probe(), ACE_DTYPE_INT32,
                                      &cfg, args, sizes, 2) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     memset(out, 0, out_bytes);
     ACE_TEST_CHECK(ace_buffer_read(bout, out, out_bytes) == ACE_OK);
 
@@ -676,7 +676,7 @@ static int test_large_dispatch(ace_device_t dev, void* user_data) {
     int arg_sizes[] = {sizeof(int), 0, 0, 0};
     ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_vec_add(), ACE_DTYPE_FLOAT32,
                                      (size_t)n, args, arg_sizes, 4) == ACE_OK);
-    ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
     memset(out, 0, out_bytes);
     ACE_TEST_CHECK(ace_buffer_read(bc, out, out_bytes) == ACE_OK);
 

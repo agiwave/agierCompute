@@ -308,20 +308,20 @@ static float host_read(const unsigned char* raw, int idx, const gemv_cfg_t* cfg)
         float v; memcpy(&v, p, sizeof(v)); return v;
     }
     uint16_t h; memcpy(&h, p, sizeof(h));
-    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? float16_to_float(h) : bfloat16_to_float(h);
+    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? ace_float16_to_float(h) : ace_bfloat16_to_float(h);
 }
 
 static void host_write(unsigned char* raw, int idx, const gemv_cfg_t* cfg, float v) {
     unsigned char* p = raw + (size_t)idx * cfg->elem_size;
     if (cfg->dtype == ACE_DTYPE_FLOAT32) { memcpy(p, &v, sizeof(v)); return; }
-    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? float_to_float16(v)
-                                                    : float_to_bfloat16(v);
+    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? ace_float_to_float16(v)
+                                                    : ace_float_to_bfloat16(v);
     memcpy(p, &h, sizeof(h));
 }
 
 static float host_half(const unsigned char* p) {
     uint16_t h; memcpy(&h, p, sizeof(h));
-    return float16_to_float((ace_float16_t)h);
+    return ace_float16_to_float((ace_float16_t)h);
 }
 
 /* ---- 各格式参考解码（与内核语义一致） ---- */
@@ -438,7 +438,7 @@ static void fill_weights(int fmt, unsigned char* hw, int N, int K) {
         for (int n = 0; n < N; n++)
             for (int b = 0; b < nb; b++) {
                 unsigned char* blk = hw + (size_t)(n * nb + b) * 34;
-                uint16_t d = float_to_float16(0.0625f);
+                uint16_t d = ace_float_to_float16(0.0625f);
                 blk[0] = (unsigned char)(d & 0xFF);
                 blk[1] = (unsigned char)(d >> 8);
                 for (int i = 0; i < 32; i++)
@@ -451,7 +451,7 @@ static void fill_weights(int fmt, unsigned char* hw, int N, int K) {
         for (int n = 0; n < N; n++)
             for (int b = 0; b < nb; b++) {
                 unsigned char* blk = hw + (size_t)(n * nb + b) * 18;
-                uint16_t d = float_to_float16(0.0625f);
+                uint16_t d = ace_float_to_float16(0.0625f);
                 blk[0] = (unsigned char)(d & 0xFF);
                 blk[1] = (unsigned char)(d >> 8);
                 for (int i = 0; i < 16; i++)
@@ -464,8 +464,8 @@ static void fill_weights(int fmt, unsigned char* hw, int N, int K) {
         for (int b = 0; b < nb; b++) {
             if (fmt == FMT_Q4K) {
                 unsigned char* blk = hw + (size_t)(n * nb + b) * 144;
-                uint16_t d = float_to_float16(0.0001220703125f);
-                uint16_t dm = float_to_float16(0.00006103515625f);
+                uint16_t d = ace_float_to_float16(0.0001220703125f);
+                uint16_t dm = ace_float_to_float16(0.00006103515625f);
                 blk[0] = (unsigned char)(d & 0xFF);
                 blk[1] = (unsigned char)(d >> 8);
                 blk[2] = (unsigned char)(dm & 0xFF);
@@ -474,8 +474,8 @@ static void fill_weights(int fmt, unsigned char* hw, int N, int K) {
                 for (int i = 0; i < 128; i++) blk[16 + i] = (unsigned char)((n * 11 + b * 5 + i * 13) & 0xFF);
             } else if (fmt == FMT_Q5K) {
                 unsigned char* blk = hw + (size_t)(n * nb + b) * 176;
-                uint16_t d = float_to_float16(0.0001220703125f);
-                uint16_t dm = float_to_float16(0.00006103515625f);
+                uint16_t d = ace_float_to_float16(0.0001220703125f);
+                uint16_t dm = ace_float_to_float16(0.00006103515625f);
                 blk[0] = (unsigned char)(d & 0xFF);
                 blk[1] = (unsigned char)(d >> 8);
                 blk[2] = (unsigned char)(dm & 0xFF);
@@ -485,7 +485,7 @@ static void fill_weights(int fmt, unsigned char* hw, int N, int K) {
                 for (int i = 0; i < 128; i++) blk[48 + i] = (unsigned char)((n * 17 + b * 3 + i * 11) & 0xFF);
             } else {
                 unsigned char* blk = hw + (size_t)(n * nb + b) * 210;
-                uint16_t d = float_to_float16(0.0001220703125f);
+                uint16_t d = ace_float_to_float16(0.0001220703125f);
                 blk[0] = (unsigned char)(d & 0xFF);
                 blk[1] = (unsigned char)(d >> 8);
                 for (int i = 0; i < 128; i++) blk[2 + i] = (unsigned char)((n * 11 + b * 5 + i * 13) & 0xFF);
@@ -574,7 +574,7 @@ static int run_gemv(ace_device_t dev, const char* dev_name, const gemv_cfg_t* cf
         bad = 1;
     }
     if (!bad && verify) {
-        if (ace_finish(dev) != ACE_OK || ace_buffer_read(by, hy, ybytes) != ACE_OK) bad = 1;
+        if (ace_device_sync(dev) != ACE_OK || ace_buffer_read(by, hy, ybytes) != ACE_OK) bad = 1;
         if (!bad) {
             int nb = (fi->fmt == FMT_Q4K || fi->fmt == FMT_Q5K || fi->fmt == FMT_Q6K)
                          ? (K + 255) / 256
@@ -607,14 +607,14 @@ static int run_gemv(ace_device_t dev, const char* dev_name, const gemv_cfg_t* cf
         do {
             for (int i = 0; i < iters; i++)
                 ace_kernel_launch(dev, kern, cfg->dtype, &launch, args, sizes, nargs);
-            ace_finish(dev);
+            ace_device_sync(dev);
         } while (ace_bench_ms() - w0 < 150.0);
         double t0 = ace_bench_ms();
         int done = 0;
         do {
             for (int i = 0; i < iters; i++)
                 ace_kernel_launch(dev, kern, cfg->dtype, &launch, args, sizes, nargs);
-            ace_finish(dev);
+            ace_device_sync(dev);
             done += iters;
         } while (ace_bench_ms() - t0 < 150.0);
         double elapsed = (ace_bench_ms() - t0) / (double)done;

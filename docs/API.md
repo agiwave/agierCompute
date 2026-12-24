@@ -56,7 +56,7 @@ ace_buffer_write(bb, b, N * sizeof(float));
 /* 使用 ACE_INVOKE 宏 - 自动处理参数类型 */
 int n = N;  /* 注意：标量参数必须是变量，不能是字面量 */
 ACE_INVOKE(dev, vec_add, ACE_DTYPE_FLOAT32, N, n, ba, bb, bc);
-ace_finish(dev);
+ace_device_sync(dev);
 
 ace_buffer_read(bc, c, N * sizeof(float));
 ace_buffer_free(ba); ace_buffer_free(bb); ace_buffer_free(bc);
@@ -71,7 +71,7 @@ void* args[] = {&n, ba, bb, bc};
 int sizes[] = {sizeof(int), 0, 0, 0};  /* 0 表示 buffer */
 
 ace_kernel_invoke(dev, _ace_get_vec_add(), ACE_DTYPE_FLOAT32, N, args, sizes, 4);
-ace_finish(dev);
+ace_device_sync(dev);
 ```
 
 > **重要提示**：`ACE_INVOKE` 宏的标量参数必须是**左值（变量）**，不能是字面量或表达式。
@@ -80,6 +80,26 @@ ace_finish(dev);
 > - ❌ 错误：`ACE_INVOKE(..., N + 1, ...);`
 > 
 > 如需传递字面量或表达式，请先赋值给局部变量。
+
+---
+
+## 命名规范
+
+所有对外输出符号统一遵守 `ace_<模块>_<动作>[_<类型后缀>]`（全小写下划线，模块前缀必填）：
+
+| 前缀 | 用途 |
+|------|------|
+| `ace_device_*` | 设备管理（count / get / props / release / sync） |
+| `ace_buffer_*` | 缓冲区管理（alloc / free / write / read / copy / ...） |
+| `ace_kernel_*` | 内核注册与执行（register / register_cpu / invoke / launch） |
+| `ace_dtype_*` | 数据类型辅助（size / name） |
+| `ace_launch_*` | 调度配置辅助（1d / 2d / 3d） |
+| `ace_error_*` | 错误辅助（string） |
+| `ace_stream_*` / `ace_event_*` / `ace_graph_*` / `ace_native_*` / `ace_backend_*` | 运行时能力（见 `ace_runtime.h`） |
+| `ace_cpu_*` | CPU 后端内部原语（由 `ace_core` 导出，供头文件薄转发，用户不直接调用） |
+
+- 主机侧 16 位浮点转换：`ace_float_to_float16` / `ace_float16_to_float` / `ace_float_to_bfloat16` / `ace_bfloat16_to_float`（与 `ace_float16_t` / `ace_bfloat16_t` 类型名一致）；内核内原语为 `k_*` 形式（五端统一）。
+- 类型 `ace_<名称>_t`，回调类型 `ace_<名称>_fn`，宏/枚举常量 `ACE_<模块>_<名称>`。
 
 ---
 
@@ -189,9 +209,9 @@ ace_error_t ace_kernel_launch(
     ace_launch_config_t* config, void** args, int* types, int nargs);
 ```
 
-**参数类型：**
-- `ACE_VAL` (0) - 标量值
-- `ACE_BUF` (1) - 缓冲区
+**参数大小（`sizes` 数组）：**
+- 正数：标量参数的字节数，如 `sizeof(int)`、`sizeof(float)`
+- `ACE_ARG_BUFFER` (0)：缓冲区 (`ace_buffer_t`)
 
 **示例：**
 ```c
@@ -199,9 +219,9 @@ ace_error_t ace_kernel_launch(
 int n = N;
 float alpha = 2.0f;
 void* args[] = {&n, &alpha, buf_a, buf_c};
-int types[] = {ACE_VAL, ACE_VAL, ACE_BUF, ACE_BUF};
+int sizes[] = {sizeof(int), sizeof(float), ACE_ARG_BUFFER, ACE_ARG_BUFFER};
 
-ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT32, N, args, types, 4);
+ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT32, N, args, sizes, 4);
 ```
 
 ---
@@ -210,10 +230,10 @@ ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT32, N, args, types, 4);
 
 ```c
 /* 等待设备上所有操作完成 */
-ace_error_t ace_finish(ace_device_t dev);
+ace_error_t ace_device_sync(ace_device_t dev);
 ```
 
-**注意**: `ace_buffer_read` 会自动同步，通常不需要显式调用 `ace_finish`。
+**注意**: `ace_buffer_read` 会自动同步，通常不需要显式调用 `ace_device_sync`。
 
 ---
 
@@ -376,18 +396,18 @@ typedef enum {
 
 ```c
 /* FP16 转换 */
-uint16_t float_to_float16(float f);
-float float16_to_float(uint16_t h);
+uint16_t ace_float_to_float16(float f);
+float ace_float16_to_float(uint16_t h);
 
 /* BF16 转换 */
-uint16_t float_to_bfloat16(float f);
-float bfloat16_to_float(uint16_t h);
+uint16_t ace_float_to_bfloat16(float f);
+float ace_bfloat16_to_float(uint16_t h);
 ```
 
 **示例：**
 ```c
 // FLOAT16 标量参数
-uint16_t alpha = float_to_float16(2.0f);
+uint16_t alpha = ace_float_to_float16(2.0f);
 ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT16, N,
                   (void*[]){&n, &alpha, buf_a, buf_c},
                   (int[]){sizeof(int), sizeof(uint16_t), 0, 0}, 4);

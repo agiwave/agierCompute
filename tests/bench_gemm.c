@@ -302,14 +302,14 @@ static float host_read(const unsigned char* raw, int idx, const gemm_cfg_t* cfg)
         float v; memcpy(&v, p, sizeof(v)); return v;
     }
     uint16_t h; memcpy(&h, p, sizeof(h));
-    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? float16_to_float(h) : bfloat16_to_float(h);
+    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? ace_float16_to_float(h) : ace_bfloat16_to_float(h);
 }
 
 static void host_write(unsigned char* raw, int idx, const gemm_cfg_t* cfg, float v) {
     unsigned char* p = raw + (size_t)idx * cfg->elem_size;
     if (cfg->dtype == ACE_DTYPE_FLOAT32) { memcpy(p, &v, sizeof(v)); return; }
-    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? float_to_float16(v)
-                                                    : float_to_bfloat16(v);
+    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? ace_float_to_float16(v)
+                                                    : ace_float_to_bfloat16(v);
     memcpy(p, &h, sizeof(h));
 }
 
@@ -363,7 +363,7 @@ static int verify_tile(ace_device_t dev, const gemm_cfg_t* cfg) {
             int bad = 0;
             if (ace_kernel_launch(dev, _ace_get_bench_gemm_tile(), cfg->dtype,
                                   &launch, args, sizes, 10) != ACE_OK ||
-                ace_finish(dev) != ACE_OK ||
+                ace_device_sync(dev) != ACE_OK ||
                 ace_buffer_read(bC, hC, cbytes) != ACE_OK) {
                 printf("  FAIL tile %s setup\n", cfg->name);
                 bad = 1;
@@ -459,7 +459,7 @@ static int verify_int8(ace_device_t dev, const gemm_cfg_t* cfg, int grouped) {
                 if (bG) ace_buffer_free(bG);
                 if (bGS) ace_buffer_free(bGS);
             }
-            if (!bad && (ace_finish(dev) != ACE_OK || ace_buffer_read(bC, hC, cbytes) != ACE_OK)) bad = 1;
+            if (!bad && (ace_device_sync(dev) != ACE_OK || ace_buffer_read(bC, hC, cbytes) != ACE_OK)) bad = 1;
             if (!bad) {
                 for (int mi = 0; mi < m && !bad; mi++) {
                     int e = 0;
@@ -528,14 +528,14 @@ static void time_gemm(ace_device_t dev, const char* dev_name, const gemm_cfg_t* 
     do {
         for (int i = 0; i < 10; i++)
             ace_kernel_launch(dev, kern, cfg->dtype, &launch, args, sizes, 10);
-        ace_finish(dev);
+        ace_device_sync(dev);
     } while (ace_bench_ms() - w0 < 300.0);
     double t0 = ace_bench_ms();
     int iters = 0;
     do {
         for (int i = 0; i < 10; i++)
             ace_kernel_launch(dev, kern, cfg->dtype, &launch, args, sizes, 10);
-        ace_finish(dev);
+        ace_device_sync(dev);
         iters += 10;
     } while (ace_bench_ms() - t0 < 200.0);
     double elapsed = (ace_bench_ms() - t0) / (double)iters;
@@ -581,14 +581,14 @@ static void time_int8(ace_device_t dev, const char* dev_name, const gemm_cfg_t* 
     do {
         for (int i = 0; i < 10; i++)
             ace_kernel_launch(dev, kern, cfg->dtype, &launch, args, sizes, 10);
-        ace_finish(dev);
+        ace_device_sync(dev);
     } while (ace_bench_ms() - w0 < 300.0);
     double t0 = ace_bench_ms();
     int iters = 0;
     do {
         for (int i = 0; i < 10; i++)
             ace_kernel_launch(dev, kern, cfg->dtype, &launch, args, sizes, 10);
-        ace_finish(dev);
+        ace_device_sync(dev);
         iters += 10;
     } while (ace_bench_ms() - t0 < 200.0);
     double elapsed = (ace_bench_ms() - t0) / (double)iters;

@@ -91,13 +91,13 @@ static int run_benchmark(ace_device_t dev, size_t n, int iterations, const bench
 
     /* Warm-up (also triggers kernel compilation). */
     ace_kernel_invoke(dev, tc->kernel, ACE_DTYPE_FLOAT32, n, args, sizes, 4);
-    ace_finish(dev);
+    ace_device_sync(dev);
 
     double start = get_time_ms();
     for (int i = 0; i < iterations; i++) {
         ace_kernel_invoke(dev, tc->kernel, ACE_DTYPE_FLOAT32, n, args, sizes, 4);
     }
-    ace_finish(dev);
+    ace_device_sync(dev);
     double elapsed = (get_time_ms() - start) / iterations;
 
     ace_buffer_read(bc, h_c, bytes);

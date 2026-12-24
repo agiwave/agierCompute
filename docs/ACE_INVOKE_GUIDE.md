@@ -130,7 +130,7 @@ int main() {
     /* 执行内核 - 注意使用变量 */
     int n = N;
     ACE_INVOKE(dev, vec_add, ACE_DTYPE_FLOAT32, N, n, ba, bb, bc);
-    ace_finish(dev);
+    ace_device_sync(dev);
     
     /* 读取结果 */
     ace_buffer_read(bc, h_c, N * sizeof(float));

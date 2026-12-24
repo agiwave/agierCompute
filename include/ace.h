@@ -30,8 +30,8 @@
  *   // 5. 执行内核（自动异步）
  *   int n = N;
  *   void* args[] = {&n, a, b, c};
- *   int types[] = {ACE_VAL, ACE_BUF, ACE_BUF, ACE_BUF};
- *   ace_kernel_invoke(dev, k_vec_add, ACE_DTYPE_FLOAT32, N, args, types, 4);
+ *   int sizes[] = {sizeof(int), ACE_ARG_BUFFER, ACE_ARG_BUFFER, ACE_ARG_BUFFER};
+ *   ace_kernel_invoke(dev, _ace_get_vec_add(), ACE_DTYPE_FLOAT32, N, args, sizes, 4);
  *   
  *   // 6. 读取结果（自动同步）
  *   ace_buffer_read(c, h_c, N * sizeof(float));
@@ -65,6 +65,29 @@ extern "C" {
 #define ACE_VERSION_MINOR 0
 #define ACE_VERSION_PATCH 0
 #define ACE_VERSION "1.0.0"
+
+/* ============================================================================
+ * 命名规范（所有对外输出符号统一遵守）
+ * ============================================================================
+ * 函数：ace_<模块>_<动作>[_<类型后缀>]，全小写下划线，模块前缀必填：
+ *   ace_device_*   设备管理（count / get / props / release / sync）
+ *   ace_buffer_*   缓冲区管理（alloc / free / write / read / copy / ...）
+ *   ace_kernel_*   内核注册与执行（register / register_cpu / invoke / launch）
+ *   ace_dtype_*    数据类型辅助（size / name）
+ *   ace_launch_*   调度配置辅助（1d / 2d / 3d）
+ *   ace_error_*    错误辅助（string）
+ *   ace_stream_* / ace_event_* / ace_graph_* / ace_native_* / ace_backend_*
+ *                  运行时能力（见 ace_runtime.h）
+ *   ace_cpu_*      CPU 后端内部原语（由 ace_core 导出，供头文件薄转发；
+ *                  含 dispatch / barrier / shared_* / block_* / atomic_* /
+ *                  精度转换与点积等，用户不直接调用）
+ * 主机侧 16 位浮点转换辅助：ace_float_to_float16 / ace_float16_to_float /
+ *   ace_float_to_bfloat16 / ace_bfloat16_to_float（与 ace_float16_t /
+ *   ace_bfloat16_t 类型名一致；内核内原语为 k_f16_to_f32 等 k_* 形式）
+ * 类型：ace_<名称>_t；回调类型：ace_<名称>_fn；不透明句柄：ace_<名称>_t
+ * 宏/枚举常量：ACE_<模块>_<名称>，全大写下划线
+ * 内核内可移植原语：k_*（见「内核原语」一节，五端统一）
+ * ============================================================================ */
 
 /* ============================================================================
  * 平台导出宏
@@ -171,7 +194,7 @@ static inline const char* ace_dtype_name(ace_dtype_t dtype) {
 /* FP16 (float16) 转换辅助函数 */
 typedef uint16_t ace_float16_t;
 
-static inline ace_float16_t float_to_float16(float f) {
+static inline ace_float16_t ace_float_to_float16(float f) {
     union { float f; uint32_t u; } u = {f};
     uint32_t sign = (u.u >> 16) & 0x8000;
     int32_t exp = ((u.u >> 23) & 0xff) - 127 + 15;
@@ -182,7 +205,7 @@ static inline ace_float16_t float_to_float16(float f) {
     return (ace_float16_t)(sign | (exp << 10) | frac);
 }
 
-static inline float float16_to_float(ace_float16_t h) {
+static inline float ace_float16_to_float(ace_float16_t h) {
     uint32_t sign = (h & 0x8000) << 16;
     uint32_t exp = ((h & 0x7c00) >> 10);
     uint32_t frac = (h & 0x03ff) << 13;
@@ -199,12 +222,12 @@ static inline float float16_to_float(ace_float16_t h) {
 /* BF16 (bfloat16) 转换辅助函数 */
 typedef uint16_t ace_bfloat16_t;
 
-static inline ace_bfloat16_t float_to_bfloat16(float f) {
+static inline ace_bfloat16_t ace_float_to_bfloat16(float f) {
     union { float f; uint32_t u; } u = {f};
     return (ace_bfloat16_t)(u.u >> 16);
 }
 
-static inline float bfloat16_to_float(ace_bfloat16_t h) {
+static inline float ace_bfloat16_to_float(ace_bfloat16_t h) {
     union { float f; uint32_t u; } u;
     u.u = (uint32_t)h << 16;
     return u.f;
@@ -668,7 +691,7 @@ ACE_API int ace_cpu_atomic_xor_i32(int* p, int v);
  * ---------------------------------------------------------------------------- */
 
 /* 等待设备上所有操作完成 */
-ACE_API ace_error_t ace_finish(ace_device_t dev);
+ACE_API ace_error_t ace_device_sync(ace_device_t dev);
 
 /* ----------------------------------------------------------------------------
  * 资源清理
@@ -710,18 +733,18 @@ namespace ace {
 struct fp16 {
     uint16_t bits;
     fp16() : bits(0) {}
-    fp16(float f) : bits(float_to_float16(f)) {}
-    explicit operator float() const { return float16_to_float(bits); }
-    explicit operator double() const { return (double)float16_to_float(bits); }
-    fp16 operator+(fp16 o) const { return fp16(float16_to_float(bits) + float16_to_float(o.bits)); }
-    fp16 operator-(fp16 o) const { return fp16(float16_to_float(bits) - float16_to_float(o.bits)); }
-    fp16 operator*(fp16 o) const { return fp16(float16_to_float(bits) * float16_to_float(o.bits)); }
-    fp16 operator/(fp16 o) const { return fp16(float16_to_float(bits) / float16_to_float(o.bits)); }
-    fp16 operator-() const { return fp16(-float16_to_float(bits)); }
-    bool operator<(fp16 o) const { return float16_to_float(bits) < float16_to_float(o.bits); }
-    bool operator<=(fp16 o) const { return float16_to_float(bits) <= float16_to_float(o.bits); }
-    bool operator>(fp16 o) const { return float16_to_float(bits) > float16_to_float(o.bits); }
-    bool operator>=(fp16 o) const { return float16_to_float(bits) >= float16_to_float(o.bits); }
+    fp16(float f) : bits(ace_float_to_float16(f)) {}
+    explicit operator float() const { return ace_float16_to_float(bits); }
+    explicit operator double() const { return (double)ace_float16_to_float(bits); }
+    fp16 operator+(fp16 o) const { return fp16(ace_float16_to_float(bits) + ace_float16_to_float(o.bits)); }
+    fp16 operator-(fp16 o) const { return fp16(ace_float16_to_float(bits) - ace_float16_to_float(o.bits)); }
+    fp16 operator*(fp16 o) const { return fp16(ace_float16_to_float(bits) * ace_float16_to_float(o.bits)); }
+    fp16 operator/(fp16 o) const { return fp16(ace_float16_to_float(bits) / ace_float16_to_float(o.bits)); }
+    fp16 operator-() const { return fp16(-ace_float16_to_float(bits)); }
+    bool operator<(fp16 o) const { return ace_float16_to_float(bits) < ace_float16_to_float(o.bits); }
+    bool operator<=(fp16 o) const { return ace_float16_to_float(bits) <= ace_float16_to_float(o.bits); }
+    bool operator>(fp16 o) const { return ace_float16_to_float(bits) > ace_float16_to_float(o.bits); }
+    bool operator>=(fp16 o) const { return ace_float16_to_float(bits) >= ace_float16_to_float(o.bits); }
     bool operator==(fp16 o) const { return bits == o.bits; }
     bool operator!=(fp16 o) const { return bits != o.bits; }
 };
@@ -729,18 +752,18 @@ struct fp16 {
 struct bf16 {
     uint16_t bits;
     bf16() : bits(0) {}
-    bf16(float f) : bits(float_to_bfloat16(f)) {}
-    explicit operator float() const { return bfloat16_to_float(bits); }
-    explicit operator double() const { return (double)bfloat16_to_float(bits); }
-    bf16 operator+(bf16 o) const { return bf16(bfloat16_to_float(bits) + bfloat16_to_float(o.bits)); }
-    bf16 operator-(bf16 o) const { return bf16(bfloat16_to_float(bits) - bfloat16_to_float(o.bits)); }
-    bf16 operator*(bf16 o) const { return bf16(bfloat16_to_float(bits) * bfloat16_to_float(o.bits)); }
-    bf16 operator/(bf16 o) const { return bf16(bfloat16_to_float(bits) / bfloat16_to_float(o.bits)); }
-    bf16 operator-() const { return bf16(-bfloat16_to_float(bits)); }
-    bool operator<(bf16 o) const { return bfloat16_to_float(bits) < bfloat16_to_float(o.bits); }
-    bool operator<=(bf16 o) const { return bfloat16_to_float(bits) <= bfloat16_to_float(o.bits); }
-    bool operator>(bf16 o) const { return bfloat16_to_float(bits) > bfloat16_to_float(o.bits); }
-    bool operator>=(bf16 o) const { return bfloat16_to_float(bits) >= bfloat16_to_float(o.bits); }
+    bf16(float f) : bits(ace_float_to_bfloat16(f)) {}
+    explicit operator float() const { return ace_bfloat16_to_float(bits); }
+    explicit operator double() const { return (double)ace_bfloat16_to_float(bits); }
+    bf16 operator+(bf16 o) const { return bf16(ace_bfloat16_to_float(bits) + ace_bfloat16_to_float(o.bits)); }
+    bf16 operator-(bf16 o) const { return bf16(ace_bfloat16_to_float(bits) - ace_bfloat16_to_float(o.bits)); }
+    bf16 operator*(bf16 o) const { return bf16(ace_bfloat16_to_float(bits) * ace_bfloat16_to_float(o.bits)); }
+    bf16 operator/(bf16 o) const { return bf16(ace_bfloat16_to_float(bits) / ace_bfloat16_to_float(o.bits)); }
+    bf16 operator-() const { return bf16(-ace_bfloat16_to_float(bits)); }
+    bool operator<(bf16 o) const { return ace_bfloat16_to_float(bits) < ace_bfloat16_to_float(o.bits); }
+    bool operator<=(bf16 o) const { return ace_bfloat16_to_float(bits) <= ace_bfloat16_to_float(o.bits); }
+    bool operator>(bf16 o) const { return ace_bfloat16_to_float(bits) > ace_bfloat16_to_float(o.bits); }
+    bool operator>=(bf16 o) const { return ace_bfloat16_to_float(bits) >= ace_bfloat16_to_float(o.bits); }
     bool operator==(bf16 o) const { return bits == o.bits; }
     bool operator!=(bf16 o) const { return bits != o.bits; }
 };
@@ -770,80 +793,85 @@ inline void cpu_call_member(C* obj, R (C::*fn)(Args...), void** args) {
     cpu_call_member(obj, fn, args, std::index_sequence_for<Args...>{});
 }
 
-} /* namespace ace */
+namespace detail {
 
-    struct KInvoker {
-        static const int MAX_INVOKE_ARGS = 32;
-        enum EInvokeArgType {
-            EBuffer,
-            EDataPointer,
-            EData
-        };
-        int nArgs;
-        int pArgSizes[MAX_INVOKE_ARGS];
-        EInvokeArgType pArgType[MAX_INVOKE_ARGS];
-        union {
-            void* ptr;
-            uint8_t data[8];
-        } pArgs[MAX_INVOKE_ARGS];
-
-        template<typename T, typename... Args>
-        KInvoker(const T& first, Args... rest) : KInvoker(rest...) {
-            assert(nArgs < MAX_INVOKE_ARGS);
-            assert(!(std::is_pointer_v<T>));
-            if (sizeof(T) <= 8) {
-                pArgType[nArgs] = EData;
-                *(T*)pArgs[nArgs].data = first;
-            } else {
-                pArgType[nArgs] = EDataPointer;
-                pArgs[nArgs].ptr = (void*)&first;
-            }
-            pArgSizes[nArgs++] = sizeof(T);
-        }
-
-        template<typename... Args>
-        KInvoker(ace_buffer_t first, Args... rest) : KInvoker(rest...) {
-            assert(nArgs < MAX_INVOKE_ARGS);
-            pArgSizes[nArgs] = 0;
-            pArgType[nArgs] = EBuffer;
-            pArgs[nArgs++].ptr = first;
-        }
-
-        KInvoker() : nArgs(0) {}
-
-        ace_error_t invoke(ace_device_t device, ace_kernel_t kernel, ace_dtype_t dtype, size_t n) {
-            /* 递归构造会逆序收集参数，这里恢复为调用时的顺序 */
-            for (int i = 0; i < nArgs / 2; i++) {
-                int j = nArgs - 1 - i;
-                int ts = pArgSizes[i]; pArgSizes[i] = pArgSizes[j]; pArgSizes[j] = ts;
-                EInvokeArgType tt = pArgType[i]; pArgType[i] = pArgType[j]; pArgType[j] = tt;
-                auto tmp = pArgs[i]; pArgs[i] = pArgs[j]; pArgs[j] = tmp;
-            }
-            void* _args[MAX_INVOKE_ARGS];
-            for (int i = 0; i < nArgs; i++) {
-                switch(pArgType[i]) {
-                    case EBuffer:
-                        _args[i] = pArgs[i].ptr;
-                        break;
-                    case EData:
-                        _args[i] = (void*)pArgs[i].data;
-                        break;
-                    case EDataPointer:
-                        _args[i] = pArgs[i].ptr;
-                        break;
-                    default:
-                        assert(false && "Invalid argument type");
-                        _args[i] = nullptr;
-                        break;
-                }
-            }
-            return ace_kernel_invoke(device, kernel, dtype, n, _args, pArgSizes, nArgs);
-        }
+/* C++ 类型安全参数收集器（ACE_INVOKE 内部实现，用户不直接调用） */
+struct Invoker {
+    static const int MAX_INVOKE_ARGS = 32;
+    enum EInvokeArgType {
+        EBuffer,
+        EDataPointer,
+        EData
     };
+    int nArgs;
+    int pArgSizes[MAX_INVOKE_ARGS];
+    EInvokeArgType pArgType[MAX_INVOKE_ARGS];
+    union {
+        void* ptr;
+        uint8_t data[8];
+    } pArgs[MAX_INVOKE_ARGS];
+
+    template<typename T, typename... Args>
+    Invoker(const T& first, Args... rest) : Invoker(rest...) {
+        assert(nArgs < MAX_INVOKE_ARGS);
+        assert(!(std::is_pointer_v<T>));
+        if (sizeof(T) <= 8) {
+            pArgType[nArgs] = EData;
+            *(T*)pArgs[nArgs].data = first;
+        } else {
+            pArgType[nArgs] = EDataPointer;
+            pArgs[nArgs].ptr = (void*)&first;
+        }
+        pArgSizes[nArgs++] = sizeof(T);
+    }
+
+    template<typename... Args>
+    Invoker(ace_buffer_t first, Args... rest) : Invoker(rest...) {
+        assert(nArgs < MAX_INVOKE_ARGS);
+        pArgSizes[nArgs] = 0;
+        pArgType[nArgs] = EBuffer;
+        pArgs[nArgs++].ptr = first;
+    }
+
+    Invoker() : nArgs(0) {}
+
+    ace_error_t invoke(ace_device_t device, ace_kernel_t kernel, ace_dtype_t dtype, size_t n) {
+        /* 递归构造会逆序收集参数，这里恢复为调用时的顺序 */
+        for (int i = 0; i < nArgs / 2; i++) {
+            int j = nArgs - 1 - i;
+            int ts = pArgSizes[i]; pArgSizes[i] = pArgSizes[j]; pArgSizes[j] = ts;
+            EInvokeArgType tt = pArgType[i]; pArgType[i] = pArgType[j]; pArgType[j] = tt;
+            auto tmp = pArgs[i]; pArgs[i] = pArgs[j]; pArgs[j] = tmp;
+        }
+        void* _args[MAX_INVOKE_ARGS];
+        for (int i = 0; i < nArgs; i++) {
+            switch(pArgType[i]) {
+                case EBuffer:
+                    _args[i] = pArgs[i].ptr;
+                    break;
+                case EData:
+                    _args[i] = (void*)pArgs[i].data;
+                    break;
+                case EDataPointer:
+                    _args[i] = pArgs[i].ptr;
+                    break;
+                default:
+                    assert(false && "Invalid argument type");
+                    _args[i] = nullptr;
+                    break;
+            }
+        }
+        return ace_kernel_invoke(device, kernel, dtype, n, _args, pArgSizes, nArgs);
+    }
+};
+
+} /* namespace detail */
+
+} /* namespace ace */
 
     /* ACE_INVOKE: C++ 类型安全宏 */
     #define ACE_INVOKE(dev, kernel_name, dtype, n, ...) \
-        KInvoker(__VA_ARGS__).invoke(dev, _ace_get_##kernel_name(), dtype, n)
+        ace::detail::Invoker(__VA_ARGS__).invoke(dev, _ace_get_##kernel_name(), dtype, n)
 
 #else
     /* ============================================================================

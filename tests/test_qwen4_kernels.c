@@ -34,13 +34,13 @@ static float host_read(const unsigned char* raw, int idx, const q4_cfg_t* cfg) {
         float v; memcpy(&v, p, sizeof(v)); return v;
     }
     uint16_t h; memcpy(&h, p, sizeof(h));
-    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? float16_to_float(h) : bfloat16_to_float(h);
+    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? ace_float16_to_float(h) : ace_bfloat16_to_float(h);
 }
 
 static void host_write(unsigned char* raw, int idx, const q4_cfg_t* cfg, float v) {
     unsigned char* p = raw + (size_t)idx * cfg->elem_size;
     if (cfg->dtype == ACE_DTYPE_FLOAT32) { memcpy(p, &v, sizeof(v)); return; }
-    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? float_to_float16(v) : float_to_bfloat16(v);
+    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? ace_float_to_float16(v) : ace_float_to_bfloat16(v);
     memcpy(p, &h, sizeof(h));
 }
 
@@ -306,10 +306,10 @@ static int run_mixed_cast(ace_device_t dev, const q4_cfg_t* cfg) {
     ACE_TEST_CHECK(ace_buffer_read(bh, h16, n * sizeof(unsigned short)) == ACE_OK);
     for (int i = 0; i < n; i++) {
         float v = host_read(hx, i, cfg);
-        float exp16 = float16_to_float(float_to_float16(v));
-        ACE_TEST_CHECK_MSG(fabsf(float16_to_float(h16[i]) - exp16) <= 1e-5f,
+        float exp16 = ace_float16_to_float(ace_float_to_float16(v));
+        ACE_TEST_CHECK_MSG(fabsf(ace_float16_to_float(h16[i]) - exp16) <= 1e-5f,
                            "%s mixed_cast h16[%d]: %g vs %g", cfg->name, i,
-                           float16_to_float(h16[i]), exp16);
+                           ace_float16_to_float(h16[i]), exp16);
         ACE_TEST_CHECK_MSG(fabsf(host_read(ho, i, cfg) - exp16) <= cfg->tol,
                            "%s mixed_cast[%d]: %g vs %g", cfg->name, i,
                            host_read(ho, i, cfg), exp16);
@@ -510,8 +510,8 @@ static int run_vec_half2_unpack(ace_device_t dev, const q4_cfg_t* cfg, int mode)
         unsigned int lo, hi;
         float a = (float)((i * 3) % 11 - 5) * 0.375f;
         float b = (float)((i * 5) % 9 - 4) * 0.25f;
-        if (mode == 0) { lo = float_to_float16(a); hi = float_to_float16(b); }
-        else { lo = float_to_bfloat16(a); hi = float_to_bfloat16(b); }
+        if (mode == 0) { lo = ace_float_to_float16(a); hi = ace_float_to_float16(b); }
+        else { lo = ace_float_to_bfloat16(a); hi = ace_float_to_bfloat16(b); }
         hh[i] = lo | (hi << 16);
     }
     ace_buffer_t bh, bo;
@@ -525,8 +525,8 @@ static int run_vec_half2_unpack(ace_device_t dev, const q4_cfg_t* cfg, int mode)
     ACE_TEST_CHECK(ace_buffer_read(bo, ho, (size_t)nvec * 8 * sizeof(float)) == ACE_OK);
     for (int i = 0; i < nvec * 4; i++) {
         unsigned int lo = hh[i] & 0xFFFFu, hi = (hh[i] >> 16) & 0xFFFFu;
-        float ea = (mode == 0) ? float16_to_float((uint16_t)lo) : bfloat16_to_float((uint16_t)lo);
-        float eb = (mode == 0) ? float16_to_float((uint16_t)hi) : bfloat16_to_float((uint16_t)hi);
+        float ea = (mode == 0) ? ace_float16_to_float((uint16_t)lo) : ace_bfloat16_to_float((uint16_t)lo);
+        float eb = (mode == 0) ? ace_float16_to_float((uint16_t)hi) : ace_bfloat16_to_float((uint16_t)hi);
         ACE_TEST_CHECK_MSG(fabsf(ho[i * 2] - ea) <= 1e-5f && fabsf(ho[i * 2 + 1] - eb) <= 1e-5f,
                            "%s vec_half2[%d,mode=%d]: %g,%g vs %g,%g", cfg->name, i, mode,
                            ho[i * 2], ho[i * 2 + 1], ea, eb);

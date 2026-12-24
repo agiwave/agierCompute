@@ -89,8 +89,8 @@ static double read_value(const unsigned char* raw, int idx, const dtype_cfg_t* c
         case ACE_DTYPE_FLOAT64:  { double v; memcpy(&v, p, sizeof(v)); return v; }
         case ACE_DTYPE_INT32:    { int32_t v; memcpy(&v, p, sizeof(v)); return (double)v; }
         case ACE_DTYPE_INT64:    { int64_t v; memcpy(&v, p, sizeof(v)); return (double)v; }
-        case ACE_DTYPE_FLOAT16:  { uint16_t v; memcpy(&v, p, sizeof(v)); return (double)float16_to_float(v); }
-        case ACE_DTYPE_BFLOAT16: { uint16_t v; memcpy(&v, p, sizeof(v)); return (double)bfloat16_to_float(v); }
+        case ACE_DTYPE_FLOAT16:  { uint16_t v; memcpy(&v, p, sizeof(v)); return (double)ace_float16_to_float(v); }
+        case ACE_DTYPE_BFLOAT16: { uint16_t v; memcpy(&v, p, sizeof(v)); return (double)ace_bfloat16_to_float(v); }
         case ACE_DTYPE_INT8:     { int8_t v; memcpy(&v, p, sizeof(v)); return (double)v; }
         case ACE_DTYPE_UINT8:    { uint8_t v; memcpy(&v, p, sizeof(v)); return (double)v; }
         case ACE_DTYPE_INT16:    { int16_t v; memcpy(&v, p, sizeof(v)); return (double)v; }
@@ -105,8 +105,8 @@ static void write_value(unsigned char* raw, int idx, const dtype_cfg_t* cfg, dou
         case ACE_DTYPE_FLOAT64:  { double v = value; memcpy(p, &v, sizeof(v)); break; }
         case ACE_DTYPE_INT32:    { int32_t v = (int32_t)value; memcpy(p, &v, sizeof(v)); break; }
         case ACE_DTYPE_INT64:    { int64_t v = (int64_t)value; memcpy(p, &v, sizeof(v)); break; }
-        case ACE_DTYPE_FLOAT16:  { uint16_t v = float_to_float16((float)value); memcpy(p, &v, sizeof(v)); break; }
-        case ACE_DTYPE_BFLOAT16: { uint16_t v = float_to_bfloat16((float)value); memcpy(p, &v, sizeof(v)); break; }
+        case ACE_DTYPE_FLOAT16:  { uint16_t v = ace_float_to_float16((float)value); memcpy(p, &v, sizeof(v)); break; }
+        case ACE_DTYPE_BFLOAT16: { uint16_t v = ace_float_to_bfloat16((float)value); memcpy(p, &v, sizeof(v)); break; }
         case ACE_DTYPE_INT8:     { int8_t v = (int8_t)value; memcpy(p, &v, sizeof(v)); break; }
         case ACE_DTYPE_UINT8:    { uint8_t v = (uint8_t)value; memcpy(p, &v, sizeof(v)); break; }
         case ACE_DTYPE_INT16:    { int16_t v = (int16_t)value; memcpy(p, &v, sizeof(v)); break; }
@@ -121,9 +121,9 @@ static double normalize_value(const dtype_cfg_t* cfg, double value) {
         case ACE_DTYPE_INT32:    return (double)(int32_t)value;
         case ACE_DTYPE_INT64:    return (double)(int64_t)value;
         case ACE_DTYPE_FLOAT16:
-            return (double)float16_to_float(float_to_float16((float)value));
+            return (double)ace_float16_to_float(ace_float_to_float16((float)value));
         case ACE_DTYPE_BFLOAT16:
-            return (double)bfloat16_to_float(float_to_bfloat16((float)value));
+            return (double)ace_bfloat16_to_float(ace_float_to_bfloat16((float)value));
         case ACE_DTYPE_INT8:     return (double)(int8_t)value;
         case ACE_DTYPE_UINT8:    return (double)(uint8_t)value;
         case ACE_DTYPE_INT16:    return (double)(int16_t)value;
@@ -225,7 +225,7 @@ static int test_dtype_matrix(ace_device_t dev, void* user_data) {
             free(h_a); free(h_b); free(h_c);
             return ACE_TEST_FAIL;
         }
-        ACE_TEST_CHECK(ace_finish(dev) == ACE_OK);
+        ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
         memset(h_c, 0, out_bytes);
         ACE_TEST_CHECK(ace_buffer_read(bc, h_c, out_bytes) == ACE_OK);
 

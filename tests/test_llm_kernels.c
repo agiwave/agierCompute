@@ -110,7 +110,7 @@ static float host_read(const unsigned char* raw, int idx, const llm_cfg_t* cfg) 
     }
     uint16_t h;
     memcpy(&h, p, sizeof(h));
-    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? float16_to_float(h) : bfloat16_to_float(h);
+    return (cfg->dtype == ACE_DTYPE_FLOAT16) ? ace_float16_to_float(h) : ace_bfloat16_to_float(h);
 }
 
 static void host_write(unsigned char* raw, int idx, const llm_cfg_t* cfg, float v) {
@@ -119,8 +119,8 @@ static void host_write(unsigned char* raw, int idx, const llm_cfg_t* cfg, float 
         memcpy(p, &v, sizeof(v));
         return;
     }
-    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? float_to_float16(v)
-                                                    : float_to_bfloat16(v);
+    uint16_t h = (cfg->dtype == ACE_DTYPE_FLOAT16) ? ace_float_to_float16(v)
+                                                    : ace_float_to_bfloat16(v);
     memcpy(p, &h, sizeof(h));
 }
 

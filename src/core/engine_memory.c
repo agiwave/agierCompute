@@ -80,7 +80,7 @@ ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size) {
     return err;
 }
 
-ace_error_t ace_finish(ace_device_t dev) {
+ace_error_t ace_device_sync(ace_device_t dev) {
     if (!dev) return ACE_ERROR_INVALID;
     if (!dev->backend || !dev->backend->ops.finish) return ACE_ERROR_BACKEND;
     return dev->backend->ops.finish(dev->handle);

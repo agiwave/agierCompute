@@ -134,10 +134,10 @@ static int test_dtype_conversions(ace_device_t dev, void* user_data) {
     const float values[] = {0.0f, 0.5f, -0.5f, 1.0f, -1.0f, 2.0f, 1.5f};
     for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
         float v = values[i];
-        float h = float16_to_float(float_to_float16(v));
+        float h = ace_float16_to_float(ace_float_to_float16(v));
         ACE_TEST_CHECK_MSG(fabsf(h - v) < 1e-3f,
                            "FP16 roundtrip failed for %g: got %g", v, h);
-        float b = bfloat16_to_float(float_to_bfloat16(v));
+        float b = ace_bfloat16_to_float(ace_float_to_bfloat16(v));
         ACE_TEST_CHECK_MSG(fabsf(b - v) < 1e-2f,
                            "BF16 roundtrip failed for %g: got %g", v, b);
     }
@@ -245,7 +245,7 @@ static int test_memory_argument_validation(ace_device_t dev, void* user_data) {
     ACE_TEST_CHECK(ace_buffer_read(buf, out, sizeof(out)) == ACE_OK);
     ACE_TEST_CHECK(memcmp(data, out, sizeof(data)) == 0);
 
-    ACE_TEST_CHECK(ace_finish(NULL) == ACE_ERROR_INVALID);
+    ACE_TEST_CHECK(ace_device_sync(NULL) == ACE_ERROR_INVALID);
     ace_buffer_free(NULL);
     ace_buffer_free(buf);
     ace_device_release(cpu);

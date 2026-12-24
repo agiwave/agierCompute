@@ -70,7 +70,7 @@ static void test_vec_mul(ace_device_t dev) {
 
     /* 使用简化宏 */
     ACE_INVOKE(dev, kernel_vec_mul, ACE_DTYPE_FLOAT32, N, n, buf_a, buf_b, buf_c);
-    ace_finish(dev);
+    ace_device_sync(dev);
 
     ACE_CHECK_VOID(ace_buffer_read(buf_c, h_c, N * sizeof(float)));
 
@@ -103,7 +103,7 @@ static void test_sigmoid(ace_device_t dev) {
     /* 使用简化宏 */
     int n = N;
     ACE_INVOKE(dev, kernel_sigmoid, ACE_DTYPE_FLOAT32, N, n, buf_in, buf_out);
-    ace_finish(dev);
+    ace_device_sync(dev);
 
     ACE_CHECK_VOID(ace_buffer_read(buf_out, h_out, N * sizeof(float)));
 
@@ -132,7 +132,7 @@ static void test_fill(ace_device_t dev) {
     void* args[] = {&n, &fill_val, buf_out};
     int sizes[] = {sizeof(int), sizeof(float), 0};
     ace_kernel_invoke(dev, _ace_get_kernel_fill(), ACE_DTYPE_FLOAT32, N, args, sizes, 3);
-    ace_finish(dev);
+    ace_device_sync(dev);
 
     ACE_CHECK_VOID(ace_buffer_read(buf_out, h_out, N * sizeof(float)));
 
@@ -163,7 +163,7 @@ static void test_sqrt(ace_device_t dev) {
 
     /* 使用简化宏 */
     ACE_INVOKE(dev, kernel_sqrt, ACE_DTYPE_FLOAT32, N, n, buf_in, buf_out);
-    ace_finish(dev);
+    ace_device_sync(dev);
 
     ACE_CHECK_VOID(ace_buffer_read(buf_out, h_out, N * sizeof(float)));
 
@@ -192,7 +192,7 @@ static void test_exp(ace_device_t dev) {
 
     /* 使用简化宏 */
     ACE_INVOKE(dev, kernel_exp, ACE_DTYPE_FLOAT32, N, n, buf_in, buf_out);
-    ace_finish(dev);
+    ace_device_sync(dev);
 
     ACE_CHECK_VOID(ace_buffer_read(buf_out, h_out, N * sizeof(float)));
 

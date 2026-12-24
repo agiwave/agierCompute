@@ -83,7 +83,7 @@ static int test_same_and_cross_device(ace_device_t dev, void* user_data) {
         int sizes[] = {sizeof(int), sizeof(float), 0, 0, 0};
         ACE_TEST_CHECK(ace_kernel_invoke(devs[d], _ace_get_md_scale(), ACE_DTYPE_FLOAT32,
                                          (size_t)n, args, sizes, 4) == ACE_OK);
-        ACE_TEST_CHECK(ace_finish(devs[d]) == ACE_OK);
+        ACE_TEST_CHECK(ace_device_sync(devs[d]) == ACE_OK);
         memset(host_out, 0, sizeof(host_out));
         ACE_TEST_CHECK(ace_buffer_read(bout, host_out, bytes) == ACE_OK);
         for (int i = 0; i < n; i++) {

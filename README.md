@@ -47,7 +47,7 @@ ace_buffer_write(bb, b, N * sizeof(float));
 /* 使用 ACE_INVOKE 宏 - 自动处理参数类型 */
 int n = N;  /* 注意：标量参数必须是变量，不能是字面量 */
 ACE_INVOKE(dev, vec_add, ACE_DTYPE_FLOAT32, N, n, ba, bb, bc);
-ace_finish(dev);
+ace_device_sync(dev);
 
 ace_buffer_read(bc, c, N * sizeof(float));
 ace_buffer_free(ba); ace_buffer_free(bb); ace_buffer_free(bc);
@@ -62,7 +62,7 @@ void* args[] = {&n, ba, bb, bc};
 int sizes[] = {sizeof(int), 0, 0, 0};  /* 0 表示 buffer */
 
 ace_kernel_invoke(dev, _ace_get_vec_add(), ACE_DTYPE_FLOAT32, N, args, sizes, 4);
-ace_finish(dev);
+ace_device_sync(dev);
 ```
 
 > **重要提示**：`ACE_INVOKE` 宏的标量参数必须是**左值（变量）**，不能是字面量或表达式。
