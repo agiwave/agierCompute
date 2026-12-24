@@ -37,10 +37,12 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
    red[4*512]，lane4==0 汇总），按各 query token 的 causal/window 范围掩码；
    softmax 用块级 `k_reduce_max` / `k_reduce_sum` 逐个 query token 更新；
    PV 阶段 4 组线程分别处理 token 模 4 的子集，同一 V 字节复用于 4 个
-   query token，acc[4] 常驻寄存器，最后在 shared 合并。HIP 上 prefill 从
-   9.524 ms 降到 2.597 ms（3.7×），decode 从 0.355 ms 降到 0.262 ms
-   （1.4×）。对应 Qwen4 分支 `attention_flash_device.h` 的分块与 split-KV
-   思路，但尚未做到其 128 行共享 tile / half2 / LDS 暂存。
+   query token，acc[4] 常驻寄存器，最后在 shared 合并；K 点积与 PV 的
+   4 token 循环按常量展开。HIP 上 prefill 从 9.524 ms 降到 2.277 ms
+   （4.2×），decode 从 0.355 ms 降到 0.256 ms（1.4×）。对应 Qwen4 分支
+   `attention_flash_device.h` 的分块与 split-KV 思路，但尚未做到其 128 行
+   共享 tile / half2 / LDS 暂存。尝试过 block=1024（8 组）因 occupancy /
+   归约开销上升变慢，已回退至 512。
 4. `q4_moe_gate_up_i8`：MoE gate/up 融合 int8 dp4a GEMM + SwiGLU，使用
    `k_vload4u` + `k_vdot4_i8` 处理打包权重与量化激活。
 5. `q4_gdn_step`：GDN step，对照 Qwen4 分支的 row-group 合并访存几何：
@@ -90,13 +92,13 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
 - 新增 `bench_attention`（朴素 `q4_attention_gqa_i8` vs flash split-KV +
   combine；decode 做朴素对比校验，prefill 因朴素内核触发 RADV 设备超时只测
   flash），实测（FLOAT32，causal，nsplit=4，D=128，M=128/N=2048 prefill）：
-  - HIP gfx906：prefill 2.597 ms / 827 GFLOPS，decode 0.262 ms / 64 GFLOPS
-  - CUDA RTX A3000：prefill 3.735 ms / 575 GFLOPS，decode 0.103 ms / 162 GFLOPS
-  - Vulkan RADV VEGA20：prefill 3.223 ms / 666 GFLOPS，decode 0.655 ms
-  - Vulkan NVIDIA：prefill 14.09 ms / 152 GFLOPS；Intel ARL：52.03 ms /
-    41 GFLOPS；llvmpipe：165.5 ms / 13 GFLOPS。
+  - HIP gfx906：prefill 2.277 ms / 943 GFLOPS，decode 0.256 ms / 66 GFLOPS
+  - CUDA RTX A3000：prefill 3.752 ms / 572 GFLOPS，decode 0.104 ms / 162 GFLOPS
+  - Vulkan（循环展开前的上一版实测，未重测）：RADV VEGA20 prefill
+    3.223 ms / 666 GFLOPS，decode 0.655 ms；NVIDIA 14.09 ms / 152 GFLOPS；
+    Intel ARL 52.03 ms / 41 GFLOPS；llvmpipe 165.5 ms / 13 GFLOPS。
   最初 HIP prefill 为 9.524 ms / 225.5 GFLOPS；对照 Qwen4 分支记录（HIP
-  0.290 ms / 7167 GFLOPS，CUDA 0.61 ms），差约 9×（HIP）/ 6×（CUDA）。
+  0.290 ms / 7167 GFLOPS，CUDA 0.61 ms），差约 8×（HIP）/ 6×（CUDA）。
   差距主因：本内核每 block 只覆盖 4 个 query token × 1 个 head，K/V 仍被
   重复读取；Qwen4 每 block 覆盖 32 token × 4 head（128 行）共享 KV，并用
   half2 点积 + 58KB LDS 暂存 Q/K/V/P，属算法/数据复用与半精度指令差异，
@@ -126,8 +128,8 @@ GEMV 8 元素块/多行共享约 1.5~1.7×；decode attention GQA 合并 + split
 ## 尚存的机制与迁移缺口（按优先级）
 
 1. **Attention 性能细节**：当前版本已做到 4 query token 共享 KV（HIP
-   prefill 2.597 ms / 827 GFLOPS），但与 Qwen4 分支（HIP 0.290 ms）仍有
-   约 9×。根因是 Qwen4 每 block 覆盖 32 token × 4 head（128 行）共享 KV，
+   prefill 2.277 ms / 943 GFLOPS），但与 Qwen4 分支（HIP 0.290 ms）仍有
+   约 8×。根因是 Qwen4 每 block 覆盖 32 token × 4 head（128 行）共享 KV，
    并用 half2 点积 + 58KB LDS 暂存 Q/K/V/P；本内核仍为 4 token × 1 head、
    标量 FP32、无 K/V LDS 暂存。曾尝试 GQA 多查询头串行进同一 block，因
    并行度下降变慢已回退；下一步需要可移植的「多 query token × 多 head」

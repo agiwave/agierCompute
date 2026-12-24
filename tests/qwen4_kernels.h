@@ -924,16 +924,24 @@ ACE_KERNEL(q4_attention_flash_split,
                             float k1 = (float)Kq[kvbase + d + 1];
                             float k2 = (float)Kq[kvbase + d + 2];
                             float k3 = (float)Kq[kvbase + d + 3];
-                            for (int tq = 0; tq < tq_count; tq++) {
-                                int qb = tq * 128 + d;
-                                parts[tq] += qv[qb] * k0 + qv[qb + 1] * k1 +
-                                             qv[qb + 2] * k2 + qv[qb + 3] * k3;
-                            }
+                            parts[0] += qv[d] * k0 + qv[d + 1] * k1 +
+                                        qv[d + 2] * k2 + qv[d + 3] * k3;
+                            if (tq_count > 1)
+                                parts[1] += qv[128 + d] * k0 + qv[129 + d] * k1 +
+                                            qv[130 + d] * k2 + qv[131 + d] * k3;
+                            if (tq_count > 2)
+                                parts[2] += qv[256 + d] * k0 + qv[257 + d] * k1 +
+                                            qv[258 + d] * k2 + qv[259 + d] * k3;
+                            if (tq_count > 3)
+                                parts[3] += qv[384 + d] * k0 + qv[385 + d] * k1 +
+                                            qv[386 + d] * k2 + qv[387 + d] * k3;
                         }
                         for (; d < dhi; d++) {
                             float kv = (float)Kq[kvbase + d];
-                            for (int tq = 0; tq < tq_count; tq++)
-                                parts[tq] += qv[tq * 128 + d] * kv;
+                            parts[0] += qv[d] * kv;
+                            if (tq_count > 1) parts[1] += qv[128 + d] * kv;
+                            if (tq_count > 2) parts[2] += qv[256 + d] * kv;
+                            if (tq_count > 3) parts[3] += qv[384 + d] * kv;
                         }
                     }
                 }
@@ -986,18 +994,26 @@ ACE_KERNEL(q4_attention_flash_split,
                         float vb = (float)Vq[(nb * Hkv + hk) * D + pcol] * Vsc[nb * Hkv + hk];
                         float vc = (float)Vq[(nc * Hkv + hk) * D + pcol] * Vsc[nc * Hkv + hk];
                         float vd = (float)Vq[(nd * Hkv + hk) * D + pcol] * Vsc[nd * Hkv + hk];
-                        for (int tq = 0; tq < tq_count; tq++) {
-                            int sb = tq * 128 + i;
-                            acc[tq] += score_buf[sb] * va + score_buf[sb + 4] * vb +
-                                       score_buf[sb + 8] * vc + score_buf[sb + 12] * vd;
-                        }
+                        acc[0] += score_buf[i] * va + score_buf[i + 4] * vb +
+                                  score_buf[i + 8] * vc + score_buf[i + 12] * vd;
+                        if (tq_count > 1)
+                            acc[1] += score_buf[128 + i] * va + score_buf[132 + i] * vb +
+                                      score_buf[136 + i] * vc + score_buf[140 + i] * vd;
+                        if (tq_count > 2)
+                            acc[2] += score_buf[256 + i] * va + score_buf[260 + i] * vb +
+                                      score_buf[264 + i] * vc + score_buf[268 + i] * vd;
+                        if (tq_count > 3)
+                            acc[3] += score_buf[384 + i] * va + score_buf[388 + i] * vb +
+                                      score_buf[392 + i] * vc + score_buf[396 + i] * vd;
                     }
                     for (; i < cnt; i += 4) {
                         int nn = t0 + i;
                         int kvbase = (nn * Hkv + hk) * D;
                         float vv = (float)Vq[kvbase + pcol] * Vsc[nn * Hkv + hk];
-                        for (int tq = 0; tq < tq_count; tq++)
-                            acc[tq] += score_buf[tq * 128 + i] * vv;
+                        acc[0] += score_buf[i] * vv;
+                        if (tq_count > 1) acc[1] += score_buf[128 + i] * vv;
+                        if (tq_count > 2) acc[2] += score_buf[256 + i] * vv;
+                        if (tq_count > 3) acc[3] += score_buf[384 + i] * vv;
                     }
                 }
                 BARRIER();
