@@ -35,6 +35,12 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
    `attention_flash_device.h` 的分块与 split-KV 思路。
 4. `q4_moe_gate_up_i8`：MoE gate/up 融合 int8 dp4a GEMM + SwiGLU，使用
    `k_vload4u` + `k_vdot4_i8` 处理打包权重与量化激活。
+5. `q4_gdn_step`：GDN step，对照 Qwen4 分支的 row-group 合并访存几何：
+   block=(32,8)（32 连续列 × 8 个 row-group），grid=(h_v, ceil(S/32), 1)；
+   S<=128 时每线程把 S/8 行 state 缓存在局部数组、状态只读写一次，S>128
+   走两遍扫描通用路径；shared work[256] 做跨 row-group 归约。pair_mode
+   0/1 分别覆盖 `qh=head/(h_v/h_k)` 与 `qh=head%h_k`。归约后读与第二次
+   写 work 之间补了 `BARRIER()`，避免 CPU/Vulkan 上跨 row-group 竞争。
 
 以上内核均为普通 `ACE_KERNEL` 自定义内核，只使用公开原语，无内置 DSL。
 
@@ -54,7 +60,9 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
 
 - `build-main/bin/test_qwen4_kernels`：**21 passed, 0 failed**（CPU、CUDA、
   HIP、4 个 Vulkan 设备 × FLOAT32/FLOAT16/BFLOAT16；含 6 种量化 GEMV、
-  MoE int8 融合与分块 flash attention / split-KV 合并测试）。
+  MoE int8 融合、分块 flash attention / split-KV 合并与 GDN step 测试）。
+  GDN 用例覆盖 S=64（pair_mode 0/1，寄存器路径）与 S=136（两遍路径），
+  同时校验输出与更新后的 state。
 - `build-main` 下 `ctest`：**14/14 passed**（改动前基线）。
 - `bench_gemv_quant` HIP (gfx906) FLOAT32 N=K=4096 对照（GB/s）：
 
@@ -100,9 +108,11 @@ GEMV 8 元素块/多行共享约 1.5~1.7×；decode attention GQA 合并 + split
 2. **量化 GEMV 进一步优化**：已迁移 8 元素分块与多行共享激活；尚可加入
    非对齐 32 位拼字/64 位加载、F32 路径 LDS 激活暂存与流式加载原语
    （`k_ldcg`），并继续评估单内核分派对低开销格式的影响。
-3. **MoE 分组 GEMM**：目前迁移的是每 token 每输出融合 dp4a；尚未迁移按专家
-   分组 tile GEMM、激活量化融合与预取。
-4. **GDN step** 内核尚未迁入主线测试/基准。
+3. **MoE 分组 GEMM**：`tests/bench_gemm.c` 的 `bench_gemm_grouped` 已有按专家
+   分组的 int8 tile GEMM（含转置 B 布局与正确性校验）；尚未迁移激活量化融合、
+   权重预取/多阶段流水和按专家 tile 调度规划到 Qwen4 测试套件与基准。
+4. **GDN 多 token / chunk 路径**：step 已迁移；chunked scan / 预填充路径尚未
+   迁移与验证。
 5. **原语与机制**：
    - 缺 `k_ldcg`（流式/绕缓存加载）与 half2/bf16x2 打包点积原语；
    - `max_threads` / `max_regs` / `opt_level` 编译配置仍为内部能力，未通过
@@ -114,7 +124,7 @@ GEMV 8 元素块/多行共享约 1.5~1.7×；decode attention GQA 合并 + split
 
 ## 建议下一步
 
-1. 增补覆盖 MoE 分组 GEMM 与 GDN step 的可移植测试内核。
-2. 为 flash attention 与量化 GEMV 增加独立性能基准（含 decode 形状），
-   在负载空闲时重测 CUDA/HIP/Vulkan。
+1. 为 flash attention 与量化 GEMV、GDN step 增加独立性能基准（含 decode
+   形状），在负载空闲时重测 CUDA/HIP/Vulkan。
+2. 把 MoE 分组 GEMM 的激活量化融合与 tile 调度规划迁入 Qwen4 测试/基准。
 3. 视需要公开编译配置与补 `k_ldcg` / half2 dot 原语，并更新 `docs/API.md`。

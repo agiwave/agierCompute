@@ -947,4 +947,109 @@ ACE_KERNEL(q4_attention_combine,
     }
 )
 
+/* ---------------------------------------------------------------------------
+ * 18. Qwen4 调优迁移：GDN（gated delta net）step
+ *
+ * 对照 Qwen4 分支 builtin_gdn_step 的 row-group 合并访存几何：
+ *   - block=(32,8)=256 线程：LID_X 为 32 个连续列（状态读写合并），
+ *     LID_Y 为 8 个 row-group；grid=(h_v, ceil(S/32), 1)；
+ *   - S<=128 时每线程把 S/8 行 state 缓存在局部数组，状态只读/写一次；
+ *   - S>128 时退化为两遍扫描；
+ *   - 8 个 row-group 的部分和通过 shared work[256] 归约。
+ * 语义：pair_mode 0 时 qh = head/(h_v/h_k)，1 时 qh = head%h_k；
+ * q/k 形状 [h_k,S]，v/o 形状 [h_v,S]，state 形状 [S,h_v,S]，gate/beta [h_v]。
+ * --------------------------------------------------------------------------- */
+ACE_KERNEL(q4_gdn_step,
+    void q4_gdn_step(int S, int h_k, int h_v, int pair_mode,
+                     T* Q, T* K, T* V, float* gate, float* beta,
+                     float* state, T* O) {
+        ACE_SHARED(float, work, 256);
+        int head = BID_X;
+        int col = BID_Y * 32 + LID_X;
+        int rg = LID_Y;
+        if (head < h_v) {
+            int qh;
+            if (pair_mode == 0) qh = head / (h_v / h_k);
+            else qh = head % h_k;
+            float g = kexp(gate[head]);
+            float b = beta[head];
+            float ov = 0.0f;
+            if (S <= 128) {
+                int rpg = (S + 7) / 8;
+                float s[16];
+                for (int r = 0; r < 16; r++) {
+                    int i = rg * rpg + r;
+                    float sv = 0.0f;
+                    if (r < rpg && col < S && i < S)
+                        sv = state[((i * h_v) + head) * S + col];
+                    s[r] = sv;
+                }
+                float sk = 0.0f;
+                if (col < S) {
+                    for (int r = 0; r < rpg; r++) {
+                        int i = rg * rpg + r;
+                        if (i < S)
+                            sk += (s[r] * g) * k_to_float(K[qh * S + i]);
+                    }
+                }
+                work[rg * 32 + LID_X] = sk;
+                BARRIER();
+                float tot = 0.0f;
+                for (int grp = 0; grp < 8; grp++) tot += work[grp * 32 + LID_X];
+                float d = 0.0f;
+                if (col < S) d = (k_to_float(V[head * S + col]) - tot) * b;
+                BARRIER();
+                if (col < S) {
+                    for (int r = 0; r < rpg; r++) {
+                        int i = rg * rpg + r;
+                        if (i < S) {
+                            float kk = k_to_float(K[qh * S + i]);
+                            float si = s[r] * g + kk * d;
+                            state[((i * h_v) + head) * S + col] = si;
+                            ov += si * k_to_float(Q[qh * S + i]);
+                        }
+                    }
+                }
+                work[rg * 32 + LID_X] = ov;
+                BARRIER();
+                if (rg == 0 && col < S) {
+                    float to = 0.0f;
+                    for (int grp = 0; grp < 8; grp++) to += work[grp * 32 + LID_X];
+                    O[head * S + col] = k_from_float(to * krsqrt((float)S));
+                }
+            } else {
+                float sk = 0.0f;
+                if (col < S) {
+                    for (int i = rg; i < S; i += 8)
+                        sk += (state[((i * h_v) + head) * S + col] * g) *
+                              k_to_float(K[qh * S + i]);
+                }
+                work[rg * 32 + LID_X] = sk;
+                BARRIER();
+                float tot = 0.0f;
+                for (int grp = 0; grp < 8; grp++) tot += work[grp * 32 + LID_X];
+                float d = 0.0f;
+                if (col < S) d = (k_to_float(V[head * S + col]) - tot) * b;
+                BARRIER();
+                if (col < S) {
+                    for (int i = rg; i < S; i += 8) {
+                        int off = ((i * h_v) + head) * S + col;
+                        float kk = k_to_float(K[qh * S + i]);
+                        float si = state[off] * g + kk * d;
+                        state[off] = si;
+                        ov += si * k_to_float(Q[qh * S + i]);
+                    }
+                }
+                work[rg * 32 + LID_X] = ov;
+                BARRIER();
+                if (rg == 0 && col < S) {
+                    float to = 0.0f;
+                    for (int grp = 0; grp < 8; grp++) to += work[grp * 32 + LID_X];
+                    O[head * S + col] = k_from_float(to * krsqrt((float)S));
+                }
+            }
+        }
+    }
+)
+
 #endif /* ACE_QWEN4_KERNELS_H */
