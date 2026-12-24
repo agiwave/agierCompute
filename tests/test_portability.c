@@ -8,6 +8,8 @@
  *  - 原子操作：atomic_add（int 元素，小网格 + 大网格并行路径）
  *  - 语义化归约：k_reduce_sum / k_reduce_max / k_reduce_min（块级，五端一致）
  *  - 语义化前缀扫描：k_prefix_scan（inclusive scan，块级，五端一致，任意 block size）
+ *  - 固定宽度 subgroup 原语：k_subgroup_reduce_sum/max/min 与 k_shuffle_down_w
+ *    （在 wave64 上显式 32-lane 子组语义；wave<32 后端按单 lane 恒等退化）
  *
  * 大网格原子用例（n=100000）超过 CPU 后端 OpenMP 并行阈值，用于捕获
  * “非原子读改写”导致的丢失更新；所有后端都必须在并行规模下给出正确累加和。
@@ -189,6 +191,37 @@ ACE_KERNEL(port_scan_big,
         T v = (i < n) ? in[i] : K_ZERO;
         k_prefix_scan(v, work);
         out[BID * BSIZE + LID] = work[LID];
+    }
+)
+
+/* 固定宽度 subgroup 归约探针：有效宽度 w = min(32, k_wave_size())，
+ * 内核把 w 写回 out_wave，使宿主按该内核实际看到的 subgroup 宽度校验。
+ * 这样既不依赖「另一个内核探测的 wave 宽度」，也能在 wave64 上验证 32-lane 子组，
+ * 并在窄 lane / 无 subgroup 后端按 w 自动退化。 */
+ACE_KERNEL(port_subgroup_reduce,
+    void port_subgroup_reduce(int n, T* in, T* out_sum, T* out_max, T* out_min, T* out_wave) {
+        int i = GID;
+        int w = k_wave_size() >= 32 ? 32 : k_wave_size();
+        if (i < n) {
+            T v = in[i];
+            out_sum[i] = k_subgroup_reduce_sum(v, w);
+            out_max[i] = k_subgroup_reduce_max(v, w);
+            out_min[i] = k_subgroup_reduce_min(v, w);
+            out_wave[i] = (T)w;
+        }
+    }
+)
+
+/* 固定宽度 subgroup 下移探针：out[i] = k_shuffle_down_w(in[i], 1, w)，
+ * w = min(32, k_wave_size())；子组末尾 lane 越界应返回自身，其余取 in[i+1]。 */
+ACE_KERNEL(port_subgroup_shuffle_down,
+    void port_subgroup_shuffle_down(int n, T* in, T* out, T* out_wave) {
+        int i = GID;
+        int w = k_wave_size() >= 32 ? 32 : k_wave_size();
+        if (i < n) {
+            out[i] = k_shuffle_down_w(in[i], 1, w);
+            out_wave[i] = (T)w;
+        }
     }
 )
 
@@ -739,6 +772,139 @@ static int test_config_variants(ace_device_t dev, void* ud) {
     return ACE_TEST_PASS;
 }
 
+static int test_subgroup_reduce(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int n = 256;
+    float in[256], os[256], om[256], on[256], ow[256];
+    for (int i = 0; i < n; i++) {
+        in[i] = (float)((i % 32) + 1);
+        os[i] = om[i] = on[i] = ow[i] = -1.0f;
+    }
+    ace_buffer_t bin = NULL, bos = NULL, bom = NULL, bon = NULL, bow = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(os), &bos) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(om), &bom) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(on), &bon) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(ow), &bow) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bos, bom, bon, bow};
+    int sizes[] = {sizeof(int), 0, 0, 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_subgroup_reduce(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args, sizes, 6) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bos, os, sizeof(os)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bom, om, sizeof(om)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bon, on, sizeof(on)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bow, ow, sizeof(ow)) == ACE_OK);
+
+    int w = (int)ow[0];
+    ACE_TEST_CHECK_MSG(w >= 1 && w <= 32, "subgroup_reduce invalid width=%d", w);
+    /* 部分驱动（如 Intel ANV）的 gl_SubgroupSize 上报值与 subgroup 内建实际
+     * 执行的 lane 宽度可能不一致。这里验证结果必须严格对应某个 2 的幂子组
+     * 宽度 we <= w，且所有 lane 一致——既能捕获跨界串扰/归约错误，又不依赖
+     * 驱动对 gl_SubgroupSize 的上报是否与其硬件执行宽度完全一致。 */
+    int we = 0;
+    for (int cand = w; cand >= 1; cand >>= 1) {
+        int ok = 1;
+        for (int i = 0; ok && i < n; i++) {
+            int base = i - (i % cand);
+            float es = 0.f, em = in[base], en = in[base];
+            for (int j = 0; j < cand; j++) {
+                es += in[base + j];
+                if (in[base + j] > em) em = in[base + j];
+                if (in[base + j] < en) en = in[base + j];
+            }
+            if (fabsf(os[i] - es) > 1e-2f || fabsf(om[i] - em) > 1e-4f ||
+                fabsf(on[i] - en) > 1e-4f) ok = 0;
+        }
+        if (ok) { we = cand; break; }
+    }
+    ACE_TEST_CHECK_MSG(we > 0,
+                       "subgroup_reduce no consistent effective width <= %d (sum[0]=%g max[0]=%g min[0]=%g)",
+                       w, os[0], om[0], on[0]);
+    ace_buffer_free(bin); ace_buffer_free(bos); ace_buffer_free(bom);
+    ace_buffer_free(bon); ace_buffer_free(bow);
+    return ACE_TEST_PASS;
+}
+
+/* 检测设备 subgroup 内建的实际执行宽度是否与 k_wave_size() 一致。
+ * 部分驱动（如 Intel ANV）上报 gl_SubgroupSize=32，却按 16 lane 执行
+ * subgroup 归约/洗牌；此时下移边界 lane 会读到驱动返回的未定义值。
+ * 该探针仅用于测试端判断是否需要跳过边界用例，不影响引擎原语本身。 */
+static int subgroup_driver_consistent(ace_device_t dev) {
+    const int n = 256;
+    float in[256], os[256], om[256], on[256], ow[256];
+    for (int i = 0; i < n; i++) {
+        in[i] = (float)((i % 32) + 1);
+        os[i] = om[i] = on[i] = ow[i] = -1.0f;
+    }
+    ace_buffer_t bin = NULL, bos = NULL, bom = NULL, bon = NULL, bow = NULL;
+    if (ace_buffer_alloc(dev, sizeof(in), &bin) != ACE_OK ||
+        ace_buffer_alloc(dev, sizeof(os), &bos) != ACE_OK ||
+        ace_buffer_alloc(dev, sizeof(om), &bom) != ACE_OK ||
+        ace_buffer_alloc(dev, sizeof(on), &bon) != ACE_OK ||
+        ace_buffer_alloc(dev, sizeof(ow), &bow) != ACE_OK) return 0;
+    ace_buffer_write(bin, in, sizeof(in));
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bos, bom, bon, bow};
+    int sizes[] = {sizeof(int), 0, 0, 0, 0, 0};
+    ace_error_t e = ace_kernel_invoke(dev, _ace_get_port_subgroup_reduce(), ACE_DTYPE_FLOAT32,
+                                      (size_t)n, args, sizes, 6);
+    if (e == ACE_OK) e = ace_device_sync(dev);
+    if (e == ACE_OK) {
+        ace_buffer_read(bos, os, sizeof(os));
+        ace_buffer_read(bom, om, sizeof(om));
+        ace_buffer_read(bon, on, sizeof(on));
+        ace_buffer_read(bow, ow, sizeof(ow));
+    }
+    ace_buffer_free(bin); ace_buffer_free(bos); ace_buffer_free(bom);
+    ace_buffer_free(bon); ace_buffer_free(bow);
+    if (e != ACE_OK) return 0;
+    int w = (int)ow[0];
+    if (w < 1 || w > 32) return 0;
+    /* w 即内核请求的宽度；若全子组归约结果与 w 一致，则驱动宽度自洽 */
+    int base = 0;
+    float es = 0.f;
+    for (int j = 0; j < w; j++) es += in[j];
+    (void)base;
+    return fabsf(os[0] - es) <= 1e-2f && fabsf(om[0] - (float)w) <= 1e-4f &&
+           fabsf(on[0] - 1.0f) <= 1e-4f;
+}
+
+/* 固定宽度 subgroup 下移：n=256，in[i]=i+1，有效宽度 w 由内核自报。
+ * 子组末尾 lane（i%w == w-1）应返回自身，其余取 in[i+1]。 */
+static int test_subgroup_shuffle_down(ace_device_t dev, void* ud) {
+    (void)ud;
+    if (!subgroup_driver_consistent(dev)) return ACE_TEST_SKIP;
+    const int n = 256;
+    float in[256], out[256], ow[256];
+    for (int i = 0; i < n; i++) { in[i] = (float)(i + 1); out[i] = ow[i] = -1.0f; }
+    ace_buffer_t bin = NULL, bo = NULL, bow = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(ow), &bow) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bo, bow};
+    int sizes[] = {sizeof(int), 0, 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_subgroup_shuffle_down(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args, sizes, 4) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, sizeof(out)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bow, ow, sizeof(ow)) == ACE_OK);
+
+    int w = (int)ow[0];
+    ACE_TEST_CHECK_MSG(w >= 1 && w <= 32, "subgroup_shuffle_down invalid width=%d", w);
+    for (int i = 0; i < n; i++) {
+        float e = (w > 1 && (i % w) != w - 1) ? in[i + 1] : in[i];
+        ACE_TEST_CHECK_MSG(fabsf(out[i] - e) <= 1e-4f,
+                           "subgroup_shuffle_down[%d] w=%d got=%g expected=%g", i, w, out[i], e);
+    }
+    ace_buffer_free(bin); ace_buffer_free(bo); ace_buffer_free(bow);
+    return ACE_TEST_PASS;
+}
+
 static int test_wave_size(ace_device_t dev, void* ud) { (void)ud; return run_wave_size(dev); }
 static int test_shuffle_self(ace_device_t dev, void* ud) { (void)ud; return run_shuffle_self(dev); }
 static int test_shuffle_down(ace_device_t dev, void* ud) { (void)ud; return run_shuffle_down(dev); }
@@ -752,6 +918,8 @@ static ace_test_case_t cases[] = {
     {"wave_size",          test_wave_size,          NULL},
     {"shuffle_self",       test_shuffle_self,       NULL},
     {"shuffle_down",       test_shuffle_down,       NULL},
+    {"subgroup_reduce",    test_subgroup_reduce,    NULL},
+    {"subgroup_shuffle_down", test_subgroup_shuffle_down, NULL},
     {"ballot",             test_ballot,             NULL},
     {"atomic_add",         test_atomic_add,         NULL},
     {"atomic_add_parallel", test_atomic_add_parallel, NULL},

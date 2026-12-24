@@ -451,6 +451,14 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     template<typename X> static X k_shuffle_up(X v, int delta) { (void)delta; return v; } \
     template<typename X> static X k_shuffle_down(X v, int delta) { (void)delta; return v; } \
     template<typename X> static X k_shuffle_xor(X v, int mask) { (void)mask; return v; } \
+    /* 固定宽度 subgroup 原语：CPU 参考语义为单 lane（width=1），shuffle 恒等 */ \
+    template<typename X> static X k_shuffle_w(X v, int lane, int width) { (void)lane; (void)width; return v; } \
+    template<typename X> static X k_shuffle_up_w(X v, int delta, int width) { (void)delta; (void)width; return v; } \
+    template<typename X> static X k_shuffle_down_w(X v, int delta, int width) { (void)delta; (void)width; return v; } \
+    template<typename X> static X k_shuffle_xor_w(X v, int mask, int width) { (void)mask; (void)width; return v; } \
+    template<typename X> static X k_subgroup_reduce_sum(X v, int width) { (void)width; return v; } \
+    template<typename X> static X k_subgroup_reduce_max(X v, int width) { (void)width; return v; } \
+    template<typename X> static X k_subgroup_reduce_min(X v, int width) { (void)width; return v; } \
     static unsigned int k_ballot(bool pred) { return pred ? 1u : 0u; } \
     /* ---- 向量访存辅助（CPU 参考语义：连续 4 分量块访问） ---- */ \
     template<typename X> static X k_vsum4(X* p, int i) { \

@@ -52,6 +52,11 @@ static const char* CUDA_WAVE_PREFIX =
     "#define K_SHUFFLE_DOWN(v, d) __shfl_down_sync(0xffffffffu, (v), (d))\n"
     "#define K_SHUFFLE_XOR(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))\n"
     "#define K_BALLOT(pred) __ballot_sync(0xffffffffu, (pred))\n"
+    /* 固定宽度 subgroup 原语：CUDA warp=32，width 上限 32 */
+    "#define K_SHUFFLE_W(v, lane, w) __shfl_sync(0xffffffffu, (v), (lane), (w))\n"
+    "#define K_SHUFFLE_UP_W(v, d, w) __shfl_up_sync(0xffffffffu, (v), (d), (w))\n"
+    "#define K_SHUFFLE_DOWN_W(v, d, w) __shfl_down_sync(0xffffffffu, (v), (d), (w))\n"
+    "#define K_SHUFFLE_XOR_W(v, m, w) __shfl_xor_sync(0xffffffffu, (v), (m), (w))\n"
     /* 小写别名：与 CPU 后端 k_* 函数命名统一，DSL 内核可跨后端写同一份代码 */
     "#define k_wave_size() K_WAVE_SIZE\n"
     "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
@@ -186,7 +191,8 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
     size_t total_len = strlen(name) + entry_len + strlen(helpers) + 24576 +
                        strlen(type->headers) + strlen(type2->headers) + strlen(type->k_zero) +
                        strlen(dot_dsl) + strlen(lb_attr) +
-                       strlen(ACE_GPU_VECTOR_PREFIX) + 64;
+                       strlen(ACE_GPU_VECTOR_PREFIX) +
+                       strlen(ACE_GPU_SUBGROUP_PREFIX) + 64;
     char* out = (char*)malloc(total_len);
 
     char conv_macros[1024];
@@ -258,7 +264,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
         "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
-        "%s%s%s%s%s%s"
+        "%s%s%s%s%s%s%s"
         "/*ACE_OPS*/\n"
         "%s"
         "extern \"C\" __global__ void%s %s%.*s\n",
@@ -274,6 +280,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         dot_dsl,
         ACE_GPU_MIXED_PREFIX,
         ACE_GPU_WARP_REDUCE,
+        ACE_GPU_SUBGROUP_PREFIX,
         ACE_GPU_VECTOR_PREFIX,
         helpers,
         lb_attr,

@@ -34,12 +34,22 @@ static const char* OCL_WAVE_PREFIX_NATIVE =
     "#define K_SHUFFLE_DOWN(v, d) sub_group_shuffle_down((v), (d))\n"
     "#define K_SHUFFLE_XOR(v, m) sub_group_shuffle_xor((v), (m))\n"
     "#define K_BALLOT(pred) sub_group_ballot((pred))\n"
+    /* 固定宽度 subgroup 原语：XOR mask < w 时天然停留在 w-lane 对齐子组内；
+     * up/down 需要按子组内 lane 号显式拦截跨界移位。 */
+    "#define K_SHUFFLE_W(v, lane, w) ((w) <= k_wave_size() ? sub_group_shuffle((v), ((int)get_sub_group_local_id() / (w)) * (w) + ((lane) % (w))) : (v))\n"
+    "#define K_SHUFFLE_UP_W(v, d, w) ((w) <= k_wave_size() && (int)(get_sub_group_local_id() % (w)) >= (int)(d) ? sub_group_shuffle_up((v), (d)) : (v))\n"
+    "#define K_SHUFFLE_DOWN_W(v, d, w) ((w) <= k_wave_size() && (int)(get_sub_group_local_id() % (w)) + (int)(d) < (int)(w) ? sub_group_shuffle_down((v), (d)) : (v))\n"
+    "#define K_SHUFFLE_XOR_W(v, m, w) ((w) <= k_wave_size() && (m) < k_wave_size() ? sub_group_shuffle_xor((v), (m)) : (v))\n"
     "#define k_wave_size() K_WAVE_SIZE\n"
     "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
     "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
     "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
     "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
     "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
+    "#define k_shuffle_w(v, lane, w) K_SHUFFLE_W(v, lane, w)\n"
+    "#define k_shuffle_up_w(v, d, w) K_SHUFFLE_UP_W(v, d, w)\n"
+    "#define k_shuffle_down_w(v, d, w) K_SHUFFLE_DOWN_W(v, d, w)\n"
+    "#define k_shuffle_xor_w(v, m, w) K_SHUFFLE_XOR_W(v, m, w)\n"
     "#define k_ballot(pred) K_BALLOT(pred)\n"
     /* 向量访存辅助：连续 4 分量块 */
     "#define k_vsum4(p, i) ((p)[(i)*4] + (p)[(i)*4+1] + (p)[(i)*4+2] + (p)[(i)*4+3])\n"
@@ -120,12 +130,20 @@ static const char* OCL_WAVE_PREFIX_FALLBACK =
     "#define K_SHUFFLE_DOWN(v, d) (v)\n"
     "#define K_SHUFFLE_XOR(v, m) (v)\n"
     "#define K_BALLOT(pred) ((pred) ? 1u : 0u)\n"
+    "#define K_SHUFFLE_W(v, lane, w) (v)\n"
+    "#define K_SHUFFLE_UP_W(v, d, w) (v)\n"
+    "#define K_SHUFFLE_DOWN_W(v, d, w) (v)\n"
+    "#define K_SHUFFLE_XOR_W(v, m, w) (v)\n"
     "#define k_wave_size() K_WAVE_SIZE\n"
     "#define k_wave_active_mask() K_WAVE_ACTIVE_MASK()\n"
     "#define k_shuffle(v, lane) K_SHUFFLE(v, lane)\n"
     "#define k_shuffle_up(v, d) K_SHUFFLE_UP(v, d)\n"
     "#define k_shuffle_down(v, d) K_SHUFFLE_DOWN(v, d)\n"
     "#define k_shuffle_xor(v, m) K_SHUFFLE_XOR(v, m)\n"
+    "#define k_shuffle_w(v, lane, w) K_SHUFFLE_W(v, lane, w)\n"
+    "#define k_shuffle_up_w(v, d, w) K_SHUFFLE_UP_W(v, d, w)\n"
+    "#define k_shuffle_down_w(v, d, w) K_SHUFFLE_DOWN_W(v, d, w)\n"
+    "#define k_shuffle_xor_w(v, m, w) K_SHUFFLE_XOR_W(v, m, w)\n"
     "#define k_ballot(pred) K_BALLOT(pred)\n"
     /* 向量访存辅助：连续 4 分量块 */
     "#define k_vsum4(p, i) ((p)[(i)*4] + (p)[(i)*4+1] + (p)[(i)*4+2] + (p)[(i)*4+3])\n"
@@ -262,6 +280,19 @@ static const char* OCL_WARP_REDUCE_FALLBACK =
     "#define k_warp_reduce_max(v) (v)\n"
     "#define k_warp_reduce_min(v) (v)\n";
 
+/* 固定宽度 subgroup 归约：与 CUDA/HIP 的 XOR butterfly 语义一致，
+ * 使用端 v 为私有局部变量（与 OCL_WARP_REDUCE 同样的语句表达式约定）。
+ * fallback 下 K_SHUFFLE_XOR_W 为恒等，归约退化为单 lane 恒等。 */
+static const char* OCL_SUBGROUP_REDUCE =
+    "#define _ACEG_OCL_SGRED(OP, FULL) ({ __typeof__(v) _acesg = (v); "
+    "if ((w) <= k_wave_size()) { "
+    "if ((w) == k_wave_size()) _acesg = (FULL); "
+    "else for (int _aceo = (w) >> 1; _aceo > 0; _aceo >>= 1) { "
+    "__typeof__(v) _acet = K_SHUFFLE_XOR_W(_acesg, _aceo, (w)); _acesg = (OP); } } _acesg; })\n"
+    "#define k_subgroup_reduce_sum(v, w) _ACEG_OCL_SGRED(_acesg + _acet, sub_group_reduce_add(v))\n"
+    "#define k_subgroup_reduce_max(v, w) _ACEG_OCL_SGRED(_acet > _acesg ? _acet : _acesg, sub_group_reduce_max(v))\n"
+    "#define k_subgroup_reduce_min(v, w) _ACEG_OCL_SGRED(_acet < _acesg ? _acet : _acesg, sub_group_reduce_min(v))\n";
+
 char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* src,
                          ace_dtype_t dtype, ace_dtype_t dtype2) {
     const dtype_info_t* type = ocl_dtype_info(&dev->dtype_table, dtype);
@@ -338,7 +369,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
     size_t body_len = (size_t)(body_end - body_start);
     size_t total_len = strlen(name) + body_len + strlen(helpers) + 24576 +
                        strlen(type->extension) + strlen(type2->extension) + strlen(type->k_zero) +
-                       strlen(OCL_VECTOR_PREFIX);
+                       strlen(OCL_VECTOR_PREFIX) + strlen(OCL_SUBGROUP_REDUCE);
     char* out = (char*)malloc(total_len);
 
     char conv_macros[1024];
@@ -408,7 +439,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
         "#define ACE_SHARED(type, name, count) __local type name[count]\n"
-        "%s%s%s%s%s"
+        "%s%s%s%s%s%s"
         "/*ACE_OPS*/\n"
         "%s",
         ext_all,
@@ -422,6 +453,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         use_subgroups ? OCL_WAVE_PREFIX_NATIVE : OCL_WAVE_PREFIX_FALLBACK,
         OCL_MIXED_PREFIX,
         use_subgroups ? OCL_WARP_REDUCE_NATIVE : OCL_WARP_REDUCE_FALLBACK,
+        OCL_SUBGROUP_REDUCE,
         OCL_VECTOR_PREFIX,
         helpers
     );

@@ -9,6 +9,8 @@
  *   - k_ldg(p,i)：只读缓存加载（__ldg）
  *   - k_syncwarp()：warp 内同步
  *   - k_warp_reduce_sum/max/min(v)：warp 级归约（不占共享内存）
+ *   - k_shuffle_*_w(v, ..., width) / k_subgroup_reduce_sum/max/min(v, width)：
+ *     固定宽度 subgroup 原语，用于在宽 wave（如 wave64）上表达 32-lane 子组语义
  */
 #ifndef ACE_GPU_PRIMITIVES_H
 #define ACE_GPU_PRIMITIVES_H
@@ -92,6 +94,49 @@ static const char* ACE_GPU_WARP_REDUCE =
     "    { X _t = k_shuffle_down(v, 4); if (_t < v) v = _t; }\n"
     "    { X _t = k_shuffle_down(v, 2); if (_t < v) v = _t; }\n"
     "    { X _t = k_shuffle_down(v, 1); if (_t < v) v = _t; }\n"
+    "    return v;\n"
+    "}\n";
+
+/* ---------------------------------------------------------------------------
+ * 固定宽度 subgroup（warp 子组）原语（CUDA / HIP 共用；OpenCL/Vulkan 有对应实现）
+ *
+ * 背景：wave64 硬件（如 gfx906）的 wavefront 为 64 lane，而量化块、int8 dot、
+ * 局部归约等常见算法以 32（或更小）lane 为一个逻辑子组。仅提供「按整个 wave
+ * 宽度」的 k_shuffle_* / k_warp_reduce_* 时，宿主无法在可移植 ACE_KERNEL 中
+ * 表达「只在 32-lane 子组内交换/归约」，只能各写一份后端专用的 intrinsic 分支。
+ *
+ * 调用形式（五端统一，width 为 2 的幂且 <= 硬件 wave/subgroup 宽度）：
+ *   k_shuffle_w(v, lane, width)         子组内按 lane 广播
+ *   k_shuffle_up_w(v, delta, width)     子组内向上移位（越界返回自身）
+ *   k_shuffle_down_w(v, delta, width)   子组内向下移位（越界返回自身）
+ *   k_shuffle_xor_w(v, mask, width)     子组内按 mask 异或交换
+ *   k_subgroup_reduce_sum/max/min(v, width)
+ *       XOR butterfly 归约，子组内每个 lane 均得到相同的子组归约结果
+ *
+ * 请求宽度 width > k_wave_size() 时统一退化为恒等（不做跨子组交换），
+ * 保证同一份 ACE_KERNEL 在窄 lane 硬件上不会出现未定义的 shuffle 宽度。
+ * CUDA 的 warp 为 32，width 上限 32；HIP 的 wave 可为 64，width 上限 64；
+ * 无 subgroup 能力的后端（CPU / 无 subgroup 的 OpenCL / 软件 Vulkan）
+ * k_wave_size()==1，仅 width=1 有效，所有 shuffle 恒等。
+ * --------------------------------------------------------------------------- */
+static const char* ACE_GPU_SUBGROUP_PREFIX =
+    "#define k_shuffle_w(v, lane, w) ((w) <= k_wave_size() ? K_SHUFFLE_W((v), (lane), (w)) : (v))\n"
+    "#define k_shuffle_up_w(v, d, w) ((w) <= k_wave_size() ? K_SHUFFLE_UP_W((v), (d), (w)) : (v))\n"
+    "#define k_shuffle_down_w(v, d, w) ((w) <= k_wave_size() ? K_SHUFFLE_DOWN_W((v), (d), (w)) : (v))\n"
+    "#define k_shuffle_xor_w(v, m, w) ((w) <= k_wave_size() ? K_SHUFFLE_XOR_W((v), (m), (w)) : (v))\n"
+    "template<typename X> __device__ inline X k_subgroup_reduce_sum(X v, int w) {\n"
+    "    if (w <= k_wave_size())\n"
+    "        for (int o = w >> 1; o > 0; o >>= 1) v = v + k_shuffle_xor_w(v, o, w);\n"
+    "    return v;\n"
+    "}\n"
+    "template<typename X> __device__ inline X k_subgroup_reduce_max(X v, int w) {\n"
+    "    if (w <= k_wave_size())\n"
+    "        for (int o = w >> 1; o > 0; o >>= 1) { X _t = k_shuffle_xor_w(v, o, w); if (_t > v) v = _t; }\n"
+    "    return v;\n"
+    "}\n"
+    "template<typename X> __device__ inline X k_subgroup_reduce_min(X v, int w) {\n"
+    "    if (w <= k_wave_size())\n"
+    "        for (int o = w >> 1; o > 0; o >>= 1) { X _t = k_shuffle_xor_w(v, o, w); if (_t < v) v = _t; }\n"
     "    return v;\n"
     "}\n";
 
