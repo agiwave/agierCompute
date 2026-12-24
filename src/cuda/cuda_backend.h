@@ -49,6 +49,7 @@ typedef struct {
 typedef struct {
     CUdeviceptr ptr;
     size_t size;
+    int owned;   /* 0 = wrapped external pointer, do not cuMemFree */
 } cuda_buffer_t;
 
 /* ============================================================================

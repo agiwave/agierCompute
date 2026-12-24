@@ -305,7 +305,20 @@ static ace_error_t cuda_alloc_managed(void* dev, size_t size, void** ptr) {
         return ACE_ERROR_MEM;
     }
     buf->size = size;
+    buf->owned = 1;
     *ptr = buf;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_wrap_native(void* dev, void* native_ptr, size_t size, void** buf_out) {
+    (void)dev;
+    if (!native_ptr || !buf_out) return ACE_ERROR_INVALID;
+    cuda_buffer_t* buf = (cuda_buffer_t*)calloc(1, sizeof(*buf));
+    if (!buf) return ACE_ERROR_MEM;
+    buf->ptr = (CUdeviceptr)(uintptr_t)native_ptr;
+    buf->size = size;
+    buf->owned = 0;
+    *buf_out = buf;
     return ACE_OK;
 }
 
@@ -356,6 +369,7 @@ static const ace_mem_ext_ops_t g_cuda_mem_ext_ops = {
     .prefetch = cuda_prefetch,
     .device_native_handle = cuda_device_native_handle,
     .buffer_native_ptr = cuda_buffer_native_ptr,
+    .wrap_native = cuda_wrap_native,
 };
 
 /* ============================================================================

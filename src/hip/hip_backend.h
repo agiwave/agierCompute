@@ -47,6 +47,7 @@ typedef struct {
 typedef struct {
     void* ptr;
     size_t size;
+    int owned;   /* 0 = wrapped external pointer, do not hipFree */
 } hip_buffer_t;
 
 /* ============================================================================

@@ -56,6 +56,23 @@ ACE_API ace_error_t ace_kernel_invoke_async(ace_device_t dev, ace_kernel_t kerne
                                             void** args, size_t* sizes, int nargs,
                                             ace_stream_t stream);
 
+/* 与 ace_kernel_launch 相同的参数模型，但在指定流上异步执行；支持自定义
+ * 3D grid/block 与共享内存配置。stream->dev 须与 dev 一致（或由首个 buffer 决定）。 */
+ACE_API ace_error_t ace_kernel_launch_async(ace_device_t dev, ace_kernel_t kernel,
+                                            ace_dtype_t dtype, ace_launch_config_t* config,
+                                            void** args, int* sizes, int nargs,
+                                            ace_stream_t stream);
+
+/* 包装外部运行时创建的原生流（hipStream_t / CUstream），零拷贝、不拥有句柄：
+ * ace_stream_destroy 不会销毁底层原生流，生命周期仍由调用方管理。 */
+ACE_API ace_error_t ace_stream_wrap_native(ace_device_t dev, void* native_stream,
+                                           ace_stream_t* stream);
+
+/* 包装外部运行时分配的原生设备指针（hipDevicePtr / CUdeviceptr），零拷贝、
+ * 不拥有内存：ace_buffer_free 不会释放底层设备内存。 */
+ACE_API ace_error_t ace_buffer_wrap_native(ace_device_t dev, void* native_ptr,
+                                           size_t size, ace_buffer_t* buf);
+
 /* ============================================================================
  * Event - 流间同步点
  * ============================================================================ */

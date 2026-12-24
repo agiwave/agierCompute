@@ -267,7 +267,20 @@ static ace_error_t hip_alloc_managed(void* dev, size_t size, void** ptr) {
         return ACE_ERROR_MEM;
     }
     buf->size = size;
+    buf->owned = 1;
     *ptr = buf;
+    return ACE_OK;
+}
+
+static ace_error_t hip_wrap_native(void* dev, void* native_ptr, size_t size, void** buf_out) {
+    (void)dev;
+    if (!native_ptr || !buf_out) return ACE_ERROR_INVALID;
+    hip_buffer_t* buf = (hip_buffer_t*)calloc(1, sizeof(*buf));
+    if (!buf) return ACE_ERROR_MEM;
+    buf->ptr = native_ptr;
+    buf->size = size;
+    buf->owned = 0;
+    *buf_out = buf;
     return ACE_OK;
 }
 
@@ -310,6 +323,7 @@ static const ace_mem_ext_ops_t g_hip_mem_ext_ops = {
     .prefetch = hip_prefetch,
     .device_native_handle = hip_device_native_handle,
     .buffer_native_ptr = hip_buffer_native_ptr,
+    .wrap_native = hip_wrap_native,
 };
 
 /* ============================================================================

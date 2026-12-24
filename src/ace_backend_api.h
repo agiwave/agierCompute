@@ -303,6 +303,8 @@ typedef struct ace_mem_ext_ops_s {
     /* 原生句柄触达 */
     ace_error_t (*device_native_handle)(void* dev, void** native);
     ace_error_t (*buffer_native_ptr)(void* buf_ptr, void** native);
+    /* 包装外部原生设备指针：buf_out 为后端 buffer 对象，owned=0 */
+    ace_error_t (*wrap_native)(void* dev, void* native_ptr, size_t size, void** buf_out);
 } ace_mem_ext_ops_t;
 
 typedef struct ace_native_ops_s {

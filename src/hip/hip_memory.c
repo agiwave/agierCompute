@@ -23,6 +23,7 @@ ace_error_t hip_mem_alloc(void* dev, size_t size, void** ptr) {
     }
 
     buf->size = size;
+    buf->owned = 1;
     *ptr = buf;
     return ACE_OK;
 }
@@ -32,7 +33,7 @@ void hip_mem_free(void* dev, void* ptr) {
     hip_buffer_t* buf = (hip_buffer_t*)ptr;
     if (d) hipSetDevice(d->device_id);
     if (buf) {
-        if (buf->ptr) hipFree(buf->ptr);
+        if (buf->ptr && buf->owned) hipFree(buf->ptr);
         free(buf);
     }
 }

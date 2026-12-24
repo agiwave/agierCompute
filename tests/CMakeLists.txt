@@ -31,6 +31,7 @@ set_source_files_properties(
     test_qwen4_kernels.c
     test_mixed_dtype.c
     test_device_lib.c
+    test_native_interop.c
     bench_qwen4.c
     bench_vec_gemv.c
     PROPERTIES LANGUAGE CXX
@@ -161,6 +162,18 @@ endif()
 add_test(NAME Device_Lib_Test COMMAND test_device_lib)
 set_tests_properties(Device_Lib_Test PROPERTIES LABELS "Core;Kernel;DeviceLib" TIMEOUT 300)
 
+# Native interop test (HIP): verify external stream/pointer wrapping and async custom launch.
+find_path(_TEST_HIP_INCLUDE hip/hip_runtime.h HINTS /opt/rocm /usr/local /usr PATH_SUFFIXES include)
+find_library(_TEST_HIP_RT amdhip64 HINTS /opt/rocm/lib /usr/local/lib /usr/lib)
+if(_TEST_HIP_INCLUDE AND _TEST_HIP_RT)
+  add_executable(test_native_interop test_native_interop.c)
+  target_include_directories(test_native_interop PRIVATE ${_TEST_HIP_INCLUDE} ${PROJECT_SOURCE_DIR}/include)
+  target_compile_definitions(test_native_interop PRIVATE TEST_NATIVE_INTEROP_HIP=1 __HIP_PLATFORM_AMD__=1)
+  target_link_libraries(test_native_interop PRIVATE ace_core ace_test ${_TEST_HIP_RT})
+  add_test(NAME Native_Interop_Test COMMAND test_native_interop)
+  set_tests_properties(Native_Interop_Test PROPERTIES LABELS "Core;Runtime;HIP" TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
+
 add_executable(bench_qwen4 bench_qwen4.c)
 if(WIN32)
     target_link_libraries(bench_qwen4 PRIVATE ace_core)
@@ -198,6 +211,9 @@ add_custom_target(test-all
             test_portability test_qwen4_kernels test_mixed_dtype test_device_lib
     COMMENT "Running all tests..."
 )
+if(TARGET test_native_interop)
+  add_dependencies(test-all test_native_interop)
+endif()
 
 add_custom_target(test-benchmark
     COMMAND benchmark

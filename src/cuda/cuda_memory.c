@@ -23,6 +23,7 @@ ace_error_t cuda_mem_alloc(void* dev, size_t size, void** ptr) {
     }
 
     buf->size = size;
+    buf->owned = 1;
     *ptr = buf;
     return ACE_OK;
 }
@@ -32,7 +33,7 @@ void cuda_mem_free(void* dev, void* ptr) {
     cuda_buffer_t* buf = (cuda_buffer_t*)ptr;
     if (d) cuCtxSetCurrent(d->context);
     if (buf) {
-        if (buf->ptr) cuMemFree(buf->ptr);
+        if (buf->ptr && buf->owned) cuMemFree(buf->ptr);
         free(buf);
     }
 }

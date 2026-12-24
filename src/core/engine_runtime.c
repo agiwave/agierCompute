@@ -12,6 +12,8 @@
 #include <string.h>
 #include <stdio.h>
 
+#define MAX_INVOKE_ARGS 32
+
 /* ============================================================================
  * Opaque core wrappers
  * ============================================================================ */
@@ -19,6 +21,7 @@
 struct ace_stream_ {
     ace_device_t dev;
     void* handle;   /* backend-native stream */
+    int owned;      /* 0 = wrapped native stream, do not destroy */
 };
 
 struct ace_event_ {
@@ -58,13 +61,27 @@ ace_error_t ace_stream_create(ace_device_t dev, ace_stream_t* stream) {
         return err;
     }
     s->dev = dev;
+    s->owned = 1;
+    *stream = s;
+    return ACE_OK;
+}
+
+ace_error_t ace_stream_wrap_native(ace_device_t dev, void* native_stream,
+                                   ace_stream_t* stream) {
+    if (!dev || !native_stream || !stream) return ACE_ERROR_INVALID;
+    ace_stream_t s = (ace_stream_t)calloc(1, sizeof(*s));
+    if (!s) return ACE_ERROR_MEM;
+    s->dev = dev;
+    s->handle = native_stream;
+    s->owned = 0;
     *stream = s;
     return ACE_OK;
 }
 
 void ace_stream_destroy(ace_stream_t stream) {
     if (!stream) return;
-    if (stream->dev && stream->dev->backend && stream->dev->backend->ops.streams &&
+    if (stream->owned && stream->dev && stream->dev->backend &&
+        stream->dev->backend->ops.streams &&
         stream->dev->backend->ops.streams->destroy) {
         stream->dev->backend->ops.streams->destroy(stream->handle);
     }
@@ -140,6 +157,76 @@ ace_error_t ace_kernel_invoke_async(ace_device_t dev, ace_kernel_t kernel,
 
     /* Fallback: synchronous launch (semantic degradation, not an error). */
     return ACE_ERROR_NOT_SUPPORTED;
+}
+
+ace_error_t ace_kernel_launch_async(ace_device_t dev, ace_kernel_t kernel,
+                                    ace_dtype_t dtype, ace_launch_config_t* config,
+                                    void** args, int* sizes, int nargs,
+                                    ace_stream_t stream) {
+    if (!dev || !kernel || !stream) return ACE_ERROR_INVALID;
+    if (stream->dev != dev) return ACE_ERROR_INVALID;
+    if (!dev->backend || !dev->backend->ops.kernel_launch_async)
+        return ACE_ERROR_NOT_SUPPORTED;
+
+    kernel_template_t* tmpl = engine_get_template(kernel);
+    if (!tmpl) return ACE_ERROR_COMPILE;
+
+    if (nargs < 0 || nargs > MAX_INVOKE_ARGS) return ACE_ERROR_INVALID;
+    if (nargs > 0 && (!args || !sizes)) return ACE_ERROR_INVALID;
+
+    void* processed_args[MAX_INVOKE_ARGS];
+    size_t arg_sizes[MAX_INVOKE_ARGS];
+    ace_device_t actual_dev = dev;
+
+    for (int i = 0; i < nargs; i++) {
+        if (sizes[i] <= 0) {
+            struct ace_buffer_* buf = (struct ace_buffer_*)args[i];
+            processed_args[i] = buf ? buf->ptr : NULL;
+            arg_sizes[i] = 0;
+            if (buf && buf->dev && actual_dev == dev) {
+                actual_dev = buf->dev;
+            }
+        } else {
+            processed_args[i] = args[i];
+            arg_sizes[i] = (size_t)sizes[i];
+        }
+    }
+
+    ace_kernel_def_t kernel_def;
+    kernel_def.id = (int)(intptr_t)kernel;
+    kernel_def.name = tmpl->name;
+    kernel_def.src = tmpl->src;
+    kernel_def.dtype = (int)dtype;
+    kernel_def.dtype2 = (int)ace_resolve_dtype2(dtype, config);
+    kernel_def.cpu_launch = tmpl->cpu_launch;
+    kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
+
+    ace_launch_config_t default_cfg = ace_launch_1d(1, 1);
+    return actual_dev->backend->ops.kernel_launch_async(actual_dev->handle, &kernel_def,
+                                                         config ? config : &default_cfg,
+                                                         processed_args, arg_sizes, nargs,
+                                                         stream->handle);
+}
+
+ace_error_t ace_buffer_wrap_native(ace_device_t dev, void* native_ptr,
+                                   size_t size, ace_buffer_t* buf) {
+    if (!dev || !native_ptr || !buf) return ACE_ERROR_INVALID;
+    if (!dev->backend || !dev->backend->ops.mem_ext ||
+        !dev->backend->ops.mem_ext->wrap_native)
+        return ACE_ERROR_NOT_SUPPORTED;
+
+    ace_buffer_t b = (ace_buffer_t)calloc(1, sizeof(*b));
+    if (!b) return ACE_ERROR_MEM;
+    b->dev = dev;
+    b->size = size;
+    ace_error_t err = dev->backend->ops.mem_ext->wrap_native(dev->handle, native_ptr,
+                                                             size, &b->ptr);
+    if (err != ACE_OK) {
+        free(b);
+        return err;
+    }
+    *buf = b;
+    return ACE_OK;
 }
 
 /* ============================================================================
