@@ -10,6 +10,7 @@ add_library(ace_core SHARED
     engine_runtime.c
     engine_cpu.c
     engine_primitives.c
+    engine_device_lib.c
 )
 
 target_include_directories(ace_core

@@ -618,6 +618,36 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
 #endif
 
 /* ============================================================================
+ * 全局设备函数库：跨 ACE_KERNEL 共享设备侧 helper 函数
+ *
+ * ACE_DEVICE_LIB(name, code) 注册一段纯 C 风格设备函数（不带 static/inline/
+ * __device__ 限定符、dtype 无关、函数名程序内唯一），供所有后续 ACE_KERNEL 调用：
+ *  - GPU 后端：翻译任意内核时把这些 helper 注入生成代码（CUDA/HIP 为
+ *    __device__ inline，OpenCL 为 inline，Vulkan 为普通函数）；
+ *  - CPU 后端：宏在编译期以 static inline 展开为全局函数，内核成员函数直接调用。
+ * 这样复杂内核的公共子程序只需定义一次，一份源码五端一致。
+ * ============================================================================ */
+#ifdef __cplusplus
+    /* CPU 侧：匿名命名空间给 helper 内部链接，内核成员函数可直接无名调用；
+     * GPU 侧：忽略此定义，用注册的字符串由后端注入生成代码。
+     * C++ 动态初始化保证 main() 前完成注册。 */
+    #define ACE_DEVICE_LIB(name, code) \
+        [[maybe_unused]] static const int _ace_devlib_init_##name = \
+            (ace_device_lib_register(#code), 0); \
+        namespace { code }
+#elif defined(__GNUC__) || defined(__clang__)
+    /* C 侧无 CPU 模板内核，仅注册源码字符串供 GPU 后端注入；
+     * 用 constructor 属性在 main() 前完成注册。 */
+    #define ACE_DEVICE_LIB(name, code) \
+        __attribute__((constructor)) static void _ace_devlib_init_##name(void) { \
+            ace_device_lib_register(#code); \
+        }
+#else
+    /* MSVC C：需显式调用 ace_device_lib_register */
+    #define ACE_DEVICE_LIB(name, code)
+#endif
+
+/* ============================================================================
  * 简化宏 - 推荐使用
  * ============================================================================ */
 
@@ -722,6 +752,12 @@ ACE_API void ace_cpu_block_reduce(const void* val, void* work, int lid, int bsiz
                                   size_t elem_size, ace_cpu_combine_fn combine);
 ACE_API void ace_cpu_block_scan(const void* val, void* work, int lid, int bsize,
                                 size_t elem_size, ace_cpu_combine_fn combine);
+
+/* 全局设备函数库注册与查询（ACE_DEVICE_LIB 宏内部使用；后端注入公共 helper） */
+ACE_API void ace_device_lib_register(const char* src);
+ACE_API int ace_device_lib_count(void);
+ACE_API const char* ace_device_lib_get(int idx);
+ACE_API int ace_device_lib_version(void);
 
 /* 注册内核 */
 ACE_API ace_kernel_t ace_kernel_register(const char* name, const char* src);

@@ -178,7 +178,8 @@ typedef struct {
  * 返回值可直接用于后端缓存桶哈希（% CACHE_SIZE）与条目比较。 */
 static inline int ace_kernel_cache_key(const ace_kernel_def_t* def) {
     unsigned key = (unsigned)def->id * 1000003u + (unsigned)def->dtype * 9176u +
-                   (unsigned)def->dtype2 * 7919u;
+                   (unsigned)def->dtype2 * 7919u +
+                   (unsigned)ace_device_lib_version() * 6151u;
     if (def->config) {
         const ace_compile_config_t* c = (const ace_compile_config_t*)def->config;
         key ^= (unsigned)c->tile_size * 0x9e3779b1u;
@@ -191,6 +192,36 @@ static inline int ace_kernel_cache_key(const ace_kernel_def_t* def) {
     }
     /* 保证正值（后端用 int 键，负 id 的 native kernel 不走 JIT 缓存） */
     return (int)(key & 0x7fffffffu);
+}
+
+/* 把全局设备函数库的所有 helper 函数拼接到 buf（每个函数前加 qualifier，
+ * 如 CUDA/HIP 的 "__device__ inline "、OpenCL 的 "inline "、Vulkan 的 ""）。
+ * 供各 GPU 后端注入到生成代码，实现跨 ACE_KERNEL 的公共设备函数复用。
+ * qualifier 为 NULL 时不加前缀；返回拼接字节数。 */
+static inline size_t ace_device_lib_emit(const char* qualifier, char* buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
+    size_t used = 0;
+    int nlibs = ace_device_lib_count();
+    for (int li = 0; li < nlibs; li++) {
+        const char* src = ace_device_lib_get(li);
+        if (!src || !src[0]) continue;
+        ace_src_func_t funcs[32];
+        int nf = ace_split_functions(src, funcs, 32);
+        for (int fi = 0; fi < nf; fi++) {
+            const char* hs = funcs[fi].start;
+            const char* he = funcs[fi].end;
+            while (hs < he && (*hs == ' ' || *hs == '\t' || *hs == '\n' || *hs == '\r')) hs++;
+            size_t qlen = qualifier ? strlen(qualifier) : 0;
+            size_t flen = (size_t)(he - hs);
+            if (used + qlen + flen + 4 >= cap) return used;
+            if (qlen) { memcpy(buf + used, qualifier, qlen); used += qlen; }
+            memcpy(buf + used, hs, flen); used += flen;
+            buf[used++] = '\n';
+            buf[used] = '\0';
+        }
+    }
+    return used;
 }
 
 /* 解析第二类型：仅 ACE_DTYPE_FLOAT32..ACE_DTYPE_BOOL 为有效 dtype2，

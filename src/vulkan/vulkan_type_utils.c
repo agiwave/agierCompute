@@ -687,11 +687,15 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         }
     }
 
+    /* 全局设备函数库的公共 helper（GLSL 函数为普通定义，无需限定符） */
+    char devlib[32768];
+    ace_device_lib_emit(NULL, devlib, sizeof(devlib));
+
     /* 构建基础 GLSL 代码 */
     size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(ext_all) + strlen(typedef_all) + strlen(shared_decls) +
                  strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
-                 strlen(type->name) + strlen(type2->name);
+                 strlen(type->name) + strlen(type2->name) + strlen(devlib);
     char* out = (char*)malloc(len);
 
     snprintf(out, len,
@@ -760,6 +764,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "%s\n" /* k_one */
         "%s\n" /* k_neg_one */
         "%s\n" /* af_funcs */
+        "%s\n" /* devlib (全局设备函数库公共 helper) */
         "void ace_barrier() { memoryBarrierShared(); barrier(); }\n"
         "void main() {\n"
         "%s" /* body */
@@ -781,6 +786,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         type->k_one,
         type->k_neg_one,
         af_funcs,
+        devlib,
         body
     );
 

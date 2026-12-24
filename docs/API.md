@@ -320,6 +320,38 @@ ace_kernel_launch(dev, _ace_get_mix_widen_mul(), ACE_DTYPE_FLOAT16,
                   &cfg, args, sizes, 4);
 ```
 
+### ACE_DEVICE_LIB
+
+注册一份**全局设备函数库**：一段纯 C 风格设备 helper 函数源码，供所有后续 `ACE_KERNEL` 共享调用，实现跨内核的设备侧公共子程序复用。
+
+```c
+ACE_DEVICE_LIB(name, code)
+```
+
+**约定：**
+- `code` 内为不带存储类/限定符（无 `static`、`inline`、`__device__`）的普通函数定义；
+- 保持 dtype 无关（不依赖 `T`/`T2`/`GID`/`k_*`），内核通过 `k_to_float` / `k_from_float` 接入；
+- 所有库函数名在程序内唯一，且使用五端通用内建（如 `exp` 而非 `expf`，OpenCL C 无 `expf`）。
+
+**生效方式：**
+- GPU 后端翻译任意内核时，自动把所有已注册 helper 注入生成代码（CUDA/HIP 为 `__device__ inline`，OpenCL 为 `inline`，Vulkan 为普通函数）；
+- CPU 后端在编译期以匿名命名空间展开为内部链接函数，内核成员函数可直接无名调用；
+- 设备库版本纳入后端缓存键，注册新库不会命中旧编译缓存。
+
+**示例：**
+```c
+ACE_DEVICE_LIB(q4_shared,
+    float ace_lib_silu(float x) { return x / (1.0f + exp(-x)); }
+    float ace_lib_dequant_q8(int q, float scale) { return (float)q * scale; }
+)
+
+ACE_KERNEL(lib_act,
+    void lib_act(int n, T* a, T* o, float scale) {
+        if (GID < n) o[GID] = k_from_float(ace_lib_silu(k_to_float(a[GID])) * scale);
+    }
+)
+```
+
 ### ACE_CHECK
 
 错误检查（用于返回 ace_error_t 的函数）。

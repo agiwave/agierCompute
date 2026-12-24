@@ -163,7 +163,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         entry_len = entry_sig ? strlen(entry_sig) : 0;
     }
 
-    size_t helpers_len = 1;
+    size_t helpers_len = 32768; /* 含全局设备函数库公共 helper 注入空间 */
     for (int i = 0; i < nfuncs; i++) {
         if (i == entry_idx) continue;
         helpers_len += (size_t)(funcs[i].end - funcs[i].start) + 32;
@@ -178,6 +178,9 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
         strncat(helpers, hs, (size_t)(funcs[i].end - hs));
         strcat(helpers, "\n");
     }
+    /* 注入全局设备函数库（跨 ACE_KERNEL 复用的公共 helper） */
+    ace_device_lib_emit("__device__ inline ", helpers + strlen(helpers),
+                        helpers_len - strlen(helpers));
 
     /* 构建基础代码框架 */
     size_t total_len = strlen(name) + entry_len + strlen(helpers) + 24576 +

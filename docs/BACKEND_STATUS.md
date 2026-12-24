@@ -255,7 +255,10 @@ ace_kernel_invoke(dev, _ace_get_vec_scale(), ACE_DTYPE_FLOAT16, N,
 
 ## 更新日志
 
-### v1.2.5 (最新)
+### v1.2.6 (最新)
+- ✅ 全局设备函数库 `ACE_DEVICE_LIB`：跨 `ACE_KERNEL` 共享设备侧公共 helper，五端注入 + 缓存键纳入库版本；`Device_Lib_Test` 通过
+
+### v1.2.5
 - ✅ 双类型内核 `ACE_KERNEL_MIXED` + `dtype2` 缓存键：`T`（dtype）与 `T2`（cfg->dtype2，`ACE_DTYPE_AUTO` 跟随主类型）可在单内核混用，`k_to_float2/k_from_float2` 转换辅助；五端注入 `T2` 与仿真类型定义，CPU 侧模板分派；普通 `ACE_KERNEL` 零组合开销
 - ✅ 新增 `Mixed_Dtype_Test`（5 组 `(T, T2)` × 2 内核，CPU/OpenCL 通过），修正 Vulkan `VK_MIXED_PREFIX` 占位符缺失与参数错位
 

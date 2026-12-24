@@ -29,6 +29,7 @@ set_source_files_properties(
     bench_gemv_quant.c
     test_qwen4_kernels.c
     test_mixed_dtype.c
+    test_device_lib.c
     bench_qwen4.c
     bench_vec_gemv.c
     PROPERTIES LANGUAGE CXX
@@ -150,6 +151,15 @@ endif()
 add_test(NAME Mixed_Dtype_Test COMMAND test_mixed_dtype)
 set_tests_properties(Mixed_Dtype_Test PROPERTIES LABELS "Core;DataType;Mixed" TIMEOUT 300)
 
+add_executable(test_device_lib test_device_lib.c)
+if(WIN32)
+    target_link_libraries(test_device_lib PRIVATE ace_core ace_test)
+else()
+    target_link_libraries(test_device_lib PRIVATE ace_core ace_test m)
+endif()
+add_test(NAME Device_Lib_Test COMMAND test_device_lib)
+set_tests_properties(Device_Lib_Test PROPERTIES LABELS "Core;Kernel;DeviceLib" TIMEOUT 300)
+
 add_executable(bench_qwen4 bench_qwen4.c)
 if(WIN32)
     target_link_libraries(bench_qwen4 PRIVATE ace_core)
@@ -177,7 +187,7 @@ add_custom_target(test-quick
 add_custom_target(test-all
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
     DEPENDS test_api test_memory test_kernel test_dtype test_llm_kernels test_multidevice
-            test_portability test_qwen4_kernels test_mixed_dtype
+            test_portability test_qwen4_kernels test_mixed_dtype test_device_lib
     COMMENT "Running all tests..."
 )
 

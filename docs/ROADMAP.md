@@ -2,6 +2,11 @@
 
 目标：让 LLM 推理项目（例如 Qwen 系列 MoE 模型）能用同一套内核代码在 CPU/AMD/NVIDIA/OpenCL 设备上开发，并支持多设备协同推理。
 
+## 已完成（v1.2.6）
+
+- **全局设备函数库 `ACE_DEVICE_LIB`**：一份纯 C 风格、dtype 无关的设备 helper 源码注册一次，被所有 `ACE_KERNEL` 共享调用（跨内核设备侧公共函数复用）。GPU 后端翻译时注入（CUDA/HIP `__device__ inline`、OpenCL `inline`、Vulkan 普通函数），CPU 后端编译期匿名命名空间展开；设备库版本纳入缓存键
+- 新增 `Device_Lib_Test`（3 个内核共享 3 个 helper，FLOAT32/FLOAT16/BFLOAT16 × CPU/OpenCL 通过）
+
 ## 已完成（v1.2.5）
 
 - **双类型内核 `ACE_KERNEL_MIXED` + dtype2 缓存键**：一份内核源码可同时使用 `T`（`dtype`）与 `T2`（`ace_launch_config_t.dtype2`，`ACE_DTYPE_AUTO` 表示跟随主 dtype）两种模板类型，配合 `k_to_float/k_from_float` 与 `k_to_float2/k_from_float2` 转换辅助，实现输入/输出不同精度的单内核（如 F16 输入 + F32 累加输出）。普通 `ACE_KERNEL` 保持单类型（`using T2 = T;`）零组合实例化开销，仅 `ACE_KERNEL_MIXED` 承担 `(dtype, dtype2)` 组合成本（编译成本实验：70 内核 × 100 组合约 45s，故采用按需展开）
@@ -61,8 +66,8 @@
    - 已把块级归约/扫描的屏障次数降为固定 2 次，缓解了多 block 场景的 barrier 风暴；CPU 后端每个 block 末尾仍有通用屏障，推荐归约类内核在 CPU 上用 block=1（由 grid 维并行）；后续可引入「grid 维并行 + 每线程独立归约」调度进一步消除 block 间屏障。
    - CPU 向量化与原生 FP16/BF16 计算路径。
 4. **内核互调与多函数源码**
-   - `ACE_KERNEL_MIXED` + dtype2 缓存键已完成（见 v1.2.5）；后续可引入 `ace_half` / `ace_bf16` 语义类型。
-   - 全局设备函数库 / header 注册表，支持跨 `ACE_KERNEL` 的设备侧互调与公共 helper 复用。
+   - `ACE_KERNEL_MIXED` + dtype2 缓存键（v1.2.5）与全局设备函数库 `ACE_DEVICE_LIB`（v1.2.6）已完成；后续可引入 `ace_half` / `ace_bf16` 语义类型。
+   - 设备侧动态内核启动（device-side kernel launch）跨后端不可移植，暂不纳入；公共 helper 复用以 `ACE_DEVICE_LIB` 覆盖。
    - Vulkan 多函数源码切分支持。
 5. **更高性能的内核机制**
    - 动态共享内存、Tensor Core / WMMA 原语。
