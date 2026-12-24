@@ -74,6 +74,38 @@ ACE_API ace_error_t ace_buffer_wrap_native(ace_device_t dev, void* native_ptr,
                                            size_t size, ace_buffer_t* buf);
 
 /* ============================================================================
+ * 统一启动网关（供宿主引擎完整接管计算后端）
+ * ============================================================================
+ * 宿主引擎在链接期把其原生内核启动入口（如 hipLaunchKernel / cudaLaunchKernel）
+ * 重定向到 ACE 网关；网关统一持有 ACE 设备与流上下文、统计所有计算启动，
+ * 并把尚未迁移到 ACE_KERNEL 的已编译内核经回调转发到原生实现（性能零回退）。
+ * 已迁移算子直接走 ace_kernel_launch_async，两条路径共享 ACE 的设备/流管理。 */
+typedef ace_error_t (*ace_gateway_native_fn)(const void* func,
+                                             const size_t grid[3], const size_t block[3],
+                                             void** args, size_t shared_mem, void* stream);
+
+ACE_API ace_error_t ace_gateway_launch(const void* func,
+                                       const size_t grid[3], const size_t block[3],
+                                       void** args, size_t shared_mem, void* native_stream,
+                                       ace_gateway_native_fn native);
+/* 把一个已迁移到 ACE_KERNEL 的热算子登记到网关。
+ * native_func : 宿主原生启动入口收到的 func（与 <<<...>>> 一致）
+ * kernel      : 对应的 ACE_KERNEL 句柄
+ * arg_sizes   : 与宿主内核参数一一对应；>0 表示该参数的字节数（值传递），
+ *               <=0 表示该参数为设备指针（args[i] 为指向指针的指针）
+ * 重复登记同一个 native_func 会更新映射。 */
+ACE_API ace_error_t ace_gateway_register_kernel(const void* native_func,
+                                                ace_kernel_t kernel,
+                                                ace_dtype_t dtype,
+                                                const int* arg_sizes, int nargs);
+/* 网关当前绑定的 ACE 设备（未初始化时按默认 GPU 后端自动绑定） */
+ACE_API ace_device_t ace_gateway_device(void);
+/* 累计经网关的启动次数（launches = ace_kernels + native_kernels） */
+ACE_API void ace_gateway_stats(unsigned long long* launches,
+                               unsigned long long* ace_kernels,
+                               unsigned long long* native_kernels);
+
+/* ============================================================================
  * Event - 流间同步点
  * ============================================================================ */
 

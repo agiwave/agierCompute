@@ -68,7 +68,8 @@ ace_error_t ace_stream_create(ace_device_t dev, ace_stream_t* stream) {
 
 ace_error_t ace_stream_wrap_native(ace_device_t dev, void* native_stream,
                                    ace_stream_t* stream) {
-    if (!dev || !native_stream || !stream) return ACE_ERROR_INVALID;
+    /* native_stream == NULL 表示宿主默认流，同样允许包装 */
+    if (!dev || !stream) return ACE_ERROR_INVALID;
     ace_stream_t s = (ace_stream_t)calloc(1, sizeof(*s));
     if (!s) return ACE_ERROR_MEM;
     s->dev = dev;
@@ -165,7 +166,8 @@ ace_error_t ace_kernel_launch_async(ace_device_t dev, ace_kernel_t kernel,
                                     ace_stream_t stream) {
     if (!dev || !kernel || !stream) return ACE_ERROR_INVALID;
     if (stream->dev != dev) return ACE_ERROR_INVALID;
-    if (!dev->backend || !dev->backend->ops.kernel_launch_async)
+    if (!dev->backend || (!dev->backend->ops.kernel_launch_async &&
+                          !dev->backend->ops.kernel_launch))
         return ACE_ERROR_NOT_SUPPORTED;
 
     kernel_template_t* tmpl = engine_get_template(kernel);
@@ -202,31 +204,310 @@ ace_error_t ace_kernel_launch_async(ace_device_t dev, ace_kernel_t kernel,
     kernel_def.config = tmpl->has_config ? &tmpl->config : NULL;
 
     ace_launch_config_t default_cfg = ace_launch_1d(1, 1);
-    return actual_dev->backend->ops.kernel_launch_async(actual_dev->handle, &kernel_def,
-                                                         config ? config : &default_cfg,
-                                                         processed_args, arg_sizes, nargs,
-                                                         stream->handle);
+    ace_launch_config_t* cfg = config ? config : &default_cfg;
+    if (actual_dev->backend->ops.kernel_launch_async) {
+        return actual_dev->backend->ops.kernel_launch_async(actual_dev->handle, &kernel_def,
+                                                             cfg, processed_args, arg_sizes,
+                                                             nargs, stream->handle);
+    }
+    /* 后端无异步入口（例如 CPU 后端）：退化为同步启动，语义等价 */
+    return actual_dev->backend->ops.kernel_launch(actual_dev->handle, &kernel_def,
+                                                  cfg, processed_args, arg_sizes, nargs);
 }
 
 ace_error_t ace_buffer_wrap_native(ace_device_t dev, void* native_ptr,
                                    size_t size, ace_buffer_t* buf) {
     if (!dev || !native_ptr || !buf) return ACE_ERROR_INVALID;
-    if (!dev->backend || !dev->backend->ops.mem_ext ||
-        !dev->backend->ops.mem_ext->wrap_native)
-        return ACE_ERROR_NOT_SUPPORTED;
+    if (!dev->backend) return ACE_ERROR_BACKEND;
 
     ace_buffer_t b = (ace_buffer_t)calloc(1, sizeof(*b));
     if (!b) return ACE_ERROR_MEM;
     b->dev = dev;
     b->size = size;
-    ace_error_t err = dev->backend->ops.mem_ext->wrap_native(dev->handle, native_ptr,
-                                                             size, &b->ptr);
-    if (err != ACE_OK) {
-        free(b);
-        return err;
+
+    if (dev->backend->ops.mem_ext && dev->backend->ops.mem_ext->wrap_native) {
+        ace_error_t err = dev->backend->ops.mem_ext->wrap_native(dev->handle, native_ptr,
+                                                                 size, &b->ptr);
+        if (err != ACE_OK) {
+            free(b);
+            return err;
+        }
+    } else {
+        /* 无原生缓冲对象后端的通用路径（CPU 后端）：缓冲区对象即裸指针本身。
+         * 调用方负责保证该包装对象不被 ace_buffer_free 释放宿主内存。 */
+        b->ptr = native_ptr;
     }
     *buf = b;
     return ACE_OK;
+}
+
+/* ============================================================================
+ * 统一启动网关（宿主引擎完整接管计算后端）
+ *
+ * 宿主在链接期用 --wrap=<launch_entry> 把所有原生 GPU 内核启动重定向到
+ * ace_gateway_launch。网关统一持有 ACE 设备/流上下文并统计所有启动：
+ *   - 登记过的热算子 -> ace_kernel_launch_async（ACE JIT 内核）
+ *   - 其余已调优 AOT 内核 -> native() 回调转发（性能零回退）
+ * 两条路径共享同一 ACE 设备与宿主原生流，无额外流同步或内存拷贝。
+ * ============================================================================ */
+
+#define ACE_GATEWAY_MAX_HOT   64
+#define ACE_GATEWAY_BUF_SLOTS 8192
+#define ACE_GATEWAY_STR_SLOTS 128
+
+typedef struct {
+    const void* native_func;
+    ace_kernel_t kernel;
+    ace_dtype_t dtype;
+    int arg_sizes[MAX_INVOKE_ARGS];
+    int nargs;
+} gw_hot_t;
+
+typedef struct {
+    void* native_ptr;   /* NULL = 空槽 */
+    ace_buffer_t buf;
+} gw_buf_slot_t;
+
+typedef struct {
+    void* native_stream;
+    ace_stream_t stream;
+} gw_stream_slot_t;
+
+static ace_device_t g_gw_dev = NULL;
+static gw_hot_t g_gw_hot[ACE_GATEWAY_MAX_HOT];
+static int g_gw_hot_count = 0;
+static gw_buf_slot_t g_gw_bufs[ACE_GATEWAY_BUF_SLOTS];
+static gw_stream_slot_t g_gw_streams[ACE_GATEWAY_STR_SLOTS];
+static unsigned long long g_gw_launches = 0;
+static unsigned long long g_gw_ace_kernels = 0;
+static unsigned long long g_gw_native_kernels = 0;
+
+#define GW_LOCK()   do { engine_ensure_mutex(); ACE_MUTEX_LOCK(g_engine.mutex); } while (0)
+#define GW_UNLOCK() ACE_MUTEX_UNLOCK(g_engine.mutex)
+
+#if defined(__GNUC__) || defined(__clang__)
+#define GW_LOAD_PTR(p)    __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
+#define GW_STORE_PTR(p,v) __atomic_store_n(&(p), (v), __ATOMIC_RELEASE)
+#define GW_INC(c)         __atomic_fetch_add(&(c), 1, __ATOMIC_RELAXED)
+#define GW_LOAD64(c)      __atomic_load_n(&(c), __ATOMIC_RELAXED)
+#else
+#define GW_LOAD_PTR(p)    (p)
+#define GW_STORE_PTR(p,v) ((p) = (v))
+#define GW_INC(c)         do { GW_LOCK(); (c)++; GW_UNLOCK(); } while (0)
+#define GW_LOAD64(c)      (c)
+#endif
+
+static unsigned gw_hash_ptr(const void* p) {
+    unsigned long long x = (unsigned long long)(uintptr_t)p;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (unsigned)x;
+}
+
+/* 根据环境变量 / 编译期后端宏 / 已加载后端自动选择网关 ACE 设备 */
+static ace_device_t gw_bind_device(void) {
+    const char* names[] = { "ACE_GATEWAY_DEVICE", "ACE_BACKEND_DIR" };
+    ace_device_type_t env_type = ACE_DEVICE_ALL;
+    for (int k = 0; k < 2; k++) {
+        const char* s = getenv(names[k]);
+        if (!s) continue;
+        if (strstr(s, "hip") || strstr(s, "HIP")) { env_type = ACE_DEVICE_HIP; break; }
+        if (strstr(s, "cuda") || strstr(s, "CUDA")) { env_type = ACE_DEVICE_CUDA; break; }
+        if (strstr(s, "cpu") || strstr(s, "CPU")) { env_type = ACE_DEVICE_CPU; break; }
+    }
+
+    ace_device_type_t order[8];
+    int n = 0;
+    if (env_type != ACE_DEVICE_ALL) order[n++] = env_type;
+#ifdef ACE_GATEWAY_DEVICE_HIP
+    order[n++] = ACE_DEVICE_HIP;
+#endif
+#ifdef ACE_GATEWAY_DEVICE_CUDA
+    order[n++] = ACE_DEVICE_CUDA;
+#endif
+    order[n++] = ACE_DEVICE_HIP;
+    order[n++] = ACE_DEVICE_CUDA;
+    order[n++] = ACE_DEVICE_OPENCL;
+    order[n++] = ACE_DEVICE_METAL;
+    order[n++] = ACE_DEVICE_CPU;
+
+    for (int i = 0; i < n; i++) {
+        int count = 0;
+        if (ace_device_count(order[i], &count) != ACE_OK || count <= 0) continue;
+        ace_device_t d = NULL;
+        if (ace_device_get(order[i], 0, &d) == ACE_OK && d) return d;
+    }
+    return NULL;
+}
+
+ace_device_t ace_gateway_device(void) {
+    ace_device_t dev = GW_LOAD_PTR(g_gw_dev);
+    if (dev) return dev;
+
+    /* 设备获取会内部加锁，必须在 GW_LOCK 之外调用以避免自死锁 */
+    ace_device_t bound = gw_bind_device();
+    GW_LOCK();
+    if (!GW_LOAD_PTR(g_gw_dev)) {
+        GW_STORE_PTR(g_gw_dev, bound);
+    } else {
+        /* 另一线程已完成绑定，丢弃本次重复获取的设备对象 */
+        if (bound) ace_device_release(bound);
+    }
+    dev = GW_LOAD_PTR(g_gw_dev);
+    GW_UNLOCK();
+    return dev;
+}
+
+ace_error_t ace_gateway_register_kernel(const void* native_func,
+                                        ace_kernel_t kernel,
+                                        ace_dtype_t dtype,
+                                        const int* arg_sizes, int nargs) {
+    if (!native_func || !kernel) return ACE_ERROR_INVALID;
+    if (nargs < 0 || nargs > MAX_INVOKE_ARGS) return ACE_ERROR_INVALID;
+    if (nargs > 0 && !arg_sizes) return ACE_ERROR_INVALID;
+
+    GW_LOCK();
+    int idx = -1;
+    for (int i = 0; i < g_gw_hot_count; i++) {
+        if (g_gw_hot[i].native_func == native_func) { idx = i; break; }
+    }
+    if (idx < 0) {
+        if (g_gw_hot_count >= ACE_GATEWAY_MAX_HOT) {
+            GW_UNLOCK();
+            return ACE_ERROR_MEM;
+        }
+        idx = g_gw_hot_count++;
+    }
+    gw_hot_t* h = &g_gw_hot[idx];
+    h->native_func = native_func;
+    h->kernel = kernel;
+    h->dtype = dtype;
+    h->nargs = nargs;
+    for (int i = 0; i < nargs; i++) h->arg_sizes[i] = arg_sizes[i];
+    GW_UNLOCK();
+    return ACE_OK;
+}
+
+/* 宿主原始设备指针 -> 零拷贝 ace_buffer_t（owned=0，缓存复用，不释放宿主内存） */
+static ace_buffer_t gw_buffer_for(ace_device_t dev, void* raw_ptr) {
+    if (!raw_ptr) return NULL;
+    unsigned base = gw_hash_ptr(raw_ptr) & (ACE_GATEWAY_BUF_SLOTS - 1);
+    for (unsigned p = 0; p < 8; p++) {
+        gw_buf_slot_t* s = &g_gw_bufs[(base + p) & (ACE_GATEWAY_BUF_SLOTS - 1)];
+        if (s->native_ptr == raw_ptr) return s->buf;
+        if (s->native_ptr == NULL) {
+            ace_buffer_t b = NULL;
+            if (ace_buffer_wrap_native(dev, raw_ptr, 0, &b) != ACE_OK) return NULL;
+            s->native_ptr = raw_ptr;
+            s->buf = b;
+            return b;
+        }
+    }
+    ace_buffer_t b = NULL;
+    ace_buffer_wrap_native(dev, raw_ptr, 0, &b);
+    return b;
+}
+
+/* 宿主原生流 -> 零拷贝 ace_stream_t（owned=0，缓存复用，默认流用 NULL 键） */
+static ace_stream_t gw_stream_for(ace_device_t dev, void* native_stream) {
+    unsigned base = gw_hash_ptr(native_stream) & (ACE_GATEWAY_STR_SLOTS - 1);
+    for (unsigned p = 0; p < 8; p++) {
+        gw_stream_slot_t* s = &g_gw_streams[(base + p) & (ACE_GATEWAY_STR_SLOTS - 1)];
+        if (s->native_stream == native_stream && s->stream) return s->stream;
+        if (s->stream == NULL) {
+            ace_stream_t st = NULL;
+            if (ace_stream_wrap_native(dev, native_stream, &st) != ACE_OK) return NULL;
+            s->native_stream = native_stream;
+            s->stream = st;
+            return st;
+        }
+    }
+    ace_stream_t st = NULL;
+    ace_stream_wrap_native(dev, native_stream, &st);
+    return st;
+}
+
+ace_error_t ace_gateway_launch(const void* func,
+                               const size_t grid[3], const size_t block[3],
+                               void** args, size_t shared_mem, void* native_stream,
+                               ace_gateway_native_fn native) {
+    GW_INC(g_gw_launches);
+
+    /* 查找热算子映射（复制到栈上，避免长持锁） */
+    gw_hot_t hot;
+    int found = 0;
+    if (func) {
+        GW_LOCK();
+        for (int i = 0; i < g_gw_hot_count; i++) {
+            if (g_gw_hot[i].native_func == func) {
+                hot = g_gw_hot[i];
+                found = 1;
+                break;
+            }
+        }
+        GW_UNLOCK();
+    }
+
+    if (found) {
+        ace_device_t dev = ace_gateway_device();
+        if (dev && dev->backend &&
+            (dev->backend->ops.kernel_launch_async || dev->backend->ops.kernel_launch) &&
+            hot.nargs <= MAX_INVOKE_ARGS) {
+            GW_LOCK();
+            ace_stream_t st = gw_stream_for(dev, native_stream);
+            void* processed[MAX_INVOKE_ARGS];
+            int sizes[MAX_INVOKE_ARGS];
+            int ok = (st != NULL);
+            for (int i = 0; ok && i < hot.nargs; i++) {
+                if (hot.arg_sizes[i] > 0) {
+                    processed[i] = args[i];
+                    sizes[i] = hot.arg_sizes[i];
+                } else {
+                    /* hipLaunchKernel 的指针参数以 &ptr 传入 */
+                    void* raw = args[i] ? *(void**)args[i] : NULL;
+                    processed[i] = gw_buffer_for(dev, raw);
+                    sizes[i] = 0;
+                    if (raw && !processed[i]) ok = 0;
+                }
+            }
+            GW_UNLOCK();
+
+            if (ok) {
+                ace_launch_config_t cfg;
+                cfg.grid[0]   = grid[0];   cfg.grid[1]   = grid[1];   cfg.grid[2]   = grid[2];
+                cfg.block[0]  = block[0];  cfg.block[1]  = block[1];  cfg.block[2]  = block[2];
+                cfg.shared_mem = shared_mem;
+                cfg.dtype2    = ACE_DTYPE_AUTO;
+                ace_error_t e = ace_kernel_launch_async(dev, hot.kernel, hot.dtype,
+                                                        &cfg, processed, sizes, hot.nargs, st);
+                if (e == ACE_OK) {
+                    GW_INC(g_gw_ace_kernels);
+                    return ACE_OK;
+                }
+                if (getenv("ACE_GATEWAY_DEBUG"))
+                    fprintf(stderr, "[ACE gateway] ACE kernel launch failed: %s\n", ace_error_string(e));
+            } else if (getenv("ACE_GATEWAY_DEBUG")) {
+                fprintf(stderr, "[ACE gateway] hot-kernel marshalling failed\n");
+            }
+        } else if (getenv("ACE_GATEWAY_DEBUG")) {
+            fprintf(stderr, "[ACE gateway] async launch unavailable for hot kernel\n");
+        }
+        /* 热算子 ACE 路径不可用（编译失败/设备未就绪）时安全回退原生内核 */
+    }
+
+    ace_error_t err = native ? native(func, grid, block, args, shared_mem, native_stream)
+                             : ACE_ERROR_NOT_SUPPORTED;
+    if (err == ACE_OK) GW_INC(g_gw_native_kernels);
+    return err;
+}
+
+void ace_gateway_stats(unsigned long long* launches,
+                       unsigned long long* ace_kernels,
+                       unsigned long long* native_kernels) {
+    if (launches)       *launches       = GW_LOAD64(g_gw_launches);
+    if (ace_kernels)    *ace_kernels    = GW_LOAD64(g_gw_ace_kernels);
+    if (native_kernels) *native_kernels = GW_LOAD64(g_gw_native_kernels);
 }
 
 /* ============================================================================

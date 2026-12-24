@@ -19,7 +19,7 @@
 engine_state_t g_engine = {0};
 
 /* 确保互斥锁已初始化 */
-static void engine_ensure_mutex(void) {
+void engine_ensure_mutex(void) {
     if (!g_engine.mutex_initialized) {
         ACE_MUTEX_INIT(g_engine.mutex);
         g_engine.mutex_initialized = 1;

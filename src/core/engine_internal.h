@@ -105,6 +105,7 @@ extern int g_template_count;
  * Backend loading (engine_backend.c)
  * ============================================================================ */
 
+void engine_ensure_mutex(void);
 void engine_load_backend(const char* path);
 void engine_scan_dir(const char* dir);
 void engine_auto_init(void);

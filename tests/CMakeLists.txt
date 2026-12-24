@@ -31,6 +31,7 @@ set_source_files_properties(
     test_qwen4_kernels.c
     test_mixed_dtype.c
     test_device_lib.c
+    test_gateway.c
     test_native_interop.c
     bench_qwen4.c
     bench_vec_gemv.c
@@ -161,6 +162,18 @@ else()
 endif()
 add_test(NAME Device_Lib_Test COMMAND test_device_lib)
 set_tests_properties(Device_Lib_Test PROPERTIES LABELS "Core;Kernel;DeviceLib" TIMEOUT 300)
+
+# Unified launch gateway test: hot-kernel routing + native fallback + stats.
+add_executable(test_gateway test_gateway.c)
+target_compile_definitions(test_gateway PRIVATE
+    ACE_TEST_BACKEND_DIR="${PROJECT_BINARY_DIR}/lib")
+if(WIN32)
+    target_link_libraries(test_gateway PRIVATE ace_core)
+else()
+    target_link_libraries(test_gateway PRIVATE ace_core m)
+endif()
+add_test(NAME Gateway_Test COMMAND test_gateway)
+set_tests_properties(Gateway_Test PROPERTIES LABELS "Core;Runtime" TIMEOUT 120)
 
 # Native interop test (HIP): verify external stream/pointer wrapping and async custom launch.
 find_path(_TEST_HIP_INCLUDE hip/hip_runtime.h HINTS /opt/rocm /usr/local /usr PATH_SUFFIXES include)
