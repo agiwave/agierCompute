@@ -21,11 +21,12 @@ typedef struct {
     int M, N, H, Hkv, D;
     int causal, winsz, nsplit;
     int iters;
+    int verify_naive;
 } attn_shape_t;
 
 static const attn_shape_t g_shapes[] = {
-    {"decode ", 1, 2048, 16, 2, 128, 1, 0, 4, 1},
-    {"prefill", 128, 2048, 16, 2, 128, 1, 0, 4, 1},
+    {"decode ", 1, 2048, 16, 2, 128, 1, 0, 4, 1, 1},
+    {"prefill", 128, 2048, 16, 2, 128, 1, 0, 4, 1, 0},
 };
 
 static const char* dev_type_name(ace_device_type_t t) {
@@ -66,8 +67,8 @@ static ace_error_t launch_flash(ace_device_t dev, const attn_shape_t* s,
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                    sizeof(float), sizeof(int), sizeof(int), sizeof(int),
                    0, 0, 0, 0, 0, 0};
-    ace_launch_config_t lcfg = q4_launch((size_t)s->H, (size_t)M, (size_t)s->nsplit,
-                                         512, 1, 1);
+    ace_launch_config_t lcfg = q4_launch((size_t)s->H, (size_t)((M + 3) / 4),
+                                         (size_t)s->nsplit, 512, 1, 1);
     ace_error_t err = ace_kernel_launch(dev, _ace_get_q4_attention_flash_split(),
                                         ACE_DTYPE_FLOAT32, &lcfg, args, sizes, 15);
     if (err != ACE_OK) return err;
@@ -121,12 +122,19 @@ static int run_shape(ace_device_t dev, const attn_shape_t* s, int is_cpu) {
 
     float scale = 1.0f / sqrtf((float)D);
     int rc = 0;
-    if (launch_naive(dev, s, M, N, scale, bq, bkq, bvq, bks, bvs, bo0) != ACE_OK ||
-        launch_flash(dev, s, M, N, scale, bq, bkq, bvq, bks, bvs, bsc, bo1) != ACE_OK ||
-        ace_device_sync(dev) != ACE_OK) {
-        printf("  %-8s launch FAILED\n", s->name);
+    ace_error_t e0 = ACE_OK;
+    ace_error_t e1;
+    ace_error_t e2;
+    if (s->verify_naive) {
+        e0 = launch_naive(dev, s, M, N, scale, bq, bkq, bvq, bks, bvs, bo0);
+    }
+    e1 = launch_flash(dev, s, M, N, scale, bq, bkq, bvq, bks, bvs, bsc, bo1);
+    e2 = ace_device_sync(dev);
+    if (e0 != ACE_OK || e1 != ACE_OK || e2 != ACE_OK) {
+        printf("  %-8s launch FAILED (naive=%d flash=%d sync=%d)\n",
+               s->name, (int)e0, (int)e1, (int)e2);
         rc = 1;
-    } else {
+    } else if (s->verify_naive) {
         ace_buffer_read(bo0, ho0, qbytes);
         ace_buffer_read(bo1, ho1, qbytes);
         float maxdiff = 0.0f;
@@ -140,16 +148,19 @@ static int run_shape(ace_device_t dev, const attn_shape_t* s, int is_cpu) {
         }
     }
     if (rc == 0 && !is_cpu) {
-        double t0 = ace_bench_ms();
-        int done0 = 0;
-        do {
-            for (int i = 0; i < s->iters; i++) {
-                launch_naive(dev, s, M, N, scale, bq, bkq, bvq, bks, bvs, bo0);
-                done0++;
-            }
-            ace_device_sync(dev);
-        } while (ace_bench_ms() - t0 < 20.0);
-        double ms0 = (ace_bench_ms() - t0) / (double)done0;
+        double ms0 = 0.0;
+        if (s->verify_naive) {
+            double t0 = ace_bench_ms();
+            int done0 = 0;
+            do {
+                for (int i = 0; i < s->iters; i++) {
+                    launch_naive(dev, s, M, N, scale, bq, bkq, bvq, bks, bvs, bo0);
+                    done0++;
+                }
+                ace_device_sync(dev);
+            } while (ace_bench_ms() - t0 < 20.0);
+            ms0 = (ace_bench_ms() - t0) / (double)done0;
+        }
         double t1 = ace_bench_ms();
         int done1 = 0;
         do {
@@ -161,9 +172,15 @@ static int run_shape(ace_device_t dev, const attn_shape_t* s, int is_cpu) {
         } while (ace_bench_ms() - t1 < 100.0);
         double ms1 = (ace_bench_ms() - t1) / (double)done1;
         double flops = 4.0 * (double)M * H * N * D;
-        printf("  %-8s M=%-4d N=%-5d H=%-2d Hkv=%-2d D=%-3d  naive %8.3f ms  flash %8.3f ms  speedup %5.2fx  flash %7.1f GFLOPS\n",
-               s->name, M, N, H, Hkv, D, ms0, ms1, ms0 / ms1,
-               (flops / 1e9) / (ms1 / 1000.0));
+        if (s->verify_naive) {
+            printf("  %-8s M=%-4d N=%-5d H=%-2d Hkv=%-2d D=%-3d  naive %8.3f ms  flash %8.3f ms  speedup %5.2fx  flash %7.1f GFLOPS\n",
+                   s->name, M, N, H, Hkv, D, ms0, ms1, ms0 / ms1,
+                   (flops / 1e9) / (ms1 / 1000.0));
+        } else {
+            printf("  %-8s M=%-4d N=%-5d H=%-2d Hkv=%-2d D=%-3d  flash %8.3f ms  flash %7.1f GFLOPS\n",
+                   s->name, M, N, H, Hkv, D, ms1,
+                   (flops / 1e9) / (ms1 / 1000.0));
+        }
     }
     ace_buffer_free(bq); ace_buffer_free(bkq); ace_buffer_free(bvq);
     ace_buffer_free(bks); ace_buffer_free(bvs); ace_buffer_free(bo0);

@@ -322,7 +322,7 @@ static int run_attention_flash_split(ace_device_t dev, const q4_cfg_t* cfg,
     int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                    sizeof(float), sizeof(int), sizeof(int), sizeof(int),
                    0, 0, 0, 0, 0, 0};
-    ace_launch_config_t lcfg = q4_launch((size_t)H, (size_t)M, (size_t)nsplit, 512, 1, 1);
+    ace_launch_config_t lcfg = q4_launch((size_t)H, (size_t)((M + 3) / 4), (size_t)nsplit, 512, 1, 1);
     ACE_TEST_CHECK(ace_kernel_launch(dev, _ace_get_q4_attention_flash_split(), cfg->dtype,
                                      &lcfg, args, sizes, 15) == ACE_OK);
 
@@ -1101,6 +1101,7 @@ static int run_qwen4_all(ace_device_t dev, void* user_data) {
     if ((rc = run_attention_flash_split(dev, cfg, 2, 5, 16, 1, 0, 3)) != ACE_TEST_PASS) return rc;
     if ((rc = run_attention_flash_split(dev, cfg, 2, 5, 16, 0, 3, 2)) != ACE_TEST_PASS) return rc;
     if ((rc = run_attention_flash_split(dev, cfg, 2, 140, 64, 0, 0, 3)) != ACE_TEST_PASS) return rc;
+    if ((rc = run_attention_flash_split(dev, cfg, 5, 33, 16, 1, 7, 2)) != ACE_TEST_PASS) return rc;
     if ((rc = run_mixed_cast(dev, cfg)) != ACE_TEST_PASS) return rc;
     if ((rc = run_warp_reduce(dev, cfg)) != ACE_TEST_PASS) return rc;
     if ((rc = run_kv_append(dev, cfg)) != ACE_TEST_PASS) return rc;
