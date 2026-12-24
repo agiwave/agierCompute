@@ -34,8 +34,9 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
    部分结果写 scratch 后合并。当前版本 block=256：K 点积改为 4 线程协作
    一个 token（每线程连续负责 D/4 列，点积在 4 线程 shared 内合并，一次处理
    64 token）；PV 阶段 LID<D 与 D<=LID<2D 两组线程分别处理偶数/奇数 token，
-   最后在 shared 合并。对应 Qwen4 分支 `attention_flash_device.h` 的分块与
-   split-KV 思路；性能尚未单独基准测试。
+   最后在 shared 合并。K 点积 4 列展开、PV 4 token 展开，HIP 上 prefill
+   从 9.524 ms 降到 4.32~4.62 ms（约 2.1×），decode 基本持平（0.36~0.37 ms）。
+   对应 Qwen4 分支 `attention_flash_device.h` 的分块与 split-KV 思路。
 4. `q4_moe_gate_up_i8`：MoE gate/up 融合 int8 dp4a GEMM + SwiGLU，使用
    `k_vload4u` + `k_vdot4_i8` 处理打包权重与量化激活。
 5. `q4_gdn_step`：GDN step，对照 Qwen4 分支的 row-group 合并访存几何：
@@ -84,10 +85,11 @@ LDS 暂存等），而不是引擎不可用。迁移前先修复了主线在 HIP
   Q4_0 54.4→105.6、Q4_K 31.0→88.8、Q5_K 33.5→88.3、Q6_K 48.2→114.8 GB/s。
 - 新增 `bench_attention`（朴素 `q4_attention_gqa_i8` vs flash split-KV +
   combine），HIP 实测（gfx906，FLOAT32，causal，nsplit=4，D=128）：
-  decode M=1,N=2048,H=16,Hkv=2：flash 0.355 ms / 47.3 GFLOPS；
-  prefill M=128,N=2048：flash 9.524 ms / 225.5 GFLOPS。朴素内核每 token
-  单线程串行，decode 1.618 s、prefill 2.742 s，仅作正确性对照，不代表优化基线。
-  prefill 高 Qwen4 分支记录（0.290 ms / 7167 GFLOPS）仍差约 30×。
+  decode M=1,N=2048,H=16,Hkv=2：flash 约 0.36~0.37 ms / 46 GFLOPS；
+  prefill M=128,N=2048：flash 4.32~4.62 ms / 465~497 GFLOPS（展开前
+  9.524 ms / 225.5 GFLOPS）。朴素内核每 token 单线程串行，decode 1.6 s、
+  prefill 2.7 s，仅作正确性对照，不代表优化基线。
+  prefill 距 Qwen4 分支记录（0.290 ms / 7167 GFLOPS）仍差约 15~16×。
 - `bench_gemv_quant` 主线朴素内核基线（N=4096, K=4096, FLOAT32）：
 
 | 后端 | 格式 | 有效带宽 | 算力 | 耗时 |
@@ -113,10 +115,11 @@ GEMV 8 元素块/多行共享约 1.5~1.7×；decode attention GQA 合并 + split
 ## 尚存的机制与迁移缺口（按优先级）
 
 1. **Attention 性能细节**：分块 flash + split-KV 版本已把 K 点积改为 4 线程
-   协作、PV 改为偶/奇 token 双组；基准显示 prefill 仅 225.5 GFLOPS（HIP），
-   距 Qwen4 分支差距仍大。尚可加入 GQA 组内多 query 头共享 KV tile、
-   half2/bf16x2 点积、LDS K/V tile 复用、按 query token tile 复用 K/V 与
-   decode 专用几何，缩小与 Qwen4 分支静态内核的差距。
+   协作、PV 改为偶/奇 token 双组并展开内层循环；基准显示 prefill 约
+   465~497 GFLOPS（HIP），距 Qwen4 分支差距仍大。曾尝试把 GQA 组内多个
+   查询头串行放进同一 block，因 block 数减少、并行度下降导致 decode 变慢，
+   已回退；后续需块内并行多查询头/多 query token（而非串行）设计，并加入
+   half2/bf16x2 点积、LDS K/V tile 复用与 decode 专用几何。
 2. **量化 GEMV 进一步优化**：已迁移 8 元素分块与多行共享激活；尚可加入
    非对齐 32 位拼字/64 位加载、F32 路径 LDS 激活暂存与流式加载原语
    （`k_ldcg`），并继续评估单内核分派对低开销格式的影响。

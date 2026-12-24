@@ -870,6 +870,12 @@ ACE_KERNEL(q4_attention_flash_split,
             int dlo = lane4 * dchunk;
             int dhi = dlo + dchunk;
             if (dhi > D) dhi = D;
+            int pcol = LID;
+            int phalf = 0;
+            if (LID >= D) {
+                pcol = LID - D;
+                phalf = 1;
+            }
             for (int t0 = slo; t0 < shi; t0 += 128) {
                 int cnt = shi - t0;
                 if (cnt > 128) cnt = 128;
@@ -881,7 +887,14 @@ ACE_KERNEL(q4_attention_flash_split,
                         if (n < shi) {
                             int kvbase = (n * Hkv + hk) * D;
                             if (dlo < dhi) {
-                                for (int d = dlo; d < dhi; d++)
+                                int d = dlo;
+                                for (; d + 3 < dhi; d += 4) {
+                                    part += qv[d] * (float)Kq[kvbase + d] +
+                                            qv[d + 1] * (float)Kq[kvbase + d + 1] +
+                                            qv[d + 2] * (float)Kq[kvbase + d + 2] +
+                                            qv[d + 3] * (float)Kq[kvbase + d + 3];
+                                }
+                                for (; d < dhi; d++)
                                     part += qv[d] * (float)Kq[kvbase + d];
                             }
                         }
@@ -910,19 +923,24 @@ ACE_KERNEL(q4_attention_flash_split,
                 k_reduce_sum(pv, work_sum);
                 float tilesum = work_sum[0];
                 den = den * alpha + tilesum;
-                if (LID < D) {
+                if (LID < 2 * D) {
                     float a = acc * alpha;
-                    for (int i = 0; i < cnt; i += 2) {
-                        int nn = t0 + i;
-                        int kvbase = (nn * Hkv + hk) * D;
-                        float vs = Vsc[nn * Hkv + hk];
-                        a += pbuf[i] * ((float)Vq[kvbase + LID] * vs);
+                    int i = phalf;
+                    for (; i + 6 < cnt; i += 8) {
+                        int na = t0 + i;
+                        int nb = na + 2;
+                        int nc = na + 4;
+                        int nd = na + 6;
+                        int ba = (na * Hkv + hk) * D + pcol;
+                        int bb = (nb * Hkv + hk) * D + pcol;
+                        int bc = (nc * Hkv + hk) * D + pcol;
+                        int bd = (nd * Hkv + hk) * D + pcol;
+                        a += pbuf[i] * ((float)Vq[ba] * Vsc[na * Hkv + hk]) +
+                             pbuf[i + 2] * ((float)Vq[bb] * Vsc[nb * Hkv + hk]) +
+                             pbuf[i + 4] * ((float)Vq[bc] * Vsc[nc * Hkv + hk]) +
+                             pbuf[i + 6] * ((float)Vq[bd] * Vsc[nd * Hkv + hk]);
                     }
-                    acc = a;
-                } else if (LID < 2 * D) {
-                    int pcol = LID - D;
-                    float a = acc * alpha;
-                    for (int i = 1; i < cnt; i += 2) {
+                    for (; i < cnt; i += 2) {
                         int nn = t0 + i;
                         int kvbase = (nn * Hkv + hk) * D;
                         float vs = Vsc[nn * Hkv + hk];
