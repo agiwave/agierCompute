@@ -202,18 +202,10 @@ ACE_KERNEL(q4_warp_reduce,
         int row = BID_X;
         if (row < rows) {
             float v = k_to_float(x[row * BSIZE + LID]);
-            float w = k_warp_reduce_sum(v);
-            int ws = k_wave_size();
-            int lane = LID % ws;
-            int wid = LID / ws;
-            if (lane == 0) work[wid] = w;
-            BARRIER();
-            if (LID == 0) {
-                int nw = BSIZE / ws;
-                float t = 0.0f;
-                for (int i = 0; i < nw; i++) t += work[i];
-                y[row] = k_from_float(t);
-            }
+            /* 统一走块级归约（k_reduce_sum 在五端结果一致；Vulkan 部分驱动
+             * 的 warp 级 shuffle 归约语义不可靠，内核不应假设其精确性）。 */
+            k_reduce_sum(v, work);
+            if (LID == 0) y[row] = k_from_float(work[0]);
         }
     }
 )
@@ -304,15 +296,18 @@ ACE_KERNEL(q4_gemv_q8_vec,
         if (n < N && m < M) {
             int kw = (K + 3) >> 2;
             int scw = (K + 31) >> 5;
-            int nvec = K >> 4;            /* 16 个 K 元素 = 1 个向量块 */
+            int nvec = (K & 15) == 0 ? (K >> 4) : 0; /* 16 个 K 元素 = 1 个向量块 */
             float sum = 0.0f;
+            int kw4 = kw >> 2;
+            int xw = K >> 2;
             for (int v = LID; v < nvec; v += BSIZE) {
                 unsigned int w0; unsigned int w1; unsigned int w2; unsigned int w3;
-                k_vload4u(Wq + n * kw, v, w0, w1, w2, w3);
+                /* 向量原语只接受基址 + 块索引（GLSL buffer 无指针算术） */
+                k_vload4u(Wq, n * kw4 + v, w0, w1, w2, w3);
                 float a0; float a1; float a2; float a3;
                 float a4; float a5; float a6; float a7;
-                k_vload4f(X + m * K, v * 4 + 0, a0, a1, a2, a3);
-                k_vload4f(X + m * K, v * 4 + 1, a4, a5, a6, a7);
+                k_vload4f(X, m * xw + v * 4 + 0, a0, a1, a2, a3);
+                k_vload4f(X, m * xw + v * 4 + 1, a4, a5, a6, a7);
                 int k0 = v * 16;
                 float s0 = Ws[n * scw + (k0 >> 5)];
                 float s1 = Ws[n * scw + ((k0 + 8) >> 5)];
@@ -320,8 +315,8 @@ ACE_KERNEL(q4_gemv_q8_vec,
                 sum += q4_unpack_dot4(w1, a4, a5, a6, a7, s0);
                 float a8; float a9; float a10; float a11;
                 float a12; float a13; float a14; float a15;
-                k_vload4f(X + m * K, v * 4 + 2, a8, a9, a10, a11);
-                k_vload4f(X + m * K, v * 4 + 3, a12, a13, a14, a15);
+                k_vload4f(X, m * xw + v * 4 + 2, a8, a9, a10, a11);
+                k_vload4f(X, m * xw + v * 4 + 3, a12, a13, a14, a15);
                 sum += q4_unpack_dot4(w2, a8, a9, a10, a11, s1);
                 sum += q4_unpack_dot4(w3, a12, a13, a14, a15, s1);
             }
@@ -376,6 +371,126 @@ ACE_KERNEL(q4_vec_half2_unpack,
             }
             k_vstore4f(out, i * 2 + 0, f0, f1, f2, f3);
             k_vstore4f(out, i * 2 + 1, f4, f5, f6, f7);
+        }
+    }
+)
+
+/* ---------------------------------------------------------------------------
+ * 14. Qwen4 调优迁移：Q8_PACKED GEMV，每 block 处理 4 行共享激活
+ *     每个线程一次处理 16 个 K 元素（4 个 uint 权重 + 16 个激活），
+ *     激活只从全局内存读一次，被 4 行权重复用；K 需为 16 的倍数。
+ *     grid=(ceil(N/4), M)，block=256。
+ * --------------------------------------------------------------------------- */
+ACE_KERNEL(q4_gemv_q8_4rows,
+    void q4_gemv_q8_4rows(int M, int N, int K, T* X, unsigned int* Wq,
+                          float* Ws, T* Y) {
+        ACE_SHARED(float, work0, 256);
+        ACE_SHARED(float, work1, 256);
+        ACE_SHARED(float, work2, 256);
+        ACE_SHARED(float, work3, 256);
+        int nbase = BID_X * 4;
+        int m = BID_Y;
+        if (m < M && nbase < N) {
+            int vecw = K >> 4;    /* K/16 vector blocks per row */
+            int scw = (K + 31) >> 5;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            for (int v = LID; v < vecw; v += BSIZE) {
+                int k0 = v << 4;
+                float xv[16];
+                for (int i = 0; i < 16; i++) xv[i] = k_to_float(X[m * K + k0 + i]);
+                for (int r = 0; r < 4; r++) {
+                    int row = nbase + r;
+                    if (row < N) {
+                        float sc = Ws[row * scw + (k0 >> 5)];
+                        unsigned int w0;
+                        unsigned int w1;
+                        unsigned int w2;
+                        unsigned int w3;
+                        k_vload4u(Wq, row * vecw + v, w0, w1, w2, w3);
+                        unsigned int words[4];
+                        words[0] = w0; words[1] = w1; words[2] = w2; words[3] = w3;
+                        float dot = 0.0f;
+                        for (int wi = 0; wi < 4; wi++) {
+                            unsigned int word = words[wi];
+                            for (int bb = 0; bb < 4; bb++) {
+                                int q = (int)((word >> (bb * 8)) & 255u);
+                                if (q >= 128) q -= 256;
+                                dot = k_fma(xv[wi * 4 + bb], (float)q * sc, dot);
+                            }
+                        }
+                        if (r == 0) s0 += dot;
+                        else if (r == 1) s1 += dot;
+                        else if (r == 2) s2 += dot;
+                        else s3 += dot;
+                    }
+                }
+            }
+            k_reduce_sum(s0, work0);
+            k_reduce_sum(s1, work1);
+            k_reduce_sum(s2, work2);
+            k_reduce_sum(s3, work3);
+            if (LID == 0) {
+                if (nbase + 0 < N) Y[m * N + nbase + 0] = k_from_float(work0[0]);
+                if (nbase + 1 < N) Y[m * N + nbase + 1] = k_from_float(work1[0]);
+                if (nbase + 2 < N) Y[m * N + nbase + 2] = k_from_float(work2[0]);
+                if (nbase + 3 < N) Y[m * N + nbase + 3] = k_from_float(work3[0]);
+            }
+        }
+    }
+)
+
+/* ---------------------------------------------------------------------------
+ * 15. Qwen4 调优迁移：MoE gate/up 融合 int8 dp4a GEMM + SwiGLU
+ *     Xq/Wgq/Wuq 为 int8 按 4 个打包进 unsigned int；X 缩放按 token，W 缩放按行。
+ *     grid=(N, M)，block=128。K 需为 16 的倍数。
+ * --------------------------------------------------------------------------- */
+ACE_KERNEL(q4_moe_gate_up_i8,
+    void q4_moe_gate_up_i8(int M, int N, int K,
+                           unsigned int* Xq, float* Xs,
+                           unsigned int* Wgq, float* Wgs,
+                           unsigned int* Wuq, float* Wus,
+                           int* route, T* out) {
+        ACE_SHARED(float, workg, 128);
+        ACE_SHARED(float, worku, 128);
+        int n = BID_X;
+        int m = BID_Y;
+        if (m < M && n < N) {
+            int e = route[m];
+            int vecs = K >> 4;
+            int xrow = m * vecs;
+            int wrow = (e * N + n) * vecs;
+            float gs = 0.0f;
+            float us = 0.0f;
+            for (int v = LID; v < vecs; v += BSIZE) {
+                unsigned int a0;
+                unsigned int a1;
+                unsigned int a2;
+                unsigned int a3;
+                unsigned int b0;
+                unsigned int b1;
+                unsigned int b2;
+                unsigned int b3;
+                unsigned int c0;
+                unsigned int c1;
+                unsigned int c2;
+                unsigned int c3;
+                k_vload4u(Xq, xrow + v, a0, a1, a2, a3);
+                k_vload4u(Wgq, wrow + v, b0, b1, b2, b3);
+                k_vload4u(Wuq, wrow + v, c0, c1, c2, c3);
+                gs += (float)k_vdot4_i8(a0, a1, a2, a3, b0, b1, b2, b3);
+                us += (float)k_vdot4_i8(a0, a1, a2, a3, c0, c1, c2, c3);
+            }
+            k_reduce_sum(gs, workg);
+            k_reduce_sum(us, worku);
+            if (LID == 0) {
+                float g = workg[0] * Xs[m] * Wgs[e * N + n];
+                float u = worku[0] * Xs[m] * Wus[e * N + n];
+                float silu = g / (1.0f + kexp(-g));
+                out[m * N + n] = k_from_float(silu * u);
+            }
         }
     }
 )
