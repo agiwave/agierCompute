@@ -403,18 +403,22 @@ static float decode_q6k(const unsigned char* hw, int row, int nb, int k) {
 /* 量化格式枚举（测试内部用） */
 enum { FMT_Q8P = 0, FMT_Q8_0, FMT_Q4_0, FMT_Q4K, FMT_Q5K, FMT_Q6K, FMT_COUNT };
 
+/* 各格式的块布局（主机侧元数据；与内核解码逻辑保持同一约定） */
+static const ace_quant_layout_t g_fmt_layouts[FMT_COUNT] = {
+    /* block_elems, block_bytes, pack_elems, pack_bytes */
+    {   4,   4, 4, 4}, /* Q8_PACKED：4 个 int8 打包进 1 个 uint，缩放数组单独存放 */
+    {  32,  34, 1, 1}, /* Q8_0：fp16 d + 32 个 int8 */
+    {  32,  18, 2, 1}, /* Q4_0：fp16 d + 16 字节 nibble（2 元素/字节） */
+    { 256, 144, 2, 1}, /* Q4_K：d/dmin fp16 + 12B 缩放 + 128B nibble */
+    { 256, 176, 2, 1}, /* Q5_K：d/dmin fp16 + 12B 缩放 + 32B qh + 128B ql */
+    { 256, 210, 2, 1}, /* Q6_K：d fp16 + 128B ql + 64B qh + 16B 缩放 */
+};
+
 typedef struct {
     int fmt;
     const char* name;
     size_t row_bytes(int K) const {
-        switch (fmt) {
-            case FMT_Q8P:  return (size_t)((K + 3) / 4) * 4;
-            case FMT_Q8_0: return (size_t)((K + 31) / 32) * 34;
-            case FMT_Q4_0: return (size_t)((K + 31) / 32) * 18;
-            case FMT_Q4K:  return (size_t)((K + 255) / 256) * 144;
-            case FMT_Q5K:  return (size_t)((K + 255) / 256) * 176;
-            default:       return (size_t)((K + 255) / 256) * 210;
-        }
+        return ace_quant_byte_size(&g_fmt_layouts[fmt], (size_t)K);
     }
 } fmt_info_t;
 

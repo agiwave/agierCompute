@@ -74,6 +74,7 @@ extern "C" {
  *   ace_buffer_*   缓冲区管理（alloc / free / write / read / copy / ...）
  *   ace_kernel_*   内核注册与执行（register / register_cpu / invoke / launch）
  *   ace_dtype_*    数据类型辅助（size / name）
+ *   ace_quant_*    量化/打包布局辅助（layout_valid / block_count / byte_size）
  *   ace_launch_*   调度配置辅助（1d / 2d / 3d）
  *   ace_error_*    错误辅助（string）
  *   ace_stream_* / ace_event_* / ace_graph_* / ace_native_* / ace_backend_*
@@ -188,6 +189,44 @@ static inline const char* ace_dtype_name(ace_dtype_t dtype) {
         case ACE_DTYPE_BOOL:     return "bool";
         default:                 return "float32";
     }
+}
+
+/* ============================================================================
+ * 量化/打包数据布局（主机侧元数据）
+ *
+ * 量化格式是块布局（block layout），不是标量类型：它不参与 ACE_KERNEL 的
+ * 标量模板 T 实例化。内核中仍用显式指针类型（unsigned char* / unsigned int*
+ * 等）描述权重缓冲区，并由用户代码或 ACE_DEVICE_LIB 解码。本结构只描述
+ * “逻辑元素 <-> 存储字节”的换算，格式与后端无关。
+ * ============================================================================ */
+
+typedef struct {
+    uint32_t block_elems;  /* 每块逻辑元素数量，> 0 */
+    uint32_t block_bytes;  /* 每块存储字节数（含缩放等元数据），> 0 */
+    uint32_t pack_elems;   /* 每个最小打包单元包含的元素数量，> 0 */
+    uint32_t pack_bytes;   /* 每个最小打包单元占用的字节数，> 0 */
+} ace_quant_layout_t;
+
+/* 布局是否有效：各字段非零，且块元素数能被打包元素数整除 */
+static inline int ace_quant_layout_valid(const ace_quant_layout_t* layout) {
+    if (!layout) return 0;
+    if (layout->block_elems == 0 || layout->block_bytes == 0) return 0;
+    if (layout->pack_elems == 0 || layout->pack_bytes == 0) return 0;
+    if (layout->pack_elems > layout->block_elems) return 0;
+    if (layout->block_elems % layout->pack_elems != 0) return 0;
+    return 1;
+}
+
+/* 覆盖 n_elems 个逻辑元素所需的块数（向上取整；无效布局返回 0） */
+static inline size_t ace_quant_block_count(const ace_quant_layout_t* layout, size_t n_elems) {
+    if (!ace_quant_layout_valid(layout)) return 0;
+    return (n_elems + (size_t)layout->block_elems - 1) / (size_t)layout->block_elems;
+}
+
+/* 覆盖 n_elems 个逻辑元素所需的存储字节数（向上取整到块；无效布局返回 0） */
+static inline size_t ace_quant_byte_size(const ace_quant_layout_t* layout, size_t n_elems) {
+    if (!ace_quant_layout_valid(layout)) return 0;
+    return ace_quant_block_count(layout, n_elems) * (size_t)layout->block_bytes;
 }
 
 /* ============================================================================

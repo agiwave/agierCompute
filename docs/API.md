@@ -93,6 +93,7 @@ ace_device_sync(dev);
 | `ace_buffer_*` | 缓冲区管理（alloc / free / write / read / copy / ...） |
 | `ace_kernel_*` | 内核注册与执行（register / register_cpu / invoke / launch） |
 | `ace_dtype_*` | 数据类型辅助（size / name） |
+| `ace_quant_*` | 量化/打包布局辅助（layout_valid / block_count / byte_size） |
 | `ace_launch_*` | 调度配置辅助（1d / 2d / 3d） |
 | `ace_error_*` | 错误辅助（string） |
 | `ace_stream_*` / `ace_event_*` / `ace_graph_*` / `ace_native_*` / `ace_backend_*` | 运行时能力（见 `ace_runtime.h`） |
@@ -475,6 +476,39 @@ ace_kernel_invoke(dev, kernel, ACE_DTYPE_FLOAT16, N,
                   (void*[]){&n, &alpha, buf_a, buf_c},
                   (int[]){sizeof(int), sizeof(uint16_t), 0, 0}, 4);
 ```
+
+### 量化/打包布局（主机侧元数据）
+
+量化格式是**块布局**，不是标量类型，因此不加入 `ace_dtype_t`。
+`ace_dtype_t` 决定 `ACE_KERNEL` 中标量模板 `T` 的类型；量化权重在内核里仍写成显式指针类型（如 `unsigned char*` / `unsigned int*`），由用户内核或 `ACE_DEVICE_LIB` 解码。
+
+主机侧可用下面的格式无关结构描述块布局，只用于逻辑元素数与存储字节数换算：
+
+```c
+typedef struct {
+    uint32_t block_elems;  /* 每块逻辑元素数量，> 0 */
+    uint32_t block_bytes;  /* 每块存储字节数（含缩放等元数据），> 0 */
+    uint32_t pack_elems;   /* 每个最小打包单元包含的元素数量，> 0 */
+    uint32_t pack_bytes;   /* 每个最小打包单元占用的字节数，> 0 */
+} ace_quant_layout_t;
+
+int    ace_quant_layout_valid(const ace_quant_layout_t* layout);
+size_t ace_quant_block_count(const ace_quant_layout_t* layout, size_t n_elems);
+size_t ace_quant_byte_size(const ace_quant_layout_t* layout, size_t n_elems);
+```
+
+- `ace_quant_layout_valid`：检查字段非零、`pack_elems <= block_elems` 且 `block_elems` 能被 `pack_elems` 整除。
+- `ace_quant_block_count` / `ace_quant_byte_size`：按块向上取整；无效布局返回 0。
+- `pack_elems` / `pack_bytes` 描述最小打包粒度，例如 Q4_0 为 2 元素/1 字节，Q8_PACKED 为 4 元素/4 字节（uint32）。
+
+示例：
+
+```c
+const ace_quant_layout_t q4_0 = {32, 18, 2, 1};  /* 32 元素/块，18 字节/块 */
+size_t row_bytes = ace_quant_byte_size(&q4_0, K);  /* 每行权重字节数 */
+```
+
+> 常见格式（Q4_0 / Q4_K / Q5_K / Q6_K 等）的具体布局由使用方定义，引擎不内置格式常量，也不把它们放入 `ace_dtype_t`。
 
 ---
 

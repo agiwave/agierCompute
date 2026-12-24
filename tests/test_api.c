@@ -127,6 +127,37 @@ static int test_dtype_metadata(ace_device_t dev, void* user_data) {
     return ACE_TEST_PASS;
 }
 
+static int test_quant_layout(ace_device_t dev, void* user_data) {
+    (void)dev;
+    (void)user_data;
+
+    /* 常见块布局：Q8_0（32 元素/34 B）、Q4_0（2 元素/字节） */
+    const ace_quant_layout_t q8_0 = {32, 34, 1, 1};
+    const ace_quant_layout_t q4_0 = {32, 18, 2, 1};
+    ACE_TEST_CHECK(ace_quant_layout_valid(&q8_0));
+    ACE_TEST_CHECK(ace_quant_layout_valid(&q4_0));
+    ACE_TEST_CHECK(!ace_quant_layout_valid(NULL));
+
+    /* 向上取整到完整块 */
+    ACE_TEST_CHECK(ace_quant_block_count(&q8_0, 0) == 0);
+    ACE_TEST_CHECK(ace_quant_block_count(&q8_0, 1) == 1);
+    ACE_TEST_CHECK(ace_quant_block_count(&q8_0, 32) == 1);
+    ACE_TEST_CHECK(ace_quant_block_count(&q8_0, 33) == 2);
+    ACE_TEST_CHECK(ace_quant_byte_size(&q8_0, 32) == 34);
+    ACE_TEST_CHECK(ace_quant_byte_size(&q4_0, 64) == 36);
+    ACE_TEST_CHECK(ace_quant_byte_size(&q4_0, 65) == 54);
+
+    /* 非法布局返回 0 */
+    const ace_quant_layout_t zero_block = {0, 34, 1, 1};
+    const ace_quant_layout_t bad_pack = {32, 34, 3, 1};
+    const ace_quant_layout_t big_pack = {32, 34, 64, 1};
+    ACE_TEST_CHECK(!ace_quant_layout_valid(&zero_block));
+    ACE_TEST_CHECK(!ace_quant_layout_valid(&bad_pack));
+    ACE_TEST_CHECK(!ace_quant_layout_valid(&big_pack));
+    ACE_TEST_CHECK(ace_quant_byte_size(&bad_pack, 64) == 0);
+    return ACE_TEST_PASS;
+}
+
 static int test_dtype_conversions(ace_device_t dev, void* user_data) {
     (void)dev;
     (void)user_data;
@@ -256,6 +287,7 @@ int main(void) {
     ace_test_case_t cases[] = {
         {"device_enumeration", test_device_enumeration, NULL},
         {"dtype_metadata", test_dtype_metadata, NULL},
+        {"quant_layout", test_quant_layout, NULL},
         {"dtype_conversions", test_dtype_conversions, NULL},
         {"error_strings", test_error_strings, NULL},
         {"kernel_registration", test_kernel_registration, NULL},
