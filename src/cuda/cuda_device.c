@@ -55,6 +55,9 @@ ace_error_t cuda_device_get(int idx, void** dev) {
     cuDeviceTotalMem(&d->total_mem, d->device);
     cuDeviceGetAttribute(&d->sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, d->device);
     cuDeviceGetAttribute(&d->max_threads, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, d->device);
+    int max_shared = 0;
+    cuDeviceGetAttribute(&max_shared, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, d->device);
+    d->max_shared_memory = (size_t)(max_shared > 0 ? max_shared : 0);
     cuDeviceGetAttribute(&d->compute_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, d->device);
     cuDeviceGetAttribute(&d->compute_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, d->device);
 
@@ -109,6 +112,8 @@ ace_error_t cuda_device_props(void* dev, void* props) {
     p->total_memory = d->total_mem;
     p->max_threads = d->max_threads;
     p->compute_units = d->sm_count;
+    p->max_shared_memory = d->max_shared_memory;
+    p->warp_size = 32;
     return ACE_OK;
 }
 

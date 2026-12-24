@@ -39,6 +39,7 @@ typedef struct {
     size_t total_mem;
     int sm_count;
     int max_threads;
+    size_t max_shared_memory;
     int compute_major;
     int compute_minor;
     cuda_kernel_cache_t kernel_cache;

@@ -286,6 +286,8 @@ typedef struct {
     size_t total_memory;
     size_t max_threads;
     int compute_units;
+    size_t max_shared_memory; /* 每工作组可用共享内存上限（字节）；0=未知 */
+    size_t warp_size;         /* 子组/wave 宽度；0=未知，1=无跨线程 shuffle */
 } ace_device_props_t;
 
 /* ============================================================================
@@ -354,6 +356,22 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
 /* 简化宏 */
 #define ACE_1D(n) ace_launch_1d(n, 256)
 #define ACE_1D_BLOCK(n, b) ace_launch_1d(n, b)
+
+/* 设备能力编译宏规范：GPU 后端按设备实际值注入并参与 JIT 编译，
+ * 内核可用 #if ACE_DEVICE_MAX_SHARED_MEMORY >= ... 选择 tile/缓冲形态。
+ * CPU 后端为静态编译，这里给出其运行时实际共享内存池大小。 */
+#ifndef ACE_DEVICE_MAX_SHARED_MEMORY
+#define ACE_DEVICE_MAX_SHARED_MEMORY 262144
+#endif
+#ifndef ACE_DEVICE_MAX_THREADS
+#define ACE_DEVICE_MAX_THREADS 256
+#endif
+#ifndef ACE_DEVICE_COMPUTE_UNITS
+#define ACE_DEVICE_COMPUTE_UNITS 1
+#endif
+#ifndef ACE_DEVICE_WARP_SIZE
+#define ACE_DEVICE_WARP_SIZE 1
+#endif
 
 /* ============================================================================
  * 内核定义宏
@@ -458,6 +476,11 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     static void k_f16x2_to_f32(unsigned int h2, float& a, float& b) { \
         a = ace_cpu_f16_to_f32((unsigned short)(h2 & 0xFFFFu)); \
         b = ace_cpu_f16_to_f32((unsigned short)((h2 >> 16) & 0xFFFFu)); } \
+    static float k_f16x2_dot(unsigned int h2a, unsigned int h2b, float c) { \
+        float a0, a1, b0, b1; \
+        k_f16x2_to_f32(h2a, a0, a1); \
+        k_f16x2_to_f32(h2b, b0, b1); \
+        return c + a0 * b0 + a1 * b1; } \
     static void k_bf16x2_to_f32(unsigned int h2, float& a, float& b) { \
         a = ace_cpu_bf16_to_f32((unsigned short)(h2 & 0xFFFFu)); \
         b = ace_cpu_bf16_to_f32((unsigned short)((h2 >> 16) & 0xFFFFu)); } \

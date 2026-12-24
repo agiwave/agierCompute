@@ -102,6 +102,10 @@ ace_error_t ocl_device_get(int idx, void** dev) {
     clGetDeviceInfo(d->device, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(wg), &wg, NULL);
     d->max_threads = (int)wg;
 
+    cl_ulong local_mem = 0;
+    clGetDeviceInfo(d->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(local_mem), &local_mem, NULL);
+    d->max_shared_memory = (size_t)local_mem;
+
     d->context = clCreateContext(NULL, 1, &d->device, NULL, NULL, &err);
     if (err != CL_SUCCESS) {
         free(d);
@@ -159,6 +163,8 @@ ace_error_t ocl_device_props(void* dev, void* props) {
     p->total_memory = d->total_mem;
     p->max_threads = d->max_threads;
     p->compute_units = d->compute_units;
+    p->max_shared_memory = d->max_shared_memory;
+    p->warp_size = 0;
     return ACE_OK;
 }
 

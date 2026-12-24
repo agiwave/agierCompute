@@ -106,6 +106,8 @@ ace_error_t hip_device_props(void* dev, void* props) {
     p->total_memory = d->total_mem;
     p->max_threads = d->max_threads;
     p->compute_units = d->compute_units;
+    p->max_shared_memory = (size_t)d->props.sharedMemPerBlock;
+    p->warp_size = (size_t)(d->props.warpSize > 0 ? d->props.warpSize : 64);
     return ACE_OK;
 }
 

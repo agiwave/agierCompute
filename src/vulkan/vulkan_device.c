@@ -89,6 +89,17 @@ ace_error_t vk_device_get(int idx, void** dev) {
     d->dev->physical_device = devices[idx];
     vkGetPhysicalDeviceProperties(d->dev->physical_device, &d->dev->props);
     vkGetPhysicalDeviceMemoryProperties(d->dev->physical_device, &d->dev->mem_props);
+    {
+        VkPhysicalDeviceSubgroupProperties sg_props = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES
+        };
+        VkPhysicalDeviceProperties2 props2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &sg_props
+        };
+        vkGetPhysicalDeviceProperties2(d->dev->physical_device, &props2);
+        d->dev->subgroup_size = sg_props.subgroupSize ? sg_props.subgroupSize : 1;
+    }
 
     /* 检测设备特性并初始化类型表 */
     vk_device_features_t features;
@@ -320,6 +331,8 @@ ace_error_t vk_device_props(void* dev, void* props) {
     p->compute_units = (int)(d->dev->props.limits.maxComputeWorkGroupInvocations / 
                              d->dev->props.limits.maxComputeWorkGroupSize[0]);
     if (p->compute_units < 1) p->compute_units = 1;
+    p->max_shared_memory = (size_t)d->dev->props.limits.maxComputeSharedMemorySize;
+    p->warp_size = (size_t)(d->dev->subgroup_size ? d->dev->subgroup_size : 0);
     return ACE_OK;
 }
 

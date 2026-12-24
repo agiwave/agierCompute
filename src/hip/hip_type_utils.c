@@ -207,7 +207,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
     strncat(conv_macros, conv_macros2, sizeof(conv_macros) - strlen(conv_macros) - 1);
 
     char hdr_all[1024];
-    snprintf(hdr_all, sizeof(hdr_all), "%s", type->headers);
+    snprintf(hdr_all, sizeof(hdr_all), "#include <hip/hip_fp16.h>\n%s", type->headers);
     if (type2->headers && type2->headers[0] && strcmp(type->headers, type2->headers) != 0) {
         strncat(hdr_all, type2->headers, sizeof(hdr_all) - strlen(hdr_all) - 1);
     }

@@ -41,6 +41,7 @@ typedef struct {
     size_t total_mem;
     int compute_units;
     int max_threads;
+    size_t max_shared_memory;
     ocl_kernel_cache_t kernel_cache;
     ocl_dtype_table_t dtype_table;  /* 设备级别的类型表 */
 } ocl_device_t;

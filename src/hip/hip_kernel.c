@@ -44,7 +44,7 @@ static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* k
     snprintf(include_opt, sizeof(include_opt), "-I/opt/rocm/include");
 #endif
 
-    const char* opts[16];
+    const char* opts[20];
     int opt_count = 0;
     const ace_compile_config_t* hcc = (const ace_compile_config_t*)kernel_def->config;
     opts[opt_count++] = arch_opt;
@@ -53,6 +53,20 @@ static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* k
     opts[opt_count++] = (hcc && hcc->opt_level >= 3) ? "-O3" : "-O2";
     opts[opt_count++] = include_opt;
     opts[opt_count++] = "-D__HIP_PLATFORM_AMD__=1";
+    /* 设备能力编译宏：动态编译时注入实际设备资源上限，供内核按设备特化 */
+    char dev_shared_opt[96], dev_threads_opt[96], dev_cu_opt[64], dev_warp_opt[64];
+    snprintf(dev_shared_opt, sizeof(dev_shared_opt), "-DACE_DEVICE_MAX_SHARED_MEMORY=%zu",
+             d->props.sharedMemPerBlock > 0 ? (size_t)d->props.sharedMemPerBlock : (size_t)32768);
+    snprintf(dev_threads_opt, sizeof(dev_threads_opt), "-DACE_DEVICE_MAX_THREADS=%d",
+             d->max_threads > 0 ? d->max_threads : 256);
+    snprintf(dev_cu_opt, sizeof(dev_cu_opt), "-DACE_DEVICE_COMPUTE_UNITS=%d",
+             d->compute_units > 0 ? d->compute_units : 1);
+    snprintf(dev_warp_opt, sizeof(dev_warp_opt), "-DACE_DEVICE_WARP_SIZE=%d",
+             d->props.warpSize > 0 ? d->props.warpSize : 64);
+    opts[opt_count++] = dev_shared_opt;
+    opts[opt_count++] = dev_threads_opt;
+    opts[opt_count++] = dev_cu_opt;
+    opts[opt_count++] = dev_warp_opt;
 
     /* 每核编译配置 */
     char hip_unroll_opt[128], hip_tile_opt[128];

@@ -461,6 +461,13 @@ static const char* VK_MIXED_PREFIX =
     "#define k_vstore4u(p, i, a, b, c, d) do { (p)[(i)*4+0]=(a); (p)[(i)*4+1]=(b); (p)[(i)*4+2]=(c); (p)[(i)*4+3]=(d); } while (false)\n"
     "#define k_f16x2_to_f32(h2, a, b) do { uint _h=uint(h2); (a)=k_f16_to_f32(uint16_t(_h & 0xFFFFu)); (b)=k_f16_to_f32(uint16_t((_h >> 16) & 0xFFFFu)); } while (false)\n"
     "#define k_bf16x2_to_f32(h2, a, b) do { uint _h=uint(h2); (a)=k_bf16_to_f32(uint16_t(_h & 0xFFFFu)); (b)=k_bf16_to_f32(uint16_t((_h >> 16) & 0xFFFFu)); } while (false)\n"
+    "float k_f16x2_dot(uint a, uint b, float c) {\n"
+    "    float a0 = k_f16_to_f32(uint16_t(a & 0xFFFFu));\n"
+    "    float a1 = k_f16_to_f32(uint16_t((a >> 16) & 0xFFFFu));\n"
+    "    float b0 = k_f16_to_f32(uint16_t(b & 0xFFFFu));\n"
+    "    float b1 = k_f16_to_f32(uint16_t((b >> 16) & 0xFFFFu));\n"
+    "    return c + a0 * b0 + a1 * b1;\n"
+    "}\n"
     "#define k_vdot4_i8(a0, a1, a2, a3, b0, b1, b2, b3) \\\n"
     "    k_dot4_i8(int(a0), int(b0), k_dot4_i8(int(a1), int(b1), \\\n"
     "              k_dot4_i8(int(a2), int(b2), k_dot4_i8(int(a3), int(b3), 0))))\n";
@@ -1197,8 +1204,22 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     free(devlib_tmp);
     const char* helpers_glsl = glsl_helpers ? glsl_helpers : "";
 
+    /* 设备能力编译宏：动态编译时注入实际设备资源上限，供内核按设备特化 */
+    char device_macros[256];
+    snprintf(device_macros, sizeof(device_macros),
+             "#define ACE_DEVICE_MAX_SHARED_MEMORY %u\n"
+             "#define ACE_DEVICE_MAX_THREADS %u\n"
+             "#define ACE_DEVICE_COMPUTE_UNITS %u\n"
+             "#define ACE_DEVICE_WARP_SIZE %u\n",
+             (unsigned)dev->dev->props.limits.maxComputeSharedMemorySize,
+             (unsigned)dev->dev->props.limits.maxComputeWorkGroupSize[0],
+             (unsigned)(dev->dev->props.limits.maxComputeWorkGroupInvocations /
+                        (dev->dev->props.limits.maxComputeWorkGroupSize[0] ?
+                         dev->dev->props.limits.maxComputeWorkGroupSize[0] : 1)),
+             (unsigned)(dev->dev->subgroup_size ? dev->dev->subgroup_size : 0));
+
     /* 构建基础 GLSL 代码 */
-    size_t len = 16384 + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
+    size_t len = 16384 + strlen(device_macros) + strlen(buffers) + strlen(push_constants) + strlen(pc_access) +
                  strlen(ext_all) + strlen(typedef_all) + strlen(shared_decls) +
                  strlen(conversion_macros) + strlen(body) + strlen(af_funcs) + strlen(atomic_ext) +
                  strlen(type->name) + strlen(type2->name) + strlen(devlib) + strlen(helpers_glsl);
@@ -1206,6 +1227,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
 
     snprintf(out, len,
         "#version 450\n"
+        "%s" /* device_macros */
         "%s" /* ext_all (T + T2 扩展声明) */
         "%s" /* atomic_ext */
         "%s" /* atomic_prefix */
@@ -1276,6 +1298,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
         "void main() {\n"
         "%s" /* body */
         "}\n",
+        device_macros,
         ext_all,
         atomic_ext,
         atomic_prefix,

@@ -62,8 +62,16 @@ ace_error_t ocl_prepare_kernel(ocl_device_t* d, ace_kernel_def_t* kernel_def,
             return ACE_ERROR_COMPILE;
         }
 
-        char build_opts[256];
+        char build_opts[512];
         ace_ocl_build_options(kernel_def, build_opts, sizeof(build_opts));
+        {
+            size_t used = strlen(build_opts);
+            snprintf(build_opts + used, sizeof(build_opts) - used,
+                     " -DACE_DEVICE_MAX_SHARED_MEMORY=%zu -DACE_DEVICE_MAX_THREADS=%d -DACE_DEVICE_COMPUTE_UNITS=%d -DACE_DEVICE_WARP_SIZE=0",
+                     d->max_shared_memory ? d->max_shared_memory : (size_t)32768,
+                     d->max_threads > 0 ? d->max_threads : 256,
+                     d->compute_units > 0 ? d->compute_units : 1);
+        }
         const char* opts_ptr = build_opts[0] ? build_opts : NULL;
         err = clBuildProgram(prog, 1, &d->device, opts_ptr, NULL, NULL);
         if (err != CL_SUCCESS) {

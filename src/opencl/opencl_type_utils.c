@@ -210,7 +210,14 @@ static const char* OCL_MIXED_PREFIX =
     "    unsigned int _h = (unsigned int)(h2); \\\n"
     "    (a) = k_bf16_to_f32((ushort)(_h & 0xFFFFu)); \\\n"
     "    (b) = k_bf16_to_f32((ushort)((_h >> 16) & 0xFFFFu)); \\\n"
-    "} while (0)\n";
+    "} while (0)\n"
+    "inline float k_f16x2_dot(uint a, uint b, float c) {\n"
+    "    float a0 = k_f16_to_f32((ushort)(a & 0xFFFFu));\n"
+    "    float a1 = k_f16_to_f32((ushort)((a >> 16) & 0xFFFFu));\n"
+    "    float b0 = k_f16_to_f32((ushort)(b & 0xFFFFu));\n"
+    "    float b1 = k_f16_to_f32((ushort)((b >> 16) & 0xFFFFu));\n"
+    "    return c + a0 * b0 + a1 * b1;\n"
+    "}\n";
 
 /* 128-bit 向量访存（vload4/vstore4 支持任意地址空间，故用宏使调用点保留原指针限定符）。
  * vload4(i, p) 读 p + 4*i 起 4 个分量；对齐时编译为 128-bit 访存。 */

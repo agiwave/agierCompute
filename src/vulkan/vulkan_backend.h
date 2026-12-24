@@ -29,6 +29,7 @@ typedef struct {
     uint32_t queue_family;
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties mem_props;
+    uint32_t subgroup_size;
 
     /* ---- Runtime extension (vulkan_runtime_ext.c) ---- */
     VkCommandPool stream_pool;            /* transient pool for streams */

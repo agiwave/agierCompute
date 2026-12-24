@@ -102,6 +102,8 @@ static ace_error_t cpu_device_get(int idx, void** dev) {
     d->props.total_memory = cpu_total_memory();
     d->props.compute_units = cpu_compute_units();
     d->props.max_threads = 256;
+    d->props.max_shared_memory = 256u * 1024u;
+    d->props.warp_size = 1;
 
     *dev = d;
     return ACE_OK;

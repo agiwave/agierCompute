@@ -106,6 +106,8 @@ static const char* ACE_GPU_WARP_REDUCE =
  *   k_vdot4_i8(...)              两个 ace_u32x4 的 16 个 int8×int8 累加
  *   k_f16x2_to_f32(h2, a, b)     解包一个 32 位字中的两个 FP16
  *   k_bf16x2_to_f32(h2, a, b)    解包一个 32 位字中的两个 BF16
+ *   k_f16x2_dot(ha, hb, c)       两个打包 half2 的点积累加到 FP32 c
+ *                                （CUDA/HIP 用原生 half2 指令路径，语义五端一致）
  *
  * 对齐时走原生 128-bit 向量 load/store（LDG.E.128 / STG.E.128），
  * 未对齐时退化为标量读写，保证任意子指针安全。
@@ -151,6 +153,21 @@ static const char* ACE_GPU_VECTOR_PREFIX =
     "    unsigned int _h = (unsigned int)(h2); \\\n"
     "    (a) = k_bf16_to_f32((unsigned short)(_h & 0xFFFFu)); \\\n"
     "    (b) = k_bf16_to_f32((unsigned short)((_h >> 16) & 0xFFFFu)); \\\n"
-    "} while (0)\n";
+    "} while (0)\n"
+    "#if defined(__HIP__)\n"
+    "__device__ inline float k_f16x2_dot(unsigned int a, unsigned int b, float c) {\n"
+    "    union { unsigned int u; __half2 h; } ua, ub;\n"
+    "    ua.u = a; ub.u = b;\n"
+    "    return amd_mixed_dot(ua.h, ub.h, c, false);\n"
+    "}\n"
+    "#else\n"
+    "__device__ inline float k_f16x2_dot(unsigned int a, unsigned int b, float c) {\n"
+    "    union { unsigned int u; __half2 h; } ua, ub;\n"
+    "    ua.u = a; ub.u = b;\n"
+    "    float2 fa = __half22float2(ua.h);\n"
+    "    float2 fb = __half22float2(ub.h);\n"
+    "    return c + fa.x * fb.x + fa.y * fb.y;\n"
+    "}\n"
+    "#endif\n";
 
 #endif /* ACE_GPU_PRIMITIVES_H */

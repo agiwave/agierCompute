@@ -216,7 +216,7 @@ char* cuda_translate_code(const cuda_device_t* dev, const char* name, const char
 
     /* 合并 T 与 T2 的 headers（去重） */
     char hdr_all[1024];
-    snprintf(hdr_all, sizeof(hdr_all), "%s", type->headers);
+    snprintf(hdr_all, sizeof(hdr_all), "#include <cuda_fp16.h>\n%s", type->headers);
     if (type2->headers && type2->headers[0] && strcmp(type->headers, type2->headers) != 0) {
         strncat(hdr_all, type2->headers, sizeof(hdr_all) - strlen(hdr_all) - 1);
     }

@@ -39,6 +39,27 @@ static inline ace_launch_config_t q4_attention_tile_launch(int M, int H, int Hkv
     return q4_launch((size_t)((M + 7) / 8), (size_t)(Hkv * ng), (size_t)nsplit, 512, 1, 1);
 }
 
+/* half 共享内存 tiled attention 启动配置：
+ * 128 行形态每块 32 token，64 行形态每块 16 token；block=512。 */
+static inline ace_launch_config_t q4_attention_half_launch(int M, int H, int Hkv,
+                                                           int nsplit, int use128) {
+    int tq = use128 ? 32 : 16;
+    int gq = H / Hkv;
+    int ng = (gq + 3) / 4;
+    if (ng < 1) ng = 1;
+    return q4_launch((size_t)((M + tq - 1) / tq), (size_t)(Hkv * ng),
+                     (size_t)nsplit, 512, 1, 1);
+}
+
+/* 设备是否具备 128 行 half tile 的资源条件（shared >= 48KB 且子组 >= 16）。 */
+static inline int q4_attention_half128_supported(ace_device_t dev) {
+    ace_device_props_t p;
+    if (!dev) return 0;
+    if (ace_device_props(dev, &p) != ACE_OK) return 0;
+    if (p.type == ACE_DEVICE_CPU) return 0;
+    return p.max_shared_memory >= 49152u && p.warp_size >= 16u;
+}
+
 /* ---------------------------------------------------------------------------
  * 1. RMSNorm：每 block 处理一行，dim <= BSIZE，shuffle 快速路径归约
  * --------------------------------------------------------------------------- */
@@ -1290,6 +1311,543 @@ ACE_KERNEL(q4_attention_flash_tile,
                 if (c5 < D) scratch[pbase + 2 + c5] = acc5;
                 if (c6 < D) scratch[pbase + 2 + c6] = acc6;
                 if (c7 < D) scratch[pbase + 2 + c7] = acc7;
+            }
+        }
+    }
+)
+
+/* ---------------------------------------------------------------------------
+ * 17c. Half 共享内存 tiled flash attention（k_f16x2_dot 打包点积）
+ *
+ * Q/K/V/P 以 packed half2（unsigned int 两个 FP16）存 LDS，点积用 k_f16x2_dot
+ * 累加到 FP32；V 按 token 对 (p, p+8) 转置打包，PV 复用同一打包对。
+ * 64 行形态：16 query token × 4 head，每线程 1 行；8 lane/行，跨 lane
+ * 归约走 shared RedMax/RedSum，适配 32KB shared（CPU / 小共享设备）。
+ * 128 行形态：32 query token × 4 head，每线程 2 行；8 lane/行，跨 lane
+ * 归约走 k_shuffle_xor(4/2/1)，仅 shared >= 48KB 且子组 >=16 的设备启用。
+ * --------------------------------------------------------------------------- */
+ACE_KERNEL(q4_attention_flash_half64,
+    void q4_attention_flash_half64(int M, int N, int H, int Hkv, int D,
+                                   float scale, int causal, int winsz, int nsplit,
+                                   T* Q, signed char* Kq, signed char* Vq,
+                                   float* Ksc, float* Vsc, float* scratch) {
+        ACE_SHARED(unsigned int, Qs, 4160);
+        ACE_SHARED(unsigned int, Ks, 1040);
+        ACE_SHARED(unsigned int, Vt, 1152);
+        ACE_SHARED(unsigned int, Ps, 512);
+        ACE_SHARED(float, RedMax, 512);
+        ACE_SHARED(float, RedSum, 512);
+        int lid = LID;
+        int tx = lid & 7;
+        int row = lid >> 3;
+        int mbase = BID_X * 16;
+        int split = BID_Z;
+        if (mbase < M) {
+            int gq = H / Hkv;
+            int ng = (gq + 3) / 4;
+            int y = BID_Y;
+            int hgroup = y % ng;
+            int hk = y / ng;
+            int h0 = hk * gq + hgroup * 4;
+            int hw = gq - hgroup * 4;
+            if (hw > 4) hw = 4;
+            if (hw < 0) hw = 0;
+            int tq_count = M - mbase;
+            if (tq_count > 16) tq_count = 16;
+            if (tq_count < 0) tq_count = 0;
+            int cur0 = N - M + mbase;
+            int cur1 = cur0 + tq_count - 1;
+            int lo_min = 0;
+            if (winsz > 0) {
+                lo_min = cur0 - winsz + 1;
+                if (lo_min < 0) lo_min = 0;
+            }
+            int hi_max = N;
+            if (causal && hi_max > cur1 + 1) hi_max = cur1 + 1;
+            if (hi_max < lo_min) hi_max = lo_min;
+            int len = hi_max - lo_min;
+            int chunk = 0;
+            if (len > 0) chunk = (len + nsplit - 1) / nsplit;
+            int slo = lo_min + split * chunk;
+            int shi = slo + chunk;
+            if (slo > hi_max) slo = hi_max;
+            if (shi > hi_max) shi = hi_max;
+            if (shi < slo) shi = slo;
+
+            int hloc = row >> 4;
+            int tloc = row & 15;
+            int mrow = mbase + tloc;
+            int head = h0 + hloc;
+            int row_ok = 0;
+            if (hk < Hkv) {
+                if (hloc < hw) {
+                    if (mrow < M) {
+                        if (head < H) row_ok = 1;
+                    }
+                }
+            }
+            int cur = N - M + mrow;
+            int rlo = 0;
+            int rhi = N;
+            if (causal && rhi > cur + 1) rhi = cur + 1;
+            if (winsz > 0) {
+                int wl = cur - winsz + 1;
+                if (wl > rlo) rlo = wl;
+            }
+            if (rlo < 0) rlo = 0;
+            if (rhi < rlo) rhi = rlo;
+
+            for (int idx = lid; idx < 4096; idx += 512) {
+                int rr = idx >> 6;
+                int dp = idx & 63;
+                int dd = dp << 1;
+                int rtl = rr & 15;
+                int rhl = rr >> 4;
+                int mr = mbase + rtl;
+                int hr = h0 + rhl;
+                float q0 = 0.0f;
+                float q1 = 0.0f;
+                if (rhl < hw && mr < M && hr < H) {
+                    int qbase = (mr * H + hr) * D;
+                    if (dd < D) q0 = k_to_float(Q[qbase + dd]);
+                    if (dd + 1 < D) q1 = k_to_float(Q[qbase + dd + 1]);
+                }
+                unsigned int qp = (unsigned int)k_f32_to_f16(q0) |
+                                  (((unsigned int)k_f32_to_f16(q1)) << 16);
+                Qs[rr * 65 + dp] = qp;
+            }
+            float mx = -1e30f;
+            float den = 0.0f;
+            float acc[16];
+            for (int j = 0; j < 16; j++) acc[j] = 0.0f;
+            for (int t0 = slo; t0 < shi; t0 += 16) {
+                for (int idx = lid; idx < 1024; idx += 512) {
+                    int tok = idx >> 6;
+                    int dp = idx & 63;
+                    int dd = dp << 1;
+                    int n = t0 + tok;
+                    float k0 = 0.0f;
+                    float k1 = 0.0f;
+                    if (n < shi) {
+                        int kb = (n * Hkv + hk) * D;
+                        float ks = Ksc[n * Hkv + hk];
+                        if (dd < D) k0 = (float)Kq[kb + dd] * ks;
+                        if (dd + 1 < D) k1 = (float)Kq[kb + dd + 1] * ks;
+                    }
+                    Ks[tok * 65 + dp] = (unsigned int)k_f32_to_f16(k0) |
+                                        (((unsigned int)k_f32_to_f16(k1)) << 16);
+                }
+                for (int idx = lid; idx < 1024; idx += 512) {
+                    int col = idx >> 3;
+                    int pr = idx & 7;
+                    int n0 = t0 + pr;
+                    int n1 = n0 + 8;
+                    float v0 = 0.0f;
+                    float v1 = 0.0f;
+                    if (col < D) {
+                        if (n0 < shi)
+                            v0 = (float)Vq[(n0 * Hkv + hk) * D + col] * Vsc[n0 * Hkv + hk];
+                        if (n1 < shi)
+                            v1 = (float)Vq[(n1 * Hkv + hk) * D + col] * Vsc[n1 * Hkv + hk];
+                    }
+                    Vt[col * 9 + pr] = (unsigned int)k_f32_to_f16(v0) |
+                                       (((unsigned int)k_f32_to_f16(v1)) << 16);
+                }
+                BARRIER();
+                float s0 = 0.0f;
+                float s1 = 0.0f;
+                int qb = row * 65;
+                int k0b = tx * 65;
+                int k1b = (tx + 8) * 65;
+                for (int dp = 0; dp < 64; dp += 4) {
+                    unsigned int q0 = Qs[qb + dp];
+                    unsigned int q1 = Qs[qb + dp + 1];
+                    unsigned int q2 = Qs[qb + dp + 2];
+                    unsigned int q3 = Qs[qb + dp + 3];
+                    s0 = k_f16x2_dot(q0, Ks[k0b + dp], s0);
+                    s0 = k_f16x2_dot(q1, Ks[k0b + dp + 1], s0);
+                    s0 = k_f16x2_dot(q2, Ks[k0b + dp + 2], s0);
+                    s0 = k_f16x2_dot(q3, Ks[k0b + dp + 3], s0);
+                    s1 = k_f16x2_dot(q0, Ks[k1b + dp], s1);
+                    s1 = k_f16x2_dot(q1, Ks[k1b + dp + 1], s1);
+                    s1 = k_f16x2_dot(q2, Ks[k1b + dp + 2], s1);
+                    s1 = k_f16x2_dot(q3, Ks[k1b + dp + 3], s1);
+                }
+                int n0 = t0 + tx;
+                int n1 = t0 + tx + 8;
+                int ok0 = 0;
+                int ok1 = 0;
+                if (row_ok != 0) {
+                    if (n0 < shi && n0 >= rlo && n0 < rhi) ok0 = 1;
+                    if (n1 < shi && n1 >= rlo && n1 < rhi) ok1 = 1;
+                }
+                float sv0 = -1e30f;
+                float sv1 = -1e30f;
+                if (ok0 != 0) sv0 = s0 * scale;
+                if (ok1 != 0) sv1 = s1 * scale;
+                float lm = sv0;
+                if (sv1 > lm) lm = sv1;
+                RedMax[row * 8 + tx] = lm;
+                BARRIER();
+                float tm = -1e30f;
+                for (int q = 0; q < 8; q++) {
+                    float rv = RedMax[row * 8 + q];
+                    if (rv > tm) tm = rv;
+                }
+                float old = mx;
+                float nmx = old;
+                float alpha = 1.0f;
+                if (tm > -1e29f) {
+                    if (tm > nmx) nmx = tm;
+                    alpha = kexp(old - nmx);
+                }
+                float p0 = 0.0f;
+                float p1 = 0.0f;
+                if (ok0 != 0) p0 = kexp(sv0 - nmx);
+                if (ok1 != 0) p1 = kexp(sv1 - nmx);
+                RedSum[row * 8 + tx] = p0 + p1;
+                Ps[row * 8 + tx] = (unsigned int)k_f32_to_f16(p0) |
+                                   (((unsigned int)k_f32_to_f16(p1)) << 16);
+                BARRIER();
+                float tsum = 0.0f;
+                for (int q = 0; q < 8; q++) tsum += RedSum[row * 8 + q];
+                den = den * alpha + tsum;
+                mx = nmx;
+                for (int j = 0; j < 16; j++) acc[j] *= alpha;
+                for (int j = 0; j < 16; j++) {
+                    int col = tx + j * 8;
+                    float av = acc[j];
+                    for (int pr = 0; pr < 8; pr++) {
+                        av = k_f16x2_dot(Ps[row * 8 + pr], Vt[col * 9 + pr], av);
+                    }
+                    acc[j] = av;
+                }
+                BARRIER();
+            }
+            if (row_ok != 0) {
+                int orow = mrow * H + head;
+                int stride = M * H * (D + 2);
+                int pbase = split * stride + orow * (D + 2);
+                if (tx == 0) {
+                    scratch[pbase] = mx;
+                    scratch[pbase + 1] = den;
+                }
+                for (int j = 0; j < 16; j++) {
+                    int col = tx + j * 8;
+                    if (col < D) scratch[pbase + 2 + col] = acc[j];
+                }
+            }
+        }
+    }
+)
+
+ACE_KERNEL(q4_attention_flash_half128,
+    void q4_attention_flash_half128(int M, int N, int H, int Hkv, int D,
+                                    float scale, int causal, int winsz, int nsplit,
+                                    T* Q, signed char* Kq, signed char* Vq,
+                                    float* Ksc, float* Vsc, float* scratch) {
+        ACE_SHARED(unsigned int, Qs, 8320);
+        ACE_SHARED(unsigned int, Ks, 1040);
+        ACE_SHARED(unsigned int, Vt, 1152);
+        ACE_SHARED(unsigned int, Ps, 1024);
+        int lid = LID;
+        int tx = lid & 7;
+        int rbase = lid >> 3;
+        int r0 = rbase;
+        int r1 = rbase + 64;
+        int mbase = BID_X * 32;
+        int split = BID_Z;
+        if (mbase < M) {
+            int gq = H / Hkv;
+            int ng = (gq + 3) / 4;
+            int y = BID_Y;
+            int hgroup = y % ng;
+            int hk = y / ng;
+            int h0 = hk * gq + hgroup * 4;
+            int hw = gq - hgroup * 4;
+            if (hw > 4) hw = 4;
+            if (hw < 0) hw = 0;
+            int tq_count = M - mbase;
+            if (tq_count > 32) tq_count = 32;
+            if (tq_count < 0) tq_count = 0;
+            int cur0 = N - M + mbase;
+            int cur1 = cur0 + tq_count - 1;
+            int lo_min = 0;
+            if (winsz > 0) {
+                lo_min = cur0 - winsz + 1;
+                if (lo_min < 0) lo_min = 0;
+            }
+            int hi_max = N;
+            if (causal && hi_max > cur1 + 1) hi_max = cur1 + 1;
+            if (hi_max < lo_min) hi_max = lo_min;
+            int len = hi_max - lo_min;
+            int chunk = 0;
+            if (len > 0) chunk = (len + nsplit - 1) / nsplit;
+            int slo = lo_min + split * chunk;
+            int shi = slo + chunk;
+            if (slo > hi_max) slo = hi_max;
+            if (shi > hi_max) shi = hi_max;
+            if (shi < slo) shi = slo;
+
+            int hloc0 = rbase >> 5;
+            int hloc1 = hloc0 + 2;
+            int tloc = rbase & 31;
+            int mrow = mbase + tloc;
+            int head0 = h0 + hloc0;
+            int head1 = h0 + hloc1;
+            int okr0 = 0;
+            int okr1 = 0;
+            if (hk < Hkv) {
+                if (hloc0 < hw) {
+                    if (mrow < M) {
+                        if (head0 < H) okr0 = 1;
+                    }
+                }
+                if (hloc1 < hw) {
+                    if (mrow < M) {
+                        if (head1 < H) okr1 = 1;
+                    }
+                }
+            }
+            int cur = N - M + mrow;
+            int rlo = 0;
+            int rhi = N;
+            if (causal && rhi > cur + 1) rhi = cur + 1;
+            if (winsz > 0) {
+                int wl = cur - winsz + 1;
+                if (wl > rlo) rlo = wl;
+            }
+            if (rlo < 0) rlo = 0;
+            if (rhi < rlo) rhi = rlo;
+
+            for (int idx = lid; idx < 8192; idx += 512) {
+                int rr = idx >> 6;
+                int dp = idx & 63;
+                int dd = dp << 1;
+                int rtl = rr & 31;
+                int rhl = rr >> 5;
+                int mr = mbase + rtl;
+                int hr = h0 + rhl;
+                float q0 = 0.0f;
+                float q1 = 0.0f;
+                if (rhl < hw && mr < M && hr < H) {
+                    int qbase = (mr * H + hr) * D;
+                    if (dd < D) q0 = k_to_float(Q[qbase + dd]);
+                    if (dd + 1 < D) q1 = k_to_float(Q[qbase + dd + 1]);
+                }
+                Qs[rr * 65 + dp] = (unsigned int)k_f32_to_f16(q0) |
+                                   (((unsigned int)k_f32_to_f16(q1)) << 16);
+            }
+            float mx0 = -1e30f;
+            float mx1 = -1e30f;
+            float den0 = 0.0f;
+            float den1 = 0.0f;
+            float acc0[16];
+            float acc1[16];
+            for (int j = 0; j < 16; j++) { acc0[j] = 0.0f; acc1[j] = 0.0f; }
+            for (int t0 = slo; t0 < shi; t0 += 16) {
+                for (int idx = lid; idx < 1024; idx += 512) {
+                    int tok = idx >> 6;
+                    int dp = idx & 63;
+                    int dd = dp << 1;
+                    int n = t0 + tok;
+                    float k0 = 0.0f;
+                    float k1 = 0.0f;
+                    if (n < shi) {
+                        int kb = (n * Hkv + hk) * D;
+                        float ks = Ksc[n * Hkv + hk];
+                        if (dd < D) k0 = (float)Kq[kb + dd] * ks;
+                        if (dd + 1 < D) k1 = (float)Kq[kb + dd + 1] * ks;
+                    }
+                    Ks[tok * 65 + dp] = (unsigned int)k_f32_to_f16(k0) |
+                                        (((unsigned int)k_f32_to_f16(k1)) << 16);
+                }
+                for (int idx = lid; idx < 1024; idx += 512) {
+                    int col = idx >> 3;
+                    int pr = idx & 7;
+                    int n0 = t0 + pr;
+                    int n1 = n0 + 8;
+                    float v0 = 0.0f;
+                    float v1 = 0.0f;
+                    if (col < D) {
+                        if (n0 < shi)
+                            v0 = (float)Vq[(n0 * Hkv + hk) * D + col] * Vsc[n0 * Hkv + hk];
+                        if (n1 < shi)
+                            v1 = (float)Vq[(n1 * Hkv + hk) * D + col] * Vsc[n1 * Hkv + hk];
+                    }
+                    Vt[col * 9 + pr] = (unsigned int)k_f32_to_f16(v0) |
+                                       (((unsigned int)k_f32_to_f16(v1)) << 16);
+                }
+                BARRIER();
+                float sa0 = 0.0f;
+                float sa1 = 0.0f;
+                float sb0 = 0.0f;
+                float sb1 = 0.0f;
+                int qb0 = r0 * 65;
+                int qb1 = r1 * 65;
+                int k0b = tx * 65;
+                int k1b = (tx + 8) * 65;
+                for (int dp = 0; dp < 64; dp += 4) {
+                    unsigned int qa0 = Qs[qb0 + dp];
+                    unsigned int qa1 = Qs[qb0 + dp + 1];
+                    unsigned int qa2 = Qs[qb0 + dp + 2];
+                    unsigned int qa3 = Qs[qb0 + dp + 3];
+                    unsigned int qbv0 = Qs[qb1 + dp];
+                    unsigned int qbv1 = Qs[qb1 + dp + 1];
+                    unsigned int qbv2 = Qs[qb1 + dp + 2];
+                    unsigned int qbv3 = Qs[qb1 + dp + 3];
+                    unsigned int kk0 = Ks[k0b + dp];
+                    unsigned int kk1 = Ks[k0b + dp + 1];
+                    unsigned int kk2 = Ks[k0b + dp + 2];
+                    unsigned int kk3 = Ks[k0b + dp + 3];
+                    unsigned int kl0 = Ks[k1b + dp];
+                    unsigned int kl1 = Ks[k1b + dp + 1];
+                    unsigned int kl2 = Ks[k1b + dp + 2];
+                    unsigned int kl3 = Ks[k1b + dp + 3];
+                    sa0 = k_f16x2_dot(qa0, kk0, sa0);
+                    sa0 = k_f16x2_dot(qa1, kk1, sa0);
+                    sa0 = k_f16x2_dot(qa2, kk2, sa0);
+                    sa0 = k_f16x2_dot(qa3, kk3, sa0);
+                    sa1 = k_f16x2_dot(qa0, kl0, sa1);
+                    sa1 = k_f16x2_dot(qa1, kl1, sa1);
+                    sa1 = k_f16x2_dot(qa2, kl2, sa1);
+                    sa1 = k_f16x2_dot(qa3, kl3, sa1);
+                    sb0 = k_f16x2_dot(qbv0, kk0, sb0);
+                    sb0 = k_f16x2_dot(qbv1, kk1, sb0);
+                    sb0 = k_f16x2_dot(qbv2, kk2, sb0);
+                    sb0 = k_f16x2_dot(qbv3, kk3, sb0);
+                    sb1 = k_f16x2_dot(qbv0, kl0, sb1);
+                    sb1 = k_f16x2_dot(qbv1, kl1, sb1);
+                    sb1 = k_f16x2_dot(qbv2, kl2, sb1);
+                    sb1 = k_f16x2_dot(qbv3, kl3, sb1);
+                }
+                int tn0 = t0 + tx;
+                int tn1 = t0 + tx + 8;
+                int oka0 = 0;
+                int oka1 = 0;
+                int okb0 = 0;
+                int okb1 = 0;
+                if (okr0 != 0) {
+                    if (tn0 < shi && tn0 >= rlo && tn0 < rhi) oka0 = 1;
+                    if (tn1 < shi && tn1 >= rlo && tn1 < rhi) oka1 = 1;
+                }
+                if (okr1 != 0) {
+                    if (tn0 < shi && tn0 >= rlo && tn0 < rhi) okb0 = 1;
+                    if (tn1 < shi && tn1 >= rlo && tn1 < rhi) okb1 = 1;
+                }
+                float sva0 = -1e30f;
+                float sva1 = -1e30f;
+                float svb0 = -1e30f;
+                float svb1 = -1e30f;
+                if (oka0 != 0) sva0 = sa0 * scale;
+                if (oka1 != 0) sva1 = sa1 * scale;
+                if (okb0 != 0) svb0 = sb0 * scale;
+                if (okb1 != 0) svb1 = sb1 * scale;
+                float tma = sva0;
+                if (sva1 > tma) tma = sva1;
+                float sh = k_shuffle_xor(tma, 4);
+                if (sh > tma) tma = sh;
+                sh = k_shuffle_xor(tma, 2);
+                if (sh > tma) tma = sh;
+                sh = k_shuffle_xor(tma, 1);
+                if (sh > tma) tma = sh;
+                float tmb = svb0;
+                if (svb1 > tmb) tmb = svb1;
+                sh = k_shuffle_xor(tmb, 4);
+                if (sh > tmb) tmb = sh;
+                sh = k_shuffle_xor(tmb, 2);
+                if (sh > tmb) tmb = sh;
+                sh = k_shuffle_xor(tmb, 1);
+                if (sh > tmb) tmb = sh;
+                float olda = mx0;
+                float nmxa = olda;
+                float alphaa = 1.0f;
+                if (tma > -1e29f) {
+                    if (tma > nmxa) nmxa = tma;
+                    alphaa = kexp(olda - nmxa);
+                }
+                float oldb = mx1;
+                float nmxb = oldb;
+                float alphab = 1.0f;
+                if (tmb > -1e29f) {
+                    if (tmb > nmxb) nmxb = tmb;
+                    alphab = kexp(oldb - nmxb);
+                }
+                float pa0 = 0.0f;
+                float pa1 = 0.0f;
+                float pb0 = 0.0f;
+                float pb1 = 0.0f;
+                if (oka0 != 0) pa0 = kexp(sva0 - nmxa);
+                if (oka1 != 0) pa1 = kexp(sva1 - nmxa);
+                if (okb0 != 0) pb0 = kexp(svb0 - nmxb);
+                if (okb1 != 0) pb1 = kexp(svb1 - nmxb);
+                float tsa = pa0 + pa1;
+                sh = k_shuffle_xor(tsa, 4);
+                tsa += sh;
+                sh = k_shuffle_xor(tsa, 2);
+                tsa += sh;
+                sh = k_shuffle_xor(tsa, 1);
+                tsa += sh;
+                float tsb = pb0 + pb1;
+                sh = k_shuffle_xor(tsb, 4);
+                tsb += sh;
+                sh = k_shuffle_xor(tsb, 2);
+                tsb += sh;
+                sh = k_shuffle_xor(tsb, 1);
+                tsb += sh;
+                den0 = den0 * alphaa + tsa;
+                den1 = den1 * alphab + tsb;
+                mx0 = nmxa;
+                mx1 = nmxb;
+                Ps[r0 * 8 + tx] = (unsigned int)k_f32_to_f16(pa0) |
+                                  (((unsigned int)k_f32_to_f16(pa1)) << 16);
+                Ps[r1 * 8 + tx] = (unsigned int)k_f32_to_f16(pb0) |
+                                  (((unsigned int)k_f32_to_f16(pb1)) << 16);
+                BARRIER();
+                for (int j = 0; j < 16; j++) acc0[j] *= alphaa;
+                for (int j = 0; j < 16; j++) {
+                    int col = tx + j * 8;
+                    float av = acc0[j];
+                    for (int pr = 0; pr < 8; pr++) {
+                        av = k_f16x2_dot(Ps[r0 * 8 + pr], Vt[col * 9 + pr], av);
+                    }
+                    acc0[j] = av;
+                }
+                for (int j = 0; j < 16; j++) acc1[j] *= alphab;
+                for (int j = 0; j < 16; j++) {
+                    int col = tx + j * 8;
+                    float av = acc1[j];
+                    for (int pr = 0; pr < 8; pr++) {
+                        av = k_f16x2_dot(Ps[r1 * 8 + pr], Vt[col * 9 + pr], av);
+                    }
+                    acc1[j] = av;
+                }
+                BARRIER();
+            }
+            int stride = M * H * (D + 2);
+            if (okr0 != 0) {
+                int orow = mrow * H + head0;
+                int pbase = split * stride + orow * (D + 2);
+                if (tx == 0) {
+                    scratch[pbase] = mx0;
+                    scratch[pbase + 1] = den0;
+                }
+                for (int j = 0; j < 16; j++) {
+                    int col = tx + j * 8;
+                    if (col < D) scratch[pbase + 2 + col] = acc0[j];
+                }
+            }
+            if (okr1 != 0) {
+                int orow = mrow * H + head1;
+                int pbase = split * stride + orow * (D + 2);
+                if (tx == 0) {
+                    scratch[pbase] = mx1;
+                    scratch[pbase + 1] = den1;
+                }
+                for (int j = 0; j < 16; j++) {
+                    int col = tx + j * 8;
+                    if (col < D) scratch[pbase + 2 + col] = acc1[j];
+                }
             }
         }
     }
