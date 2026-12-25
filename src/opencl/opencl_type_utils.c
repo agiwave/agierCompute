@@ -334,13 +334,16 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
     }
     if (!entry_sig) { entry_sig = strchr(src, '('); entry_len = entry_sig ? strlen(entry_sig) : 0; }
 
-    size_t helpers_len = 32768; /* 含全局设备函数库公共 helper 注入空间 */
+    size_t helpers_len = ace_device_lib_size("inline ") + 64;
     for (int i = 0; i < nfuncs; i++) {
         if (i == entry_idx) continue;
         helpers_len += (size_t)(funcs[i].end - funcs[i].start) * 2 + 64;
     }
     char* helpers = (char*)malloc(helpers_len + 256);
     helpers[0] = '\0';
+    /* 先注入全局设备函数库（跨 ACE_KERNEL 复用的公共 helper 与顶层类型声明），
+     * 再注入内核本地 helper：本地 helper 可引用设备库类型，反向无需依赖。 */
+    ace_device_lib_emit("inline ", helpers, helpers_len);
     /* 辅助函数：指针参数加 __global 限定符（OpenCL C 要求显式地址空间） */
     for (int i = 0; i < nfuncs; i++) {
         if (i == entry_idx) continue;

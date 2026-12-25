@@ -181,13 +181,16 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         entry_len = entry_sig ? strlen(entry_sig) : 0;
     }
 
-    size_t helpers_len = 32768; /* 含全局设备函数库公共 helper 注入空间 */
+    size_t helpers_len = ace_device_lib_size("__device__ inline ") + 64;
     for (int i = 0; i < nfuncs; i++) {
         if (i == entry_idx) continue;
         helpers_len += (size_t)(funcs[i].end - funcs[i].start) + 32;
     }
     char* helpers = (char*)malloc(helpers_len);
     helpers[0] = '\0';
+    /* 先注入全局设备函数库（跨 ACE_KERNEL 复用的公共 helper 与顶层类型声明），
+     * 再注入内核本地 helper：本地 helper 可引用设备库类型，反向无需依赖。 */
+    ace_device_lib_emit("__device__ inline ", helpers, helpers_len);
     for (int i = 0; i < nfuncs; i++) {
         if (i == entry_idx) continue;
         const char* hs = funcs[i].start;
@@ -197,9 +200,6 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         strncat(helpers, hs, (size_t)(funcs[i].end - hs));
         strcat(helpers, "\n");
     }
-    /* 注入全局设备函数库（跨 ACE_KERNEL 复用的公共 helper） */
-    ace_device_lib_emit("__device__ inline ", helpers + strlen(helpers),
-                        helpers_len - strlen(helpers));
 
     size_t total_len = strlen(name) + entry_len + strlen(helpers) + 24576 +
                        strlen(type->headers) + strlen(type2->headers) + strlen(type->k_zero) +

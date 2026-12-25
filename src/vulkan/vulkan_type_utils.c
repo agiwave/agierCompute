@@ -1287,12 +1287,13 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     }
 
     /* 全局设备函数库的公共 helper（GLSL 函数为普通定义，无需限定符） */
-    char devlib_raw[32768];
-    ace_device_lib_emit(NULL, devlib_raw, sizeof(devlib_raw));
+    size_t devlib_cap = ace_device_lib_size(NULL) + 64;
+    char* devlib_raw = (char*)malloc(devlib_cap);
+    if (!devlib_raw) return NULL;
+    ace_device_lib_emit(NULL, devlib_raw, devlib_cap);
     char* devlib_tmp = rewrite_c_int_types(devlib_raw);
     char* devlib_c = rewrite_c_casts(devlib_tmp ? devlib_tmp : devlib_raw);
     const char* devlib = devlib_c ? devlib_c : (devlib_tmp ? devlib_tmp : devlib_raw);
-    free(devlib_tmp);
     const char* helpers_glsl = glsl_helpers ? glsl_helpers : "";
 
     /* 设备能力编译宏：动态编译时注入实际设备资源上限，供内核按设备特化 */
@@ -1419,6 +1420,9 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     );
 
     free(body);
+    free(devlib_c);
+    free(devlib_tmp);
+    free(devlib_raw);
     if (glsl_helpers) free(glsl_helpers);
     if (entry_src) free(entry_src);
 

@@ -221,10 +221,29 @@ static inline int ace_kernel_cache_key(const ace_kernel_def_t* def) {
     return (int)(key & 0x7fffffffu);
 }
 
+static inline size_t ace_device_lib_size(const char* qualifier) {
+    size_t used = 0;
+    int nlibs = ace_device_lib_count();
+    for (int li = 0; li < nlibs; li++) {
+        const char* src = ace_device_lib_get(li);
+        if (!src || !src[0]) continue;
+        ace_src_func_t funcs[256];
+        int nf = ace_split_functions(src, funcs, 256);
+        for (int fi = 0; fi < nf; fi++) {
+            const char* hs = funcs[fi].start;
+            const char* he = funcs[fi].end;
+            while (hs < he && (*hs == ' ' || *hs == '\t' || *hs == '\n' || *hs == '\r')) hs++;
+            size_t qlen = (qualifier && funcs[fi].name[0]) ? strlen(qualifier) : 0;
+            used += qlen + (size_t)(he - hs) + 1; /* 末尾换行 */
+        }
+    }
+    return used + 1; /* 末尾 '\0' */
+}
+
 /* 把全局设备函数库的所有 helper 函数拼接到 buf（每个函数前加 qualifier，
  * 如 CUDA/HIP 的 "__device__ inline "、OpenCL 的 "inline "、Vulkan 的 ""）。
  * 供各 GPU 后端注入到生成代码，实现跨 ACE_KERNEL 的公共设备函数复用。
- * qualifier 为 NULL 时不加前缀；返回拼接字节数。 */
+ * qualifier 为 NULL 时不加前缀；返回拼接字节数（不含 '\0'）。 */
 static inline size_t ace_device_lib_emit(const char* qualifier, char* buf, size_t cap) {
     if (!buf || cap == 0) return 0;
     buf[0] = '\0';
@@ -242,7 +261,7 @@ static inline size_t ace_device_lib_emit(const char* qualifier, char* buf, size_
             while (hs < he && (*hs == ' ' || *hs == '\t' || *hs == '\n' || *hs == '\r')) hs++;
             size_t qlen = (qualifier && funcs[fi].name[0]) ? strlen(qualifier) : 0;
             size_t flen = (size_t)(he - hs);
-            if (used + qlen + flen + 4 >= cap) return used;
+            if (used + qlen + flen + 2 > cap) return used;
             if (qlen) { memcpy(buf + used, qualifier, qlen); used += qlen; }
             memcpy(buf + used, hs, flen); used += flen;
             buf[used++] = '\n';
