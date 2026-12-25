@@ -35,6 +35,7 @@
 | `k_dot4_i8(a,b,c)` | `__dp4a`（sm_61+），更早架构标量 | 选中 gfx 架构 `sdot4`，其余标量 | 标量展开 | GLSL 标量展开 | 标量（`ace_core` API） |
 | `k_f16_to_f32` / `k_f32_to_f16` / `k_bf16_to_f32` / `k_f32_to_bf16` | `__device__ inline` 位转换 | 同 CUDA | `ushort`/`as_float`/`as_uint` | GLSL 位操作 | `ace_core` API（RNE） |
 | `k_fma` / `k_ldg` / `k_syncwarp` | `fmaf` / `__ldg` / `__syncwarp` | 同 CUDA | `fma` / 直接读 / `barrier` | GLSL 内建 / 直接读 / `barrier` | `ace_core` API / 直读 / 空 |
+| `k_threadfence` / `k_threadfence_system` | `__threadfence` / `__threadfence_system` | 同 CUDA | `mem_fence(CLK_GLOBAL_MEM_FENCE)`（两级同一） | `memoryBarrier()`（两级同一） | `ace_core` API（顺序一致屏障，两级同一） |
 | `k_warp_reduce_sum/max/min` | shuffle 快速路径 | 同 CUDA | 原生子组或恒等回退 | GLSL 子组 | 恒等（单 lane） |
 | `atomic_add/max/min/cas/xchg/...` | CUDA 原子内建 | HIP 原子内建 | OpenCL 原子内建 | GLSL 原子 | `ace_core` API（`__atomic`/`Interlocked`） |
 | 多函数源码（helper + 入口） | 支持（`__device__ inline`） | 支持 | 支持（`inline`，指针加 `__global`） | 支持（翻译为 GLSL 函数；带指针 helper 按调用点特化） | 天然支持（成员函数） |

@@ -10,6 +10,7 @@
  *  - 语义化前缀扫描：k_prefix_scan（inclusive scan，块级，五端一致，任意 block size）
  *  - 固定宽度 subgroup 原语：k_subgroup_reduce_sum/max/min 与 k_shuffle_down_w
  *    （在 wave64 上显式 32-lane 子组语义；wave<32 后端按单 lane 恒等退化）
+ *  - 内存写可见性屏障：k_threadfence / k_threadfence_system（五端可编译并执行）
  *
  * 大网格原子用例（n=100000）超过 CPU 后端 OpenMP 并行阈值，用于捕获
  * “非原子读改写”导致的丢失更新；所有后端都必须在并行规模下给出正确累加和。
@@ -37,6 +38,20 @@ ACE_KERNEL(port_wave_size,
     void port_wave_size(int n, T* out) {
         int i = GID;
         if (i < n) out[i] = (T)k_wave_size();
+    }
+)
+
+/* 内存写可见性屏障探针：验证五端都能编译并执行 k_threadfence /
+ * k_threadfence_system，且屏障前后写入均正确落盘。 */
+ACE_KERNEL(port_threadfence,
+    void port_threadfence(int n, T* in, T* out) {
+        int i = GID;
+        if (i < n) {
+            out[i] = in[i] + (T)1;
+            k_threadfence();
+            k_threadfence_system();
+            out[n + i] = in[i] * (T)2;
+        }
     }
 )
 
@@ -905,6 +920,33 @@ static int test_subgroup_shuffle_down(ace_device_t dev, void* ud) {
     return ACE_TEST_PASS;
 }
 
+static int test_threadfence(ace_device_t dev, void* ud) {
+    (void)ud;
+    const int n = 256;
+    float in[256], out[512];
+    for (int i = 0; i < n; i++) { in[i] = (float)i; out[i] = out[n + i] = -1.0f; }
+    ace_buffer_t bin = NULL, bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bo, out, sizeof(out)) == ACE_OK);
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bo};
+    int sizes[] = {sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_threadfence(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, sizeof(out)) == ACE_OK);
+    for (int i = 0; i < n; i++) {
+        ACE_TEST_CHECK_MSG(fabsf(out[i] - (in[i] + 1.0f)) <= 1e-4f,
+                           "threadfence[%d] got=%g expected=%g", i, out[i], in[i] + 1.0f);
+        ACE_TEST_CHECK_MSG(fabsf(out[n + i] - (in[i] * 2.0f)) <= 1e-4f,
+                           "threadfence_system[%d] got=%g expected=%g", i, out[n + i], in[i] * 2.0f);
+    }
+    ace_buffer_free(bin); ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
 static int test_wave_size(ace_device_t dev, void* ud) { (void)ud; return run_wave_size(dev); }
 static int test_shuffle_self(ace_device_t dev, void* ud) { (void)ud; return run_shuffle_self(dev); }
 static int test_shuffle_down(ace_device_t dev, void* ud) { (void)ud; return run_shuffle_down(dev); }
@@ -915,6 +957,7 @@ static int test_vsum4(ace_device_t dev, void* ud) { (void)ud; return run_vsum4(d
 static int test_vfill4(ace_device_t dev, void* ud) { (void)ud; return run_vfill4(dev); }
 
 static ace_test_case_t cases[] = {
+    {"threadfence",        test_threadfence,        NULL},
     {"wave_size",          test_wave_size,          NULL},
     {"shuffle_self",       test_shuffle_self,       NULL},
     {"shuffle_down",       test_shuffle_down,       NULL},

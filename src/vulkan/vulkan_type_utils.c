@@ -459,6 +459,9 @@ static const char* VK_MIXED_PREFIX =
     "#define k_fma(a, b, c) fma(float(a), float(b), float(c))\n"
     "#define k_ldg(p, i) ((p)[(i)])\n"
     "#define k_syncwarp() ace_barrier()\n"
+    /* GLSL 无独立的 device/system 两级 fence，均映射为全内存屏障 */
+    "#define k_threadfence() memoryBarrier()\n"
+    "#define k_threadfence_system() memoryBarrier()\n"
     "float k_warp_reduce_sum(float v) { return subgroupAdd(v); }\n"
     "float k_warp_reduce_max(float v) { return subgroupMax(v); }\n"
     "float k_warp_reduce_min(float v) { return subgroupMin(v); }\n"

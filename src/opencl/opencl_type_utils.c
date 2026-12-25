@@ -219,6 +219,9 @@ static const char* OCL_MIXED_PREFIX =
     "#define k_fma(a, b, c) fma((float)(a), (float)(b), (float)(c))\n"
     "#define k_ldg(p, i) ((p)[(i)])\n"
     "#define k_syncwarp() barrier(CLK_LOCAL_MEM_FENCE)\n"
+    /* OpenCL 无独立的 device/system 两级 fence，均映射为全局内存写可见性屏障 */
+    "#define k_threadfence() mem_fence(CLK_GLOBAL_MEM_FENCE)\n"
+    "#define k_threadfence_system() mem_fence(CLK_GLOBAL_MEM_FENCE)\n"
     "#define k_f16x2_to_f32(h2, a, b) do { \\\n"
     "    unsigned int _h = (unsigned int)(h2); \\\n"
     "    (a) = k_f16_to_f32((ushort)(_h & 0xFFFFu)); \\\n"

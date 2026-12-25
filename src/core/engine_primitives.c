@@ -18,6 +18,9 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdbool.h>
+#if defined(_MSC_VER)
+  #include <windows.h>   /* MemoryBarrier() */
+#endif
 
 /* ----------------------------------------------------------------------------
  * CPU 原子原语（由 ace_core 导出，头文件仅 ACE_API 声明 + 薄转发）
@@ -249,6 +252,17 @@ int ace_cpu_dot4_i8(int a, int b, int c) {
 
 float ace_cpu_fma(float a, float b, float c) {
     return fmaf(a, b, c);
+}
+
+/* 内存写可见性屏障：与 GPU 后端 JIT 注入的 k_threadfence /
+ * k_threadfence_system 语义对齐。CPU 侧统一用顺序一致屏障，
+ * 既保证同进程其他线程可见，也保证跨设备/宿主可见。 */
+void ace_cpu_threadfence(void) {
+#if defined(_MSC_VER)
+    MemoryBarrier();
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 
 /* ---------- 块级集合原语骨架（归约 / 前缀扫描） ----------

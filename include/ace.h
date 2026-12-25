@@ -506,6 +506,8 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
     template<typename X> static X k_warp_reduce_max(X v) { return v; } \
     template<typename X> static X k_warp_reduce_min(X v) { return v; } \
     static void k_syncwarp() {} \
+    static void k_threadfence() { ace_cpu_threadfence(); } \
+    static void k_threadfence_system() { ace_cpu_threadfence(); } \
     /* ---- 块级语义化归约/扫描（五端统一；由 ace_core 内置实现，头文件仅薄转发） ---- \
      * 使用端只需 ACE_SHARED(T, work, N) 声明工作区（N >= BSIZE）后调用本函数； \
      * 结果写入 work[0]（归约）或 work[LID]（扫描），对所有线程可见。 \
@@ -856,6 +858,7 @@ ACE_API float ace_cpu_bf16_to_f32(unsigned short h);
 ACE_API unsigned short ace_cpu_f32_to_bf16(float f);
 ACE_API int ace_cpu_dot4_i8(int a, int b, int c);
 ACE_API float ace_cpu_fma(float a, float b, float c);
+ACE_API void ace_cpu_threadfence(void);
 
 /* CPU 原子原语（由 ace_core 内置实现，头文件仅薄转发；CPU 后端 OpenMP 并行路径下真并发安全）。
  * 命名带位宽后缀以避免 C 链接重载；与 GPU 后端 JIT 注入的 atomic_* 语义一致。 */

@@ -8,6 +8,7 @@
  *   - k_fma(a,b,c)：融合乘加
  *   - k_ldg(p,i)：只读缓存加载（__ldg）
  *   - k_syncwarp()：warp 内同步
+ *   - k_threadfence() / k_threadfence_system()：内存写可见性屏障（设备内 / 含宿主）
  *   - k_warp_reduce_sum/max/min(v)：warp 级归约（不占共享内存）
  *   - k_shuffle_*_w(v, ..., width) / k_subgroup_reduce_sum/max/min(v, width)：
  *     固定宽度 subgroup 原语，用于在宽 wave（如 wave64）上表达 32-lane 子组语义
@@ -63,7 +64,9 @@ static const char* ACE_GPU_MIXED_PREFIX =
     "}\n"
     "#define k_fma(a, b, c) fmaf((a), (b), (c))\n"
     "#define k_ldg(p, i) __ldg((p) + (i))\n"
-    "#define k_syncwarp() __syncwarp()\n";
+    "#define k_syncwarp() __syncwarp()\n"
+    "#define k_threadfence() __threadfence()\n"
+    "#define k_threadfence_system() __threadfence_system()\n";
 
 static const char* ACE_GPU_WARP_REDUCE =
     "template<typename X> __device__ inline X k_warp_reduce_sum(X v) {\n"
