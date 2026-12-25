@@ -251,7 +251,8 @@ ace_error_t ace_buffer_wrap_native(ace_device_t dev, void* native_ptr,
  * 两条路径共享同一 ACE 设备与宿主原生流，无额外流同步或内存拷贝。
  * ============================================================================ */
 
-#define ACE_GATEWAY_MAX_HOT   64
+#define ACE_GATEWAY_HOT_INIT_CAP 64
+#define ACE_GATEWAY_HOT_MAX_CAP  (1 << 20)
 #define ACE_GATEWAY_BUF_SLOTS 8192
 #define ACE_GATEWAY_STR_SLOTS 128
 
@@ -275,8 +276,11 @@ typedef struct {
 } gw_stream_slot_t;
 
 static ace_device_t g_gw_dev = NULL;
-static gw_hot_t g_gw_hot[ACE_GATEWAY_MAX_HOT];
+/* 热算子映射表按需倍增扩容：单个进程登记的内核数随应用规模增长，
+ * 固定上限会让超出部分静默回退原生路径，因此不设硬编码容量上限。 */
+static gw_hot_t* g_gw_hot = NULL;
 static int g_gw_hot_count = 0;
+static int g_gw_hot_cap = 0;
 static gw_buf_slot_t g_gw_bufs[ACE_GATEWAY_BUF_SLOTS];
 static gw_stream_slot_t g_gw_streams[ACE_GATEWAY_STR_SLOTS];
 static unsigned long long g_gw_launches = 0;
@@ -375,9 +379,19 @@ ace_error_t ace_gateway_register_kernel(const void* native_func,
         if (g_gw_hot[i].native_func == native_func) { idx = i; break; }
     }
     if (idx < 0) {
-        if (g_gw_hot_count >= ACE_GATEWAY_MAX_HOT) {
-            GW_UNLOCK();
-            return ACE_ERROR_MEM;
+        if (g_gw_hot_count >= g_gw_hot_cap) {
+            if (g_gw_hot_cap >= ACE_GATEWAY_HOT_MAX_CAP) {
+                GW_UNLOCK();
+                return ACE_ERROR_MEM;
+            }
+            int new_cap = g_gw_hot_cap ? g_gw_hot_cap * 2 : ACE_GATEWAY_HOT_INIT_CAP;
+            gw_hot_t* grown = (gw_hot_t*)realloc(g_gw_hot, (size_t)new_cap * sizeof(gw_hot_t));
+            if (!grown) {
+                GW_UNLOCK();
+                return ACE_ERROR_MEM;
+            }
+            g_gw_hot = grown;
+            g_gw_hot_cap = new_cap;
         }
         idx = g_gw_hot_count++;
     }
