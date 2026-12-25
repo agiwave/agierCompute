@@ -34,6 +34,24 @@ static const char* HIP_WAVE_PREFIX =
     "#define K_SHUFFLE_DOWN(v, d) __shfl_down((v), (d))\n"
     "#define K_SHUFFLE_XOR(v, m) __shfl_xor((v), (m))\n"
     "#define K_BALLOT(pred) __ballot((pred))\n"
+    /* 显式舍入原语：HIP clang 的 __fmul_rn/__fadd_rn 在无 OCML 宏时退化为普通
+     * 乘法/加法，会被默认的 -ffp-contract=fast 融合成 FMA，破坏按位可复现性。
+     * 与 CUDA 语义一致，这里用 contract(off) 包装，保证独立舍入。 */
+    "static __device__ __forceinline__ float k_ace_fmul_rn(float a, float b) {\n"
+    "#pragma clang fp contract(off)\n"
+    "    return a * b;\n"
+    "}\n"
+    "static __device__ __forceinline__ float k_ace_fadd_rn(float a, float b) {\n"
+    "#pragma clang fp contract(off)\n"
+    "    return a + b;\n"
+    "}\n"
+    "static __device__ __forceinline__ float k_ace_fsub_rn(float a, float b) {\n"
+    "#pragma clang fp contract(off)\n"
+    "    return a - b;\n"
+    "}\n"
+    "#define __fmul_rn(a, b) k_ace_fmul_rn((a), (b))\n"
+    "#define __fadd_rn(a, b) k_ace_fadd_rn((a), (b))\n"
+    "#define __fsub_rn(a, b) k_ace_fsub_rn((a), (b))\n"
     /* 固定宽度 subgroup 原语：gfx906 wave=64 时可显式指定 32-lane 子组 */
     "#define K_SHUFFLE_W(v, lane, w) __shfl((v), (lane), (w))\n"
     "#define K_SHUFFLE_UP_W(v, d, w) __shfl_up((v), (d), (w))\n"
