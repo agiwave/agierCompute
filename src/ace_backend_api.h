@@ -233,8 +233,9 @@ static inline size_t ace_device_lib_emit(const char* qualifier, char* buf, size_
     for (int li = 0; li < nlibs; li++) {
         const char* src = ace_device_lib_get(li);
         if (!src || !src[0]) continue;
-        ace_src_func_t funcs[32];
-        int nf = ace_split_functions(src, funcs, 32);
+        /* 设备库函数与顶层类型声明总数随公共 helper 增长，不设 32 项硬上限 */
+        ace_src_func_t funcs[256];
+        int nf = ace_split_functions(src, funcs, 256);
         for (int fi = 0; fi < nf; fi++) {
             const char* hs = funcs[fi].start;
             const char* he = funcs[fi].end;
