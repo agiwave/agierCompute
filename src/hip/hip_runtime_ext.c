@@ -58,9 +58,9 @@ static ace_error_t hip_stream_wait_value32(void* stream, const void* addr,
 #if defined(HIP_VERSION) && HIP_VERSION >= 60000000
     if (!stream || !addr) return ACE_ERROR_INVALID;
     unsigned int cflags = (flags & ACE_STREAM_WAIT_VALUE_GEQ)
-                              ? hipStreamWaitValueGeq
+                              ? hipStreamWaitValueGte
                               : hipStreamWaitValueEq;
-    hipError_t r = hipStreamWaitValue32((hipStream_t)stream, (hipDeviceptr_t)addr, value, cflags);
+    hipError_t r = hipStreamWaitValue32((hipStream_t)stream, (void*)addr, value, cflags, 0xFFFFFFFFu);
     if (r != hipSuccess) {
         printf("[HIP] hipStreamWaitValue32 failed: %s\n", hipGetErrorString(r));
         return ACE_ERROR_LAUNCH;

@@ -259,6 +259,10 @@ static const char* OCL_VECTOR_PREFIX =
     "    uint4 _vv = { (a), (b), (c), (d) }; \\\n"
     "    vstore4(_vv, (i), (p)); \\\n"
     "} while (0)\n"
+    "#define k_vload4f_a(p, i, a, b, c, d) k_vload4f(p, i, a, b, c, d)\n"
+    "#define k_vstore4f_a(p, i, a, b, c, d) k_vstore4f(p, i, a, b, c, d)\n"
+    "#define k_vload4u_a(p, i, a, b, c, d) k_vload4u(p, i, a, b, c, d)\n"
+    "#define k_vstore4u_a(p, i, a, b, c, d) k_vstore4u(p, i, a, b, c, d)\n"
     "#define k_vdot4_i8(a0, a1, a2, a3, b0, b1, b2, b3) \\\n"
     "    k_dot4_i8((a0), (b0), k_dot4_i8((a1), (b1), \\\n"
     "              k_dot4_i8((a2), (b2), k_dot4_i8((a3), (b3), 0))))\n";
@@ -450,7 +454,7 @@ char* ocl_translate_code(const ocl_device_t* dev, const char* name, const char* 
         "#define kmax(a, b) fmax((float)(a), (float)(b))\n"
         "#define kmin(a, b) fmin((float)(a), (float)(b))\n"
         "#define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)\n"
-        "#define ACE_SHARED(type, name, count) __local type name[count]\n"
+        "#define ACE_SHARED(type, name, count) __local type name[count] __attribute__((aligned(16)))\n"
         "%s%s%s%s%s%s"
         "/*ACE_OPS*/\n"
         "%s",

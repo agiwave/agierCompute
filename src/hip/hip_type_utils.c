@@ -273,7 +273,7 @@ char* hip_translate_code(const hip_device_t* dev, const char* name, const char* 
         "#define kmax(a, b) fmaxf((a), (b))\n"
         "#define kmin(a, b) fminf((a), (b))\n"
         "#define BARRIER() __syncthreads()\n"
-        "#define ACE_SHARED(type, name, count) __shared__ type name[count]\n"
+        "#define ACE_SHARED(type, name, count) __shared__ __align__(16) type name[count]\n"
         "%s%s%s%s%s%s%s"
         "/*ACE_OPS*/\n"
         "%s"

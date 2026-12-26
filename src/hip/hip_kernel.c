@@ -23,6 +23,13 @@ static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* k
     char* hip_src = hip_translate_code(d, kernel_def->name, kernel_def->src, dtype, dtype2,
                                        (const ace_compile_config_t*)kernel_def->config);
     if (!hip_src) return ACE_ERROR_MEM;
+    const char* dump_dir = getenv("ACE_DUMP_HIP_SRC");
+    if (dump_dir && dump_dir[0]) {
+        char dump_path[1024];
+        snprintf(dump_path, sizeof(dump_path), "%s/%s.hip", dump_dir, kernel_def->name);
+        FILE* df = fopen(dump_path, "w");
+        if (df) { fputs(hip_src, df); fclose(df); }
+    }
 
     hiprtcProgram prog;
     hiprtcResult res = hiprtcCreateProgram(&prog, hip_src, kernel_def->name, 0, NULL, NULL);
@@ -44,13 +51,15 @@ static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* k
     snprintf(include_opt, sizeof(include_opt), "-I/opt/rocm/include");
 #endif
 
-    const char* opts[20];
+    const char* opts[24];
     int opt_count = 0;
     const ace_compile_config_t* hcc = (const ace_compile_config_t*)kernel_def->config;
     opts[opt_count++] = arch_opt;
     opts[opt_count++] = "--std=c++17";
-    /* 优化级别：默认 -O2；opt_level=3 时启用 -O3 */
-    opts[opt_count++] = (hcc && hcc->opt_level >= 3) ? "-O3" : "-O2";
+    /* 优化级别：默认 -O3；opt_level<=2 时显式降级 */
+    opts[opt_count++] = (hcc && hcc->opt_level > 0 && hcc->opt_level <= 2) ? "-O2" : "-O3";
+    opts[opt_count++] = "-mllvm";
+    opts[opt_count++] = "-vectorize-slp=false";
     opts[opt_count++] = include_opt;
     opts[opt_count++] = "-D__HIP_PLATFORM_AMD__=1";
     /* 设备能力编译宏：动态编译时注入实际设备资源上限，供内核按设备特化 */
@@ -170,7 +179,20 @@ static ace_error_t hip_launch_kernel_internal(hip_device_t* d, ace_kernel_def_t*
     if (!d || !kernel_def || !cfg) return ACE_ERROR_DEVICE;
     hipSetDevice(d->device_id);
 
-    int kernel_id = ace_kernel_cache_key(kernel_def);
+    /* 自动以实际启动线程数生成 __launch_bounds__：在 gfx906 上缺省上限 1024
+     * 会把 VGPR 压到 64 导致大量私有段溢出；调用方显式配置 max_threads 时优先，
+     * 不同线程数的编译产物按缓存键自然区分。 */
+    ace_kernel_def_t eff_def = *kernel_def;
+    ace_compile_config_t auto_cfg;
+    const ace_compile_config_t* given_cfg = (const ace_compile_config_t*)kernel_def->config;
+    const int launch_threads = (int)(cfg->block[0] * cfg->block[1] * cfg->block[2]);
+    if (launch_threads > 0 && (!given_cfg || given_cfg->max_threads <= 0)) {
+        auto_cfg = given_cfg ? *given_cfg : ace_compile_default();
+        auto_cfg.max_threads = launch_threads;
+        eff_def.config = &auto_cfg;
+    }
+
+    int kernel_id = ace_kernel_cache_key(&eff_def);
     int bucket = kernel_id % KERNEL_CACHE_SIZE;
     hip_kernel_t* cached = d->kernel_cache.buckets[bucket];
     while (cached) {
@@ -182,7 +204,7 @@ static ace_error_t hip_launch_kernel_internal(hip_device_t* d, ace_kernel_def_t*
 
     if (!cached) {
 #ifdef HIPRTC_AVAILABLE
-        ace_error_t err = compile_and_cache_kernel(d, kernel_def, kernel_id, bucket, &cached);
+        ace_error_t err = compile_and_cache_kernel(d, &eff_def, kernel_id, bucket, &cached);
         if (err != ACE_OK) {
             return err;
         }

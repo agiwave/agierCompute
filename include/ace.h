@@ -479,6 +479,15 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
         const unsigned int* q = (const unsigned int*)(p) + i * 4; a = q[0]; b = q[1]; c = q[2]; d = q[3]; } \
     template<typename X> static void k_vstore4u(X* p, int i, unsigned int a, unsigned int b, unsigned int c, unsigned int d) { \
         unsigned int* q = (unsigned int*)(p) + i * 4; q[0] = a; q[1] = b; q[2] = c; q[3] = d; } \
+    /* 调用方保证 16 字节对齐的向量访存（GPU 端直接 128-bit 访存，无对齐分支） */ \
+    template<typename X> static void k_vload4f_a(const X* p, int i, float& a, float& b, float& c, float& d) { \
+        k_vload4f(p, i, a, b, c, d); } \
+    template<typename X> static void k_vstore4f_a(X* p, int i, float a, float b, float c, float d) { \
+        k_vstore4f(p, i, a, b, c, d); } \
+    template<typename X> static void k_vload4u_a(const X* p, int i, unsigned int& a, unsigned int& b, unsigned int& c, unsigned int& d) { \
+        k_vload4u(p, i, a, b, c, d); } \
+    template<typename X> static void k_vstore4u_a(X* p, int i, unsigned int a, unsigned int b, unsigned int c, unsigned int d) { \
+        k_vstore4u(p, i, a, b, c, d); } \
     static int k_vdot4_i8(unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3, \
                           unsigned int b0, unsigned int b1, unsigned int b2, unsigned int b3) { \
         return ace_cpu_dot4_i8((int)a0, (int)b0, \
