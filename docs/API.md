@@ -290,6 +290,23 @@ ACE_KERNEL(vec_add,
 );
 ```
 
+### ACE_LOOP_UNROLL
+
+可移植的循环展开注解，放在 `for` / `while` 语句之前。
+
+```c
+ACE_LOOP_UNROLL
+for (int k = 0; k < 8; ++k) { ... }
+
+ACE_LOOP_UNROLL_N(4)
+for (int k = 0; k < n; ++k) { ... }
+```
+
+- `ACE_LOOP_UNROLL` 请求完整展开紧随其后的循环；`ACE_LOOP_UNROLL_N(n)` 请求按 `n` 展开（`1` 表示不展开），`n` 必须是编译期非负整数常量。
+- 只是优化提示，不改变循环语义或结果；后端可以忽略或采用近似策略。
+- 五端支持：CPU（Clang/GCC pragma）、CUDA/HIP（unroll pragma）、OpenCL（Clang 编译器展开，其余编译器忽略）、Vulkan（GLSL 无对应指令，翻译时移除，交由着色器编译器优化）。
+- 因为 `ACE_KERNEL` 的源码会经过宏字符串化，不能直接在内核源码里写 `#pragma`；需要控制展开时统一使用上述宏，避免编译器专用语法。
+
 ### ACE_KERNEL_MIXED
 
 定义同时使用 `T`（主类型，由 `ace_kernel_launch` 的 `dtype` 指定）与 `T2`（第二类型，由 `ace_launch_config_t.dtype2` 指定）的双类型内核。

@@ -113,6 +113,22 @@ ACE_KERNEL(port_vfill4,
     }
 )
 
+/* 循环展开注解探针：ACE_LOOP_UNROLL / ACE_LOOP_UNROLL_N(n) 仅作优化提示，
+ * 语义上必须与普通循环完全一致。 */
+ACE_KERNEL(port_loop_unroll,
+    void port_loop_unroll(int n, T* out) {
+        int i = GID;
+        if (i < n) {
+            float s = 0.0f;
+            ACE_LOOP_UNROLL
+            for (int k = 0; k < 8; ++k) s += (float)(k + 1);
+            ACE_LOOP_UNROLL_N(4)
+            for (int k = 0; k < 8; ++k) s += (float)(k * i);
+            out[i] = (T)s;
+        }
+    }
+)
+
 /* 原子加探针：对单个累加器做 n 次原子加，每次加 1。
  * 使用 int 元素保证所有后端原生支持（绕开浮点原子能力差异）。
  * 注意：T 为内核 dtype（float），原子加用 int* 需类型一致——
@@ -597,6 +613,32 @@ static int run_vfill4(ace_device_t dev) {
     return ACE_TEST_PASS;
 }
 
+/* 循环展开注解：结果必须与普通循环一致，且两个注解均可跨后端编译。 */
+static int run_loop_unroll(ace_device_t dev) {
+    const int n = 16;
+    float out[16];
+    for (int i = 0; i < n; i++) out[i] = -1.0f;
+
+    ace_buffer_t bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, (size_t)n * sizeof(float), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bo};
+    int sizes[] = {sizeof(int), 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_loop_unroll(), ACE_DTYPE_FLOAT32,
+                                     (size_t)n, args, sizes, 2) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, (size_t)n * sizeof(float)) == ACE_OK);
+
+    for (int i = 0; i < n; i++) {
+        float expected = 36.0f + 28.0f * (float)i;
+        ACE_TEST_NEAR(out[i], expected, 1e-3);
+    }
+    ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
 /* 大 block（256）归约：验证 shuffle 快速路径跨 warp 汇总正确。 */
 static int test_reduce_big(ace_device_t dev, void* ud) {
     (void)ud;
@@ -955,6 +997,7 @@ static int test_atomic_add(ace_device_t dev, void* ud) { (void)ud; return run_at
 static int test_atomic_add_parallel(ace_device_t dev, void* ud) { (void)ud; return run_atomic_add_parallel(dev); }
 static int test_vsum4(ace_device_t dev, void* ud) { (void)ud; return run_vsum4(dev); }
 static int test_vfill4(ace_device_t dev, void* ud) { (void)ud; return run_vfill4(dev); }
+static int test_loop_unroll(ace_device_t dev, void* ud) { (void)ud; return run_loop_unroll(dev); }
 
 static ace_test_case_t cases[] = {
     {"threadfence",        test_threadfence,        NULL},
@@ -977,6 +1020,7 @@ static ace_test_case_t cases[] = {
     {"dot4_i8",            test_dot4_i8,            NULL},
     {"vsum4",              test_vsum4,              NULL},
     {"vfill4",             test_vfill4,             NULL},
+    {"loop_unroll",        test_loop_unroll,        NULL},
     {"config_variants",    test_config_variants,    NULL},
 };
 

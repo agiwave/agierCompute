@@ -377,6 +377,39 @@ static inline ace_launch_config_t ace_launch_3d(size_t nx, size_t ny, size_t nz,
 #endif
 
 /* ============================================================================
+ * 可移植循环展开注解
+ * ============================================================================
+ * ACE_LOOP_UNROLL / ACE_LOOP_UNROLL_N(n) 放在 for/while 语句之前，提示后端
+ * 展开紧随其后的循环；只影响优化，不改变语义，也不改变程序可观察结果。
+ * 写法：
+ *     ACE_LOOP_UNROLL
+ *     for (int k = 0; k < 8; ++k) { ... }
+ *     ACE_LOOP_UNROLL_N(4)
+ *     for (int k = 0; k < 8; ++k) { ... }
+ * 各后端：CPU（Clang/GCC pragma）、HIP/CUDA（unroll pragma）、OpenCL（Clang
+ * 编译器展开，其余编译器忽略）、Vulkan（GLSL 无对应指令，翻译时删除，
+ * 交由着色器编译器自动优化）。n 须为编译期非负整数常量；1 表示不展开。
+ */
+#ifndef ACE_LOOP_UNROLL
+#if defined(__clang__) || defined(__CUDACC__)
+#define _ACE_LOOP_PRAGMA_IMPL(x) _Pragma(#x)
+#define ACE_LOOP_UNROLL _ACE_LOOP_PRAGMA_IMPL(unroll)
+#define ACE_LOOP_UNROLL_N(n) _ACE_LOOP_PRAGMA_IMPL(unroll n)
+#elif defined(_MSC_VER)
+#define ACE_LOOP_UNROLL
+#define ACE_LOOP_UNROLL_N(n)
+#elif defined(__GNUC__) && (__GNUC__ >= 8)
+#define _ACE_LOOP_PRAGMA_IMPL(x) _Pragma(#x)
+/* GCC 的 loop pragma 必须带次数；完整展开提示退化为 16 次上限 */
+#define ACE_LOOP_UNROLL _ACE_LOOP_PRAGMA_IMPL(GCC unroll 16)
+#define ACE_LOOP_UNROLL_N(n) _ACE_LOOP_PRAGMA_IMPL(GCC unroll n)
+#else
+#define ACE_LOOP_UNROLL
+#define ACE_LOOP_UNROLL_N(n)
+#endif
+#endif
+
+/* ============================================================================
  * 内核定义宏
  * ============================================================================ */
 

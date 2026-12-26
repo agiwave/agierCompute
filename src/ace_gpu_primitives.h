@@ -17,6 +17,9 @@
 #define ACE_GPU_PRIMITIVES_H
 
 static const char* ACE_GPU_MIXED_PREFIX =
+    "#define ACE_LOOP_PRAGMA(x) _Pragma(#x)\n"
+    "#define ACE_LOOP_UNROLL ACE_LOOP_PRAGMA(unroll)\n"
+    "#define ACE_LOOP_UNROLL_N(n) ACE_LOOP_PRAGMA(unroll n)\n"
     "#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)\n"
     "__device__ inline float k_f16_to_f32(unsigned short h) {\n"
     "    union { unsigned short u; __half hf; } cv;\n"

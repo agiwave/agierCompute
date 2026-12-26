@@ -1000,9 +1000,60 @@ static char* vk_rewrite_bool_conditions(const char* body, const vk_param_info_t*
     return out;
 }
 
+/* 可移植循环展开注解：GLSL 无对应指令，翻译前删除 ACE_LOOP_UNROLL /
+ * ACE_LOOP_UNROLL_N(...) 标记，循环交给着色器编译器自动优化。 */
+static int vk_is_ident_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static char* vk_strip_loop_annotations(const char* src) {
+    if (!src) return NULL;
+    size_t n = strlen(src);
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < n; ) {
+        int at_boundary = (i == 0) || !vk_is_ident_char(src[i - 1]);
+        if (at_boundary && strncmp(src + i, "ACE_LOOP_UNROLL_N", 17) == 0 &&
+            !vk_is_ident_char(src[i + 17])) {
+            size_t j = i + 17;
+            while (j < n && (src[j] == ' ' || src[j] == '\t' ||
+                             src[j] == '\n' || src[j] == '\r')) j++;
+            if (j < n && src[j] == '(') {
+                int depth = 0;
+                size_t k = j;
+                for (; k < n; ++k) {
+                    if (src[k] == '(') depth++;
+                    else if (src[k] == ')') {
+                        depth--;
+                        if (depth == 0) { ++k; break; }
+                    }
+                }
+                out[w++] = ' ';
+                if (depth == 0) { i = k; continue; }
+            }
+            out[w++] = ' ';
+            i += 17;
+            continue;
+        }
+        if (at_boundary && strncmp(src + i, "ACE_LOOP_UNROLL", 15) == 0 &&
+            !vk_is_ident_char(src[i + 15])) {
+            out[w++] = ' ';
+            i += 15;
+            continue;
+        }
+        out[w++] = src[i++];
+    }
+    out[w] = '\0';
+    return out;
+}
+
 char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, const char* src,
                            ace_dtype_t dtype, ace_dtype_t dtype2, int* n_buffers, int* n_scalars) {
     (void)name;
+    char* clean_src = vk_strip_loop_annotations(src);
+    if (clean_src) src = clean_src;
     const dtype_info_t* type = vk_dtype_info(&dev->dtype_table, dtype);
     const dtype_info_t* type2 = vk_dtype_info(&dev->dtype_table, dtype2);
 
@@ -1022,6 +1073,7 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     if (!body_start || !body_end) {
         *n_buffers = 0;
         *n_scalars = 0;
+        free(clean_src);
         return strdup("#version 450\nlayout(local_size_x=256) in;\nvoid main(){}\n");
     }
 
@@ -1293,11 +1345,13 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     /* 全局设备函数库的公共 helper（GLSL 函数为普通定义，无需限定符） */
     size_t devlib_cap = ace_device_lib_size(NULL) + 64;
     char* devlib_raw = (char*)malloc(devlib_cap);
-    if (!devlib_raw) return NULL;
+    if (!devlib_raw) { free(clean_src); return NULL; }
     ace_device_lib_emit(NULL, devlib_raw, devlib_cap);
-    char* devlib_tmp = rewrite_c_int_types(devlib_raw);
-    char* devlib_c = rewrite_c_casts(devlib_tmp ? devlib_tmp : devlib_raw);
-    const char* devlib = devlib_c ? devlib_c : (devlib_tmp ? devlib_tmp : devlib_raw);
+    char* devlib_clean = vk_strip_loop_annotations(devlib_raw);
+    const char* devlib_in = devlib_clean ? devlib_clean : devlib_raw;
+    char* devlib_tmp = rewrite_c_int_types(devlib_in);
+    char* devlib_c = rewrite_c_casts(devlib_tmp ? devlib_tmp : devlib_in);
+    const char* devlib = devlib_c ? devlib_c : (devlib_tmp ? devlib_tmp : devlib_in);
     const char* helpers_glsl = glsl_helpers ? glsl_helpers : "";
 
     /* 设备能力编译宏：动态编译时注入实际设备资源上限，供内核按设备特化 */
@@ -1426,9 +1480,11 @@ char* vk_translate_to_glsl(const vk_device_internal_t* dev, const char* name, co
     free(body);
     free(devlib_c);
     free(devlib_tmp);
+    free(devlib_clean);
     free(devlib_raw);
     if (glsl_helpers) free(glsl_helpers);
     if (entry_src) free(entry_src);
+    free(clean_src);
 
     /* float 原子仿真路径：把内核源码中的 atomic_add/max/min/xchg/cas(ptr, ...)
      * 重写为 ace_af_*N(duN, idx, ...)。ptr 经 #define 映射到 dN，

@@ -173,6 +173,14 @@ static const char* OCL_WAVE_PREFIX_FALLBACK =
 
 /* 混合精度转换 / 融合乘加 / 只读缓存 / warp 同步（OpenCL 版，与 T 无关） */
 static const char* OCL_MIXED_PREFIX =
+    "#if defined(__clang__)\n"
+    "#define ACE_LOOP_PRAGMA(x) _Pragma(#x)\n"
+    "#define ACE_LOOP_UNROLL ACE_LOOP_PRAGMA(unroll)\n"
+    "#define ACE_LOOP_UNROLL_N(n) ACE_LOOP_PRAGMA(unroll n)\n"
+    "#else\n"
+    "#define ACE_LOOP_UNROLL\n"
+    "#define ACE_LOOP_UNROLL_N(n)\n"
+    "#endif\n"
     "inline float k_f16_to_f32(ushort h) {\n"
     "    uint sign = ((uint)(h & 0x8000u)) << 16;\n"
     "    uint exp = (h >> 10) & 0x1Fu;\n"
