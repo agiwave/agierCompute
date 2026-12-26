@@ -34,6 +34,13 @@ struct ace_graph_ {
     void* handle;
 };
 
+/* 图实例包装：记录所属设备与后端句柄，使 ace_graph_exec_destroy 能真正释放后端资源 */
+typedef struct ace_graph_exec_* ace_graph_exec_t;
+struct ace_graph_exec_ {
+    ace_device_t dev;
+    void* handle;
+};
+
 struct ace_module_ {
     ace_device_t dev;
     void* handle;   /* backend-native module */
@@ -685,7 +692,17 @@ ace_error_t ace_graph_instantiate(ace_graph_t graph, void** exec) {
     if (!graph->dev || !graph->dev->backend || !graph->dev->backend->ops.graphs ||
         !graph->dev->backend->ops.graphs->instantiate)
         return ACE_ERROR_NOT_SUPPORTED;
-    return graph->dev->backend->ops.graphs->instantiate(graph->handle, exec);
+
+    ace_graph_exec_t gx = (ace_graph_exec_t)calloc(1, sizeof(*gx));
+    if (!gx) return ACE_ERROR_MEM;
+    ace_error_t err = graph->dev->backend->ops.graphs->instantiate(graph->handle, &gx->handle);
+    if (err != ACE_OK) {
+        free(gx);
+        return err;
+    }
+    gx->dev = graph->dev;
+    *exec = gx;
+    return ACE_OK;
 }
 
 ace_error_t ace_graph_launch(ace_stream_t stream, void* exec) {
@@ -693,7 +710,9 @@ ace_error_t ace_graph_launch(ace_stream_t stream, void* exec) {
     if (!stream->dev || !stream->dev->backend || !stream->dev->backend->ops.graphs ||
         !stream->dev->backend->ops.graphs->launch)
         return ACE_ERROR_NOT_SUPPORTED;
-    return stream->dev->backend->ops.graphs->launch(stream->handle, exec);
+    ace_graph_exec_t gx = (ace_graph_exec_t)exec;
+    if (gx->dev != stream->dev) return ACE_ERROR_INVALID;
+    return stream->dev->backend->ops.graphs->launch(stream->handle, gx->handle);
 }
 
 ace_error_t ace_graph_upload(ace_stream_t stream, void* exec) {
@@ -701,14 +720,19 @@ ace_error_t ace_graph_upload(ace_stream_t stream, void* exec) {
     if (!stream->dev || !stream->dev->backend || !stream->dev->backend->ops.graphs ||
         !stream->dev->backend->ops.graphs->upload)
         return ACE_ERROR_NOT_SUPPORTED;
-    return stream->dev->backend->ops.graphs->upload(stream->handle, exec);
+    ace_graph_exec_t gx = (ace_graph_exec_t)exec;
+    if (gx->dev != stream->dev) return ACE_ERROR_INVALID;
+    return stream->dev->backend->ops.graphs->upload(stream->handle, gx->handle);
 }
 
 void ace_graph_exec_destroy(void* exec) {
-    /* Exec objects carry no backend pointer here; the caller that created
-     * the exec via ace_graph_instantiate should keep the graph alive and
-     * destroy via ace_graph_destroy. Provided for API symmetry. */
-    (void)exec;
+    if (!exec) return;
+    ace_graph_exec_t gx = (ace_graph_exec_t)exec;
+    if (gx->dev && gx->dev->backend && gx->dev->backend->ops.graphs &&
+        gx->dev->backend->ops.graphs->exec_destroy) {
+        gx->dev->backend->ops.graphs->exec_destroy(gx->handle);
+    }
+    free(gx);
 }
 
 void ace_graph_destroy(ace_graph_t graph) {
