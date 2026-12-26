@@ -185,7 +185,8 @@ float ace_cpu_f16_to_f32(unsigned short h) {
             return sign ? -v : v;
         }
     } else if (exp == 31u) {
-        u = sign | 0x7F800000u | (man << 13); /* inf / NaN */
+        /* inf / NaN：NaN 按 IEEE 硬件语义置 quiet 位并保留载荷 */
+        u = sign | (man ? 0x7FC00000u : 0x7F800000u) | (man << 13);
     } else {
         u = sign | ((exp + 112u) << 23) | (man << 13);
     }

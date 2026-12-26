@@ -265,6 +265,15 @@ ACE_KERNEL(port_dot4_i8,
     }
 )
 
+/* FP16 -> FP32 位模式转换探针：输入为 16 位 half 位模式，输出 float。
+ * 用于校验五端一致的 NaN quiet 位、载荷保留与次正规数语义。 */
+ACE_KERNEL(port_f16_to_f32,
+    void port_f16_to_f32(int n, int* in, float* out) {
+        int i = GID;
+        if (i < n) out[i] = k_f16_to_f32((unsigned short)in[i]);
+    }
+)
+
 /* ============================================================================
  * 测试辅助
  * ============================================================================ */
@@ -774,6 +783,54 @@ static int test_dot4_i8(ace_device_t dev, void* ud) {
     return ACE_TEST_PASS;
 }
 
+static int run_f16_to_f32(ace_device_t dev) {
+    static const int in[] = {
+        0x0000, 0x8000, /* +0 / -0 */
+        0x3C00, 0xBC00, /* +1 / -1 */
+        0x0400, 0x0001, 0x8001, /* 最小正规 / 正负最小次正规 */
+        0x7BFF,         /* FP16 最大有限值 65504 */
+        0x7C00, 0xFC00, /* +inf / -inf */
+        0x7C01, 0xFC01, /* 正负 sNaN（应置 quiet 位并保留载荷） */
+        0x7E00, 0xFE00, /* 正负规范 qNaN */
+        0x7FFF, 0xFFFF, /* 满载荷 NaN */
+    };
+    static const unsigned int expect[] = {
+        0x00000000u, 0x80000000u,
+        0x3F800000u, 0xBF800000u,
+        0x38800000u, 0x33800000u, 0xB3800000u,
+        0x477FE000u,
+        0x7F800000u, 0xFF800000u,
+        0x7FC02000u, 0xFFC02000u,
+        0x7FC00000u, 0xFFC00000u,
+        0x7FFFE000u, 0xFFFFE000u,
+    };
+    const int n = (int)(sizeof(in) / sizeof(in[0]));
+    float out[16] = {0};
+
+    ace_buffer_t bin = NULL, bo = NULL;
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(in), &bin) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_alloc(dev, sizeof(out), &bo) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_write(bin, in, sizeof(in)) == ACE_OK);
+
+    int arg_n = n;
+    void* args[] = {&arg_n, bin, bo};
+    int sizes[] = {sizeof(int), 0, 0};
+    ACE_TEST_CHECK(ace_kernel_invoke(dev, _ace_get_port_f16_to_f32(), ACE_DTYPE_INT32,
+                                     (size_t)n, args, sizes, 3) == ACE_OK);
+    ACE_TEST_CHECK(ace_device_sync(dev) == ACE_OK);
+    ACE_TEST_CHECK(ace_buffer_read(bo, out, sizeof(out)) == ACE_OK);
+
+    for (int i = 0; i < n; i++) {
+        unsigned int got;
+        memcpy(&got, &out[i], sizeof(got));
+        ACE_TEST_CHECK_MSG(got == expect[i], "f16_to_f32[%d] in=0x%04x got=0x%08x expected=0x%08x",
+                           i, (unsigned)in[i], got, expect[i]);
+    }
+    ace_buffer_free(bin);
+    ace_buffer_free(bo);
+    return ACE_TEST_PASS;
+}
+
 /* ============================================================================
  * 编译配置 API 测试（全局，不依赖设备）
  * ============================================================================ */
@@ -998,6 +1055,7 @@ static int test_atomic_add_parallel(ace_device_t dev, void* ud) { (void)ud; retu
 static int test_vsum4(ace_device_t dev, void* ud) { (void)ud; return run_vsum4(dev); }
 static int test_vfill4(ace_device_t dev, void* ud) { (void)ud; return run_vfill4(dev); }
 static int test_loop_unroll(ace_device_t dev, void* ud) { (void)ud; return run_loop_unroll(dev); }
+static int test_f16_to_f32(ace_device_t dev, void* ud) { (void)ud; return run_f16_to_f32(dev); }
 
 static ace_test_case_t cases[] = {
     {"threadfence",        test_threadfence,        NULL},
@@ -1021,6 +1079,7 @@ static ace_test_case_t cases[] = {
     {"vsum4",              test_vsum4,              NULL},
     {"vfill4",             test_vfill4,             NULL},
     {"loop_unroll",        test_loop_unroll,        NULL},
+    {"f16_to_f32",         test_f16_to_f32,         NULL},
     {"config_variants",    test_config_variants,    NULL},
 };
 

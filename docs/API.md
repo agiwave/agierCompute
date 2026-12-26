@@ -537,7 +537,7 @@ size_t row_bytes = ace_quant_byte_size(&q4_0, K);  /* 每行权重字节数 */
 |------|------|------|
 | 数学 | `kexp` `ksqrt` `krsqrt` `ktanh` `klog` `kpow` `kabs` `kmax` `kmin` `k_fma(a,b,c)` | 浮点数学函数与融合乘加 |
 | 转换 | `k_to_float(x)` `k_from_float(x)` | `T` 与 `float` 互转 |
-| 混合精度 | `k_f16_to_f32` `k_f32_to_f16` `k_bf16_to_f32` `k_f32_to_bf16` | 以 `unsigned short` 位模式传递 FP16/BF16，便于单内核混用多种精度 |
+| 混合精度 | `k_f16_to_f32` `k_f32_to_f16` `k_bf16_to_f32` `k_f32_to_bf16` | 以 `unsigned short` 位模式传递 FP16/BF16，便于单内核混用多种精度；`k_f16_to_f32` 对 NaN 置 quiet 位并保留载荷，五端一致 |
 | 访存/同步 | `k_ldg(p, i)` `k_syncwarp()` `k_threadfence()` `k_threadfence_system()` `ACE_SHARED(type, name, count)` `BARRIER()` | 只读访存、warp 同步、全局写可见性屏障（设备内 / 含宿主）、块内共享内存与屏障（CPU 自动切块级调度）；OpenCL/Vulkan 无独立 host-scope 屏障，两级均映射为全局内存屏障 |
 | Warp/子组 | `k_wave_size()` `k_wave_active_mask()` `k_shuffle(v, lane)` `k_shuffle_up/down(v, d)` `k_shuffle_xor(v, m)` `k_ballot(pred)` `k_warp_reduce_sum/max/min(v)` | 无子组能力的后端退化为单 lane 语义 |
 | 原子 | `atomic_add/max/min/cas/xchg/inc/dec/or/and/xor` | 支持 int / long long / float / double；CPU 真并发语义 |

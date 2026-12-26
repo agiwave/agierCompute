@@ -422,7 +422,7 @@ static const char* VK_MIXED_PREFIX =
     "        float v = float(man) * 5.9604644775390625e-8;\n"
     "        return sign != 0u ? -v : v;\n"
     "    }\n"
-    "    if (exp == 31u) return uintBitsToFloat(sign | 0x7F800000u | (man << 13));\n"
+    "    if (exp == 31u) return uintBitsToFloat(sign | (man != 0u ? 0x7FC00000u : 0x7F800000u) | (man << 13));\n"
     "    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (man << 13));\n"
     "}\n"
     "uint16_t k_f32_to_f16(float f) {\n"
