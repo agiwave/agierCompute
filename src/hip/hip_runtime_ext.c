@@ -246,6 +246,12 @@ static void hip_graph_graph_destroy(void* graph) {
     if (graph) hipGraphDestroy((hipGraph_t)graph);
 }
 
+static ace_error_t hip_graph_upload(void* stream, void* exec) {
+    hipError_t err = hipGraphUpload((hipGraphExec_t)exec, (hipStream_t)stream);
+    if (err != hipSuccess) return ACE_ERROR_LAUNCH;
+    return ACE_OK;
+}
+
 static const ace_graph_ops_t g_hip_graph_ops = {
     .begin_capture = hip_graph_begin_capture,
     .end_capture = hip_graph_end_capture,
@@ -254,6 +260,7 @@ static const ace_graph_ops_t g_hip_graph_ops = {
     .launch = hip_graph_launch,
     .exec_destroy = hip_graph_exec_destroy,
     .graph_destroy = hip_graph_graph_destroy,
+    .upload = hip_graph_upload,
 };
 
 /* ============================================================================
@@ -447,6 +454,114 @@ static void hip_free_async(void* dev, void* ptr, void* stream) {
     free(buf);
 }
 
+static ace_error_t hip_memset_async(void* dev, void* dst, size_t offset, int value,
+                                    size_t size, void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_buffer_t* buf = (hip_buffer_t*)dst;
+    if (!d) return ACE_ERROR_DEVICE;
+    if (!buf || !buf->ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+    hipError_t err = hipMemsetAsync((unsigned char*)buf->ptr + offset, value, size,
+                                    (hipStream_t)stream);
+    return (err == hipSuccess) ? ACE_OK : ACE_ERROR_IO;
+}
+
+static ace_error_t hip_copy_2d_async(void* dev, void* dst, size_t dst_offset,
+                                     size_t dst_pitch, const void* src, size_t src_offset,
+                                     size_t src_pitch, size_t width, size_t height,
+                                     void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_buffer_t* db = (hip_buffer_t*)dst;
+    hip_buffer_t* sb = (hip_buffer_t*)src;
+    if (!d) return ACE_ERROR_DEVICE;
+    if (!db || !sb || !db->ptr || !sb->ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+    hipError_t err = hipMemcpy2DAsync((unsigned char*)db->ptr + dst_offset, dst_pitch,
+                                      (const unsigned char*)sb->ptr + src_offset, src_pitch,
+                                      width, height, hipMemcpyDeviceToDevice,
+                                      (hipStream_t)stream);
+    return (err == hipSuccess) ? ACE_OK : ACE_ERROR_IO;
+}
+
+static ace_error_t hip_copy_peer_async(void* dst_dev, void* dst, size_t dst_offset,
+                                       void* src_dev, const void* src, size_t src_offset,
+                                       size_t size, void* stream) {
+    hip_device_t* dd = (hip_device_t*)dst_dev;
+    hip_device_t* sd = (hip_device_t*)src_dev;
+    hip_buffer_t* db = (hip_buffer_t*)dst;
+    hip_buffer_t* sb = (hip_buffer_t*)src;
+    if (!dd || !sd) return ACE_ERROR_DEVICE;
+    if (!db || !sb || !db->ptr || !sb->ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(dd->device_id);
+    hipError_t err = hipMemcpyPeerAsync((unsigned char*)db->ptr + dst_offset, dd->device_id,
+                                        (const unsigned char*)sb->ptr + src_offset, sd->device_id,
+                                        size, (hipStream_t)stream);
+    return (err == hipSuccess) ? ACE_OK : ACE_ERROR_IO;
+}
+
+static ace_error_t hip_host_alloc(void* dev, size_t size, unsigned int flags,
+                                  void** host_ptr, void** dev_ptr) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !host_ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+    unsigned int hflags = 0;
+    if (flags & ACE_HOST_ALLOC_PORTABLE) hflags |= hipHostMallocPortable;
+    /* MAPPED host memory must be coherent: kernels spin on host-written words. */
+    if (flags & ACE_HOST_ALLOC_MAPPED) hflags |= hipHostMallocMapped | hipHostMallocCoherent;
+    void* p = NULL;
+    hipError_t err = hipHostMalloc(&p, size ? size : 1, hflags);
+    if (err != hipSuccess) {
+        printf("[HIP] hipHostMalloc(%zu, flags=%u) failed: %s\n",
+               size, hflags, hipGetErrorString(err));
+        return ACE_ERROR_MEM;
+    }
+    if (dev_ptr && (flags & ACE_HOST_ALLOC_MAPPED)) {
+        void* dp = NULL;
+        if (hipHostGetDevicePointer(&dp, p, 0) != hipSuccess || !dp) {
+            hipHostFree(p);
+            return ACE_ERROR_MEM;
+        }
+        *dev_ptr = dp;
+    }
+    *host_ptr = p;
+    return ACE_OK;
+}
+
+static void hip_host_free(void* dev, void* host_ptr) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !host_ptr) return;
+    hipSetDevice(d->device_id);
+    hipHostFree(host_ptr);
+}
+
+static ace_error_t hip_host_register(void* dev, void* host_ptr, size_t size,
+                                     unsigned int flags, void** dev_ptr) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !host_ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+    unsigned int hflags = hipHostRegisterDefault;
+    if (flags & ACE_HOST_ALLOC_PORTABLE) hflags |= hipHostRegisterPortable;
+    if (flags & ACE_HOST_ALLOC_MAPPED) hflags |= hipHostRegisterMapped;
+    hipError_t err = hipHostRegister(host_ptr, size, hflags);
+    if (err != hipSuccess) return ACE_ERROR_IO;
+    if (dev_ptr && (flags & ACE_HOST_ALLOC_MAPPED)) {
+        void* dp = NULL;
+        if (hipHostGetDevicePointer(&dp, host_ptr, 0) != hipSuccess || !dp) {
+            hipHostUnregister(host_ptr);
+            return ACE_ERROR_IO;
+        }
+        *dev_ptr = dp;
+    }
+    return ACE_OK;
+}
+
+static ace_error_t hip_host_unregister(void* dev, void* host_ptr) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !host_ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+    return (hipHostUnregister(host_ptr) == hipSuccess) ? ACE_OK : ACE_ERROR_IO;
+}
+
 static const ace_mem_ext_ops_t g_hip_mem_ext_ops = {
     .write_async = hip_write_async,
     .read_async = hip_read_async,
@@ -461,8 +576,15 @@ static const ace_mem_ext_ops_t g_hip_mem_ext_ops = {
     .device_native_handle = hip_device_native_handle,
     .buffer_native_ptr = hip_buffer_native_ptr,
     .wrap_native = hip_wrap_native,
+    .host_alloc = hip_host_alloc,
+    .host_free = hip_host_free,
     .alloc_async = hip_alloc_async,
     .free_async = hip_free_async,
+    .memset_async = hip_memset_async,
+    .copy_2d_async = hip_copy_2d_async,
+    .copy_peer_async = hip_copy_peer_async,
+    .host_register = hip_host_register,
+    .host_unregister = hip_host_unregister,
 };
 
 /* ============================================================================

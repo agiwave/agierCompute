@@ -101,6 +101,18 @@ extern engine_state_t g_engine;
 extern kernel_template_t g_templates[MAX_TEMPLATES];
 extern int g_template_count;
 
+/* 2D 区间边界校验（防溢出）：[offset, offset + (height-1)*pitch + width) 落在 size 内。
+ * height/width 为 0 时只要求 offset 不越界。 */
+static inline int ace_2d_bounds_ok(size_t buf_size, size_t offset, size_t pitch,
+                                   size_t width, size_t height) {
+    if (height == 0 || width == 0) return offset <= buf_size;
+    if (pitch < width) return 0;
+    if (offset > buf_size || width > buf_size - offset) return 0;
+    if (height == 1) return 1;
+    if (pitch > (SIZE_MAX - offset - width) / (height - 1)) return 0;
+    return offset + (height - 1) * pitch + width <= buf_size;
+}
+
 /* ============================================================================
  * Backend loading (engine_backend.c)
  * ============================================================================ */

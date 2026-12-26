@@ -157,6 +157,7 @@ ace_error_t ocl_device_props(void* dev, void* props) {
     ace_device_props_t* p = (ace_device_props_t*)props;
     if (!d || !p) return ACE_ERROR_DEVICE;
 
+    memset(p, 0, sizeof(*p));
     p->type = ACE_BACKEND_DEVICE_OPENCL;
     strncpy(p->name, d->name, sizeof(p->name) - 1);
     strcpy(p->vendor, "OpenCL");
@@ -164,7 +165,15 @@ ace_error_t ocl_device_props(void* dev, void* props) {
     p->max_threads = d->max_threads;
     p->compute_units = d->compute_units;
     p->max_shared_memory = d->max_shared_memory;
+    p->max_shared_memory_optin = d->max_shared_memory;
+    p->max_shared_memory_per_cu = d->max_shared_memory;
     p->warp_size = 0;
+    cl_bool unified = CL_FALSE;
+    if (clGetDeviceInfo(d->device, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(unified), &unified, NULL) == CL_SUCCESS)
+        p->integrated = unified ? 1 : 0;
+    cl_ulong cache = 0;
+    if (clGetDeviceInfo(d->device, CL_DEVICE_GLOBAL_MEM_CACHE_SIZE, sizeof(cache), &cache, NULL) == CL_SUCCESS)
+        p->l2_cache_size = (size_t)cache;
     return ACE_OK;
 }
 

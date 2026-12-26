@@ -16,11 +16,14 @@ static void cuda_ops_init(void) {
     cuda_ops.device_get = cuda_device_get;
     cuda_ops.device_release = cuda_device_release;
     cuda_ops.device_props = cuda_device_props;
+    cuda_ops.device_memory_info = cuda_device_memory_info;
     cuda_ops.mem_alloc = cuda_mem_alloc;
     cuda_ops.mem_free = cuda_mem_free;
     cuda_ops.mem_write = cuda_mem_write;
     cuda_ops.mem_read = cuda_mem_read;
     cuda_ops.mem_copy = cuda_mem_copy;
+    cuda_ops.mem_memset = cuda_mem_memset;
+    cuda_ops.mem_copy_2d = cuda_mem_copy_2d;
     cuda_ops.finish = cuda_finish;
     cuda_ops.kernel_launch = cuda_kernel_launch;
     cuda_ops.kernel_launch_async = cuda_kernel_launch_async;

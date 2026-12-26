@@ -72,6 +72,7 @@ ace_error_t hip_device_count(int* count);
 ace_error_t hip_device_get(int idx, void** dev);
 void hip_device_release(void* dev);
 ace_error_t hip_device_props(void* dev, void* props);
+ace_error_t hip_device_memory_info(void* dev, size_t* free_bytes, size_t* total_bytes);
 
 /* ============================================================================
  * Memory management (hip_memory.c)
@@ -83,6 +84,10 @@ ace_error_t hip_mem_write(void* dev, void* dst, const void* src, size_t size);
 ace_error_t hip_mem_read(void* dev, void* dst, const void* src, size_t size);
 ace_error_t hip_mem_copy(void* dev, void* dst, const void* src,
                          size_t dst_offset, size_t src_offset, size_t size);
+ace_error_t hip_mem_memset(void* dev, void* dst, size_t offset, int value, size_t size);
+ace_error_t hip_mem_copy_2d(void* dev, void* dst, size_t dst_offset, size_t dst_pitch,
+                            const void* src, size_t src_offset, size_t src_pitch,
+                            size_t width, size_t height);
 ace_error_t hip_finish(void* dev);
 
 /* ============================================================================

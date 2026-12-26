@@ -17,6 +17,9 @@
     #include <windows.h>
 #else
     #include <unistd.h>
+    #ifdef __linux__
+        #include <sys/sysinfo.h>
+    #endif
 #endif
 
 #ifdef ACE_CPU_USE_OPENMP
@@ -99,12 +102,17 @@ static ace_error_t cpu_device_get(int idx, void** dev) {
 
     strcpy(d->props.name, "CPU");
     strcpy(d->props.vendor, "Generic");
+    strcpy(d->props.arch, "cpu");
     d->props.type = ACE_DEVICE_CPU;
     d->props.total_memory = cpu_total_memory();
     d->props.compute_units = cpu_compute_units();
     d->props.max_threads = 256;
     d->props.max_shared_memory = 256u * 1024u;
+    d->props.max_shared_memory_optin = d->props.max_shared_memory;
+    d->props.max_shared_memory_per_cu = d->props.max_shared_memory;
+    d->props.max_threads_per_cu = d->props.max_threads;
     d->props.warp_size = 1;
+    d->props.integrated = 1;
 
     *dev = d;
     return ACE_OK;
@@ -119,6 +127,23 @@ static ace_error_t cpu_device_props(void* dev, void* props) {
     cpu_device_t* d = (cpu_device_t*)dev;
     ace_device_props_t* p = (ace_device_props_t*)props;
     *p = d->props;
+    return ACE_OK;
+}
+
+static ace_error_t cpu_device_memory_info(void* dev, size_t* free_bytes, size_t* total_bytes) {
+    (void)dev;
+    size_t total = cpu_total_memory();
+    size_t free_b = total;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) free_b = (size_t)ms.ullAvailPhys;
+#elif defined(__linux__)
+    struct sysinfo si;
+    if (sysinfo(&si) == 0) free_b = (size_t)si.freeram * (size_t)si.mem_unit;
+#endif
+    if (free_bytes) *free_bytes = free_b;
+    if (total_bytes) *total_bytes = total;
     return ACE_OK;
 }
 
@@ -157,6 +182,25 @@ static ace_error_t cpu_mem_copy(void* dev, void* dst, const void* src,
     (void)dev;
     if (!dst || !src) return ACE_ERROR_INVALID;
     memcpy((unsigned char*)dst + dst_offset, (const unsigned char*)src + src_offset, size);
+    return ACE_OK;
+}
+
+static ace_error_t cpu_mem_memset(void* dev, void* dst, size_t offset, int value, size_t size) {
+    (void)dev;
+    if (!dst) return ACE_ERROR_INVALID;
+    memset((unsigned char*)dst + offset, value, size);
+    return ACE_OK;
+}
+
+static ace_error_t cpu_mem_copy_2d(void* dev, void* dst, size_t dst_offset, size_t dst_pitch,
+                                   const void* src, size_t src_offset, size_t src_pitch,
+                                   size_t width, size_t height) {
+    (void)dev;
+    if (!dst || !src) return ACE_ERROR_INVALID;
+    for (size_t r = 0; r < height; r++) {
+        memcpy((unsigned char*)dst + dst_offset + r * dst_pitch,
+               (const unsigned char*)src + src_offset + r * src_pitch, width);
+    }
     return ACE_OK;
 }
 
@@ -258,18 +302,50 @@ static void cpu_mem_free_async(void* dev, void* ptr, void* stream) {
     (void)stream;
     cpu_mem_free(dev, ptr);
 }
+static ace_error_t cpu_mem_memset_async(void* dev, void* dst, size_t offset, int value,
+                                        size_t size, void* stream) {
+    (void)stream;
+    return cpu_mem_memset(dev, dst, offset, value, size);
+}
+static ace_error_t cpu_mem_copy_2d_async(void* dev, void* dst, size_t dst_offset,
+                                         size_t dst_pitch, const void* src, size_t src_offset,
+                                         size_t src_pitch, size_t width, size_t height,
+                                         void* stream) {
+    (void)stream;
+    return cpu_mem_copy_2d(dev, dst, dst_offset, dst_pitch, src, src_offset, src_pitch,
+                           width, height);
+}
+static ace_error_t cpu_mem_copy_peer_async(void* dst_dev, void* dst, size_t dst_offset,
+                                           void* src_dev, const void* src, size_t src_offset,
+                                           size_t size, void* stream) {
+    (void)dst_dev; (void)src_dev; (void)stream;
+    if (!dst || !src) return ACE_ERROR_INVALID;
+    memmove((unsigned char*)dst + dst_offset, (const unsigned char*)src + src_offset, size);
+    return ACE_OK;
+}
 static ace_error_t cpu_host_alloc(void* dev, size_t size, unsigned int flags,
                                   void** host_ptr, void** dev_ptr) {
-    (void)dev; (void)flags;
+    (void)dev;
     if (!host_ptr) return ACE_ERROR_INVALID;
     *host_ptr = calloc(1, size ? size : 1);
     if (!*host_ptr) return ACE_ERROR_MEM;
-    if (dev_ptr) *dev_ptr = *host_ptr;
+    if (dev_ptr) *dev_ptr = (flags & ACE_HOST_ALLOC_MAPPED) ? *host_ptr : NULL;
     return ACE_OK;
 }
 static void cpu_host_free(void* dev, void* host_ptr) {
     (void)dev;
     free(host_ptr);
+}
+static ace_error_t cpu_host_register(void* dev, void* host_ptr, size_t size,
+                                     unsigned int flags, void** dev_ptr) {
+    (void)dev; (void)size;
+    if (!host_ptr) return ACE_ERROR_INVALID;
+    if (dev_ptr) *dev_ptr = (flags & ACE_HOST_ALLOC_MAPPED) ? host_ptr : NULL;
+    return ACE_OK;
+}
+static ace_error_t cpu_host_unregister(void* dev, void* host_ptr) {
+    (void)dev; (void)host_ptr;
+    return ACE_OK;
 }
 static ace_error_t cpu_buffer_native_ptr(void* buf_ptr, void** native) {
     if (!native) return ACE_ERROR_INVALID;
@@ -293,6 +369,11 @@ static const ace_mem_ext_ops_t cpu_mem_ext_ops = {
     .host_free = cpu_host_free,
     .buffer_native_ptr = cpu_buffer_native_ptr,
     .wrap_native = cpu_wrap_native,
+    .memset_async = cpu_mem_memset_async,
+    .copy_2d_async = cpu_mem_copy_2d_async,
+    .copy_peer_async = cpu_mem_copy_peer_async,
+    .host_register = cpu_host_register,
+    .host_unregister = cpu_host_unregister,
 };
 
 /* ============================================================================
@@ -306,11 +387,14 @@ static ace_backend_ops_t cpu_ops = {
     .device_get = cpu_device_get,
     .device_release = cpu_device_release,
     .device_props = cpu_device_props,
+    .device_memory_info = cpu_device_memory_info,
     .mem_alloc = cpu_mem_alloc,
     .mem_free = cpu_mem_free,
     .mem_write = cpu_mem_write,
     .mem_read = cpu_mem_read,
     .mem_copy = cpu_mem_copy,
+    .mem_memset = cpu_mem_memset,
+    .mem_copy_2d = cpu_mem_copy_2d,
     .finish = cpu_finish,
     .kernel_launch = cpu_kernel_launch,
     .streams = &cpu_stream_ops,

@@ -243,6 +243,15 @@ static ace_error_t cuda_graph_launch(void* stream, void* exec) {
     return ACE_OK;
 }
 
+static ace_error_t cuda_graph_upload(void* stream, void* exec) {
+    CUresult r = cuGraphUpload((CUgraphExec)exec, (CUstream)stream);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuGraphUpload failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
 static void cuda_graph_exec_destroy(void* exec) {
     if (exec) cuGraphExecDestroy((CUgraphExec)exec);
 }
@@ -259,6 +268,7 @@ static const ace_graph_ops_t g_cuda_graph_ops = {
     .launch = cuda_graph_launch,
     .exec_destroy = cuda_graph_exec_destroy,
     .graph_destroy = cuda_graph_graph_destroy,
+    .upload = cuda_graph_upload,
 };
 
 /* ============================================================================
@@ -302,6 +312,55 @@ static ace_error_t cuda_copy_async(void* dev, void* dst, const void* src,
                                    size, (CUstream)stream);
     if (r != CUDA_SUCCESS) return ACE_ERROR_IO;
     return ACE_OK;
+}
+
+static ace_error_t cuda_memset_async(void* dev, void* dst, size_t offset, int value,
+                                     size_t size, void* stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuda_buffer_t* buf = (cuda_buffer_t*)dst;
+    if (!d || !buf || !buf->ptr) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+    CUresult r = cuMemsetD8Async((CUdeviceptr)(buf->ptr + offset), (unsigned char)value,
+                                 size, (CUstream)stream);
+    return (r == CUDA_SUCCESS) ? ACE_OK : ACE_ERROR_IO;
+}
+
+static ace_error_t cuda_copy_2d_async(void* dev, void* dst, size_t dst_offset,
+                                      size_t dst_pitch, const void* src, size_t src_offset,
+                                      size_t src_pitch, size_t width, size_t height,
+                                      void* stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuda_buffer_t* db = (cuda_buffer_t*)dst;
+    cuda_buffer_t* sb = (cuda_buffer_t*)src;
+    if (!d || !db || !sb || !db->ptr || !sb->ptr) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+    CUDA_MEMCPY2D cpy;
+    memset(&cpy, 0, sizeof(cpy));
+    cpy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    cpy.srcDevice = (CUdeviceptr)(sb->ptr + src_offset);
+    cpy.srcPitch = src_pitch;
+    cpy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    cpy.dstDevice = (CUdeviceptr)(db->ptr + dst_offset);
+    cpy.dstPitch = dst_pitch;
+    cpy.WidthInBytes = width;
+    cpy.Height = height;
+    CUresult r = cuMemcpy2DAsync(&cpy, (CUstream)stream);
+    return (r == CUDA_SUCCESS) ? ACE_OK : ACE_ERROR_IO;
+}
+
+static ace_error_t cuda_copy_peer_async(void* dst_dev, void* dst, size_t dst_offset,
+                                        void* src_dev, const void* src, size_t src_offset,
+                                        size_t size, void* stream) {
+    cuda_device_t* dd = (cuda_device_t*)dst_dev;
+    cuda_device_t* sd = (cuda_device_t*)src_dev;
+    cuda_buffer_t* db = (cuda_buffer_t*)dst;
+    cuda_buffer_t* sb = (cuda_buffer_t*)src;
+    if (!dd || !sd || !db || !sb || !db->ptr || !sb->ptr) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(dd->context);
+    CUresult r = cuMemcpyPeerAsync((CUdeviceptr)(db->ptr + dst_offset), dd->context,
+                                   (CUdeviceptr)(sb->ptr + src_offset), sd->context,
+                                   size, (CUstream)stream);
+    return (r == CUDA_SUCCESS) ? ACE_OK : ACE_ERROR_IO;
 }
 
 static ace_error_t cuda_can_access_peer(void* dev, void* peer, int* supported) {
@@ -454,7 +513,8 @@ static ace_error_t cuda_host_alloc(void* dev, size_t size, unsigned int flags, v
     if (!d || !host_ptr) return ACE_ERROR_DEVICE;
     cuCtxSetCurrent(d->context);
 
-    unsigned int cflags = CU_MEMHOSTALLOC_PORTABLE;
+    unsigned int cflags = 0;
+    if (flags & ACE_HOST_ALLOC_PORTABLE) cflags |= CU_MEMHOSTALLOC_PORTABLE;
     if (flags & ACE_HOST_ALLOC_MAPPED) cflags |= CU_MEMHOSTALLOC_DEVICEMAP;
     void* p = NULL;
     CUresult r = cuMemHostAlloc(&p, size ? size : 1, cflags);
@@ -462,20 +522,15 @@ static ace_error_t cuda_host_alloc(void* dev, size_t size, unsigned int flags, v
         printf("[CUDA] cuMemHostAlloc(%zu, flags=%u) failed: %d\n", size, cflags, (int)r);
         return ACE_ERROR_MEM;
     }
-    *host_ptr = p;
-    if (dev_ptr) {
-        if (flags & ACE_HOST_ALLOC_MAPPED) {
-            CUdeviceptr dp = 0;
-            if (cuMemHostGetDevicePointer(&dp, p, 0) != CUDA_SUCCESS) {
-                cuMemFreeHost(p);
-                *host_ptr = NULL;
-                return ACE_ERROR_MEM;
-            }
-            *dev_ptr = (void*)(uintptr_t)dp;
-        } else {
-            *dev_ptr = p;
+    if (dev_ptr && (flags & ACE_HOST_ALLOC_MAPPED)) {
+        CUdeviceptr dp = 0;
+        if (cuMemHostGetDevicePointer(&dp, p, 0) != CUDA_SUCCESS) {
+            cuMemFreeHost(p);
+            return ACE_ERROR_MEM;
         }
+        *dev_ptr = (void*)(uintptr_t)dp;
     }
+    *host_ptr = p;
     return ACE_OK;
 }
 
@@ -484,6 +539,35 @@ static void cuda_host_free(void* dev, void* host_ptr) {
     if (!d || !host_ptr) return;
     cuCtxSetCurrent(d->context);
     cuMemFreeHost(host_ptr);
+}
+
+static ace_error_t cuda_host_register(void* dev, void* host_ptr, size_t size,
+                                      unsigned int flags, void** dev_ptr) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !host_ptr) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    unsigned int cflags = 0;
+    if (flags & ACE_HOST_ALLOC_PORTABLE) cflags |= CU_MEMHOSTREGISTER_PORTABLE;
+    if (flags & ACE_HOST_ALLOC_MAPPED) cflags |= CU_MEMHOSTREGISTER_DEVICEMAP;
+    CUresult r = cuMemHostRegister(host_ptr, size, cflags);
+    if (r != CUDA_SUCCESS) return ACE_ERROR_IO;
+    if (dev_ptr && (flags & ACE_HOST_ALLOC_MAPPED)) {
+        CUdeviceptr dp = 0;
+        if (cuMemHostGetDevicePointer(&dp, host_ptr, 0) != CUDA_SUCCESS) {
+            cuMemHostUnregister(host_ptr);
+            return ACE_ERROR_IO;
+        }
+        *dev_ptr = (void*)(uintptr_t)dp;
+    }
+    return ACE_OK;
+}
+
+static ace_error_t cuda_host_unregister(void* dev, void* host_ptr) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !host_ptr) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+    return (cuMemHostUnregister(host_ptr) == CUDA_SUCCESS) ? ACE_OK : ACE_ERROR_IO;
 }
 
 static ace_error_t cuda_alloc_async(void* dev, size_t size, void** ptr, void* stream) {
@@ -545,6 +629,11 @@ static const ace_mem_ext_ops_t g_cuda_mem_ext_ops = {
     .host_free = cuda_host_free,
     .alloc_async = cuda_alloc_async,
     .free_async = cuda_free_async,
+    .memset_async = cuda_memset_async,
+    .copy_2d_async = cuda_copy_2d_async,
+    .copy_peer_async = cuda_copy_peer_async,
+    .host_register = cuda_host_register,
+    .host_unregister = cuda_host_unregister,
 };
 
 /* ============================================================================

@@ -696,6 +696,14 @@ ace_error_t ace_graph_launch(ace_stream_t stream, void* exec) {
     return stream->dev->backend->ops.graphs->launch(stream->handle, exec);
 }
 
+ace_error_t ace_graph_upload(ace_stream_t stream, void* exec) {
+    if (!stream || !exec) return ACE_ERROR_INVALID;
+    if (!stream->dev || !stream->dev->backend || !stream->dev->backend->ops.graphs ||
+        !stream->dev->backend->ops.graphs->upload)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return stream->dev->backend->ops.graphs->upload(stream->handle, exec);
+}
+
 void ace_graph_exec_destroy(void* exec) {
     /* Exec objects carry no backend pointer here; the caller that created
      * the exec via ace_graph_instantiate should keep the graph alive and
@@ -742,26 +750,39 @@ ace_error_t ace_buffer_read_async(ace_buffer_t buf, void* data,
                                                   buf->ptr, size, stream->handle);
 }
 
-ace_error_t ace_buffer_copy_async(ace_buffer_t dst, size_t dst_offset,
-                                  ace_buffer_t src, size_t src_offset,
-                                  size_t size, ace_stream_t stream) {
-    if (!dst || !src || !dst->dev || !src->dev) return ACE_ERROR_INVALID;
-    if (size > dst->size || size > src->size) return ACE_ERROR_INVALID;
-    if (size == 0) return ACE_OK;
-    if (!stream || stream->dev != dst->dev) return ACE_ERROR_INVALID;
+/* 流上区间拷贝核心：同设备直拷、跨设备 peer 优先、最后主机暂存 */
+static ace_error_t ace_copy_async_range(ace_buffer_t dst, size_t dst_offset,
+                                        ace_buffer_t src, size_t src_offset,
+                                        size_t size, ace_stream_t stream) {
+    if (!dst->dev->backend || !src->dev->backend) return ACE_ERROR_BACKEND;
 
-    /* Fast path: same device and backend supports async device-to-device copy. */
-    if (dst->dev == src->dev && dst->dev->backend &&
-        dst->dev->backend->ops.mem_ext && dst->dev->backend->ops.mem_ext->copy_async) {
-        return dst->dev->backend->ops.mem_ext->copy_async(dst->dev->handle, dst->ptr,
-                                                      src->ptr, dst_offset, src_offset,
-                                                      size, stream->handle);
+    if (dst->dev == src->dev) {
+        const ace_backend_ops_t* ops = &dst->dev->backend->ops;
+        if (ops->mem_ext && ops->mem_ext->copy_async) {
+            return ops->mem_ext->copy_async(dst->dev->handle, dst->ptr, src->ptr,
+                                            dst_offset, src_offset, size, stream->handle);
+        }
+        /* 无异步拷贝：同步拷贝后同步流，保证流序语义 */
+        if (ops->mem_copy) {
+            ace_error_t err = ops->mem_copy(dst->dev->handle, dst->ptr, src->ptr,
+                                            dst_offset, src_offset, size);
+            if (err == ACE_OK) err = ace_stream_sync(stream);
+            return err;
+        }
+        return ACE_ERROR_NOT_SUPPORTED;
     }
 
-    /* Cross-device (or backend without copy_async): stage through host memory.
-     * This preserves correctness; a future optimization can use P2P/IPC here. */
-    if (!src->dev->backend || !src->dev->backend->ops.mem_read ||
-        !dst->dev->backend || !dst->dev->backend->ops.mem_write)
+    /* 跨设备同后端：优先 P2P 拷贝（drain 到目标设备的流） */
+    if (dst->dev->backend == src->dev->backend &&
+        dst->dev->backend->ops.mem_ext && dst->dev->backend->ops.mem_ext->copy_peer_async) {
+        return dst->dev->backend->ops.mem_ext->copy_peer_async(
+            dst->dev->handle, dst->ptr, dst_offset,
+            src->dev->handle, src->ptr, src_offset, size, stream->handle);
+    }
+
+    /* 最后回退：经主机暂存（同步路径；仅支持整缓冲起始偏移） */
+    if (dst_offset != 0 || src_offset != 0) return ACE_ERROR_NOT_SUPPORTED;
+    if (!src->dev->backend->ops.mem_read || !dst->dev->backend->ops.mem_write)
         return ACE_ERROR_BACKEND;
 
     unsigned char* tmp = (unsigned char*)malloc(size);
@@ -773,6 +794,69 @@ ace_error_t ace_buffer_copy_async(ace_buffer_t dst, size_t dst_offset,
     }
     free(tmp);
     return err;
+}
+
+ace_error_t ace_buffer_copy_async(ace_buffer_t dst, size_t dst_offset,
+                                  ace_buffer_t src, size_t src_offset,
+                                  size_t size, ace_stream_t stream) {
+    if (!dst || !src || !dst->dev || !src->dev) return ACE_ERROR_INVALID;
+    if (dst_offset > dst->size || size > dst->size - dst_offset) return ACE_ERROR_INVALID;
+    if (src_offset > src->size || size > src->size - src_offset) return ACE_ERROR_INVALID;
+    if (size == 0) return ACE_OK;
+    if (!stream || stream->dev != dst->dev) return ACE_ERROR_INVALID;
+    return ace_copy_async_range(dst, dst_offset, src, src_offset, size, stream);
+}
+
+ace_error_t ace_buffer_memset_async(ace_buffer_t buf, size_t offset, int value,
+                                    size_t size, ace_stream_t stream) {
+    if (!buf || !buf->dev) return ACE_ERROR_INVALID;
+    if (offset > buf->size || size > buf->size - offset) return ACE_ERROR_INVALID;
+    if (size == 0) return ACE_OK;
+    if (!stream || stream->dev != buf->dev) return ACE_ERROR_INVALID;
+    if (!buf->dev->backend) return ACE_ERROR_BACKEND;
+
+    const ace_backend_ops_t* ops = &buf->dev->backend->ops;
+    if (ops->mem_ext && ops->mem_ext->memset_async) {
+        return ops->mem_ext->memset_async(buf->dev->handle, buf->ptr, offset, value,
+                                          size, stream->handle);
+    }
+    /* 无异步填充：同步填充后同步流，保持流序语义 */
+    if (ops->mem_memset) {
+        ace_error_t err = ops->mem_memset(buf->dev->handle, buf->ptr, offset, value, size);
+        if (err == ACE_OK) err = ace_stream_sync(stream);
+        return err;
+    }
+    return ACE_ERROR_NOT_SUPPORTED;
+}
+
+ace_error_t ace_buffer_copy_2d_async(ace_buffer_t dst, size_t dst_offset,
+                                     size_t dst_pitch, ace_buffer_t src,
+                                     size_t src_offset, size_t src_pitch,
+                                     size_t width, size_t height,
+                                     ace_stream_t stream) {
+    if (!dst || !src || !dst->dev || !src->dev) return ACE_ERROR_INVALID;
+    if (!ace_2d_bounds_ok(dst->size, dst_offset, dst_pitch, width, height)) return ACE_ERROR_INVALID;
+    if (!ace_2d_bounds_ok(src->size, src_offset, src_pitch, width, height)) return ACE_ERROR_INVALID;
+    if (width == 0 || height == 0) return ACE_OK;
+    if (!stream || stream->dev != dst->dev) return ACE_ERROR_INVALID;
+    if (!dst->dev->backend || !src->dev->backend) return ACE_ERROR_BACKEND;
+
+    if (dst->dev == src->dev) {
+        const ace_backend_ops_t* ops = &dst->dev->backend->ops;
+        if (ops->mem_ext && ops->mem_ext->copy_2d_async) {
+            return ops->mem_ext->copy_2d_async(dst->dev->handle, dst->ptr, dst_offset,
+                                               dst_pitch, src->ptr, src_offset, src_pitch,
+                                               width, height, stream->handle);
+        }
+    }
+    /* 逐行回退：同设备走 copy_async，跨设备走 peer 拷贝 */
+    for (size_t r = 0; r < height; r++) {
+        ace_error_t err = ace_copy_async_range(dst, dst_offset + r * dst_pitch,
+                                               src, src_offset + r * src_pitch,
+                                               width, stream);
+        if (err != ACE_OK) return err;
+    }
+    return ACE_OK;
 }
 
 ace_error_t ace_device_can_access_peer(ace_device_t dev, ace_device_t peer,
@@ -872,6 +956,7 @@ ace_error_t ace_buffer_free_async(ace_buffer_t buf, ace_stream_t stream) {
 
 ace_error_t ace_host_alloc(ace_device_t dev, size_t size, unsigned int flags,
                            void** host_ptr, void** dev_ptr) {
+    if (dev_ptr) *dev_ptr = NULL;
     if (!dev || !host_ptr) return ACE_ERROR_INVALID;
     if (!dev->backend || !dev->backend->ops.mem_ext ||
         !dev->backend->ops.mem_ext->host_alloc)
@@ -885,6 +970,24 @@ void ace_host_free(ace_device_t dev, void* host_ptr) {
         !dev->backend->ops.mem_ext->host_free)
         return;
     dev->backend->ops.mem_ext->host_free(dev->handle, host_ptr);
+}
+
+ace_error_t ace_host_register(ace_device_t dev, void* host_ptr, size_t size,
+                              unsigned int flags, void** dev_ptr) {
+    if (dev_ptr) *dev_ptr = NULL;
+    if (!dev || !host_ptr || size == 0) return ACE_ERROR_INVALID;
+    if (!dev->backend || !dev->backend->ops.mem_ext ||
+        !dev->backend->ops.mem_ext->host_register)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return dev->backend->ops.mem_ext->host_register(dev->handle, host_ptr, size, flags, dev_ptr);
+}
+
+ace_error_t ace_host_unregister(ace_device_t dev, void* host_ptr) {
+    if (!dev || !host_ptr) return ACE_ERROR_INVALID;
+    if (!dev->backend || !dev->backend->ops.mem_ext ||
+        !dev->backend->ops.mem_ext->host_unregister)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return dev->backend->ops.mem_ext->host_unregister(dev->handle, host_ptr);
 }
 
 ace_error_t ace_buffer_prefetch(ace_buffer_t buf, ace_device_t target) {

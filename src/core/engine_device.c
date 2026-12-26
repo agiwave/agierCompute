@@ -85,3 +85,13 @@ ace_error_t ace_device_props(ace_device_t dev, ace_device_props_t* props) {
     if (!dev->backend || !dev->backend->ops.device_props) return ACE_ERROR_BACKEND;
     return dev->backend->ops.device_props(dev->handle, props);
 }
+
+ace_error_t ace_device_memory_info(ace_device_t dev, size_t* free_bytes,
+                                   size_t* total_bytes) {
+    if (free_bytes) *free_bytes = 0;
+    if (total_bytes) *total_bytes = 0;
+    if (!dev) return ACE_ERROR_INVALID;
+    if (!dev->backend || !dev->backend->ops.device_memory_info)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return dev->backend->ops.device_memory_info(dev->handle, free_bytes, total_bytes);
+}

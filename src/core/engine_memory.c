@@ -80,6 +80,61 @@ ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size) {
     return err;
 }
 
+ace_error_t ace_buffer_memset(ace_buffer_t buf, size_t offset, int value, size_t size) {
+    if (!buf || !buf->dev) return ACE_ERROR_INVALID;
+    if (offset > buf->size || size > buf->size - offset) return ACE_ERROR_INVALID;
+    if (size == 0) return ACE_OK;
+    if (!buf->dev->backend || !buf->dev->backend->ops.mem_memset)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return buf->dev->backend->ops.mem_memset(buf->dev->handle, buf->ptr, offset, value, size);
+}
+
+ace_error_t ace_buffer_copy_2d(ace_buffer_t dst, size_t dst_offset, size_t dst_pitch,
+                               ace_buffer_t src, size_t src_offset, size_t src_pitch,
+                               size_t width, size_t height) {
+    if (!dst || !src || !dst->dev || !src->dev) return ACE_ERROR_INVALID;
+    if (!ace_2d_bounds_ok(dst->size, dst_offset, dst_pitch, width, height)) return ACE_ERROR_INVALID;
+    if (!ace_2d_bounds_ok(src->size, src_offset, src_pitch, width, height)) return ACE_ERROR_INVALID;
+    if (width == 0 || height == 0) return ACE_OK;
+    if (!dst->dev->backend || !src->dev->backend) return ACE_ERROR_BACKEND;
+
+    if (dst->dev == src->dev) {
+        const ace_backend_ops_t* ops = &dst->dev->backend->ops;
+        if (ops->mem_copy_2d) {
+            return ops->mem_copy_2d(dst->dev->handle, dst->ptr, dst_offset, dst_pitch,
+                                    src->ptr, src_offset, src_pitch, width, height);
+        }
+        if (!ops->mem_copy) return ACE_ERROR_NOT_SUPPORTED;
+        for (size_t r = 0; r < height; r++) {
+            ace_error_t err = ops->mem_copy(dst->dev->handle, dst->ptr, src->ptr,
+                                            dst_offset + r * dst_pitch,
+                                            src_offset + r * src_pitch, width);
+            if (err != ACE_OK) return err;
+        }
+        return ACE_OK;
+    }
+
+    /* 跨设备：同后端且支持 peer 拷贝时，用临时流逐行提交并同步。 */
+    if (dst->dev->backend == src->dev->backend &&
+        dst->dev->backend->ops.mem_ext && dst->dev->backend->ops.mem_ext->copy_peer_async &&
+        dst->dev->backend->ops.streams && dst->dev->backend->ops.streams->create) {
+        const ace_backend_ops_t* ops = &dst->dev->backend->ops;
+        void* stream = NULL;
+        ace_error_t err = ops->streams->create(dst->dev->handle, &stream);
+        if (err != ACE_OK) return err;
+        for (size_t r = 0; r < height && err == ACE_OK; r++) {
+            err = ops->mem_ext->copy_peer_async(dst->dev->handle, dst->ptr,
+                                                dst_offset + r * dst_pitch,
+                                                src->dev->handle, src->ptr,
+                                                src_offset + r * src_pitch, width, stream);
+        }
+        if (err == ACE_OK && ops->streams->sync) err = ops->streams->sync(stream);
+        if (ops->streams->destroy) ops->streams->destroy(stream);
+        return err;
+    }
+    return ACE_ERROR_NOT_SUPPORTED;
+}
+
 ace_error_t ace_device_sync(ace_device_t dev) {
     if (!dev) return ACE_ERROR_INVALID;
     if (!dev->backend || !dev->backend->ops.finish) return ACE_ERROR_BACKEND;

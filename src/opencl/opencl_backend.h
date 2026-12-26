@@ -97,6 +97,10 @@ ace_error_t ocl_mem_write(void* dev, void* dst, const void* src, size_t size);
 ace_error_t ocl_mem_read(void* dev, void* dst, const void* src, size_t size);
 ace_error_t ocl_mem_copy(void* dev, void* dst, const void* src,
                          size_t dst_offset, size_t src_offset, size_t size);
+ace_error_t ocl_mem_memset(void* dev, void* dst, size_t offset, int value, size_t size);
+ace_error_t ocl_mem_copy_2d(void* dev, void* dst, size_t dst_offset, size_t dst_pitch,
+                            const void* src, size_t src_offset, size_t src_pitch,
+                            size_t width, size_t height);
 ace_error_t ocl_finish(void* dev);
 
 /* ============================================================================

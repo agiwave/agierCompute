@@ -24,6 +24,8 @@ static void ocl_ops_init(void) {
     ocl_ops.mem_write = ocl_mem_write;
     ocl_ops.mem_read = ocl_mem_read;
     ocl_ops.mem_copy = ocl_mem_copy;
+    ocl_ops.mem_memset = ocl_mem_memset;
+    ocl_ops.mem_copy_2d = ocl_mem_copy_2d;
     ocl_ops.finish = ocl_finish;
     ocl_ops.kernel_launch = ocl_kernel_launch;
     ocl_ops.device_type = (ace_device_type_t)ACE_BACKEND_DEVICE_OPENCL;

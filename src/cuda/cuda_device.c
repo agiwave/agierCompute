@@ -106,14 +106,55 @@ ace_error_t cuda_device_props(void* dev, void* props) {
     ace_device_props_t* p = (ace_device_props_t*)props;
     if (!d || !p) return ACE_ERROR_DEVICE;
 
+    memset(p, 0, sizeof(*p));
     p->type = ACE_BACKEND_DEVICE_CUDA;
     strncpy(p->name, d->name, sizeof(p->name) - 1);
     strcpy(p->vendor, "NVIDIA");
+    snprintf(p->arch, sizeof(p->arch), "sm_%d%d", d->compute_major, d->compute_minor);
     p->total_memory = d->total_mem;
     p->max_threads = d->max_threads;
     p->compute_units = d->sm_count;
     p->max_shared_memory = d->max_shared_memory;
     p->warp_size = 32;
+    p->compute_major = d->compute_major;
+    p->compute_minor = d->compute_minor;
+
+    int v = 0;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_INTEGRATED, d->device) == CUDA_SUCCESS)
+        p->integrated = v ? 1 : 0;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, d->device) == CUDA_SUCCESS &&
+        v > 0)
+        p->max_shared_memory_optin = (size_t)v;
+    else
+        p->max_shared_memory_optin = p->max_shared_memory;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, d->device) == CUDA_SUCCESS &&
+        v > 0)
+        p->max_shared_memory_per_cu = (size_t)v;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, d->device) == CUDA_SUCCESS)
+        p->max_threads_per_cu = v;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, d->device) == CUDA_SUCCESS && v > 0)
+        p->l2_cache_size = (size_t)v;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, d->device) == CUDA_SUCCESS && v > 0)
+        p->memory_bus_width = (size_t)v;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_CLOCK_RATE, d->device) == CUDA_SUCCESS && v > 0)
+        p->clock_rate_khz = v;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, d->device) == CUDA_SUCCESS)
+        p->pci_domain = v;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_PCI_BUS_ID, d->device) == CUDA_SUCCESS)
+        p->pci_bus = v;
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID, d->device) == CUDA_SUCCESS)
+        p->pci_device = v;
+    return ACE_OK;
+}
+
+ace_error_t cuda_device_memory_info(void* dev, size_t* free_bytes, size_t* total_bytes) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+    size_t f = 0, t = 0;
+    if (cuMemGetInfo(&f, &t) != CUDA_SUCCESS) return ACE_ERROR_IO;
+    if (free_bytes) *free_bytes = f;
+    if (total_bytes) *total_bytes = t;
     return ACE_OK;
 }
 

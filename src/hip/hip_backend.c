@@ -15,11 +15,14 @@ static void hip_ops_init(void) {
     hip_ops.device_get = hip_device_get;
     hip_ops.device_release = hip_device_release;
     hip_ops.device_props = hip_device_props;
+    hip_ops.device_memory_info = hip_device_memory_info;
     hip_ops.mem_alloc = hip_mem_alloc;
     hip_ops.mem_free = hip_mem_free;
     hip_ops.mem_write = hip_mem_write;
     hip_ops.mem_read = hip_mem_read;
     hip_ops.mem_copy = hip_mem_copy;
+    hip_ops.mem_memset = hip_mem_memset;
+    hip_ops.mem_copy_2d = hip_mem_copy_2d;
     hip_ops.finish = hip_finish;
     hip_ops.kernel_launch = hip_kernel_launch;
     hip_ops.kernel_launch_async = hip_kernel_launch_async;

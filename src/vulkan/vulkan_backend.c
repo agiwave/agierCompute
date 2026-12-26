@@ -23,6 +23,8 @@ static void vk_ops_init(void) {
     vk_ops.mem_free = vk_mem_free;
     vk_ops.mem_write = vk_mem_write;
     vk_ops.mem_read = vk_mem_read;
+    vk_ops.mem_memset = vk_mem_memset;
+    vk_ops.mem_copy_2d = vk_mem_copy_2d;
     vk_ops.finish = vk_finish;
     vk_ops.kernel_launch = vk_kernel_launch;
     vk_ops.device_type = (ace_device_type_t)ACE_BACKEND_DEVICE_VULKAN;

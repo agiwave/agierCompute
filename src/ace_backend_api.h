@@ -350,6 +350,8 @@ typedef struct ace_graph_ops_s {
     ace_error_t (*launch)(void* stream, void* exec);
     void (*exec_destroy)(void* exec);
     void (*graph_destroy)(void* graph);
+    /* 预上传图到设备（可选，NULL = NOT_SUPPORTED） */
+    ace_error_t (*upload)(void* stream, void* exec);
 } ace_graph_ops_t;
 
 typedef struct ace_mem_ext_ops_s {
@@ -380,6 +382,22 @@ typedef struct ace_mem_ext_ops_s {
      * 不支持的后端保持 NULL */
     ace_error_t (*alloc_async)(void* dev, size_t size, void** ptr, void* stream);
     void (*free_async)(void* dev, void* ptr, void* stream);
+    /* 追加扩展（NULL = 不支持）：
+     * memset_async : 流上按字节填充多条缓冲区间（buf_ptr 为后端 buffer 对象）
+     * copy_2d_async: 同设备 2D 拷贝（行跨度 pitch）
+     * copy_peer_async: 跨设备 peer 拷贝（dst/src 各带设备句柄与 buffer 对象）
+     * host_register / host_unregister: 注册/注销外部主机内存为设备可访问 */
+    ace_error_t (*memset_async)(void* dev, void* buf_ptr, size_t offset, int value,
+                                size_t size, void* stream);
+    ace_error_t (*copy_2d_async)(void* dev, void* dst, size_t dst_offset, size_t dst_pitch,
+                                 const void* src, size_t src_offset, size_t src_pitch,
+                                 size_t width, size_t height, void* stream);
+    ace_error_t (*copy_peer_async)(void* dst_dev, void* dst, size_t dst_offset,
+                                   void* src_dev, const void* src, size_t src_offset,
+                                   size_t size, void* stream);
+    ace_error_t (*host_register)(void* dev, void* host_ptr, size_t size, unsigned int flags,
+                                 void** dev_ptr);
+    ace_error_t (*host_unregister)(void* dev, void* host_ptr);
 } ace_mem_ext_ops_t;
 
 typedef struct ace_native_ops_s {
@@ -407,6 +425,8 @@ typedef struct {
     ace_error_t (*device_get)(int idx, void** dev);
     void (*device_release)(void* dev);
     ace_error_t (*device_props)(void* dev, void* props);
+    /* 设备可用/总内存查询（可选；NULL = NOT_SUPPORTED） */
+    ace_error_t (*device_memory_info)(void* dev, size_t* free_bytes, size_t* total_bytes);
 
     ace_error_t (*mem_alloc)(void* dev, size_t size, void** ptr);
     void (*mem_free)(void* dev, void* ptr);
@@ -415,6 +435,12 @@ typedef struct {
     /* Same-device buffer-to-buffer copy (optional; NULL falls back to staging). */
     ace_error_t (*mem_copy)(void* dev, void* dst, const void* src,
                             size_t dst_offset, size_t src_offset, size_t size);
+    /* 按字节填充缓冲区区间（可选；NULL = NOT_SUPPORTED） */
+    ace_error_t (*mem_memset)(void* dev, void* dst, size_t offset, int value, size_t size);
+    /* 同设备 2D 拷贝（可选；NULL 时核心层逐行回退到 mem_copy） */
+    ace_error_t (*mem_copy_2d)(void* dev, void* dst, size_t dst_offset, size_t dst_pitch,
+                               const void* src, size_t src_offset, size_t src_pitch,
+                               size_t width, size_t height);
     ace_error_t (*finish)(void* dev);  /* 同步等待 */
 
     /* 内核执行：后端负责编译和缓存 */

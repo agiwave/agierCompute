@@ -120,7 +120,10 @@ static void vk_stream_destroy(void* stream) {
     vk_stream_t* s = (vk_stream_t*)stream;
     if (!s) return;
     /* Wait for outstanding work before destroying pool/fence. */
-    vkWaitForFences(s->dev->device, 1, &s->fence, VK_TRUE, UINT64_MAX);
+    if (s->in_use) {
+        vkWaitForFences(s->dev->device, 1, &s->fence, VK_TRUE, UINT64_MAX);
+        s->in_use = 0;
+    }
     vkDestroyFence(s->dev->device, s->fence, NULL);
     vkFreeCommandBuffers(s->dev->device, s->pool, 1, &s->cmd);
     vkDestroyCommandPool(s->dev->device, s->pool, NULL);
@@ -366,6 +369,8 @@ static ace_error_t vk_copy_async(void* dev, void* dst, const void* src,
         .pCommandBuffers = &cmd
     };
     VkResult r = vkQueueSubmit(vk_default_queue(vdev), 1, &si, VK_NULL_HANDLE);
+    /* 提交后立即等待队列完成：本实现不使用流跟踪，必须保证后续主机读取可见 */
+    if (r == VK_SUCCESS) r = vkQueueWaitIdle(vk_default_queue(vdev));
     vkFreeCommandBuffers(vdev->device, pool, 1, &cmd);
     vkDestroyCommandPool(vdev->device, pool, NULL);
     return (r == VK_SUCCESS) ? ACE_OK : ACE_ERROR_LAUNCH;

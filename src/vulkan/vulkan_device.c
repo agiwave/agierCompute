@@ -322,6 +322,7 @@ ace_error_t vk_device_props(void* dev, void* props) {
     ace_device_props_t* p = (ace_device_props_t*)props;
     if (!d || !p) return ACE_ERROR_DEVICE;
 
+    memset(p, 0, sizeof(*p));
     p->type = (ace_device_type_t)ACE_BACKEND_DEVICE_VULKAN;
     strncpy(p->name, d->dev->props.deviceName, sizeof(p->name) - 1);
     strcpy(p->vendor, "Vulkan");
@@ -332,6 +333,8 @@ ace_error_t vk_device_props(void* dev, void* props) {
                              d->dev->props.limits.maxComputeWorkGroupSize[0]);
     if (p->compute_units < 1) p->compute_units = 1;
     p->max_shared_memory = (size_t)d->dev->props.limits.maxComputeSharedMemorySize;
+    p->max_shared_memory_optin = p->max_shared_memory;
+    p->max_shared_memory_per_cu = p->max_shared_memory;
     p->warp_size = (size_t)(d->dev->subgroup_size ? d->dev->subgroup_size : 0);
     return ACE_OK;
 }

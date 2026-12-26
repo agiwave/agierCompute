@@ -118,8 +118,11 @@ ace_error_t ace_device_get(ace_device_type_t type, int idx, ace_device_t* dev);
 /* 释放设备 */
 void ace_device_release(ace_device_t dev);
 
-/* 获取设备属性 */
+/* 获取设备属性（通用元信息：arch/integrated/计算能力/共享内存/L2/位宽/时钟/PCI） */
 ace_error_t ace_device_props(ace_device_t dev, ace_device_props_t* props);
+
+/* 查询设备可用/总内存（字节）；后端不支持返回 ACE_ERROR_NOT_SUPPORTED */
+ace_error_t ace_device_memory_info(ace_device_t dev, size_t* free_bytes, size_t* total_bytes);
 ```
 
 **设备类型：**
@@ -172,9 +175,20 @@ ace_error_t ace_buffer_read(ace_buffer_t buf, void* data, size_t size);
 
 /* 拷贝缓冲区数据（同设备后端直拷，跨设备经主机暂存） */
 ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size);
+
+/* 按字节填充缓冲区间 [offset, offset+size) 为 value 的低 8 位 */
+ace_error_t ace_buffer_memset(ace_buffer_t buf, size_t offset, int value, size_t size);
+
+/* 2D 设备内拷贝：按行跨度 pitch 拷贝 width 字节 x height 行 */
+ace_error_t ace_buffer_copy_2d(ace_buffer_t dst, size_t dst_offset, size_t dst_pitch,
+                               ace_buffer_t src, size_t src_offset, size_t src_pitch,
+                               size_t width, size_t height);
 ```
 
 读写与拷贝都会检查 `size <= buffer.size`，越界返回 `ACE_ERROR_INVALID`。
+异步版本（`ace_buffer_memset_async` / `ace_buffer_copy_2d_async`）、`ace_buffer_copy_async`
+（跨设备优先 P2P）、`ace_host_register` / `ace_host_unregister` 与 `ace_graph_upload`
+见 `ace_runtime.h`。
 
 **示例：**
 ```c

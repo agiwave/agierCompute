@@ -76,6 +76,39 @@ ace_error_t ocl_mem_copy(void* dev, void* dst, const void* src,
     return (err == CL_SUCCESS) ? ACE_OK : ACE_ERROR_IO;
 }
 
+ace_error_t ocl_mem_memset(void* dev, void* dst, size_t offset, int value, size_t size) {
+    ocl_device_t* d = (ocl_device_t*)dev;
+    ocl_buffer_t* buf = (ocl_buffer_t*)dst;
+    if (!d || !buf || !buf->mem) return ACE_ERROR_DEVICE;
+#if defined(CL_VERSION_1_2)
+    unsigned char pattern = (unsigned char)value;
+    cl_int err = clEnqueueFillBuffer(d->queue, buf->mem, &pattern, 1, offset, size,
+                                     0, NULL, NULL);
+    if (err == CL_SUCCESS) err = clFinish(d->queue);
+    return (err == CL_SUCCESS) ? ACE_OK : ACE_ERROR_IO;
+#else
+    (void)offset; (void)value; (void)size;
+    return ACE_ERROR_NOT_SUPPORTED;
+#endif
+}
+
+ace_error_t ocl_mem_copy_2d(void* dev, void* dst, size_t dst_offset, size_t dst_pitch,
+                            const void* src, size_t src_offset, size_t src_pitch,
+                            size_t width, size_t height) {
+    ocl_device_t* d = (ocl_device_t*)dev;
+    ocl_buffer_t* dbuf = (ocl_buffer_t*)dst;
+    ocl_buffer_t* sbuf = (ocl_buffer_t*)src;
+    if (!d || !dbuf || !sbuf || !dbuf->mem || !sbuf->mem) return ACE_ERROR_DEVICE;
+    size_t src_origin[3] = { src_offset, 0, 0 };
+    size_t dst_origin[3] = { dst_offset, 0, 0 };
+    size_t region[3] = { width, height, 1 };
+    cl_int err = clEnqueueCopyBufferRect(d->queue, sbuf->mem, dbuf->mem,
+                                         src_origin, dst_origin, region,
+                                         src_pitch, 0, dst_pitch, 0, 0, NULL, NULL);
+    if (err == CL_SUCCESS) err = clFinish(d->queue);
+    return (err == CL_SUCCESS) ? ACE_OK : ACE_ERROR_IO;
+}
+
 ace_error_t ocl_finish(void* dev) {
     ocl_device_t* d = (ocl_device_t*)dev;
     if (!d || !d->queue) return ACE_ERROR_DEVICE;

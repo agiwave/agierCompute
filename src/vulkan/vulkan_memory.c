@@ -114,6 +114,53 @@ ace_error_t vk_mem_read(void* dev, void* dst, const void* src, size_t size) {
     return ACE_OK;
 }
 
+ace_error_t vk_mem_memset(void* dev, void* dst, size_t offset, int value, size_t size) {
+    (void)dev;
+    vk_buffer_t* buf = (vk_buffer_t*)dst;
+    if (!buf) return ACE_ERROR_DEVICE;
+    if (buf->mapped) {
+        memset((unsigned char*)buf->mapped + offset, value, size);
+        return ACE_OK;
+    }
+    void* mapped = NULL;
+    if (vkMapMemory(buf->dev->device, buf->memory, 0, buf->size, 0, &mapped) != VK_SUCCESS || !mapped)
+        return ACE_ERROR_MEM;
+    memset((unsigned char*)mapped + offset, value, size);
+    vkUnmapMemory(buf->dev->device, buf->memory);
+    return ACE_OK;
+}
+
+ace_error_t vk_mem_copy_2d(void* dev, void* dst, size_t dst_offset, size_t dst_pitch,
+                           const void* src, size_t src_offset, size_t src_pitch,
+                           size_t width, size_t height) {
+    (void)dev;
+    vk_buffer_t* dbuf = (vk_buffer_t*)dst;
+    vk_buffer_t* sbuf = (vk_buffer_t*)src;
+    if (!dbuf || !sbuf) return ACE_ERROR_DEVICE;
+    void* dmap = dbuf->mapped;
+    void* smap = sbuf->mapped;
+    int dtmp = 0, stmp = 0;
+    if (!dmap) {
+        if (vkMapMemory(dbuf->dev->device, dbuf->memory, 0, dbuf->size, 0, &dmap) != VK_SUCCESS || !dmap)
+            return ACE_ERROR_MEM;
+        dtmp = 1;
+    }
+    if (!smap) {
+        if (vkMapMemory(sbuf->dev->device, sbuf->memory, 0, sbuf->size, 0, &smap) != VK_SUCCESS || !smap) {
+            if (dtmp) vkUnmapMemory(dbuf->dev->device, dbuf->memory);
+            return ACE_ERROR_MEM;
+        }
+        stmp = 1;
+    }
+    for (size_t r = 0; r < height; r++) {
+        memcpy((unsigned char*)dmap + dst_offset + r * dst_pitch,
+               (const unsigned char*)smap + src_offset + r * src_pitch, width);
+    }
+    if (stmp) vkUnmapMemory(sbuf->dev->device, sbuf->memory);
+    if (dtmp) vkUnmapMemory(dbuf->dev->device, dbuf->memory);
+    return ACE_OK;
+}
+
 ace_error_t vk_finish(void* dev) {
     vk_device_internal_t* d = (vk_device_internal_t*)dev;
     if (!d || !d->dev || !d->dev->queue) return ACE_ERROR_DEVICE;

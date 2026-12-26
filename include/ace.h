@@ -282,15 +282,31 @@ static inline float ace_bfloat16_to_float(ace_bfloat16_t h) {
  * 设备属性
  * ============================================================================ */
 
+/* 通用设备元信息（跨后端统一命名）。新增字段一律追加在末尾；
+ * 数值字段未知时为 0，字符串未知时为空串。 */
 typedef struct {
     ace_device_type_t type;
     char name[256];
     char vendor[128];
     size_t total_memory;
-    size_t max_threads;
-    int compute_units;
-    size_t max_shared_memory; /* 每工作组可用共享内存上限（字节）；0=未知 */
-    size_t warp_size;         /* 子组/wave 宽度；0=未知，1=无跨线程 shuffle */
+    size_t max_threads;              /* 每工作组最大线程数 */
+    int compute_units;               /* 计算单元数（SM / CU / 等） */
+    size_t max_shared_memory;        /* 每工作组默认共享内存上限（字节）；0=未知 */
+    size_t warp_size;                /* 子组/wave 宽度；0=未知，1=无跨线程 shuffle */
+    /* ---- 追加的通用设备元信息 ---- */
+    char arch[64];                   /* 规范架构标识（如 "gfx906"/"sm_89"/"cpu"），不含厂商特性后缀 */
+    int integrated;                  /* 1=与主机共享物理内存（核显/CPU），0=独立设备 */
+    int compute_major;               /* 计算能力主版本；0=未定义 */
+    int compute_minor;               /* 计算能力次版本；0=未定义 */
+    size_t max_shared_memory_optin;  /* 每工作组可扩展（opt-in）共享内存上限；0=同 max_shared_memory */
+    size_t max_shared_memory_per_cu; /* 每个计算单元共享内存总量；0=未知 */
+    int max_threads_per_cu;          /* 每个计算单元可驻留线程上限；0=未知 */
+    size_t l2_cache_size;            /* 末级缓存大小（字节）；0=未知 */
+    size_t memory_bus_width;         /* 显存总线位宽（bit）；0=未知 */
+    int clock_rate_khz;              /* 计算单元最高时钟（kHz）；0=未知 */
+    int pci_domain;                  /* PCI 域号；0=未知 */
+    int pci_bus;                     /* PCI 总线号；0=未知 */
+    int pci_device;                  /* PCI 设备号；0=未知 */
 } ace_device_props_t;
 
 /* ============================================================================
@@ -806,6 +822,11 @@ ACE_API void ace_device_release(ace_device_t dev);
 /* 获取设备属性 */
 ACE_API ace_error_t ace_device_props(ace_device_t dev, ace_device_props_t* props);
 
+/* 查询设备可用/总内存（字节）；free_bytes/total_bytes 可为 NULL。
+ * 后端不支持时返回 ACE_ERROR_NOT_SUPPORTED。 */
+ACE_API ace_error_t ace_device_memory_info(ace_device_t dev, size_t* free_bytes,
+                                           size_t* total_bytes);
+
 /* ----------------------------------------------------------------------------
  * 内存管理（框架自动池化）
  * ---------------------------------------------------------------------------- */
@@ -824,6 +845,15 @@ ACE_API ace_error_t ace_buffer_read(ace_buffer_t buf, void* data, size_t size);
 
 /* 复制缓冲区内容；同一设备优先使用后端拷贝，跨设备自动经主机暂存 */
 ACE_API ace_error_t ace_buffer_copy(ace_buffer_t dst, ace_buffer_t src, size_t size);
+
+/* 将缓冲区 [offset, offset+size) 区间按字节填充为 value 的低 8 位 */
+ACE_API ace_error_t ace_buffer_memset(ace_buffer_t buf, size_t offset, int value, size_t size);
+
+/* 2D 设备内拷贝：dst/src 为缓冲区内起始偏移与行跨度（pitch，字节），
+ * 拷贝 width 字节 x height 行；pitch < width 或越界返回 ACE_ERROR_INVALID。 */
+ACE_API ace_error_t ace_buffer_copy_2d(ace_buffer_t dst, size_t dst_offset, size_t dst_pitch,
+                                       ace_buffer_t src, size_t src_offset, size_t src_pitch,
+                                       size_t width, size_t height);
 
 /* ----------------------------------------------------------------------------
  * 内核管理

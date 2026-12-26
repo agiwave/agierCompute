@@ -77,6 +77,30 @@ ace_error_t hip_mem_copy(void* dev, void* dst, const void* src,
         ? ACE_OK : ACE_ERROR_IO;
 }
 
+ace_error_t hip_mem_memset(void* dev, void* dst, size_t offset, int value, size_t size) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_buffer_t* buf = (hip_buffer_t*)dst;
+    if (!d) return ACE_ERROR_DEVICE;
+    if (!buf || !buf->ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+    return (hipMemset((unsigned char*)buf->ptr + offset, value, size) == hipSuccess)
+        ? ACE_OK : ACE_ERROR_IO;
+}
+
+ace_error_t hip_mem_copy_2d(void* dev, void* dst, size_t dst_offset, size_t dst_pitch,
+                            const void* src, size_t src_offset, size_t src_pitch,
+                            size_t width, size_t height) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_buffer_t* dbuf = (hip_buffer_t*)dst;
+    hip_buffer_t* sbuf = (hip_buffer_t*)src;
+    if (!d || !dbuf || !sbuf || !dbuf->ptr || !sbuf->ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+    return (hipMemcpy2D((unsigned char*)dbuf->ptr + dst_offset, dst_pitch,
+                        (const unsigned char*)sbuf->ptr + src_offset, src_pitch,
+                        width, height, hipMemcpyDeviceToDevice) == hipSuccess)
+        ? ACE_OK : ACE_ERROR_IO;
+}
+
 ace_error_t hip_finish(void* dev) {
     hip_device_t* d = (hip_device_t*)dev;
     if (!d) return ACE_ERROR_DEVICE;

@@ -185,6 +185,10 @@ ACE_API ace_error_t ace_graph_instantiate(ace_graph_t graph, void** exec);
 /* 在流上重放已实例化的图 */
 ACE_API ace_error_t ace_graph_launch(ace_stream_t stream, void* exec);
 
+/* 预上传图到设备（性能提示；exec 由 ace_graph_instantiate 生成）。
+ * 不支持的后端返回 ACE_ERROR_NOT_SUPPORTED。 */
+ACE_API ace_error_t ace_graph_upload(ace_stream_t stream, void* exec);
+
 /* 销毁实例 */
 ACE_API void ace_graph_exec_destroy(void* exec);
 
@@ -203,10 +207,22 @@ ACE_API ace_error_t ace_buffer_write_async(ace_buffer_t buf, const void* data,
 ACE_API ace_error_t ace_buffer_read_async(ace_buffer_t buf, void* data,
                                           size_t size, ace_stream_t stream);
 
-/* 设备内异步拷贝（dst/src 为两个 ace_buffer_t，可带偏移） */
+/* 设备内异步拷贝（dst/src 为两个 ace_buffer_t，可带偏移）。
+ * 同设备走后端直接拷贝；跨设备在后端支持 P2P 时走 peer 拷贝，否则经主机暂存。 */
 ACE_API ace_error_t ace_buffer_copy_async(ace_buffer_t dst, size_t dst_offset,
                                           ace_buffer_t src, size_t src_offset,
                                           size_t size, ace_stream_t stream);
+
+/* 缓冲区异步按字节填充（语义同 ace_buffer_memset） */
+ACE_API ace_error_t ace_buffer_memset_async(ace_buffer_t buf, size_t offset, int value,
+                                            size_t size, ace_stream_t stream);
+
+/* 2D 异步拷贝（语义同 ace_buffer_copy_2d）；同设备优先使用后端的 2D 拷贝 */
+ACE_API ace_error_t ace_buffer_copy_2d_async(ace_buffer_t dst, size_t dst_offset,
+                                             size_t dst_pitch, ace_buffer_t src,
+                                             size_t src_offset, size_t src_pitch,
+                                             size_t width, size_t height,
+                                             ace_stream_t stream);
 
 /* 查询两设备间是否支持 P2P 直接访问 */
 ACE_API ace_error_t ace_device_can_access_peer(ace_device_t dev, ace_device_t peer,
@@ -237,14 +253,22 @@ ACE_API ace_error_t ace_buffer_alloc_async(ace_device_t dev, size_t size,
 ACE_API ace_error_t ace_buffer_free_async(ace_buffer_t buf, ace_stream_t stream);
 
 /* 页锁定主机内存（host-pinned），用于高效异步传输与主机-设备共享。
- * flags 可取 ACE_HOST_ALLOC_PORTABLE / ACE_HOST_ALLOC_MAPPED 组合；
- * dev_ptr 在请求 MAPPED 时返回设备侧可访问别名（UVA 下通常等于 host_ptr）。
- * 不支持的后端返回 ACE_ERROR_NOT_SUPPORTED。 */
+ * flags 可取 ACE_HOST_ALLOC_PORTABLE / ACE_HOST_ALLOC_MAPPED 组合；请求
+ * MAPPED 时内存对设备可见且保持一致（可安全用于主机-设备自旋通信）。
+ * dev_ptr 可为 NULL；非 NULL 时仅当请求 MAPPED 写入设备侧可访问别名，
+ * 否则写入 NULL。不支持的后端返回 ACE_ERROR_NOT_SUPPORTED。 */
 #define ACE_HOST_ALLOC_PORTABLE 0x1u
 #define ACE_HOST_ALLOC_MAPPED   0x2u
 ACE_API ace_error_t ace_host_alloc(ace_device_t dev, size_t size, unsigned int flags,
                                    void** host_ptr, void** dev_ptr);
 ACE_API void ace_host_free(ace_device_t dev, void* host_ptr);
+
+/* 将已存在的主机内存注册为设备可访问（零拷贝）。flags 与 dev_ptr 语义同
+ * ace_host_alloc；不再需要时成对调用 ace_host_unregister。
+ * 不支持的后端返回 ACE_ERROR_NOT_SUPPORTED。 */
+ACE_API ace_error_t ace_host_register(ace_device_t dev, void* host_ptr, size_t size,
+                                      unsigned int flags, void** dev_ptr);
+ACE_API ace_error_t ace_host_unregister(ace_device_t dev, void* host_ptr);
 
 /* 提示运行时将 buffer 数据预取到指定设备（UVM 场景） */
 ACE_API ace_error_t ace_buffer_prefetch(ace_buffer_t buf, ace_device_t target);
