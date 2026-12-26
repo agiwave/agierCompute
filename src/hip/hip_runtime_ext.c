@@ -32,6 +32,46 @@ static ace_error_t hip_stream_create(void* dev, void** stream) {
     return ACE_OK;
 }
 
+static ace_error_t hip_stream_create_with_priority(void* dev, int priority, void** stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !stream) return ACE_ERROR_DEVICE;
+
+    hipSetDevice(d->device_id);
+    int least = 0, greatest = 0;
+    if (hipDeviceGetStreamPriorityRange(&least, &greatest) != hipSuccess) {
+        return hip_stream_create(dev, stream);
+    }
+    if (priority < greatest) priority = greatest;
+    if (priority > least) priority = least;
+    hipStream_t s = NULL;
+    hipError_t err = hipStreamCreateWithPriority(&s, hipStreamNonBlocking, priority);
+    if (err != hipSuccess) {
+        printf("[HIP] hipStreamCreateWithPriority failed: %s\n", hipGetErrorString(err));
+        return ACE_ERROR_LAUNCH;
+    }
+    *stream = (void*)s;
+    return ACE_OK;
+}
+
+static ace_error_t hip_stream_wait_value32(void* stream, const void* addr,
+                                           uint32_t value, unsigned int flags) {
+#if defined(HIP_VERSION) && HIP_VERSION >= 60000000
+    if (!stream || !addr) return ACE_ERROR_INVALID;
+    unsigned int cflags = (flags & ACE_STREAM_WAIT_VALUE_GEQ)
+                              ? hipStreamWaitValueGeq
+                              : hipStreamWaitValueEq;
+    hipError_t r = hipStreamWaitValue32((hipStream_t)stream, (hipDeviceptr_t)addr, value, cflags);
+    if (r != hipSuccess) {
+        printf("[HIP] hipStreamWaitValue32 failed: %s\n", hipGetErrorString(r));
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+#else
+    (void)stream; (void)addr; (void)value; (void)flags;
+    return ACE_ERROR_NOT_SUPPORTED;
+#endif
+}
+
 static void hip_stream_destroy(void* stream) {
     if (stream) hipStreamDestroy((hipStream_t)stream);
 }
@@ -45,10 +85,46 @@ static ace_error_t hip_stream_sync(void* stream) {
     return ACE_OK;
 }
 
+static ace_error_t hip_stream_wait_event(void* stream, void* event, unsigned int flags) {
+    if (!stream || !event) return ACE_ERROR_INVALID;
+    hipError_t err = hipStreamWaitEvent((hipStream_t)stream, (hipEvent_t)event, flags);
+    if (err != hipSuccess) return ACE_ERROR_LAUNCH;
+    return ACE_OK;
+}
+
+static ace_error_t hip_stream_query(void* stream) {
+    hipError_t err = hipStreamQuery((hipStream_t)stream);
+    if (err == hipSuccess) return ACE_OK;
+    if (err == hipErrorNotReady) return ACE_ERROR_NOT_READY;
+    return ACE_ERROR_LAUNCH;
+}
+
+static ace_error_t hip_stream_is_capturing(void* stream, int* capturing) {
+    if (!capturing) return ACE_ERROR_INVALID;
+    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+    hipError_t err = hipStreamIsCapturing((hipStream_t)stream, &st);
+    if (err != hipSuccess) return ACE_ERROR_LAUNCH;
+    *capturing = (st != hipStreamCaptureStatusNone) ? 1 : 0;
+    return ACE_OK;
+}
+
+static ace_error_t hip_stream_launch_host_func(void* stream, void (*fn)(void*), void* user_data) {
+    if (!fn) return ACE_ERROR_INVALID;
+    hipError_t err = hipLaunchHostFunc((hipStream_t)stream, fn, user_data);
+    if (err != hipSuccess) return ACE_ERROR_LAUNCH;
+    return ACE_OK;
+}
+
 static const ace_stream_ops_t g_hip_stream_ops = {
     .create = hip_stream_create,
     .destroy = hip_stream_destroy,
     .sync = hip_stream_sync,
+    .wait_event = hip_stream_wait_event,
+    .query = hip_stream_query,
+    .is_capturing = hip_stream_is_capturing,
+    .launch_host_func = hip_stream_launch_host_func,
+    .create_with_priority = hip_stream_create_with_priority,
+    .wait_value32 = hip_stream_wait_value32,
 };
 
 /* ============================================================================
@@ -87,11 +163,28 @@ static ace_error_t hip_event_sync(void* event) {
     return ACE_OK;
 }
 
+static ace_error_t hip_event_query(void* event) {
+    if (!event) return ACE_ERROR_INVALID;
+    hipError_t err = hipEventQuery((hipEvent_t)event);
+    if (err == hipSuccess) return ACE_OK;
+    if (err == hipErrorNotReady) return ACE_ERROR_NOT_READY;
+    return ACE_ERROR_LAUNCH;
+}
+
+static ace_error_t hip_event_elapsed_time(void* start, void* end, float* ms) {
+    if (!start || !end || !ms) return ACE_ERROR_INVALID;
+    hipError_t err = hipEventElapsedTime(ms, (hipEvent_t)start, (hipEvent_t)end);
+    if (err != hipSuccess) return ACE_ERROR_LAUNCH;
+    return ACE_OK;
+}
+
 static const ace_event_ops_t g_hip_event_ops = {
     .create = hip_event_create,
     .destroy = hip_event_destroy,
     .record = hip_event_record,
     .sync = hip_event_sync,
+    .query = hip_event_query,
+    .elapsed_time = hip_event_elapsed_time,
 };
 
 /* ============================================================================
@@ -310,6 +403,50 @@ static ace_error_t hip_buffer_native_ptr(void* buf_ptr, void** native) {
     return ACE_OK;
 }
 
+static ace_error_t hip_alloc_async(void* dev, size_t size, void** ptr, void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    if (!d || !ptr) return ACE_ERROR_DEVICE;
+    hipSetDevice(d->device_id);
+#if defined(HIP_VERSION) && (HIP_VERSION >= 50200000)
+    hip_buffer_t* buf = (hip_buffer_t*)calloc(1, sizeof(*buf));
+    if (!buf) return ACE_ERROR_MEM;
+    hipStream_t s = stream ? (hipStream_t)stream : (hipStream_t)0;
+    hipError_t err = hipMallocAsync(&buf->ptr, size, s);
+    if (err != hipSuccess) {
+        free(buf);
+        if (err == hipErrorNotSupported) return ACE_ERROR_NOT_SUPPORTED;
+        printf("[HIP] hipMallocAsync(%zu) failed: %s\n", size, hipGetErrorString(err));
+        return ACE_ERROR_MEM;
+    }
+    buf->size = size;
+    buf->owned = 1;
+    buf->async_alloc = 1;
+    *ptr = buf;
+    return ACE_OK;
+#else
+    (void)size; (void)ptr; (void)stream;
+    return ACE_ERROR_NOT_SUPPORTED;
+#endif
+}
+
+static void hip_free_async(void* dev, void* ptr, void* stream) {
+    hip_device_t* d = (hip_device_t*)dev;
+    hip_buffer_t* buf = (hip_buffer_t*)ptr;
+    if (d) hipSetDevice(d->device_id);
+    if (!buf) return;
+    if (buf->ptr && buf->owned) {
+        if (buf->async_alloc) {
+#if defined(HIP_VERSION) && (HIP_VERSION >= 50200000)
+            hipStream_t s = stream ? (hipStream_t)stream : (hipStream_t)0;
+            hipFreeAsync(buf->ptr, s);
+#endif
+        } else {
+            hipFree(buf->ptr);
+        }
+    }
+    free(buf);
+}
+
 static const ace_mem_ext_ops_t g_hip_mem_ext_ops = {
     .write_async = hip_write_async,
     .read_async = hip_read_async,
@@ -324,6 +461,8 @@ static const ace_mem_ext_ops_t g_hip_mem_ext_ops = {
     .device_native_handle = hip_device_native_handle,
     .buffer_native_ptr = hip_buffer_native_ptr,
     .wrap_native = hip_wrap_native,
+    .alloc_async = hip_alloc_async,
+    .free_async = hip_free_async,
 };
 
 /* ============================================================================

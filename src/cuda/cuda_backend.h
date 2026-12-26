@@ -50,6 +50,7 @@ typedef struct {
     CUdeviceptr ptr;
     size_t size;
     int owned;   /* 0 = wrapped external pointer, do not cuMemFree */
+    int async_alloc; /* 1 = allocated via cuMemAllocAsync (free with cuMemFreeAsync) */
 } cuda_buffer_t;
 
 /* ============================================================================

@@ -39,15 +39,40 @@ extern "C" {
  * ============================================================================ */
 
 typedef struct ace_stream_* ace_stream_t;
+typedef struct ace_event_* ace_event_t;
 
 /* 创建设备上的异步流 */
 ACE_API ace_error_t ace_stream_create(ace_device_t dev, ace_stream_t* stream);
+
+/* 创建带优先级的异步流：priority 数值越小优先级越高；后端不支持优先级时回退为普通流。
+ * 具体取值范围由后端决定，超出范围时后端应裁剪到合法区间。 */
+ACE_API ace_error_t ace_stream_create_with_priority(ace_device_t dev, int priority,
+                                                    ace_stream_t* stream);
+
+/* 流序等待内存值（addr 为设备可见的映射主机地址或设备地址）：
+ * ACE_STREAM_WAIT_VALUE_GEQ 表示等待 *addr >= value；不占用计算单元自旋，
+ * 期间同一上下文的其它流仍可正常提交工作。不支持的后端返回 ACE_ERROR_NOT_SUPPORTED。 */
+#define ACE_STREAM_WAIT_VALUE_GEQ 0x1u
+ACE_API ace_error_t ace_stream_wait_value32(ace_stream_t stream, const void* addr,
+                                            uint32_t value, unsigned int flags);
 
 /* 销毁流（流上未完成任务行为由后端决定，建议先同步） */
 ACE_API void ace_stream_destroy(ace_stream_t stream);
 
 /* 等待流上所有已入队任务完成 */
 ACE_API ace_error_t ace_stream_sync(ace_stream_t stream);
+
+/* 在流上异步等待事件完成（不阻塞宿主；图捕获期间作为依赖边记录） */
+ACE_API ace_error_t ace_stream_wait_event(ace_stream_t stream, ace_event_t event, unsigned int flags);
+
+/* 非阻塞查询流是否已完成：完成返回 ACE_OK，未完成返回 ACE_ERROR_NOT_READY */
+ACE_API ace_error_t ace_stream_query(ace_stream_t stream);
+
+/* 查询流是否处于图捕获状态：*capturing 写入 1（捕获中）或 0（未捕获） */
+ACE_API ace_error_t ace_stream_is_capturing(ace_stream_t stream, int* capturing);
+
+/* 在流上此前工作完成后调用 fn(user_data)；捕获期间记录为图节点 */
+ACE_API ace_error_t ace_stream_launch_host_func(ace_stream_t stream, void (*fn)(void*), void* user_data);
 
 /* 在流上执行内核（异步；与 ace_kernel_invoke 相同的参数模型）。
  * 后端不支持时返回 ACE_ERROR_NOT_SUPPORTED。 */
@@ -117,9 +142,11 @@ ACE_API void ace_gateway_stats(unsigned long long* launches,
  * Event - 流间同步点
  * ============================================================================ */
 
-typedef struct ace_event_* ace_event_t;
 
-/* 创建事件（可选带标志位，保留为 0） */
+/* 事件创建标志：禁用计时（位 0，与后端 CUDA/HIP 事件标志约定一致） */
+#define ACE_EVENT_DISABLE_TIMING 0x1
+
+/* 创建事件（flags 可取 ACE_EVENT_DISABLE_TIMING 或 0） */
 ACE_API ace_error_t ace_event_create(ace_device_t dev, int flags, ace_event_t* event);
 
 /* 销毁事件 */
@@ -130,6 +157,12 @@ ACE_API ace_error_t ace_event_record(ace_stream_t stream, ace_event_t event);
 
 /* 阻塞等待事件完成 */
 ACE_API ace_error_t ace_event_sync(ace_event_t event);
+
+/* 非阻塞查询事件是否完成：完成返回 ACE_OK，未完成返回 ACE_ERROR_NOT_READY */
+ACE_API ace_error_t ace_event_query(ace_event_t event);
+
+/* 计算两事件间耗时（毫秒）；要求两事件均已记录且未禁用计时 */
+ACE_API ace_error_t ace_event_elapsed_time(ace_event_t start, ace_event_t end, float* ms);
 
 /* ============================================================================
  * Graph - 内核序列捕获与重放（decode 阶段性能关键）
@@ -195,6 +228,23 @@ ACE_API void ace_buffer_release_mapped_ptr(void* ptr);
 /* 统一内存分配（CPU/GPU 共享指针；不支持的后端返回 NOT_SUPPORTED） */
 ACE_API ace_error_t ace_buffer_alloc_managed(ace_device_t dev, size_t size,
                                              ace_buffer_t* buf);
+
+/* 流序异步设备内存分配/释放：与指定 stream 上的工作保持顺序，不阻塞宿主线程，
+ * 图已启动或图捕获期间也可安全调用。分配出的 buffer 应使用 ace_buffer_free_async 释放。
+ * 不支持的后端返回 ACE_ERROR_NOT_SUPPORTED。 */
+ACE_API ace_error_t ace_buffer_alloc_async(ace_device_t dev, size_t size,
+                                           ace_buffer_t* buf, ace_stream_t stream);
+ACE_API ace_error_t ace_buffer_free_async(ace_buffer_t buf, ace_stream_t stream);
+
+/* 页锁定主机内存（host-pinned），用于高效异步传输与主机-设备共享。
+ * flags 可取 ACE_HOST_ALLOC_PORTABLE / ACE_HOST_ALLOC_MAPPED 组合；
+ * dev_ptr 在请求 MAPPED 时返回设备侧可访问别名（UVA 下通常等于 host_ptr）。
+ * 不支持的后端返回 ACE_ERROR_NOT_SUPPORTED。 */
+#define ACE_HOST_ALLOC_PORTABLE 0x1u
+#define ACE_HOST_ALLOC_MAPPED   0x2u
+ACE_API ace_error_t ace_host_alloc(ace_device_t dev, size_t size, unsigned int flags,
+                                   void** host_ptr, void** dev_ptr);
+ACE_API void ace_host_free(ace_device_t dev, void* host_ptr);
 
 /* 提示运行时将 buffer 数据预取到指定设备（UVM 场景） */
 ACE_API ace_error_t ace_buffer_prefetch(ace_buffer_t buf, ace_device_t target);

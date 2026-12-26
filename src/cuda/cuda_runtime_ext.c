@@ -34,6 +34,40 @@ static ace_error_t cuda_stream_create(void* dev, void** stream) {
     return ACE_OK;
 }
 
+static ace_error_t cuda_stream_create_with_priority(void* dev, int priority, void** stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !stream) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+    int least = 0, greatest = 0;
+    if (cuCtxGetStreamPriorityRange(&least, &greatest) != CUDA_SUCCESS) {
+        least = 0; greatest = 0;
+    }
+    if (priority < greatest) priority = greatest;
+    if (priority > least) priority = least;
+    CUstream s = NULL;
+    CUresult r = cuStreamCreateWithPriority(&s, CU_STREAM_NON_BLOCKING, priority);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuStreamCreateWithPriority failed: %d\n", (int)r);
+        return ACE_ERROR_LAUNCH;
+    }
+    *stream = (void*)s;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_stream_wait_value32(void* stream, const void* addr,
+                                            uint32_t value, unsigned int flags) {
+    if (!stream || !addr) return ACE_ERROR_INVALID;
+    unsigned int cflags = 0;
+    if (flags & ACE_STREAM_WAIT_VALUE_GEQ) cflags |= CU_STREAM_WAIT_VALUE_GEQ;
+    else cflags |= CU_STREAM_WAIT_VALUE_EQ;
+    CUresult r = cuStreamWaitValue32((CUstream)stream, (CUdeviceptr)addr, value, cflags);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuStreamWaitValue32 failed: %d\n", (int)r);
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
 static void cuda_stream_destroy(void* stream) {
     if (stream) cuStreamDestroy((CUstream)stream);
 }
@@ -47,10 +81,52 @@ static ace_error_t cuda_stream_sync(void* stream) {
     return ACE_OK;
 }
 
+static ace_error_t cuda_stream_wait_event(void* stream, void* event, unsigned int flags) {
+    if (!stream || !event) return ACE_ERROR_INVALID;
+    CUresult r = cuStreamWaitEvent((CUstream)stream, (CUevent)event, flags);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuStreamWaitEvent failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
+static ace_error_t cuda_stream_query(void* stream) {
+    CUresult r = cuStreamQuery(stream ? (CUstream)stream : (CUstream)0);
+    if (r == CUDA_SUCCESS) return ACE_OK;
+    if (r == CUDA_ERROR_NOT_READY) return ACE_ERROR_NOT_READY;
+    return ACE_ERROR_LAUNCH;
+}
+
+static ace_error_t cuda_stream_is_capturing(void* stream, int* capturing) {
+    if (!capturing) return ACE_ERROR_INVALID;
+    CUstreamCaptureStatus st = CU_STREAM_CAPTURE_STATUS_NONE;
+    CUresult r = cuStreamIsCapturing(stream ? (CUstream)stream : (CUstream)0, &st);
+    if (r != CUDA_SUCCESS) return ACE_ERROR_LAUNCH;
+    *capturing = (st != CU_STREAM_CAPTURE_STATUS_NONE) ? 1 : 0;
+    return ACE_OK;
+}
+
+static ace_error_t cuda_stream_launch_host_func(void* stream, void (*fn)(void*), void* user_data) {
+    if (!fn) return ACE_ERROR_INVALID;
+    CUresult r = cuLaunchHostFunc(stream ? (CUstream)stream : (CUstream)0, (CUhostFn)fn, user_data);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuLaunchHostFunc failed: %d\n", r);
+        return ACE_ERROR_LAUNCH;
+    }
+    return ACE_OK;
+}
+
 static const ace_stream_ops_t g_cuda_stream_ops = {
     .create = cuda_stream_create,
     .destroy = cuda_stream_destroy,
     .sync = cuda_stream_sync,
+    .wait_event = cuda_stream_wait_event,
+    .query = cuda_stream_query,
+    .is_capturing = cuda_stream_is_capturing,
+    .launch_host_func = cuda_stream_launch_host_func,
+    .create_with_priority = cuda_stream_create_with_priority,
+    .wait_value32 = cuda_stream_wait_value32,
 };
 
 /* ============================================================================
@@ -89,11 +165,28 @@ static ace_error_t cuda_event_sync(void* event) {
     return ACE_OK;
 }
 
+static ace_error_t cuda_event_query(void* event) {
+    if (!event) return ACE_ERROR_INVALID;
+    CUresult r = cuEventQuery((CUevent)event);
+    if (r == CUDA_SUCCESS) return ACE_OK;
+    if (r == CUDA_ERROR_NOT_READY) return ACE_ERROR_NOT_READY;
+    return ACE_ERROR_LAUNCH;
+}
+
+static ace_error_t cuda_event_elapsed_time(void* start, void* end, float* ms) {
+    if (!start || !end || !ms) return ACE_ERROR_INVALID;
+    CUresult r = cuEventElapsedTime(ms, (CUevent)start, (CUevent)end);
+    if (r != CUDA_SUCCESS) return ACE_ERROR_LAUNCH;
+    return ACE_OK;
+}
+
 static const ace_event_ops_t g_cuda_event_ops = {
     .create = cuda_event_create,
     .destroy = cuda_event_destroy,
     .record = cuda_event_record,
     .sync = cuda_event_sync,
+    .query = cuda_event_query,
+    .elapsed_time = cuda_event_elapsed_time,
 };
 
 /* ============================================================================
@@ -356,6 +449,84 @@ static ace_error_t cuda_buffer_native_ptr(void* buf_ptr, void** native) {
     return ACE_OK;
 }
 
+static ace_error_t cuda_host_alloc(void* dev, size_t size, unsigned int flags, void** host_ptr, void** dev_ptr) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !host_ptr) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    unsigned int cflags = CU_MEMHOSTALLOC_PORTABLE;
+    if (flags & ACE_HOST_ALLOC_MAPPED) cflags |= CU_MEMHOSTALLOC_DEVICEMAP;
+    void* p = NULL;
+    CUresult r = cuMemHostAlloc(&p, size ? size : 1, cflags);
+    if (r != CUDA_SUCCESS) {
+        printf("[CUDA] cuMemHostAlloc(%zu, flags=%u) failed: %d\n", size, cflags, (int)r);
+        return ACE_ERROR_MEM;
+    }
+    *host_ptr = p;
+    if (dev_ptr) {
+        if (flags & ACE_HOST_ALLOC_MAPPED) {
+            CUdeviceptr dp = 0;
+            if (cuMemHostGetDevicePointer(&dp, p, 0) != CUDA_SUCCESS) {
+                cuMemFreeHost(p);
+                *host_ptr = NULL;
+                return ACE_ERROR_MEM;
+            }
+            *dev_ptr = (void*)(uintptr_t)dp;
+        } else {
+            *dev_ptr = p;
+        }
+    }
+    return ACE_OK;
+}
+
+static void cuda_host_free(void* dev, void* host_ptr) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !host_ptr) return;
+    cuCtxSetCurrent(d->context);
+    cuMemFreeHost(host_ptr);
+}
+
+static ace_error_t cuda_alloc_async(void* dev, size_t size, void** ptr, void* stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    if (!d || !ptr) return ACE_ERROR_DEVICE;
+    cuCtxSetCurrent(d->context);
+
+    cuda_buffer_t* buf = (cuda_buffer_t*)calloc(1, sizeof(*buf));
+    if (!buf) return ACE_ERROR_MEM;
+
+    CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
+    CUresult r = cuMemAllocAsync(&buf->ptr, size, s);
+    if (r != CUDA_SUCCESS) {
+        free(buf);
+        if (r == CUDA_ERROR_NOT_SUPPORTED) return ACE_ERROR_NOT_SUPPORTED;
+        printf("[CUDA] cuMemAllocAsync(%zu) failed: %d\n", size, (int)r);
+        return ACE_ERROR_MEM;
+    }
+    buf->size = size;
+    buf->owned = 1;
+    buf->async_alloc = 1;
+    *ptr = buf;
+    return ACE_OK;
+}
+
+static void cuda_free_async(void* dev, void* ptr, void* stream) {
+    cuda_device_t* d = (cuda_device_t*)dev;
+    cuda_buffer_t* buf = (cuda_buffer_t*)ptr;
+    if (d) cuCtxSetCurrent(d->context);
+    if (!buf) return;
+    if (buf->ptr && buf->owned) {
+        if (buf->async_alloc) {
+            CUstream s = stream ? (CUstream)stream : CU_STREAM_LEGACY;
+            CUresult r = cuMemFreeAsync(buf->ptr, s);
+            if (r != CUDA_SUCCESS)
+                printf("[CUDA] cuMemFreeAsync failed: %d\n", (int)r);
+        } else {
+            cuMemFree(buf->ptr);
+        }
+    }
+    free(buf);
+}
+
 static const ace_mem_ext_ops_t g_cuda_mem_ext_ops = {
     .write_async = cuda_write_async,
     .read_async = cuda_read_async,
@@ -370,6 +541,10 @@ static const ace_mem_ext_ops_t g_cuda_mem_ext_ops = {
     .device_native_handle = cuda_device_native_handle,
     .buffer_native_ptr = cuda_buffer_native_ptr,
     .wrap_native = cuda_wrap_native,
+    .host_alloc = cuda_host_alloc,
+    .host_free = cuda_host_free,
+    .alloc_async = cuda_alloc_async,
+    .free_async = cuda_free_async,
 };
 
 /* ============================================================================

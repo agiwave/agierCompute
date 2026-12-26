@@ -47,7 +47,8 @@ int g_native_kernel_count = 0;
  * Stream
  * ============================================================================ */
 
-ace_error_t ace_stream_create(ace_device_t dev, ace_stream_t* stream) {
+ace_error_t ace_stream_create_with_priority(ace_device_t dev, int priority,
+                                            ace_stream_t* stream) {
     if (!dev || !stream) return ACE_ERROR_INVALID;
     if (!dev->backend || !dev->backend->ops.streams || !dev->backend->ops.streams->create)
         return ACE_ERROR_NOT_SUPPORTED;
@@ -55,7 +56,12 @@ ace_error_t ace_stream_create(ace_device_t dev, ace_stream_t* stream) {
     ace_stream_t s = (ace_stream_t)calloc(1, sizeof(*s));
     if (!s) return ACE_ERROR_MEM;
 
-    ace_error_t err = dev->backend->ops.streams->create(dev->handle, &s->handle);
+    ace_error_t err;
+    const ace_stream_ops_t* ops = dev->backend->ops.streams;
+    if (ops->create_with_priority)
+        err = ops->create_with_priority(dev->handle, priority, &s->handle);
+    else
+        err = ops->create(dev->handle, &s->handle);
     if (err != ACE_OK) {
         free(s);
         return err;
@@ -64,6 +70,19 @@ ace_error_t ace_stream_create(ace_device_t dev, ace_stream_t* stream) {
     s->owned = 1;
     *stream = s;
     return ACE_OK;
+}
+
+ace_error_t ace_stream_create(ace_device_t dev, ace_stream_t* stream) {
+    return ace_stream_create_with_priority(dev, 0, stream);
+}
+
+ace_error_t ace_stream_wait_value32(ace_stream_t stream, const void* addr,
+                                    uint32_t value, unsigned int flags) {
+    if (!stream || !addr) return ACE_ERROR_INVALID;
+    if (!stream->dev || !stream->dev->backend || !stream->dev->backend->ops.streams ||
+        !stream->dev->backend->ops.streams->wait_value32)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return stream->dev->backend->ops.streams->wait_value32(stream->handle, addr, value, flags);
 }
 
 ace_error_t ace_stream_wrap_native(ace_device_t dev, void* native_stream,
@@ -95,6 +114,38 @@ ace_error_t ace_stream_sync(ace_stream_t stream) {
         !stream->dev->backend->ops.streams->sync)
         return ACE_ERROR_NOT_SUPPORTED;
     return stream->dev->backend->ops.streams->sync(stream->handle);
+}
+
+ace_error_t ace_stream_wait_event(ace_stream_t stream, ace_event_t event, unsigned int flags) {
+    if (!stream || !event) return ACE_ERROR_INVALID;
+    if (!stream->dev || !stream->dev->backend || !stream->dev->backend->ops.streams ||
+        !stream->dev->backend->ops.streams->wait_event)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return stream->dev->backend->ops.streams->wait_event(stream->handle, event->handle, flags);
+}
+
+ace_error_t ace_stream_query(ace_stream_t stream) {
+    if (!stream) return ACE_ERROR_INVALID;
+    if (!stream->dev || !stream->dev->backend || !stream->dev->backend->ops.streams ||
+        !stream->dev->backend->ops.streams->query)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return stream->dev->backend->ops.streams->query(stream->handle);
+}
+
+ace_error_t ace_stream_is_capturing(ace_stream_t stream, int* capturing) {
+    if (!stream || !capturing) return ACE_ERROR_INVALID;
+    if (!stream->dev || !stream->dev->backend || !stream->dev->backend->ops.streams ||
+        !stream->dev->backend->ops.streams->is_capturing)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return stream->dev->backend->ops.streams->is_capturing(stream->handle, capturing);
+}
+
+ace_error_t ace_stream_launch_host_func(ace_stream_t stream, void (*fn)(void*), void* user_data) {
+    if (!stream || !fn) return ACE_ERROR_INVALID;
+    if (!stream->dev || !stream->dev->backend || !stream->dev->backend->ops.streams ||
+        !stream->dev->backend->ops.streams->launch_host_func)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return stream->dev->backend->ops.streams->launch_host_func(stream->handle, fn, user_data);
 }
 
 /* ============================================================================
@@ -574,6 +625,22 @@ ace_error_t ace_event_sync(ace_event_t event) {
     return event->dev->backend->ops.events->sync(event->handle);
 }
 
+ace_error_t ace_event_query(ace_event_t event) {
+    if (!event) return ACE_ERROR_INVALID;
+    if (!event->dev || !event->dev->backend || !event->dev->backend->ops.events ||
+        !event->dev->backend->ops.events->query)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return event->dev->backend->ops.events->query(event->handle);
+}
+
+ace_error_t ace_event_elapsed_time(ace_event_t start, ace_event_t end, float* ms) {
+    if (!start || !end || !ms) return ACE_ERROR_INVALID;
+    if (!start->dev || !start->dev->backend || !start->dev->backend->ops.events ||
+        !start->dev->backend->ops.events->elapsed_time)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return start->dev->backend->ops.events->elapsed_time(start->handle, end->handle, ms);
+}
+
 /* ============================================================================
  * Graph
  * ============================================================================ */
@@ -767,6 +834,57 @@ ace_error_t ace_buffer_alloc_managed(ace_device_t dev, size_t size, ace_buffer_t
      * the backend supports it, free will still work because mem_free takes
      * the backend buffer object as its second argument. No extra action. */
     return ACE_OK;
+}
+
+ace_error_t ace_buffer_alloc_async(ace_device_t dev, size_t size, ace_buffer_t* buf,
+                                   ace_stream_t stream) {
+    if (!dev || !buf || !stream) return ACE_ERROR_INVALID;
+    if (stream->dev != dev) return ACE_ERROR_INVALID;
+    if (!dev->backend || !dev->backend->ops.mem_ext ||
+        !dev->backend->ops.mem_ext->alloc_async)
+        return ACE_ERROR_NOT_SUPPORTED;
+
+    ace_buffer_t b = (ace_buffer_t)calloc(1, sizeof(*b));
+    if (!b) return ACE_ERROR_MEM;
+    b->dev = dev;
+    b->size = size;
+
+    ace_error_t err = dev->backend->ops.mem_ext->alloc_async(dev->handle, size, &b->ptr,
+                                                             stream->handle);
+    if (err != ACE_OK) {
+        free(b);
+        return err;
+    }
+    *buf = b;
+    return ACE_OK;
+}
+
+ace_error_t ace_buffer_free_async(ace_buffer_t buf, ace_stream_t stream) {
+    if (!buf || !buf->dev) return ACE_ERROR_INVALID;
+    if (!stream || stream->dev != buf->dev) return ACE_ERROR_INVALID;
+    if (!buf->dev->backend || !buf->dev->backend->ops.mem_ext ||
+        !buf->dev->backend->ops.mem_ext->free_async)
+        return ACE_ERROR_NOT_SUPPORTED;
+    buf->dev->backend->ops.mem_ext->free_async(buf->dev->handle, buf->ptr, stream->handle);
+    free(buf);
+    return ACE_OK;
+}
+
+ace_error_t ace_host_alloc(ace_device_t dev, size_t size, unsigned int flags,
+                           void** host_ptr, void** dev_ptr) {
+    if (!dev || !host_ptr) return ACE_ERROR_INVALID;
+    if (!dev->backend || !dev->backend->ops.mem_ext ||
+        !dev->backend->ops.mem_ext->host_alloc)
+        return ACE_ERROR_NOT_SUPPORTED;
+    return dev->backend->ops.mem_ext->host_alloc(dev->handle, size, flags, host_ptr, dev_ptr);
+}
+
+void ace_host_free(ace_device_t dev, void* host_ptr) {
+    if (!dev || !host_ptr) return;
+    if (!dev->backend || !dev->backend->ops.mem_ext ||
+        !dev->backend->ops.mem_ext->host_free)
+        return;
+    dev->backend->ops.mem_ext->host_free(dev->handle, host_ptr);
 }
 
 ace_error_t ace_buffer_prefetch(ace_buffer_t buf, ace_device_t target) {

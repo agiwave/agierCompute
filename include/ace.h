@@ -122,6 +122,9 @@ typedef int ace_error_t;
 #define ACE_ERROR_BACKEND  -7
 #define ACE_ERROR_NOT_FOUND -8
 #define ACE_ERROR_INVALID   -9
+#ifndef ACE_ERROR_NOT_READY
+#define ACE_ERROR_NOT_READY -12  /* 流/事件查询时尚未完成（非错误） */
+#endif
 
 /* ============================================================================
  * 设备类型
@@ -907,6 +910,7 @@ static inline const char* ace_error_string(ace_error_t err) {
         case ACE_ERROR_BACKEND:   return "Backend error";
         case ACE_ERROR_NOT_FOUND: return "Not found";
         case ACE_ERROR_INVALID:   return "Invalid argument";
+        case ACE_ERROR_NOT_READY: return "Not ready";
         default:                  return "Unknown error";
     }
 }

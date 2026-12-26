@@ -48,6 +48,7 @@ typedef struct {
     void* ptr;
     size_t size;
     int owned;   /* 0 = wrapped external pointer, do not hipFree */
+    int async_alloc; /* 1 = allocated via hipMallocAsync (free with hipFreeAsync) */
 } hip_buffer_t;
 
 /* ============================================================================

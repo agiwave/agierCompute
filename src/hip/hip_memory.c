@@ -33,7 +33,13 @@ void hip_mem_free(void* dev, void* ptr) {
     hip_buffer_t* buf = (hip_buffer_t*)ptr;
     if (d) hipSetDevice(d->device_id);
     if (buf) {
-        if (buf->ptr && buf->owned) hipFree(buf->ptr);
+        if (buf->ptr && buf->owned) {
+            if (buf->async_alloc) {
+                hipFreeAsync(buf->ptr, (hipStream_t)0);
+            } else {
+                hipFree(buf->ptr);
+            }
+        }
         free(buf);
     }
 }

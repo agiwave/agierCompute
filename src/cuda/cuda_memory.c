@@ -33,7 +33,13 @@ void cuda_mem_free(void* dev, void* ptr) {
     cuda_buffer_t* buf = (cuda_buffer_t*)ptr;
     if (d) cuCtxSetCurrent(d->context);
     if (buf) {
-        if (buf->ptr && buf->owned) cuMemFree(buf->ptr);
+        if (buf->ptr && buf->owned) {
+            if (buf->async_alloc) {
+                cuMemFreeAsync(buf->ptr, CU_STREAM_LEGACY);
+            } else {
+                cuMemFree(buf->ptr);
+            }
+        }
         free(buf);
     }
 }

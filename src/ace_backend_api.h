@@ -11,6 +11,7 @@
 #include <string.h>
 #include <ctype.h>
 #include "ace.h"
+#include "ace_runtime.h"
 #include "ace_compile_config.h"
 
 #ifdef __cplusplus
@@ -151,6 +152,9 @@ typedef int ace_error_t;
 #define ACE_ERROR_BACKEND  -7
 #define ACE_ERROR_NOT_SUPPORTED -10
 #define ACE_ERROR_NO_PEER  -11
+#ifndef ACE_ERROR_NOT_READY
+#define ACE_ERROR_NOT_READY -12
+#endif
 
 /* 设备类型 - 使用int以兼容枚举 */
 typedef enum {
@@ -312,13 +316,30 @@ typedef struct ace_stream_ops_s {
     ace_error_t (*create)(void* dev, void** stream);
     void (*destroy)(void* stream);
     ace_error_t (*sync)(void* stream);
+    /* 以下为可选扩展（NULL = NOT_SUPPORTED），仅追加于末尾保持 ABI 兼容：
+     * wait_event: 在 stream 上异步等待 event 完成（不阻塞宿主，可在图捕获中使用）。
+     * query: 非阻塞查询，完成返回 ACE_OK，未完成返回 ACE_ERROR_NOT_READY（不得打印错误日志）。
+     * is_capturing: 查询流当前是否处于图捕获状态，*capturing 写入 0/1。
+     * launch_host_func: 在流上此前工作完成后调用 fn(user_data)；捕获期间应作为图节点记录。 */
+    ace_error_t (*wait_event)(void* stream, void* event, unsigned int flags);
+    ace_error_t (*query)(void* stream);
+    ace_error_t (*is_capturing)(void* stream, int* capturing);
+    ace_error_t (*launch_host_func)(void* stream, void (*fn)(void*), void* user_data);
+    /* create_with_priority: 创建带优先级的流（可选，NULL 时回退到 create） */
+    ace_error_t (*create_with_priority)(void* dev, int priority, void** stream);
+    /* wait_value32: 流序等待 *addr >= value（可选，NULL = NOT_SUPPORTED） */
+    ace_error_t (*wait_value32)(void* stream, const void* addr, uint32_t value, unsigned int flags);
 } ace_stream_ops_t;
 
 typedef struct ace_event_ops_s {
+    /* create flags: bit0 (ACE_EVENT_DISABLE_TIMING) 表示禁用计时以加速事件 */
     ace_error_t (*create)(void* dev, int flags, void** event);
     void (*destroy)(void* event);
     ace_error_t (*record)(void* stream, void* event);
     ace_error_t (*sync)(void* event);
+    /* 可选扩展（NULL = NOT_SUPPORTED），追加于末尾 */
+    ace_error_t (*query)(void* event);   /* ACE_OK / ACE_ERROR_NOT_READY */
+    ace_error_t (*elapsed_time)(void* start, void* end, float* ms);
 } ace_event_ops_t;
 
 typedef struct ace_graph_ops_s {
@@ -352,6 +373,13 @@ typedef struct ace_mem_ext_ops_s {
     ace_error_t (*buffer_native_ptr)(void* buf_ptr, void** native);
     /* 包装外部原生设备指针：buf_out 为后端 buffer 对象，owned=0 */
     ace_error_t (*wrap_native)(void* dev, void* native_ptr, size_t size, void** buf_out);
+    /* 页锁定主机内存（flags 取 ACE_HOST_ALLOC_*）；不支持的后端保持 NULL */
+    ace_error_t (*host_alloc)(void* dev, size_t size, unsigned int flags, void** host_ptr, void** dev_ptr);
+    void (*host_free)(void* dev, void* host_ptr);
+    /* 流序异步分配/释放（与 stream 上的工作有序，不阻塞宿主；stream 为后端原生流句柄）。
+     * 不支持的后端保持 NULL */
+    ace_error_t (*alloc_async)(void* dev, size_t size, void** ptr, void* stream);
+    void (*free_async)(void* dev, void* ptr, void* stream);
 } ace_mem_ext_ops_t;
 
 typedef struct ace_native_ops_s {
