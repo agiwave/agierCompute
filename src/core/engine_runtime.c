@@ -503,12 +503,13 @@ static ace_stream_t gw_stream_for(ace_device_t dev, void* native_stream) {
     return st;
 }
 
-ace_error_t ace_gateway_launch(const void* func,
-                               const size_t grid[3], const size_t block[3],
-                               void** args, size_t shared_mem, void* native_stream,
-                               ace_gateway_native_fn native) {
-    GW_INC(g_gw_launches);
-
+/* 热算子启动核心：found/filter 判定、指针参数包装并提交到 ACE 流。
+ * stream_is_ace 为真时直接使用 ae_stream，否则按原生流查找/包装。 */
+static ace_error_t gw_launch_hot(const void* func,
+                                 const size_t grid[3], const size_t block[3],
+                                 void** args, size_t shared_mem,
+                                 ace_stream_t ae_stream, int stream_is_ace,
+                                 void* native_stream, ace_gateway_native_fn native) {
     /* 查找热算子映射（复制到栈上，避免长持锁） */
     gw_hot_t hot;
     int found = 0;
@@ -524,13 +525,18 @@ ace_error_t ace_gateway_launch(const void* func,
         GW_UNLOCK();
     }
 
-    if (found && (!hot.filter || hot.filter(func, grid, block, args, shared_mem, native_stream))) {
-        ace_device_t dev = ace_gateway_device();
+    void* filter_stream = stream_is_ace ? (void*)ae_stream->handle : native_stream;
+    if (found && (!hot.filter || hot.filter(func, grid, block, args, shared_mem, filter_stream))) {
+        ace_device_t dev = stream_is_ace ? ae_stream->dev : ace_gateway_device();
         if (dev && dev->backend &&
             (dev->backend->ops.kernel_launch_async || dev->backend->ops.kernel_launch) &&
             hot.nargs <= MAX_INVOKE_ARGS) {
-            GW_LOCK();
-            ace_stream_t st = gw_stream_for(dev, native_stream);
+            ace_stream_t st = ae_stream;
+            if (!stream_is_ace) {
+                GW_LOCK();
+                st = gw_stream_for(dev, native_stream);
+                GW_UNLOCK();
+            }
             void* processed[MAX_INVOKE_ARGS];
             int sizes[MAX_INVOKE_ARGS];
             int ok = (st != NULL);
@@ -539,14 +545,13 @@ ace_error_t ace_gateway_launch(const void* func,
                     processed[i] = args[i];
                     sizes[i] = hot.arg_sizes[i];
                 } else {
-                    /* hipLaunchKernel 的指针参数以 &ptr 传入 */
+                    /* 指针参数以 &ptr 传入 */
                     void* raw = args[i] ? *(void**)args[i] : NULL;
                     processed[i] = gw_buffer_for(dev, raw);
                     sizes[i] = 0;
                     if (raw && !processed[i]) ok = 0;
                 }
             }
-            GW_UNLOCK();
 
             if (ok) {
                 ace_launch_config_t cfg;
@@ -571,10 +576,28 @@ ace_error_t ace_gateway_launch(const void* func,
         /* 热算子 ACE 路径不可用（编译失败/设备未就绪）时安全回退原生内核 */
     }
 
-    ace_error_t err = native ? native(func, grid, block, args, shared_mem, native_stream)
+    ace_error_t err = native ? native(func, grid, block, args, shared_mem, filter_stream)
                              : ACE_ERROR_NOT_SUPPORTED;
     if (err == ACE_OK) GW_INC(g_gw_native_kernels);
     return err;
+}
+
+ace_error_t ace_gateway_launch(const void* func,
+                               const size_t grid[3], const size_t block[3],
+                               void** args, size_t shared_mem, void* native_stream,
+                               ace_gateway_native_fn native) {
+    GW_INC(g_gw_launches);
+    return gw_launch_hot(func, grid, block, args, shared_mem, NULL, 0, native_stream, native);
+}
+
+ace_error_t ace_gateway_launch_on_stream(const void* func,
+                                         const size_t grid[3], const size_t block[3],
+                                         void** args, size_t shared_mem,
+                                         ace_stream_t stream,
+                                         ace_gateway_native_fn native) {
+    if (!stream || !stream->dev) return ACE_ERROR_INVALID;
+    GW_INC(g_gw_launches);
+    return gw_launch_hot(func, grid, block, args, shared_mem, stream, 1, NULL, native);
 }
 
 void ace_gateway_stats(unsigned long long* launches,

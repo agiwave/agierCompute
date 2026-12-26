@@ -113,6 +113,13 @@ ACE_API ace_error_t ace_gateway_launch(const void* func,
                                        const size_t grid[3], const size_t block[3],
                                        void** args, size_t shared_mem, void* native_stream,
                                        ace_gateway_native_fn native);
+/* 与 ace_gateway_launch 相同，但在调用方已持有的 ACE 流上执行（不再包装原生流）。
+ * 供只依赖 ACE 运行时的宿主引擎使用；stream 须非空且已绑定设备。 */
+ACE_API ace_error_t ace_gateway_launch_on_stream(const void* func,
+                                                 const size_t grid[3], const size_t block[3],
+                                                 void** args, size_t shared_mem,
+                                                 ace_stream_t stream,
+                                                 ace_gateway_native_fn native);
 /* 热算子路由兼容性判定回调：返回非 0 表示可用 ACE_KERNEL 执行，
  * 返回 0 表示该次启动参数不满足 ABI/形状约束，交回原生内核。 */
 typedef int (*ace_gateway_filter_fn)(const void* func,
