@@ -58,8 +58,6 @@ static ace_error_t compile_and_cache_kernel(hip_device_t* d, ace_kernel_def_t* k
     opts[opt_count++] = "--std=c++17";
     /* 优化级别：默认 -O3；opt_level<=2 时显式降级 */
     opts[opt_count++] = (hcc && hcc->opt_level > 0 && hcc->opt_level <= 2) ? "-O2" : "-O3";
-    opts[opt_count++] = "-mllvm";
-    opts[opt_count++] = "-vectorize-slp=false";
     opts[opt_count++] = include_opt;
     opts[opt_count++] = "-D__HIP_PLATFORM_AMD__=1";
     /* 设备能力编译宏：动态编译时注入实际设备资源上限，供内核按设备特化 */
