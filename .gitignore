@@ -48,3 +48,5 @@ external/
 
 # Local scratch
 .scratch/
+.trae/
+.screenshots/
